@@ -3,7 +3,11 @@ from typing import TYPE_CHECKING, Any, Optional, cast
 
 import ormar  # noqa: I100
 from ormar.fields.parsers import decode_bytes, encode_json
-from ormar.fields.relation_kind import FORWARD_ONE_TO_ONE, REVERSE_ONE_TO_ONE
+from ormar.fields.relation_kind import (
+    FORWARD_FOREIGN_KEY,
+    FORWARD_ONE_TO_ONE,
+    REVERSE_ONE_TO_ONE,
+)
 from ormar.relations.relation_manager import RelationsManager
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -172,24 +176,20 @@ class RelationDescriptor:
     def __set__(self, instance: "Model", value: Any) -> None:
         field = instance.ormar_config.model_fields[self.name]
         unlink_previous_one_to_one(instance=instance, field=field, value=value)
+        previous = (
+            cast(Optional["Model"], instance._orm.get(self.name))
+            if field.kind == FORWARD_FOREIGN_KEY
+            else None
+        )
         field.expand_relationship(value=value, child=instance)
-
-        if (
-            value is None
-            and field.nullable
-            and not field.virtual
-            and not field.is_multi
-            and self.name in instance._orm
+        if previous is not None and (
+            field.nullable
+            if value is None
+            else instance._orm.get(self.name) != previous
         ):
-            previous = cast(Optional["Model"], instance._orm.get(self.name))
-            if previous is not None:
-                instance._orm.remove(self.name, previous)
-                # keep the other side of the relation in sync, so the already
-                # loaded parent does not keep pointing at a child whose FK is None
-                relation_name = field.get_related_name()
-                relation = previous._orm._get(relation_name)
-                if relation is not None:
-                    relation.remove(instance)
+            RelationsManager.remove_parent(
+                item=instance, parent=previous, name=self.name
+            )
 
         if not isinstance(instance.__dict__.get(self.name), list):
             instance.set_save_status(False)

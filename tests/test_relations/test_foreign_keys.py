@@ -431,9 +431,7 @@ async def test_setting_fk_to_none_removes_child_from_parent_relation():
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             album = await Album(name="Chichi").save()
-            track = await Track(
-                album=album, title="The Birdman", position=1
-            ).save()
+            track = await Track(album=album, title="The Birdman", position=1).save()
 
             assert len(album.tracks) == 1
             assert track in album.tracks
@@ -444,3 +442,23 @@ async def test_setting_fk_to_none_removes_child_from_parent_relation():
             assert track.album is None
             assert track not in album.tracks
             assert len(album.tracks) == 0
+
+
+@pytest.mark.asyncio
+async def test_reassigning_fk_moves_child_between_parent_relations():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            album = await Album(name="Chichi").save()
+            other_album = await Album(name="Malibu").save()
+            track = await Track(album=album, title="The Birdman", position=1).save()
+
+            track.album = other_album
+            await track.update()
+
+            assert track.album == other_album
+            assert track not in album.tracks
+            assert track in other_album.tracks
+
+            track.album = other_album.pk
+
+            assert track in other_album.tracks
