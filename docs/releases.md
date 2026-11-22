@@ -73,6 +73,17 @@
     )
     ```
 
+* **Annotations: `QuerySet.annotate()` and `ormar.annotations_of()`**
+
+    `QuerySet.annotate(**expressions)` selects any expression (aggregates, `Func`, `Case`, arithmetic of fields) for each row under a name: read it with `ormar.annotations_of(model)`, return it from `values()` / `values_list()` and order by it with `order_by()`, also with `select_related()` and `limit()`. Annotations are not dumped or saved. See [annotations](queries/aggregations.md#annotations).
+
+    ```python
+    members = await Member.objects.annotate(
+        active=Count("bookings").filter(status="active")
+    ).order_by("-active").limit(20).all()
+    ormar.annotations_of(members[0])["active"]
+    ```
+
 ### 🐛 Fixes
 
 * **Several filter groups in one `filter()` keep each other's joins**
