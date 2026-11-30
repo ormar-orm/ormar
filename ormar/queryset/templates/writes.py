@@ -164,11 +164,14 @@ def update_value_binds(
     clauses = update_value_clauses(
         inserted=table.alias("inserted").c, model_cls=model, update_values=update_values
     )
+    # a bind shared by the per-dialect clauses of a JSON path is set once
     return tuple(
-        element
-        for clause in clauses.values()
-        for element in visitors.iterate(clause)
-        if isinstance(element, BindParameter)
+        {
+            element.key: element
+            for clause in clauses.values()
+            for element in visitors.iterate(clause)
+            if isinstance(element, BindParameter)
+        }.values()
     )
 
 
