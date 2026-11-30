@@ -46,7 +46,7 @@ from ormar.queryset.expressions import (
 )
 from ormar.queryset.prefetch import Prefetch
 from ormar.queryset.queries.prefetch_query import PrefetchQuery
-from ormar.queryset.queries.query import Query
+from ormar.queryset.queries.query import Query, matched_rows_clause
 from ormar.queryset.templates import (
     PKS_SLOT,
     SlotBinder,
@@ -64,6 +64,8 @@ from ormar.queryset.templates import (
     release_values,
     template_cache_for,
     template_params,
+    update_assignment_params,
+    update_list_keys,
     update_values_key,
     update_values_params,
     value_params,
@@ -610,16 +612,8 @@ class QuerySet(Generic[T]):
     def matched_rows_clause(self, binder: Optional[SlotBinder]) -> Any:
         """
         Return the condition keeping the rows this queryset selects, by primary
-        key, for an update or delete filtering on related models::
-
-            tracks.id IN (SELECT ormar_matched.id FROM (
-                SELECT tracks.id FROM tracks LEFT OUTER JOIN albums AS ... ON ...
-                WHERE <filters>
-            ) AS ormar_matched)
-
-        The select is wrapped in a derived table, as MySQL does not let a
-        statement select from the table it updates or deletes from (error
-        1093). A composite primary key is compared as a tuple.
+        key, for an update or delete filtering on related models (see
+        ``queries.matched_rows_clause``).
 
         :param binder: names filter values for templates, None binds them as
             plain values
@@ -627,23 +621,14 @@ class QuerySet(Generic[T]):
         :return: condition on the primary key columns
         :rtype: Any
         """
-        matched = (
-            Query(
-                model_cls=self.model,
-                filter_clauses=self.filter_clauses,
-                exclude_clauses=self.exclude_clauses,
-                select_related=self._select_related,
-                limit_count=None,
-                offset=None,
-                excludable=self._excludable,
-                order_bys=None,
-                limit_raw_sql=False,
-                binder=binder,
-            )
-            .build_primary_key_select()
-            .subquery("ormar_matched")
+        return matched_rows_clause(
+            model_cls=self.model,
+            filter_clauses=self.filter_clauses,
+            exclude_clauses=self.exclude_clauses,
+            select_related=self._select_related,
+            binder=binder,
+            excludable=self._excludable,
         )
-        return self.model_config.pk.row_value().in_(sqlalchemy.select(*matched.c))
 
     def limit_cache_key(self, limit: Optional[int]) -> tuple:
         """
@@ -1353,7 +1338,9 @@ class QuerySet(Generic[T]):
         the update touches the rows the same filters select in ``all()`` (limit
         and offset do not apply). Expressions may read fields of models reached
         through foreign keys (``position=F("album__rank")``); rows without a
-        related row on such a path are not updated and not counted.
+        related row on such a path are not updated and not counted. ``When``
+        conditions on related fields do not restrict the rows, a row without
+        the related row takes the next branch or the default.
 
         :param each: flag if whole table should be affected if no filter is passed
         :type each: bool
@@ -2190,28 +2177,37 @@ class QuerySet(Generic[T]):
         async with database.get_query_executor(
             transactional=several_statements
         ) as executor:
+            list_lengths: tuple[int, ...] = ()
             if update_variables:  # pragma: no cover
-                await executor.execute(
-                    query=cached_statement(
-                        model_cls=self.model,
-                        key=(
-                            "update_assignment",
-                            on_update_columns,
-                            update_values_key(update_values=conflict_values),
-                        ),
-                        builder=build_update_assignment,
-                        model=self.model,
-                        on_update=on_update_columns,
-                        update_values=conflict_values,
-                    ),
-                    params={
-                        **{
-                            f"ormar_on_update_{index}": on_update[column]
-                            for index, column in enumerate(on_update_columns)
-                        },
-                        **conflict_params,
-                    },
+                # an in list reads one variable per item, so the statements
+                # are cached per length of the lists
+                list_keys = update_list_keys(
+                    model=self.model, update_values=conflict_values
                 )
+                list_lengths = tuple(len(conflict_params[key]) for key, _ in list_keys)
+                assignment_params = update_assignment_params(
+                    on_update=on_update,
+                    update_params=conflict_params,
+                    list_keys=list_keys,
+                )
+                # only empty in lists bound: there is nothing to set
+                if assignment_params:
+                    await executor.execute(
+                        query=cached_statement(
+                            model_cls=self.model,
+                            key=(
+                                "update_assignment",
+                                on_update_columns,
+                                update_values_key(update_values=conflict_values),
+                                list_lengths,
+                            ),
+                            builder=build_update_assignment,
+                            model=self.model,
+                            on_update=on_update_columns,
+                            update_values=conflict_values,
+                        ),
+                        params=assignment_params,
+                    )
             for rows in rows_by_keys.values():
                 names = tuple(sorted(rows[0]))
                 # duplicates in one batch: the last wins, only while there is no
@@ -2226,6 +2222,7 @@ class QuerySet(Generic[T]):
                     on_update=on_update_columns,
                     update_values=conflict_values,
                     update_variables=update_variables,
+                    list_lengths=list_lengths,
                 )
                 bound_updates = {} if update_variables else update_params
                 params = [

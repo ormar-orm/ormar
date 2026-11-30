@@ -43,12 +43,21 @@
 
 * **Conditional expressions: `ormar.Case` and `ormar.When`**
 
-    `Case(*whens, default=None)` takes the value of the first `When` whose condition holds. Conditions take the arguments of `filter()` (keyword filters, `and_()` / `or_()`, `Model.field == value`, comparisons of expressions); values are literals or expressions. Works in `update()` and upsert `update_values` (conditions on own fields, in upserts also on `Inserted()` values), and in filter values and as the filtered side (conditions also on fields reached through foreign keys). See [conditional expressions](queries/update.md#conditional-expressions) and [expressions on conflict](queries/create.md#expressions-on-conflict).
+    `Case(*whens, default=None)` takes the value of the first `When` whose condition holds. Conditions take the arguments of `filter()` (keyword filters, `and_()` / `or_()`, `Model.field == value`, comparisons of expressions); values are literals or expressions. Works in `update()`, in filter values and as the filtered side (conditions on own fields and on fields reached through foreign keys, rows without the related row take the next branch or the default), and in upsert `update_values` (conditions on own fields and `Inserted()` values). See [conditional expressions](queries/update.md#conditional-expressions) and [expressions on conflict](queries/create.md#expressions-on-conflict).
 
     ```python
     await Item.objects.filter(id__in=order).update(
         rank=Case(*(When(id=pk, then=rank) for rank, pk in enumerate(order, 1)))
     )
+    ```
+
+* **Filtering on JSON paths** (part of [#548](https://github.com/ormar-orm/ormar/issues/548))
+
+    `F("info")["address"]["street"]` and `Publisher.info["tags"][0]` read a value inside an `ormar.JSON` field with each database's JSON operators, cast with `as_string()`, `as_integer()`, `as_float()` or `as_boolean()` (required). A JSON path is an expression: compare it like `F()` expressions, use it as a filter value, in `update()` values and in upsert `update_values`; paths through foreign keys are joined. A missing key reads as `NULL`. See [filtering on JSON fields](queries/filter-and-sort.md#filtering-on-json-fields).
+
+    ```python
+    await Publisher.objects.filter(F("info")["city"].as_string() == "Warsaw").all()
+    await Author.objects.filter(F("publisher__info")["staff"].as_integer() > 10).all()
     ```
 
 * **Aggregates of related rows: `ormar.Count`, `Sum`, `Avg`, `Min` and `Max`**

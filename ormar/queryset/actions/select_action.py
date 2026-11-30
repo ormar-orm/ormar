@@ -16,9 +16,11 @@ from ormar.queryset.expressions import (
     F,
     Function,
     Inserted,
+    JsonPath,
+    MatchedRows,
     When,
-    expression_conditions,
     expression_leaves,
+    expression_whens,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -83,8 +85,8 @@ def expression_columns(
     :param upsert: the expression is a value of an upsert's ``update_values``
     :type upsert: bool
     :raises QueryDefinitionError: if a path does not lead to a non-relation
-        field, an upsert reads a related model or ``Inserted`` is used outside
-        an upsert
+        field, an upsert reads a related model, ``Inserted`` is used outside
+        an upsert or a JSON path is not valid (see ``check_json_path``)
     :return: resolved field actions by field path
     :rtype: dict[str, SelectAction]
     """
@@ -95,8 +97,8 @@ def expression_columns(
                 f"Inserted('{leaf._path}') is only allowed in update_values of "
                 f"create() and bulk_create() with on_conflict='update'"
             )
-        if isinstance(leaf, (F, Inserted)) and leaf._path not in columns:
-            name = type(leaf).__name__
+        if isinstance(leaf, (F, Inserted, JsonPath)) and leaf._path not in columns:
+            name = type(leaf._field if isinstance(leaf, JsonPath) else leaf).__name__
             try:
                 column = SelectAction(select_str=leaf._path, model_cls=model)
                 field = column.target_model.ormar_config.model_fields.get(
@@ -115,7 +117,30 @@ def expression_columns(
                     f"of an upsert read only fields of the inserted model"
                 )
             columns[leaf._path] = column
+        if isinstance(leaf, JsonPath):
+            check_json_path(leaf=leaf, column=columns[leaf._path])
     return columns
+
+
+def check_json_path(leaf: JsonPath, column: SelectAction) -> None:
+    """
+    :param leaf: JSON path read by an expression
+    :type leaf: JsonPath
+    :param column: resolved field of the path
+    :type column: SelectAction
+    :raises QueryDefinitionError: if the field is not an ``ormar.JSON`` field
+        or the path has no cast
+    """
+    if not isinstance(column.column.type, sqlalchemy.JSON):
+        raise QueryDefinitionError(
+            f"F('{leaf._path}')[...] reads a JSON path, but '{leaf._path}' is "
+            f"not an ormar.JSON field"
+        )
+    if leaf._cast_name is None:
+        raise QueryDefinitionError(
+            f"The JSON path {list(leaf._keys)} of '{leaf._path}' needs a cast: "
+            f"as_string(), as_integer(), as_float() or as_boolean()"
+        )
 
 
 def resolve_expression(
@@ -150,9 +175,8 @@ def resolve_expression(
     :type first_branch: int
     :raises QueryDefinitionError: if a field is not allowed (see
         ``expression_columns``) or a condition reads a related model through a
-        reverse or many to many relation, or in an update or upsert any
-        related model, or an aggregate is not allowed (see
-        ``resolve_aggregate``)
+        reverse or many to many relation, or in an upsert any related model,
+        or an aggregate is not allowed (see ``resolve_aggregate``)
     :return: resolved expression and its fields by path
     :rtype: tuple[Any, dict[str, SelectAction]]
     """
@@ -240,9 +264,8 @@ def resolve_condition(
     condition: "FilterGroup",
     model: type["Model"],
     upsert: bool,
-    update: bool,
     owner: str,
-) -> tuple["FilterGroup", list["FilterAction"]]:
+) -> tuple["FilterGroup", list["FilterAction"], list[str]]:
     """
     Resolve a copy of a condition into filter actions, in the order
     ``FilterGroup.get_text_clause`` builds them, reading related models only
@@ -254,15 +277,14 @@ def resolve_condition(
     :type model: type[Model]
     :param upsert: the condition is in ``update_values`` of an upsert
     :type upsert: bool
-    :param update: the condition is in a value of ``update()``
-    :type update: bool
     :param owner: what the condition belongs to, for error messages
     :type owner: str
-    :return: resolved copy of the condition and its filter actions
-    :rtype: tuple[FilterGroup, list[FilterAction]]
+    :return: resolved copy of the condition, its filter actions and the
+        relations it joins
+    :rtype: tuple[FilterGroup, list[FilterAction], list[str]]
     """
     resolved = condition.copy_tree()
-    resolved.resolve(model_cls=model, upsert=upsert)
+    joins = resolved.resolve(model_cls=model, upsert=upsert)[1]
     actions = list(resolved._iter())
     for action in actions:
         for path in action.path_actions():
@@ -270,10 +292,9 @@ def resolve_condition(
                 model=model,
                 path=path.related_parts,
                 upsert=upsert,
-                update=update,
                 owner=owner,
             )
-    return resolved, actions
+    return resolved, actions, joins
 
 
 def resolve_aggregate(
@@ -310,11 +331,10 @@ def resolve_aggregate(
     duplicate.number = next(numbers)
     duplicate.source = aggregate_source(aggregate=aggregate, model=model)
     if aggregate.condition is not None:
-        duplicate.condition, duplicate.actions = resolve_condition(
+        duplicate.condition, duplicate.actions, _ = resolve_condition(
             condition=aggregate.condition,
             model=duplicate.source.root,
             upsert=False,
-            update=False,
             owner=f"{name}() filters",
         )
     return duplicate
@@ -453,6 +473,13 @@ def resolve_when(
     Copy a ``When`` with its condition resolved into filter actions, in the
     order ``FilterGroup.get_text_clause`` builds them, and its value resolved.
 
+    In ``update()`` a condition reading related models is kept with the
+    relations it joins (``When.matched_rows``): it is written as a membership
+    test of the updated row in the rows the condition matches with outer
+    joins, so a row without the related row falls through to the next branch
+    or the default, like in a select, instead of being skipped by the join of
+    the update.
+
     :param when: branch
     :type when: When
     :param model: queried model
@@ -471,13 +498,14 @@ def resolve_when(
     """
     duplicate = copy.copy(when)
     duplicate.number = next(numbers)
-    duplicate.condition, duplicate.actions = resolve_condition(
+    duplicate.condition, duplicate.actions, joins = resolve_condition(
         condition=when.condition,
         model=model,
         upsert=upsert,
-        update=update,
         owner="When() conditions",
     )
+    if update and joins:
+        duplicate.matched_rows = MatchedRows(model=model, select_related=joins)
     duplicate.then = resolve_branches(
         node=when.then, model=model, upsert=upsert, update=update, numbers=numbers
     )
@@ -485,16 +513,13 @@ def resolve_when(
 
 
 def check_condition_path(
-    model: type["Model"], path: list[str], upsert: bool, update: bool, owner: str
+    model: type["Model"], path: list[str], upsert: bool, owner: str
 ) -> None:
     """
     Allow ``When`` conditions and aggregate filters to read related models
     only through foreign keys, which match at most one row, and ``When``
-    conditions in an update or upsert none.
-
-    ``update()`` joins the tables its expressions read, so a row with a
-    ``NULL`` foreign key would not be updated at all instead of taking the
-    default of the ``Case``.
+    conditions in an upsert none: an upsert has no stored row to look its
+    related rows up for.
 
     :param model: queried model
     :type model: type[Model]
@@ -502,12 +527,10 @@ def check_condition_path(
     :type path: list[str]
     :param upsert: the expression is a value of an upsert's ``update_values``
     :type upsert: bool
-    :param update: the expression is a value of ``update()``
-    :type update: bool
     :param owner: what the condition belongs to, for error messages
     :type owner: str
     :raises QueryDefinitionError: if the path follows a reverse, many to many
-        or through relation, or reads a related model in an update or upsert
+        or through relation, or reads a related model in an upsert
     """
     target = model
     for relation in path:
@@ -524,20 +547,15 @@ def check_condition_path(
             f"When() conditions in update_values of an upsert read only fields of "
             f"the inserted model, not '{'__'.join(path)}'"
         )
-    if update and path:
-        raise QueryDefinitionError(
-            f"When() conditions in update() read only fields of the updated "
-            f"model, not '{'__'.join(path)}': the update joins the related "
-            f"table, so rows with a NULL foreign key would be skipped instead of "
-            f"taking the default"
-        )
 
 
 def expression_paths(node: Any, columns: dict[str, SelectAction]) -> list[QueryAction]:
     """
-    Return the actions resolving the relation paths an expression reads: its
-    fields and the fields of its ``When`` conditions. Aggregates read related
-    models in their own subqueries, so they add no paths.
+    Return the actions resolving the relation paths an expression reads, the
+    tables an update joins: its fields and the fields of its ``When``
+    conditions, but not of the conditions an update matches in a subquery
+    (see ``When.matched_rows``). Aggregates read related models in their
+    own subqueries, so they add no paths.
 
     :param node: resolved expression node or a value
     :type node: Any
@@ -550,7 +568,9 @@ def expression_paths(node: Any, columns: dict[str, SelectAction]) -> list[QueryA
         *columns.values(),
         *(
             path
-            for action in expression_conditions(node=node)
+            for when in expression_whens(node=node)
+            if when.matched_rows is None
+            for action in when.actions
             for path in action.path_actions()
         ),
     ]
