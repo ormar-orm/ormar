@@ -54,6 +54,28 @@ def test_and_group():
     )
 
 
+def test_invert_returns_a_new_group():
+    """Negating a group must not change the original group."""
+    group = ormar.and_(name="aa")
+
+    negated = ~group
+
+    assert negated is not group
+    assert group.exclude is False
+    assert negated.exclude is True
+
+
+def test_double_invert_leaves_the_original_group_unchanged():
+    """Double negation returns a new, non-excluding group."""
+    group = ormar.and_(name="aa")
+
+    result = ~~group
+
+    assert group.exclude is False
+    assert result is not group
+    assert result.exclude is False
+
+
 def test_nested_and():
     result = ormar.and_(
         ormar.or_(name="aa", books__title="bb"), ormar.or_(name="cc", books__title="dd")

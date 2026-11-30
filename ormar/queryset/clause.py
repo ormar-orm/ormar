@@ -65,8 +65,9 @@ class FilterGroup:
         return FilterGroup(self, other, _filter_type=FilterType.OR)
 
     def __invert__(self) -> "FilterGroup":
-        self.exclude = not self.exclude
-        return self
+        duplicate = self.copy_tree()
+        duplicate.exclude = not self.exclude
+        return duplicate
 
     def copy_tree(self) -> "FilterGroup":
         """
