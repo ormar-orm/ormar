@@ -45,7 +45,7 @@ type it is compared as or written into::
 Aggregates of related rows (``Count``, ``Sum``, ``Avg``, ``Min``, ``Max``)
 are correlated subqueries, computed per row of the queried model::
 
-    User.objects.filter(Count("bookings", filter={"status": "active"}) > 3)
+    User.objects.filter(Count("bookings").filter(status="active") > 3)
     User.objects.update(each=True, booked=Count("bookings"))
 
 ``Model.field`` accessors are expressions themselves, ``F("path")`` names a
@@ -54,6 +54,7 @@ so it never shadows a field reached through a ``FieldAccessor``, which has
 lookup methods of its own instead of ``Comparable``.
 """
 
+import copy
 import itertools
 import operator
 import re
@@ -66,6 +67,7 @@ from typing import (
     NamedTuple,
     Optional,
     Sequence,
+    TypeVar,
     Union,
     cast,
 )
@@ -90,6 +92,8 @@ if TYPE_CHECKING:  # pragma: no cover
     from ormar.queryset.actions.filter_action import FilterAction
     from ormar.queryset.actions.query_action import QueryAction
     from ormar.queryset.clause import FilterGroup
+
+AggregateT = TypeVar("AggregateT", bound="Aggregate")
 
 
 class Expression:
@@ -687,12 +691,16 @@ class Aggregate(Comparable, Expression):
 
     The path starts with a reverse foreign key or a many to many relation of
     the queried model and may continue through foreign keys to the aggregated
-    field (``Sum("bookings__training__price")``). ``filter`` restricts the
-    aggregated rows, written like the arguments of ``filter()`` of the
-    related model: a dict of keyword filters or a filter group
-    (``ormar.and_()``, ``ormar.or_()``, ``Booking.status == "paid"``); it
-    reads the related model's own fields and fields reached from it through
-    foreign keys.
+    field (``Sum("bookings__training__price")``). ``filter()`` and
+    ``exclude()`` restrict the aggregated rows, taking the arguments of
+    ``QuerySet.filter()`` and ``QuerySet.exclude()`` of the related model:
+    keyword filters and filter groups (``ormar.and_()``, ``ormar.or_()``,
+    ``Booking.status == "paid"``) reading the related model's own fields and
+    fields reached from it through foreign keys. Each returns a new aggregate
+    and calls chain with AND::
+
+        Count("bookings").filter(status="active").exclude(training__name="yoga")
+        Sum("bookings__training__price").filter(ormar.or_(paid=True, status="new"))
 
     Usable wherever expressions are: as the filtered side
     (``Count("bookings") > 3``), as filter values, in ``update()`` values and
@@ -701,41 +709,110 @@ class Aggregate(Comparable, Expression):
 
     _sql_name = ""
 
-    def __init__(
-        self, path: str, filter: Union["FilterGroup", dict, None] = None
-    ) -> None:
+    def __init__(self, path: str) -> None:
         """
         :param path: relation path from the queried model, ending in the
             aggregated field
         :type path: str
-        :param filter: condition on the aggregated rows, keyword filters or a
-            filter group of the related model
-        :type filter: Union[FilterGroup, dict, None]
-        :raises QueryDefinitionError: if the path is not a string or the
-            filter is neither a dict nor a filter group
+        :raises QueryDefinitionError: if the path is not a string
         """
         name = type(self).__name__
         if not isinstance(path, str) or not path:
             raise QueryDefinitionError(f"{name}() takes a relation path string")
-        condition = filter
-        if isinstance(condition, dict):
-            condition = (
-                ormar.queryset.clause.FilterGroup(**condition) if condition else None
-            )
-        elif condition is not None and not isinstance(
-            condition, ormar.queryset.clause.FilterGroup
-        ):
-            raise QueryDefinitionError(
-                f"{name}() takes a dict of keyword filters or a filter group "
-                f"(ormar.and_(), Model.field == value) as filter"
-            )
         self._path = path
         self._distinct = False
-        self.condition: Optional["FilterGroup"] = condition
+        # condition on the aggregated rows built by ``filter()`` and
+        # ``exclude()``, None to aggregate all related rows
+        self.condition: Optional["FilterGroup"] = None
         # set on the copies resolved for a query (see ``resolve_aggregate``)
         self.number = 0
         self.actions: list["FilterAction"] = []
         self.source: Optional[AggregateSource] = None
+
+    def filter(  # noqa: A003
+        self: AggregateT, *args: "FilterGroup", **kwargs: Any
+    ) -> AggregateT:
+        """
+        Return a copy aggregating only the related rows matching the
+        arguments, written like those of ``QuerySet.filter()`` of the related
+        model; joined with the conditions of earlier calls by AND.
+
+        :param args: filter groups (``ormar.and_()``, ``ormar.or_()``,
+            ``Booking.status == "paid"``)
+        :type args: FilterGroup
+        :param kwargs: keyword filters of the related model
+        :type kwargs: Any
+        :raises QueryDefinitionError: if a positional argument is not a
+            filter group
+        :return: restricted copy of the aggregate
+        :rtype: Aggregate
+        """
+        return self._restricted(groups=args, kwargs=kwargs, exclude=False)
+
+    def exclude(  # noqa: A003
+        self: AggregateT, *args: "FilterGroup", **kwargs: Any
+    ) -> AggregateT:
+        """
+        Return a copy leaving out the related rows matching all the arguments
+        together, like ``QuerySet.exclude()``: ``exclude(a=1, b=2)`` keeps the
+        rows where ``NOT (a = 1 AND b = 2)``; joined with the conditions of
+        earlier calls by AND.
+
+        :param args: filter groups
+        :type args: FilterGroup
+        :param kwargs: keyword filters of the related model
+        :type kwargs: Any
+        :raises QueryDefinitionError: if a positional argument is not a
+            filter group
+        :return: restricted copy of the aggregate
+        :rtype: Aggregate
+        """
+        return self._restricted(groups=args, kwargs=kwargs, exclude=True)
+
+    def _restricted(
+        self: AggregateT,
+        groups: tuple["FilterGroup", ...],
+        kwargs: dict[str, Any],
+        exclude: bool,
+    ) -> AggregateT:
+        """
+        Copy the aggregate with the condition of ``filter()`` or ``exclude()``
+        added. The given groups are copied (see ``FilterGroup.copy_tree``) and
+        nested in a new group, negated for ``exclude()``, so neither they nor
+        this aggregate change.
+
+        :param groups: filter groups
+        :type groups: tuple[FilterGroup, ...]
+        :param kwargs: keyword filters
+        :type kwargs: dict[str, Any]
+        :param exclude: negate the condition
+        :type exclude: bool
+        :raises QueryDefinitionError: if a group is not a filter group
+        :return: restricted copy of the aggregate
+        :rtype: Aggregate
+        """
+        filter_group = ormar.queryset.clause.FilterGroup
+        method = "exclude" if exclude else "filter"
+        for group in groups:
+            if not isinstance(group, filter_group):
+                raise QueryDefinitionError(
+                    f"{type(self).__name__}().{method}() takes filter groups "
+                    f"(ormar.and_(), ormar.or_(), Model.field == value) as "
+                    f"positional arguments, other values need to be passed by "
+                    f"keyword arguments"
+                )
+        duplicate = copy.copy(self)
+        if not groups and not kwargs:
+            return duplicate
+        condition = filter_group(
+            *(group.copy_tree() for group in groups), _exclude=exclude, **kwargs
+        )
+        duplicate.condition = (
+            condition
+            if self.condition is None
+            else filter_group(self.condition, condition)
+        )
+        return duplicate
 
     def slot_prefix(self, slot: str) -> str:
         """
@@ -767,22 +844,15 @@ class Count(Aggregate):
 
     _sql_name = "count"
 
-    def __init__(
-        self,
-        path: str,
-        filter: Union["FilterGroup", dict, None] = None,
-        distinct: bool = False,
-    ) -> None:
+    def __init__(self, path: str, distinct: bool = False) -> None:
         """
         :param path: relation path from the queried model, ending in a relation
             or a field
         :type path: str
-        :param filter: condition on the counted rows
-        :type filter: Union[FilterGroup, dict, None]
         :param distinct: count distinct values
         :type distinct: bool
         """
-        super().__init__(path=path, filter=filter)
+        super().__init__(path=path)
         self._distinct = distinct
 
     def _measure(self, column: Any) -> Any:
@@ -1139,7 +1209,7 @@ def condition_params(node: Any, slot: str) -> dict[str, Any]:
     ``aggregate_clause`` name them::
 
         Case(When(id=7, then=1))  # slot ormar_v0 -> {"ormar_v0_w0_0": 7}
-        Count("items", filter={"qty__gt": 2})  # -> {"ormar_v0_a0_0": 2}
+        Count("items").filter(qty__gt=2)  # -> {"ormar_v0_a0_0": 2}
 
     :param node: resolved expression node or a value
     :type node: Any
@@ -1177,7 +1247,7 @@ def expression_key(node: Any) -> Any:
         F("a")["b"][0].as_string()  # -> ("json", "a", (str, int), "string")
         Case(When(id=7, then=1), default=None)
         # -> ("case", ((<condition key>, False, int),), ("constant", None))
-        Count("items", filter={"qty__gt": 2})
+        Count("items").filter(qty__gt=2)
         # -> ("aggregate", "count", "items", False, <filter key>)
 
     The conditions of a ``Case`` and the filters of aggregates are keyed
@@ -1587,7 +1657,7 @@ def aggregate_clause(node: Aggregate, slot: Optional[str]) -> Any:
     Build the correlated scalar subquery of a resolved aggregate (see
     ``resolve_aggregate``)::
 
-        Sum("bookings__training__price", filter={"paid": True})
+        Sum("bookings__training__price").filter(paid=True)
         # -> (SELECT sum(t_trainings.price) FROM bookings AS bookings_1
         #     LEFT OUTER JOIN trainings AS t_trainings
         #     ON t_trainings.id = bookings_1.training

@@ -296,11 +296,12 @@ their active bookings. Each one is a correlated subquery and works wherever
 `Case`, `Func` and arithmetic.
 
 ```python
-from ormar import Count, Sum
+import ormar
+from ormar import Avg, Count, Max, Sum
 
 # members with more than 3 active bookings
 await Member.objects.filter(
-    Count("bookings", filter={"status": "active"}) > 3
+    Count("bookings").filter(status="active") > 3
 ).all()
 
 # store the number of bookings on each member
@@ -308,17 +309,39 @@ await Member.objects.update(each=True, booked=Count("bookings"))
 
 # members whose booked trainings cost more than 500 in total
 await Member.objects.filter(Sum("bookings__training__price") > 500).all()
+
+# total paid for active bookings, leaving out yoga trainings
+await Member.objects.update(
+    each=True,
+    spent=Sum("bookings__training__price")
+    .filter(Booking.paid == True, status="active")
+    .exclude(training__name="yoga"),
+)
+
+# members whose largest active or paid booking has more than 2 seats
+await Member.objects.filter(
+    Max("bookings__seats").filter(ormar.or_(status="active", paid=True)) > 2
+).all()
+
+# average seats of non-cancelled bookings, distinct trainings booked
+Avg("bookings__seats").exclude(status="cancelled")
+Count("bookings__training", distinct=True).filter(status="active")
 ```
 
 * The path starts with a reverse foreign key or a many to many relation of the
   queried model and may continue through foreign keys to the aggregated field
   (`"bookings__training__price"`). To aggregate a field of the queried rows
   themselves use `queryset.sum()` and the other functions above.
-* `filter=` restricts the aggregated rows. It takes a dict of keyword filters or a
-  filter group (`ormar.and_()`, `ormar.or_()`, `Booking.status == "active"`), both
-  written from the related model, and reads its fields and fields reached from it
-  through foreign keys.
-* `Count(path, filter=None, distinct=False)` counts the related rows, `0` when there
+* `.filter(*groups, **kwargs)` and `.exclude(*groups, **kwargs)` restrict the
+  aggregated rows of any aggregate (`Count`, `Sum`, `Avg`, `Min`, `Max`). They take
+  the same arguments as `QuerySet.filter()` and `QuerySet.exclude()`: keyword filters
+  and filter groups (`ormar.and_()`, `ormar.or_()`, `Booking.status == "active"`),
+  written from the related model, reading its fields and fields reached from it
+  through foreign keys. Like on a queryset, `exclude(a=1, b=2)` leaves out the rows
+  where `a = 1 AND b = 2` both hold, and chained calls are joined with `AND`. Each
+  call returns a new aggregate of the same kind and leaves the original (and the
+  groups passed in) unchanged, so a base aggregate can be reused in several chains.
+* `Count(path, distinct=False)` counts the related rows, `0` when there
   are none. A path ending in a field counts its non-null values, a path ending in
   a relation counts the related models (`Count("bookings__training",
   distinct=True)` counts distinct trainings).

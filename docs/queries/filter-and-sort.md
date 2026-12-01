@@ -264,7 +264,7 @@ await Track.objects.exclude(
 ```
 
 Aggregates of related rows (`ormar.Count`, `Sum`, `Avg`, `Min`, `Max`) are compared
-the same way, e.g. `filter(Count("tracks", filter={"play_count__gt": 0}) > 10)`; see
+the same way, e.g. `filter(Count("tracks").filter(play_count__gt=0) > 10)`; see
 [aggregates of related rows](aggregations.md#aggregates-of-related-rows).
 
 The comparison operators and the lookups `iexact()`, `contains()`,

@@ -197,7 +197,7 @@ async def names(*groups: ormar.queryset.clause.FilterGroup, **kwargs: Any) -> li
 @pytest.mark.asyncio
 async def test_count_over_reverse_foreign_key(members):
     assert await written(Count("bookings")) == {"ann": 3, "bob": 2, "cyd": 0}
-    assert await written(Count("bookings", filter={"status": "active"})) == {
+    assert await written(Count("bookings").filter(status="active")) == {
         "ann": 2,
         "bob": 1,
         "cyd": 0,
@@ -224,7 +224,7 @@ async def test_sum_min_max_over_reverse_foreign_key(members):
     assert await written(Sum("bookings__seats")) == {"ann": 6, "bob": 5, "cyd": None}
     assert await written(Min("bookings__seats")) == {"ann": 1, "bob": 1, "cyd": None}
     assert await written(Max("bookings__seats")) == {"ann": 3, "bob": 4, "cyd": None}
-    assert await written(Sum("bookings__seats", filter={"status": "active"})) == {
+    assert await written(Sum("bookings__seats").filter(status="active")) == {
         "ann": 3,
         "bob": 4,
         "cyd": None,
@@ -246,12 +246,11 @@ async def test_multi_step_paths(members):
         "cyd": None,
     }
     assert await written(
-        Count("bookings", filter={"training__instructor__name": "Ike"})
+        Count("bookings").filter(training__instructor__name="Ike")
     ) == {"ann": 1, "bob": 1, "cyd": 0}
     assert await written(
-        Max(
-            "bookings__training__price",
-            filter=ormar.and_(training__instructor__isnull=True),
+        Max("bookings__training__price").filter(
+            ormar.and_(training__instructor__isnull=True)
         )
     ) == {"ann": 50, "bob": None, "cyd": None}
 
@@ -259,19 +258,19 @@ async def test_multi_step_paths(members):
 @pytest.mark.asyncio
 async def test_filter_groups_and_expressions(members):
     assert await written(
-        Count("bookings", filter=ormar.or_(status="cancelled", seats__gte=4))
+        Count("bookings").filter(ormar.or_(status="cancelled", seats__gte=4))
     ) == {"ann": 1, "bob": 2, "cyd": 0}
-    assert await written(Count("bookings", filter=F("seats") > 1)) == {
+    assert await written(Count("bookings").filter(F("seats") > 1)) == {
         "ann": 2,
         "bob": 1,
         "cyd": 0,
     }
-    assert await written(Count("bookings", filter=Booking.status == "active")) == {
+    assert await written(Count("bookings").filter(Booking.status == "active")) == {
         "ann": 2,
         "bob": 1,
         "cyd": 0,
     }
-    assert await written(Count("bookings", filter={})) == {
+    assert await written(Count("bookings").filter()) == {
         "ann": 3,
         "bob": 2,
         "cyd": 0,
@@ -281,13 +280,13 @@ async def test_filter_groups_and_expressions(members):
 @pytest.mark.asyncio
 async def test_many_to_many(members):
     assert await written(Count("badges")) == {"ann": 2, "bob": 1, "cyd": 0}
-    assert await written(Count("badges", filter={"name": "silver"})) == {
+    assert await written(Count("badges").filter(name="silver")) == {
         "ann": 1,
         "bob": 0,
         "cyd": 0,
     }
     gold_members = Badge.objects.filter(
-        Count("members", filter={"name__in": ["ann", "cyd"]}) == 1
+        Count("members").filter(name__in=["ann", "cyd"]) == 1
     )
     assert await gold_members.order_by("name").values_list("name", flatten=True) == [
         "gold",
@@ -302,7 +301,7 @@ async def test_many_to_many(members):
 async def test_filter_with_pagination_and_select_related(members):
     queryset = (
         Member.objects.select_related("bookings")
-        .filter(Count("bookings", filter={"status": "active"}) > 0)
+        .filter(Count("bookings").filter(status="active") > 0)
         .order_by("name")
     )
     paged = await queryset.limit(1).offset(1).all()
@@ -329,7 +328,7 @@ async def test_aggregates_as_filter_values(members):
 @pytest.mark.asyncio
 async def test_update_with_aggregates(members):
     await Member.objects.update(
-        each=True, booked=Count("bookings", filter={"status": "active"})
+        each=True, booked=Count("bookings").filter(status="active")
     )
     rows = await Member.objects.order_by("name").values_list(["name", "booked"])
     assert dict(rows) == {"ann": 2, "bob": 1, "cyd": 0}
@@ -351,8 +350,8 @@ async def test_aggregates_inside_case_and_functions(members):
     ) == {"ann": 10, "bob": 1, "cyd": 0}
     assert await written(
         Case(
-            When(Count("bookings", filter={"status": "cancelled"}) == 1, then=7),
-            default=Sum("bookings__seats", filter={"status": "active"}),
+            When(Count("bookings").filter(status="cancelled") == 1, then=7),
+            default=Sum("bookings__seats").filter(status="active"),
         )
     ) == {"ann": 7, "bob": 7, "cyd": None}
     assert await written(Greatest(Count("bookings"), Count("badges"), 1)) == {
@@ -372,10 +371,10 @@ async def test_self_referencing_relation(categories):
         "name", flatten=True
     ) == ["first", "root"]
     assert await queryset.filter(
-        Count("children", filter=Count("children") > 0) > 0
+        Count("children").filter(Count("children") > 0) > 0
     ).values_list("name", flatten=True) == ["root"]
     assert await queryset.filter(
-        Count("children", filter={"name__startswith": "s"}) == 1
+        Count("children").filter(name__startswith="s") == 1
     ).values_list("name", flatten=True) == ["root"]
     await Category.objects.update(each=True, child_count=Count("children"))
     assert dict(await queryset.values_list(["name", "child_count"])) == {
@@ -405,9 +404,7 @@ async def test_composite_keys(shelves):
         ["code", "number"]
     ) == [("b", 1)]
     assert await Library.objects.filter(Count("shelves") == 3).count() == 1
-    assert await Library.objects.filter(
-        Count("shelves", filter={"code": "a"}) == 2
-    ).exists()
+    assert await Library.objects.filter(Count("shelves").filter(code="a") == 2).exists()
     assert await queryset.filter(Count("books__shelf") == 1).values_list(
         ["code", "number"]
     ) == [("a", 2)]
@@ -418,14 +415,14 @@ async def test_templates_are_shared_by_filter_values(members, monkeypatch):
     cache = template_cache_for(model_cls=Member)
     cache.clear()
     for status in ("active", "cancelled"):
-        await names(Count("bookings", filter={"status": status}) > 1)
+        await names(Count("bookings").filter(status=status) > 1)
     assert len(cache.entries) == 1
-    await names(Count("bookings", filter={"seats": 1}) > 1)
+    await names(Count("bookings").filter(seats=1) > 1)
     assert len(cache.entries) == 2
     await names(Count("badges") > 1)
     assert len(cache.entries) == 3
-    assert await names(Count("bookings", filter={"status": "active"}) > 1) == ["ann"]
-    assert await names(Count("bookings", filter={"status": "cancelled"}) > 0) == [
+    assert await names(Count("bookings").filter(status="active") > 1) == ["ann"]
+    assert await names(Count("bookings").filter(status="cancelled") > 0) == [
         "ann",
         "bob",
     ]
@@ -435,20 +432,20 @@ def test_keys_cover_aggregates():
     def key_of(node: Any) -> object:
         return expression_key(node=resolve_expression(node=node, model=Member)[0])
 
-    base = key_of(Count("bookings", filter={"status": "a"}))
-    assert base == key_of(Count("bookings", filter={"status": "b"}))
-    assert base != key_of(Count("bookings", filter={"seats": 1}))
-    assert base != key_of(Count("bookings", filter={"status__ne": "a"}))
+    base = key_of(Count("bookings").filter(status="a"))
+    assert base == key_of(Count("bookings").filter(status="b"))
+    assert base != key_of(Count("bookings").filter(seats=1))
+    assert base != key_of(Count("bookings").filter(status__ne="a"))
     assert base != key_of(Count("bookings"))
-    assert base != key_of(Count("bookings", filter={"status": "a"}, distinct=True))
-    assert base != key_of(Count("badges", filter={"name": "a"}))
+    assert base != key_of(Count("bookings", distinct=True).filter(status="a"))
+    assert base != key_of(Count("badges").filter(name="a"))
     assert key_of(Sum("bookings__seats")) != key_of(Max("bookings__seats"))
     assert key_of(Sum("bookings__seats")) != key_of(Sum("bookings__id"))
 
 
 @pytest.mark.asyncio
 async def test_aggregates_are_not_changed_by_queries(members):
-    shared = Count("bookings", filter={"status": "active"})
+    shared = Count("bookings").filter(status="active")
     assert await names(shared > 1) == ["ann"]
     assert await written(shared) == {"ann": 2, "bob": 1, "cyd": 0}
     assert shared.actions == []
@@ -461,7 +458,7 @@ async def test_invalid_aggregates(members):
     with pytest.raises(QueryDefinitionError, match="relation path string"):
         Count("")
     with pytest.raises(QueryDefinitionError, match="filter group"):
-        Count("bookings", filter="status")  # type: ignore[arg-type]
+        Count("bookings").filter("status")  # type: ignore[arg-type]
     with pytest.raises(QueryDefinitionError, match=r"queryset\.count\(\)"):
         Member.objects.filter(Count("name") > 1)
     with pytest.raises(QueryDefinitionError, match=r"queryset\.sum\(\)"):
@@ -481,9 +478,7 @@ async def test_invalid_aggregates(members):
     with pytest.raises(QueryDefinitionError, match="several columns"):
         Library.objects.filter(Count("shelves", distinct=True) > 1)
     with pytest.raises(QueryDefinitionError, match="filters read related models"):
-        Member.objects.filter(
-            Count("bookings", filter={"training__bookings__seats": 1}) > 1
-        )
+        Member.objects.filter(Count("bookings").filter(training__bookings__seats=1) > 1)
     with pytest.raises(QueryDefinitionError, match="upsert"):
         await Member.objects.create(
             id=1,
@@ -495,7 +490,7 @@ async def test_invalid_aggregates(members):
 
 @pytest.mark.asyncio
 async def test_writes_reading_the_written_table_through_the_relation(members):
-    assert await written(Count("bookings", filter={"member__name": "ann"})) == {
+    assert await written(Count("bookings").filter(member__name="ann")) == {
         "ann": 3,
         "bob": 0,
         "cyd": 0,
@@ -506,13 +501,11 @@ async def test_writes_reading_the_written_table_through_the_relation(members):
         "bob": 2,
         "cyd": None,
     }
-    await Member.objects.filter(
-        Count("bookings", filter={"member__name": "x"}) > 5
-    ).delete()
+    await Member.objects.filter(Count("bookings").filter(member__name="x") > 5).delete()
     assert await Member.objects.count() == 3
     await Booking.objects.filter(member__name="bob").delete()
     await Member.objects.filter(
-        Count("bookings", filter={"member__name": "bob"}) == 0, name="bob"
+        Count("bookings").filter(member__name="bob") == 0, name="bob"
     ).delete()
     assert await names() == ["ann", "cyd"]
 
@@ -528,7 +521,7 @@ async def test_self_referencing_select_related_and_filter(categories):
     assert [child.name for child in loaded[0].children] == ["leaf"]
     with_parent = (
         await Category.objects.select_related("parent")
-        .filter(Count("children", filter={"parent__name": "first"}) > 0)
+        .filter(Count("children").filter(parent__name="first") > 0)
         .all()
     )
     assert [category.name for category in with_parent] == ["first"]
@@ -544,9 +537,9 @@ async def test_self_referencing_many_to_many(people):
     assert await queryset.filter(Count("friend_of") > 0).values_list(
         "name", flatten=True
     ) == ["bob", "cyd"]
-    assert await queryset.filter(
-        Count("friends", filter={"name": "cyd"}) == 1
-    ).values_list("name", flatten=True) == ["ann", "bob"]
+    assert await queryset.filter(Count("friends").filter(name="cyd") == 1).values_list(
+        "name", flatten=True
+    ) == ["ann", "bob"]
 
 
 @pytest.mark.asyncio
@@ -565,6 +558,125 @@ async def test_queryset_proxy(members):
 async def test_aggregates_on_both_sides(members):
     assert await names(Count("bookings") > Count("badges")) == ["ann", "bob"]
     assert await names(
-        Count("bookings", filter={"status": "active"})
-        == Count("badges", filter={"name": "gold"})
+        Count("bookings").filter(status="active") == Count("badges").filter(name="gold")
     ) == ["bob", "cyd"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "aggregate, expected",
+    [
+        (Count("bookings"), {"ann": 2, "bob": 1, "cyd": 0}),
+        (Count("bookings__training", distinct=True), {"ann": 2, "bob": 1, "cyd": 0}),
+        (Sum("bookings__seats"), {"ann": 3, "bob": 1, "cyd": None}),
+        (Avg("bookings__seats"), {"ann": 1.5, "bob": 1, "cyd": None}),
+        (Min("bookings__seats"), {"ann": 1, "bob": 1, "cyd": None}),
+        (Max("bookings__seats"), {"ann": 2, "bob": 1, "cyd": None}),
+    ],
+)
+async def test_filter_and_exclude_on_every_aggregate(members, aggregate, expected):
+    restricted = aggregate.filter(seats__lt=4).exclude(status="cancelled", seats=3)
+    assert type(restricted) is type(aggregate)
+    assert restricted._distinct == aggregate._distinct
+    for name, value in expected.items():
+        matched = restricted.isnull(True) if value is None else restricted == value
+        assert await names(matched, name=name) == [name]
+
+
+async def counted(aggregate: Any) -> dict:
+    await Member.objects.update(each=True, score=aggregate)
+    rows = await Member.objects.order_by("name").values_list(["name", "score"])
+    return dict(rows)
+
+
+async def booking_counts(**kwargs: Any) -> dict:
+    return {
+        name: await Booking.objects.filter(member__name=name).exclude(**kwargs).count()
+        for name in ("ann", "bob", "cyd")
+    }
+
+
+@pytest.mark.asyncio
+async def test_exclude_negates_all_arguments_together(members):
+    together = Count("bookings").exclude(status="cancelled", seats=3)
+    assert await counted(together) == {"ann": 2, "bob": 2, "cyd": 0}
+    assert await counted(together) == await booking_counts(status="cancelled", seats=3)
+    chained = Count("bookings").exclude(status="cancelled").exclude(seats=3)
+    assert await counted(chained) == {"ann": 2, "bob": 1, "cyd": 0}
+    grouped = Count("bookings").exclude(ormar.or_(status="cancelled", seats=4))
+    assert await counted(grouped) == {"ann": 2, "bob": 0, "cyd": 0}
+    mixed = (
+        Count("bookings")
+        .filter(Booking.seats < 4, status="active")
+        .exclude(training__title="judo")
+    )
+    assert await counted(mixed) == {"ann": 1, "bob": 0, "cyd": 0}
+
+
+@pytest.mark.asyncio
+async def test_exclude_through_a_foreign_key_of_the_related_model(members):
+    for kwargs in (
+        {"training__title": "yoga"},
+        {"training__instructor__name": "Ike"},
+        {"training__instructor__isnull": True},
+    ):
+        assert await counted(
+            Count("bookings").exclude(**kwargs)
+        ) == await booking_counts(**kwargs)
+    assert await counted(
+        Sum("bookings__seats").exclude(training__instructor__isnull=True)
+    ) == {"ann": 2, "bob": 1, "cyd": None}
+
+
+@pytest.mark.asyncio
+async def test_filter_and_exclude_return_copies(members):
+    base = Count("bookings")
+    group = ormar.and_(status="cancelled")
+    filtered = base.filter(group)
+    excluded = base.exclude(group)
+    assert base.condition is None
+    assert filtered is not base and excluded is not base
+    assert group.exclude is False
+    assert group._nested_groups == [] and group._kwargs_dict == {"status": "cancelled"}
+    assert await counted(filtered) == {"ann": 1, "bob": 1, "cyd": 0}
+    assert await counted(excluded) == {"ann": 2, "bob": 1, "cyd": 0}
+    assert await counted(base) == {"ann": 3, "bob": 2, "cyd": 0}
+    narrowed = filtered.filter(seats=3)
+    assert await counted(narrowed) == {"ann": 1, "bob": 0, "cyd": 0}
+    assert await counted(filtered) == {"ann": 1, "bob": 1, "cyd": 0}
+    inverted = ~group  # inverts the group in place
+    assert inverted.exclude is True
+    assert await counted(filtered) == {"ann": 1, "bob": 1, "cyd": 0}
+    assert group.actions == []
+
+
+def test_invalid_filter_arguments():
+    with pytest.raises(QueryDefinitionError, match=r"Count\(\)\.filter\(\) takes"):
+        Count("bookings").filter({"status": "active"})  # type: ignore[arg-type]
+    with pytest.raises(QueryDefinitionError, match=r"Sum\(\)\.exclude\(\) takes"):
+        Sum("bookings__seats").exclude(1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        Count("bookings", filter={"status": "active"})  # type: ignore[call-arg]
+
+
+@pytest.mark.asyncio
+async def test_filter_and_exclude_do_not_share_templates(members):
+    def key_of(node: Any) -> object:
+        return expression_key(node=resolve_expression(node=node, model=Member)[0])
+
+    count = Count("bookings")
+    assert key_of(count.filter(status="a")) != key_of(count.exclude(status="a"))
+    assert key_of(count.filter(status="a").exclude(seats=1)) != key_of(
+        count.exclude(status="a").filter(seats=1)
+    )
+    assert key_of(count.filter(ormar.or_(status="a", seats=1))) != key_of(
+        count.filter(ormar.and_(status="a", seats=1))
+    )
+    assert key_of(count.exclude(status="a")) == key_of(count.exclude(status="b"))
+    cache = template_cache_for(model_cls=Member)
+    cache.clear()
+    assert await names(count.filter(status="cancelled") > 1) == []
+    assert await names(count.exclude(status="cancelled") > 1) == ["ann"]
+    assert len(cache.entries) == 2
+    assert await names(count.exclude(status="active") > 0) == ["ann", "bob"]
+    assert len(cache.entries) == 2
