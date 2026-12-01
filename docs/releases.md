@@ -72,9 +72,11 @@
 
 ### ⚡ Performance
 
-* **MySQL queries outside transactions take one round trip**
+* **Queries outside transactions on asyncmy take one round trip**
 
-    The connection pool rolled back every connection returned to it, and the MySQL drivers send that `ROLLBACK` to the server even when no transaction is open, so each standalone query (`get()`, `all()`, `create()`, ...) cost two round trips. A returned connection is now rolled back only when the server reported an open transaction or autocommit off. 10 concurrent `get()` calls by primary key on MySQL 8.4 with asyncmy run about 1.4–1.8× faster and use about a quarter less CPU. Pass `pool_reset_on_return="rollback"` to `DatabaseConnection` to roll back every returned connection again. See [connection pool](models/index.md#database-connection).
+    The connection pool rolled back every connection returned to it, and asyncmy sends that `ROLLBACK` to the server even when no transaction is open, so each standalone query (`get()`, `all()`, `create()`, ...) cost two round trips. With asyncmy and native execution a returned connection is now rolled back only when the driver reports an open transaction, autocommit off or a lost connection. 10 concurrent `get()` calls by primary key on MySQL 8.4 run about 1.3× faster and use about a fifth less CPU. Other drivers are unchanged.
+
+    Trade-off: session state changed on the raw driver connection (`get_raw_connection().driver_connection`) that asyncmy does not track, a one-shot `SET TRANSACTION READ ONLY` / `SET TRANSACTION ISOLATION LEVEL ...` or `SET autocommit=0`, is no longer rolled back on return. Pass `pool_reset_on_return="rollback"` to `DatabaseConnection` to roll back every returned connection again. See [database connection](models/index.md#database-connection).
 
 ## 0.30.0
 

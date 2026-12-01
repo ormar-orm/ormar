@@ -325,9 +325,6 @@ class DialectRules:
     explicit_begin: ClassVar[bool] = False
     #: function that orders rows randomly, used by ``order_by("?")``
     random_order: ClassVar[str] = "random()"
-    #: a connection returned to the pool is rolled back only when
-    #: ``needs_rollback_on_return`` says so, not after every checkout
-    lazy_pool_reset: ClassVar[bool] = False
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -335,19 +332,6 @@ class DialectRules:
         :type backend_name: str
         """
         self.backend_name = backend_name
-
-    def needs_rollback_on_return(self, *, dbapi_connection: Any) -> bool:
-        """
-        Tell if a connection returned to the pool may hold an open
-        transaction, so it has to be rolled back before it is reused. Only
-        consulted with ``lazy_pool_reset``.
-
-        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
-        :type dbapi_connection: Any
-        :return: the connection has to be rolled back
-        :rtype: bool
-        """
-        return True
 
     def make_insert(
         self, *, table: sqlalchemy.Table
@@ -530,8 +514,7 @@ class MysqlRules(DialectRules):
     """
     MySQL and MariaDB: ``ON DUPLICATE KEY UPDATE`` inserts and updates without
     RETURNING,
-    no ``NULLS FIRST`` / ``NULLS LAST``, ``rand()`` and an AUTOCOMMIT engine
-    whose idle connections are returned to the pool without a ``ROLLBACK``.
+    no ``NULLS FIRST`` / ``NULLS LAST``, ``rand()`` and an AUTOCOMMIT engine.
     """
 
     autocommit_engine = True
@@ -539,34 +522,6 @@ class MysqlRules(DialectRules):
     update_returning = False
     execute_many_with_trailing_binds = False
     random_order = "rand()"
-    lazy_pool_reset = True
-
-    def needs_rollback_on_return(self, *, dbapi_connection: Any) -> bool:
-        """
-        MySQL drivers send ``ROLLBACK`` to the server even when no transaction
-        is open, which doubles the round trips of a standalone query. Every
-        server reply carries the session's autocommit and in-transaction
-        flags, and asyncmy and aiomysql keep the last ones, so a connection is
-        rolled back unless the server last reported autocommit and no open
-        transaction::
-
-            SELECT ... (autocommit, no transaction) -> returned as is
-            BEGIN; UPDATE ...                       -> ROLLBACK
-            SET autocommit=0; SELECT ...            -> ROLLBACK
-
-        A driver without these flags is always rolled back.
-
-        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
-        :type dbapi_connection: Any
-        :return: the connection has to be rolled back
-        :rtype: bool
-        """
-        driver = getattr(dbapi_connection, "driver_connection", dbapi_connection)
-        get_autocommit = getattr(driver, "get_autocommit", None)
-        get_transaction_status = getattr(driver, "get_transaction_status", None)
-        if get_autocommit is None or get_transaction_status is None:
-            return True
-        return not get_autocommit() or bool(get_transaction_status())
 
     def conflict_insert(
         self,

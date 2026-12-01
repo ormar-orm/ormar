@@ -5,7 +5,7 @@ DatabaseConnection module - provides async database connection management.
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional, Type
 
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 from sqlalchemy.pool import PoolResetState
 
 from ormar.databases.dialects import DialectRules, rules_for
-from ormar.databases.native.adapters import select_adapter
+from ormar.databases.native.adapters import ADAPTERS, DriverAdapter, select_adapter
 from ormar.databases.native.backend import NativeBackend
 from ormar.databases.native.compiler import NativeCompiler
 from ormar.databases.query_executor import QueryExecutor
@@ -68,10 +68,17 @@ class DatabaseConnection:
         self._autocommit_by_default = (
             "isolation_level" not in options and self.rules.autocommit_engine
         )
-        # The pool's own reset would roll back every returned connection;
-        # instead only the ones the dialect rules flag are rolled back.
-        self._lazy_pool_reset = (
-            "pool_reset_on_return" not in options and self.rules.lazy_pool_reset
+        # With a native driver that can tell an idle connection apart, the
+        # pool's rollback of every returned connection is replaced by one
+        # that skips idle connections (see ``_reset_returned_connection``).
+        adapter_cls = ADAPTERS.get(make_url(url).get_driver_name())
+        self._lazy_reset_adapter: Optional[Type[DriverAdapter]] = (
+            adapter_cls
+            if native_execution
+            and adapter_cls is not None
+            and adapter_cls.lazy_pool_reset
+            and "pool_reset_on_return" not in options
+            else None
         )
 
         self._global_transaction: Optional[Transaction] = None
@@ -84,10 +91,10 @@ class DatabaseConnection:
             engine_options = dict(self._options)
             if self._autocommit_by_default:
                 engine_options["isolation_level"] = "AUTOCOMMIT"
-            if self._lazy_pool_reset:
+            if self._lazy_reset_adapter is not None:
                 engine_options["pool_reset_on_return"] = None
             self._engine = create_async_engine(self._url, **engine_options)
-            if self._lazy_pool_reset:
+            if self._lazy_reset_adapter is not None:
                 event.listen(
                     self._engine.sync_engine, "reset", self._reset_returned_connection
                 )
@@ -132,11 +139,11 @@ class DatabaseConnection:
     ) -> None:
         """
         Pool ``reset`` listener that replaces the pool's rollback on return
-        with ``lazy_pool_reset``. It rolls back the same connections the pool
-        would, except the ones the dialect rules know have no open
-        transaction::
+        when the native adapter has ``lazy_pool_reset``. It rolls back the
+        same connections the pool would, except the ones the adapter knows
+        are idle::
 
-            await Album.objects.get(id=1)  # MySQL: no ROLLBACK after the SELECT
+            await Album.objects.get(id=1)  # asyncmy: no ROLLBACK after the SELECT
 
         :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
         :type dbapi_connection: Any
@@ -150,7 +157,8 @@ class DatabaseConnection:
         # SQLAlchemy just closed needs no second rollback.
         if not reset_state.asyncio_safe or reset_state.transaction_was_reset:
             return
-        if self.rules.needs_rollback_on_return(dbapi_connection=dbapi_connection):
+        assert self._lazy_reset_adapter is not None
+        if self._lazy_reset_adapter.needs_rollback_on_return(dbapi_connection):
             dbapi_connection.rollback()
 
     async def _open_min_connections(self) -> None:
