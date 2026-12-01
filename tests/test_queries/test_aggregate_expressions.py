@@ -680,3 +680,61 @@ async def test_filter_and_exclude_do_not_share_templates(members):
     assert len(cache.entries) == 2
     assert await names(count.exclude(status="active") > 0) == ["ann", "bob"]
     assert len(cache.entries) == 2
+
+
+@pytest.mark.asyncio
+async def test_aggregates_with_when_conditions_on_related_models(members):
+    queryset = Training.objects.order_by("title")
+    await Training.objects.update(
+        each=True,
+        price=Case(
+            When(instructor__name="Ike", then=Sum("bookings__seats")), default=0
+        ),
+    )
+    assert dict(await queryset.values_list(["title", "price"])) == {
+        "judo": 0,
+        "yoga": 3,
+    }
+    for status, expected in (("cancelled", 1), ("missing", 0)):
+        await Training.objects.update(
+            each=True,
+            price=Case(
+                When(
+                    Count("bookings").filter(status=status) > 0,
+                    instructor__name="Ike",
+                    then=1,
+                ),
+                default=0,
+            ),
+        )
+        assert dict(await queryset.values_list(["title", "price"])) == {
+            "judo": 0,
+            "yoga": expected,
+        }
+
+
+@pytest.mark.asyncio
+async def test_slots_of_several_aggregates_in_one_template(members):
+    cache = template_cache_for(model_cls=Member)
+    cache.clear()
+    for first, second, seats, expected in (
+        ("active", "cancelled", 3, {"ann": 3, "bob": 4, "cyd": 0}),
+        ("cancelled", "active", 1, {"ann": 2, "bob": 1, "cyd": 0}),
+    ):
+        assert (
+            await written(
+                Case(
+                    When(
+                        Count("bookings").filter(status=first) > 1,
+                        then=Sum("bookings__seats").filter(
+                            status=second, seats__lte=seats
+                        ),
+                    ),
+                    When(name="bob", then=Max("bookings__seats").filter(status=first)),
+                    default=Count("badges").filter(name="gold")
+                    + Count("bookings").filter(seats=seats),
+                )
+            )
+            == expected
+        )
+    assert len(cache.entries) == 2  # the update and the read of the values

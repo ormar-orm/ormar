@@ -171,7 +171,7 @@ def resolve_expression(
     :type upsert: bool
     :param update: the expression is a value of ``update()``
     :type update: bool
-    :param first_branch: number of the first ``When`` branch
+    :param first_branch: number of the first ``When`` branch or aggregate
     :type first_branch: int
     :raises QueryDefinitionError: if a field is not allowed (see
         ``expression_columns``) or a condition reads a related model through a

@@ -92,6 +92,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from ormar.queryset.actions.filter_action import FilterAction
     from ormar.queryset.actions.query_action import QueryAction
     from ormar.queryset.clause import FilterGroup
+    from ormar.queryset.templates import SlotBinder
 
 AggregateT = TypeVar("AggregateT", bound="Aggregate")
 
@@ -686,8 +687,8 @@ class Aggregate(Comparable, Expression):
     correlated scalar subquery::
 
         Count("bookings")
-        # -> (SELECT count(*) FROM bookings AS bookings_1
-        #     WHERE bookings_1.user = users.id)
+        # -> coalesce((SELECT count(*) FROM bookings AS bookings_1
+        #     WHERE bookings_1.member = members.id), 0)
 
     The path starts with a reverse foreign key or a many to many relation of
     the queried model and may continue through foreign keys to the aggregated
@@ -1148,43 +1149,42 @@ def expression_whens(node: Any) -> Iterator[When]:
         yield from expression_whens(node=node._default)
 
 
-def expression_aggregates(node: Any) -> Iterator[Aggregate]:
+def condition_holders(node: Any) -> Iterator[Union[When, Aggregate]]:
     """
-    Yield the aggregates of an expression, the ones in the values of its
-    ``Case`` branches included, not the ones in their conditions or in the
-    filters of aggregates, which are bound with the filter actions holding
-    them.
+    Yield the ``When`` branches and aggregates of an expression, the ones in
+    the values of its ``Case`` branches included, each numbered to name the
+    slots of its condition (see ``resolve_expression``). Not the ones in
+    ``When`` conditions or in the filters of aggregates, which are bound with
+    the filter actions holding them.
 
     :param node: expression node or a value
     :type node: Any
-    :return: aggregates
-    :rtype: Iterator[Aggregate]
+    :return: branches and aggregates
+    :rtype: Iterator[Union[When, Aggregate]]
     """
     if isinstance(node, Aggregate):
         yield node
     elif isinstance(node, Combined):
-        yield from expression_aggregates(node=node._left)
-        yield from expression_aggregates(node=node._right)
+        yield from condition_holders(node=node._left)
+        yield from condition_holders(node=node._right)
     elif isinstance(node, Function):
         for argument in node._arguments:
-            yield from expression_aggregates(node=argument)
+            yield from condition_holders(node=argument)
     elif isinstance(node, Case):
+        yield from node._whens
         for value in node._values():
-            yield from expression_aggregates(node=value)
+            yield from condition_holders(node=value)
 
 
 def numbered_nodes(node: Any) -> int:
     """
     :param node: expression node or a value
     :type node: Any
-    :return: number of ``When`` branches and aggregates of the expression,
-        each numbered to name the slots of its condition (see
-        ``resolve_expression``)
+    :return: number of ``When`` branches and aggregates of the expression
+        (see ``condition_holders``)
     :rtype: int
     """
-    return sum(1 for _ in expression_whens(node=node)) + sum(
-        1 for _ in expression_aggregates(node=node)
-    )
+    return sum(1 for _ in condition_holders(node=node))
 
 
 def expression_conditions(node: Any) -> Iterator["FilterAction"]:
@@ -1219,11 +1219,7 @@ def condition_params(node: Any, slot: str) -> dict[str, Any]:
     :rtype: dict[str, Any]
     """
     params: dict[str, Any] = {}
-    holders: list[Union[When, Aggregate]] = [
-        *expression_whens(node=node),
-        *expression_aggregates(node=node),
-    ]
-    for holder in holders:
+    for holder in condition_holders(node=node):
         params.update(
             ormar.queryset.templates.action_params(
                 actions=holder.actions, prefix=holder.slot_prefix(slot=slot)
@@ -1619,6 +1615,25 @@ def case_clause(
     return sqlalchemy.case(*zip(conditions, then_clauses), else_=default_clause)
 
 
+def condition_binder(
+    holder: Union[When, Aggregate], slot: Optional[str]
+) -> Optional["SlotBinder"]:
+    """
+    :param holder: resolved branch or aggregate
+    :type holder: Union[When, Aggregate]
+    :param slot: slot name of a statement template, if built for one
+    :type slot: Optional[str]
+    :return: binder naming the values of the holder's condition
+        ``{prefix}{n}`` (see ``slot_prefix``), None outside templates
+    :rtype: Optional[SlotBinder]
+    """
+    if slot is None:
+        return None
+    return ormar.queryset.templates.SlotBinder(
+        actions=holder.actions, prefix=holder.slot_prefix(slot=slot)
+    )
+
+
 def when_condition(when: When, slot: Optional[str], inserted: Any) -> Any:
     """
     Build the condition of a resolved ``When`` like a filter, or for a
@@ -1634,13 +1649,7 @@ def when_condition(when: When, slot: Optional[str], inserted: Any) -> Any:
     :return: SQL condition
     :rtype: Any
     """
-    binder = (
-        ormar.queryset.templates.SlotBinder(
-            actions=when.actions, prefix=when.slot_prefix(slot=slot)
-        )
-        if slot is not None
-        else None
-    )
+    binder = condition_binder(holder=when, slot=slot)
     if when.matched_rows is not None:
         return ormar.queryset.queries.matched_rows_clause(
             model_cls=when.matched_rows.model,
@@ -1661,7 +1670,7 @@ def aggregate_clause(node: Aggregate, slot: Optional[str]) -> Any:
         # -> (SELECT sum(t_trainings.price) FROM bookings AS bookings_1
         #     LEFT OUTER JOIN trainings AS t_trainings
         #     ON t_trainings.id = bookings_1.training
-        #     WHERE bookings_1.paid = true AND bookings_1.user = users.id)
+        #     WHERE bookings_1.paid = true AND bookings_1.member = members.id)
 
     The rows are selected from ``aggregate_from``, the filter values named by
     a ``SlotBinder`` with the prefix ``{slot}_a{number}_``. The tables are
@@ -1685,14 +1694,11 @@ def aggregate_clause(node: Aggregate, slot: Optional[str]) -> Any:
     )
     subquery: Any = sqlalchemy.select(measured).select_from(select_from)
     if node.condition is not None:
-        binder = (
-            ormar.queryset.templates.SlotBinder(
-                actions=node.actions, prefix=node.slot_prefix(slot=slot)
+        subquery = subquery.where(
+            node.condition.get_text_clause(
+                binder=condition_binder(holder=node, slot=slot)
             )
-            if slot is not None
-            else None
         )
-        subquery = subquery.where(node.condition.get_text_clause(binder=binder))
     rules = source.parent.ormar_config.database.rules
     tables = AggregateTables(
         root=root_table,
@@ -1739,33 +1745,28 @@ class AggregateTables:
         self.derived = derived
         self.replaced: dict[Any, Any] = {}
 
-    def is_replaced(self, table: Any) -> bool:
+    def replacement(self, table: Any) -> Any:
         """
         :param table: table or alias read by the subquery
         :type table: Any
-        :return: whether the table is replaced
-        :rtype: bool
-        """
-        return table is self.root or (
-            self.derived and isinstance(table, Alias) and table.element is self.parent
-        )
-
-    def replacement(self, table: Any) -> Any:
-        """
-        :param table: replaced table or alias
-        :type table: Any
-        :return: its replacement, the same one for every reference
+        :return: its replacement, the same one for every reference, None to
+            keep it
         :rtype: Any
         """
+        derived = self.derived and (
+            table is self.parent
+            or (isinstance(table, Alias) and table.element is self.parent)
+        )
+        if not derived and table is not self.root:
+            return None
         if table not in self.replaced:
-            if self.derived and (
-                table is self.parent or isinstance(table, Alias)
-            ):  # pragma: no cover
-                self.replaced[table] = sqlalchemy.select(self.parent).subquery(
-                    name=None if table is self.root else table.name
+            self.replaced[table] = (
+                sqlalchemy.select(self.parent).subquery(
+                    name=table.name if isinstance(table, Alias) else None
                 )
-            else:
-                self.replaced[table] = self.root.alias()
+                if derived
+                else self.root.alias()
+            )
         return self.replaced[table]
 
     def replace(self, element: Any, **kwargs: Any) -> Any:
@@ -1782,12 +1783,9 @@ class AggregateTables:
         if isinstance(element, Subquery):  # pragma: no cover
             return element
         if isinstance(element, sqlalchemy.Column):
-            if self.is_replaced(table=element.table):
-                return self.replacement(table=element.table).c[element.name]
-            return None
-        if self.is_replaced(table=element):
-            return self.replacement(table=element)
-        return None
+            table = self.replacement(table=element.table)
+            return None if table is None else table.c[element.name]
+        return self.replacement(table=element)
 
 
 def aggregate_from(node: Aggregate) -> tuple[Any, Any]:

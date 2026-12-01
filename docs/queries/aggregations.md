@@ -295,8 +295,50 @@ their active bookings. Each one is a correlated subquery and works wherever
 `filter()` / `exclude()`, as a filter value, as an `update()` value and inside
 `Case`, `Func` and arithmetic.
 
+The examples use these models:
+
 ```python
+from typing import Optional
+
 import ormar
+import sqlalchemy
+from ormar import DatabaseConnection
+
+base_ormar_config = ormar.OrmarConfig(
+    database=DatabaseConnection(DATABASE_URL),
+    metadata=sqlalchemy.MetaData(),
+)
+
+
+class Training(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="trainings")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=100)
+    price: int = ormar.Integer(default=0)
+
+
+class Member(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="members")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=100)
+    booked: int = ormar.Integer(default=0)
+    spent: Optional[int] = ormar.Integer(nullable=True)
+
+
+class Booking(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="bookings")
+
+    id: int = ormar.Integer(primary_key=True)
+    member: Optional[Member] = ormar.ForeignKey(Member, related_name="bookings")
+    training: Optional[Training] = ormar.ForeignKey(Training, related_name="bookings")
+    status: str = ormar.String(max_length=20)
+    paid: bool = ormar.Boolean(default=False)
+    seats: int = ormar.Integer(default=1)
+```
+
+```python
 from ormar import Avg, Count, Max, Sum
 
 # members with more than 3 active bookings
