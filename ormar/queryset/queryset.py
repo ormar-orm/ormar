@@ -43,6 +43,7 @@ from ormar.queryset.expressions import (
     expression_key,
     expression_params,
     fields_read,
+    other_rows_fields_read,
 )
 from ormar.queryset.prefetch import Prefetch
 from ormar.queryset.queries.prefetch_query import PrefetchQuery
@@ -1483,6 +1484,21 @@ class QuerySet(Generic[T]):
                     f"update() cannot set '{name}' from an expression reading "
                     f"{read}: expressions set no relations and read no columns "
                     f"set by the same update."
+                )
+            other_rows = [
+                field
+                for field in other_rows_fields_read(node=node, model=self.model)
+                if field in updates
+            ]
+            if (
+                other_rows
+                and self.model.ormar_config.database.rules.subquery_reads_updated_rows
+            ):
+                raise QueryDefinitionError(
+                    f"update() cannot set '{name}' from an aggregate reading "
+                    f"{other_rows} of other {self.model.get_name(lower=False)} "
+                    f"rows on SQLite: SQLite evaluates the subquery row by row "
+                    f"and would read rows the update already changed."
                 )
         updates = self.model.validate_update_values(
             {

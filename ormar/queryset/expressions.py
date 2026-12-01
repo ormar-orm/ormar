@@ -938,6 +938,67 @@ def fields_read(node: Any) -> list[str]:
     return names
 
 
+def expression_aggregates(
+    node: Any, nested: bool = False
+) -> Iterator[tuple[Aggregate, bool]]:
+    """
+    Yield the aggregates of a resolved expression, the ones in ``When``
+    conditions and in the filters of other aggregates included, each with
+    whether it is nested in an aggregate's filter, so computed for the rows of
+    another aggregate instead of for the queried row.
+
+    :param node: resolved expression node or a value
+    :type node: Any
+    :param nested: the expression is in an aggregate's filter
+    :type nested: bool
+    :return: aggregates with whether they are nested
+    :rtype: Iterator[tuple[Aggregate, bool]]
+    """
+    for holder in condition_holders(node=node):
+        if isinstance(holder, Aggregate):
+            yield holder, nested
+        for action in holder.actions:
+            for value in (getattr(action, "lhs", None), action.filter_value):
+                yield from expression_aggregates(
+                    node=value, nested=nested or isinstance(holder, Aggregate)
+                )
+
+
+def other_rows_fields_read(node: Any, model: type["Model"]) -> list[str]:
+    """
+    Return the fields of ``model`` the aggregates of a resolved expression
+    read from other rows than the queried row: the aggregated fields and the
+    fields their filters read, of rows of ``model`` reached as the related
+    rows (a relation of a model to itself) or through foreign keys, but not
+    through the foreign key back to the queried row
+    (``Sum("bookings__member__booked")``).
+
+    :param node: resolved expression node or a value
+    :type node: Any
+    :param model: queried model
+    :type model: type[Model]
+    :return: field names
+    :rtype: list[str]
+    """
+    names = []
+    for aggregate, nested in expression_aggregates(node=node):
+        source = cast(AggregateSource, aggregate.source)
+        back = (
+            None
+            if nested or source.relation.is_multi
+            else [source.relation.get_related_name()]
+        )
+        reads = [path for action in aggregate.actions for path in action.path_actions()]
+        if source.target is not None:
+            reads.append(source.target)
+        names += [
+            read.field_name
+            for read in reads
+            if read.target_model is model and read.related_parts != back
+        ]
+    return names
+
+
 def is_sql_constant(value: Any) -> bool:
     """
     :param value: value of a ``Case`` branch

@@ -4,13 +4,13 @@ import pytest
 import pytest_asyncio
 
 import ormar
-from ormar import Avg, Case, Count, F, Greatest, Max, Min, Sum, When
+from ormar import Avg, Case, Coalesce, Count, F, Greatest, Max, Min, Sum, When
 from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.actions.select_action import resolve_expression
 from ormar.queryset.expressions import expression_key
 from ormar.queryset.templates import template_cache_for
 from tests.lifespan import init_tests
-from tests.settings import create_config
+from tests.settings import DATABASE_URL, create_config
 
 base_ormar_config = create_config()
 
@@ -738,3 +738,70 @@ async def test_slots_of_several_aggregates_in_one_template(members):
             == expected
         )
     assert len(cache.entries) == 2  # the update and the read of the values
+
+
+@pytest_asyncio.fixture()
+async def chain():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            child = await Category.objects.create(name="a", child_count=10)
+            parent = await Category.objects.create(name="b", child_count=10)
+            await Category.objects.filter(id=child.id).update(parent=parent)
+            yield
+
+
+ON_SQLITE = DATABASE_URL.startswith("sqlite")
+SUMMED_CHILDREN = Count("children") + Coalesce(Sum("children__child_count"), 0)
+
+
+async def child_counts() -> dict:
+    return dict(await Category.objects.values_list(["name", "child_count"]))
+
+
+@pytest.mark.skipif(not ON_SQLITE, reason="SQLite only rejects it")
+@pytest.mark.asyncio
+async def test_sqlite_rejects_aggregates_of_updated_columns_of_other_rows(chain):
+    for value in (
+        SUMMED_CHILDREN,
+        Case(When(name="b", then=Max("children__child_count")), default=0),
+        Count("children").filter(Count("children").filter(child_count=1) == 0),
+        Case(When(Count("children").filter(child_count__gt=1) > 0, then=1)),
+    ):
+        with pytest.raises(QueryDefinitionError, match="SQLite evaluates"):
+            await Category.objects.update(each=True, child_count=value)
+    with pytest.raises(QueryDefinitionError, match=r"\['name'\]"):
+        await Category.objects.update(
+            each=True, name="x", child_count=Count("children").filter(name="a")
+        )
+    assert await child_counts() == {"a": 10, "b": 10}
+
+
+@pytest.mark.skipif(ON_SQLITE, reason="SQLite rejects it")
+@pytest.mark.asyncio
+async def test_aggregates_of_updated_columns_read_a_snapshot(
+    chain,
+):  # pragma: no cover
+    await Category.objects.update(each=True, child_count=SUMMED_CHILDREN)
+    assert await child_counts() == {"a": 0, "b": 11}
+
+
+@pytest.mark.asyncio
+async def test_aggregates_reading_the_updated_row_or_other_columns(chain, members):
+    await Category.objects.update(
+        each=True, child_count=Count("children").filter(name="a")
+    )
+    assert await child_counts() == {"a": 0, "b": 1}
+    await Category.objects.update(
+        each=True,
+        child_count=Case(
+            When(Count("children").filter(parent__child_count=1) > 0, then=5),
+            default=Count("children").filter(parent__child_count=0),
+        ),
+    )
+    assert await child_counts() == {"a": 0, "b": 5}
+    await Member.objects.update(each=True, booked=1)
+    await Member.objects.update(
+        each=True, booked=Coalesce(Sum("bookings__member__booked"), 0) + 1
+    )
+    rows = await Member.objects.order_by("name").values_list(["name", "booked"])
+    assert dict(rows) == {"ann": 4, "bob": 3, "cyd": 1}

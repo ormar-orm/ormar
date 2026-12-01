@@ -392,6 +392,13 @@ Count("bookings__training", distinct=True).filter(status="active")
   decimal. The type of `Sum` depends on the database: the sum of an integer field
   is a decimal on MySQL and a numeric on PostgreSQL for `bigint` fields.
 * Aggregates are not allowed in `update_values` of upserts.
+* On SQLite `update()` rejects an aggregate reading a column the same update sets
+  from other rows of the updated table (a relation of a model to itself, e.g.
+  `Category.objects.update(each=True, total=Sum("children__total"))`, or another
+  foreign key back to the updated model): SQLite evaluates the subquery row by row
+  and would read rows already updated. Reading the updated row itself
+  (`Sum("bookings__member__booked")`) and columns the update does not set is
+  allowed; PostgreSQL and MySQL read the rows as they were before the update.
 
 ## QuerysetProxy methods
 
