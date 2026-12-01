@@ -70,11 +70,17 @@
 
     The cloned through table name used the child's `tablename` from its config, which is empty until the default is built, and the class definition raised `TypeError`.
 
+* **Through models are attached to models used before their many to many relation was declared**
+
+    A model whose relation metadata was read before a many to many relation to it was declared (or, for the owner of a relation to a `ForwardRef`, before `update_forward_refs()`) kept an outdated list of through fields. Its rows loaded through the relation (`target.owners.all()`) then came without the through model. Declaring the relation and `update_forward_refs()` now refresh the cached relation metadata of both models.
+
 ### ⚡ Performance
 
 * **Rows of models with many to many relations are built without validation**
 
     Rows from the database skip `__init__` and pydantic validation for models whose values the column types already convert, but a model that declares a many to many relation (or is the target of one) was always validated, because of the hidden field that holds the through model. That field is never a column of the row, so these models now take the fast path too, and a through model loaded with a row (`post.tags.all()`) is still attached. Loading 2000 rows of a model with a self referencing foreign key and an unloaded self referencing many to many relation goes from 78k to 143k rows/s on SQLite and from 65k to 107k rows/s on PostgreSQL in local timings, close to the same model without the many to many relation (150k and 117k rows/s).
+
+    Models loaded with `fields()` no longer hold a `<through name>: None` key in `__dict__` (it showed in pickled state and `model_copy()`, not in dumps).
 
 ## 0.30.0
 

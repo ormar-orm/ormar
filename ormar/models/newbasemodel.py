@@ -47,6 +47,7 @@ from ormar.models.helpers.rebuild import (
 )
 from ormar.models.helpers.relations import (
     expand_reverse_relationship,
+    reset_relation_caches,
     verify_deferred_related_names,
 )
 from ormar.models.helpers.sqlalchemy import (
@@ -56,7 +57,6 @@ from ormar.models.helpers.sqlalchemy import (
 )
 from ormar.models.metaclass import ModelMetaclass
 from ormar.models.modelproxy import ModelTableProxy
-from ormar.models.relation_graph import RelationGraph
 from ormar.models.utils import Extra
 from ormar.queryset.field_accessor import FieldAccessor
 from ormar.relations.relation import Relation
@@ -440,15 +440,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(instance, "__pk_only__", False)
         object.__setattr__(instance, "__ormar_excludable__", None)
         relation_fields = cls.ormar_config.model_fields
-        through = (
-            {
-                name: values.pop(name)
-                for name in cls._row_through_names
-                if name in values
-            }
-            if cls._row_through_names
-            else None
-        )
+        through = {
+            name: values.pop(name) for name in cls._row_through_names if name in values
+        }
         related = {
             name: relation_fields[name].expand_relationship(
                 value=values[name], child=instance, to_register=False
@@ -475,11 +469,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 relation_fields[name].expand_relationship(
                     value=model, child=instance, to_register=True
                 )
-        if through:
-            for name, model in through.items():
-                relation_fields[name].expand_relationship(
-                    value=model, child=instance, to_register=True
-                )
+        for name, model in through.items():
+            relation_fields[name].expand_relationship(
+                value=model, child=instance, to_register=True
+            )
         if cls._json_fields and cls.ormar_config.partial_updates:
             instance._snapshot_json_fields()
         return instance
@@ -1033,7 +1026,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 update_column_definition(model=cls, field=field)
         populate_config_sqlalchemy_table_if_required(config=cls.ormar_config)
         cls.reset_column_caches()
-        RelationGraph.changed()
+        # resolved relations add fields (e.g. through shortcuts) to the model
+        reset_relation_caches(model=cast(type["Model"], cls))
         rebuild_primary_key(model=cls)
         rebuild_model(model=cast(type["Model"], cls))
         cls.ormar_config.requires_ref_update = False
