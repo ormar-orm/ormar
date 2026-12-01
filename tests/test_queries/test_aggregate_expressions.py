@@ -5,6 +5,7 @@ import pytest_asyncio
 
 import ormar
 from ormar import Avg, Case, Coalesce, Count, F, Greatest, Max, Min, Sum, When
+from ormar.databases.dialects import DialectRules, SqliteRules
 from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.actions.select_action import resolve_expression
 from ormar.queryset.expressions import expression_key
@@ -758,9 +759,15 @@ async def child_counts() -> dict:
     return dict(await Category.objects.values_list(["name", "child_count"]))
 
 
-@pytest.mark.skipif(not ON_SQLITE, reason="SQLite only rejects it")
 @pytest.mark.asyncio
-async def test_sqlite_rejects_aggregates_of_updated_columns_of_other_rows(chain):
+async def test_sqlite_rejects_aggregates_of_updated_columns_of_other_rows(
+    chain, monkeypatch
+):
+    assert SqliteRules.subquery_reads_updated_rows
+    assert not DialectRules.subquery_reads_updated_rows
+    # checked before the statement runs, so every backend can take the SQLite rule
+    rules = type(base_ormar_config.database.rules)
+    monkeypatch.setattr(rules, "subquery_reads_updated_rows", True)
     for value in (
         SUMMED_CHILDREN,
         Case(When(name="b", then=Max("children__child_count")), default=0),
