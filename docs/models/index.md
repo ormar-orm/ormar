@@ -255,6 +255,12 @@ on first use:
 database = DatabaseConnection(DATABASE_URL, pool_size=20, min_connections=5)
 ```
 
+On MySQL and MariaDB a connection returned to the pool is rolled back only when the
+server reported an open transaction or autocommit off, so a standalone query costs
+one round trip instead of two (the query and a `ROLLBACK`). Pass
+`pool_reset_on_return="rollback"` to roll back every returned connection, as the
+SQLAlchemy pool does by default.
+
 JSON columns are serialized and deserialized with [orjson][orjson] by default
 (values orjson rejects, like integers over 64 bits or `NaN`, fall back to the
 standard library `json`). Pass your own functions, e.g. to keep integers over

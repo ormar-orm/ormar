@@ -70,6 +70,12 @@
 
     The cloned through table name used the child's `tablename` from its config, which is empty until the default is built, and the class definition raised `TypeError`.
 
+### ⚡ Performance
+
+* **MySQL queries outside transactions take one round trip**
+
+    The connection pool rolled back every connection returned to it, and the MySQL drivers send that `ROLLBACK` to the server even when no transaction is open, so each standalone query (`get()`, `all()`, `create()`, ...) cost two round trips. A returned connection is now rolled back only when the server reported an open transaction or autocommit off. 10 concurrent `get()` calls by primary key on MySQL 8.4 with asyncmy run about 1.4–1.8× faster and use about a quarter less CPU. Pass `pool_reset_on_return="rollback"` to `DatabaseConnection` to roll back every returned connection again. See [connection pool](models/index.md#database-connection).
+
 ## 0.30.0
 
 ### ✨ Breaking changes

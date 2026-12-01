@@ -11,6 +11,7 @@ from sqlalchemy import event
 from sqlalchemy.engine import make_url
 from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.pool import PoolResetState
 
 from ormar.databases.dialects import DialectRules, rules_for
 from ormar.databases.native.adapters import select_adapter
@@ -67,6 +68,11 @@ class DatabaseConnection:
         self._autocommit_by_default = (
             "isolation_level" not in options and self.rules.autocommit_engine
         )
+        # The pool's own reset would roll back every returned connection;
+        # instead only the ones the dialect rules flag are rolled back.
+        self._lazy_pool_reset = (
+            "pool_reset_on_return" not in options and self.rules.lazy_pool_reset
+        )
 
         self._global_transaction: Optional[Transaction] = None
         self._native_execution = native_execution
@@ -75,12 +81,16 @@ class DatabaseConnection:
     async def connect(self) -> None:
         """Connect to the database by creating the async engine."""
         if self._engine is None:
-            engine_options = (
-                {**self._options, "isolation_level": "AUTOCOMMIT"}
-                if self._autocommit_by_default
-                else self._options
-            )
+            engine_options = dict(self._options)
+            if self._autocommit_by_default:
+                engine_options["isolation_level"] = "AUTOCOMMIT"
+            if self._lazy_pool_reset:
+                engine_options["pool_reset_on_return"] = None
             self._engine = create_async_engine(self._url, **engine_options)
+            if self._lazy_pool_reset:
+                event.listen(
+                    self._engine.sync_engine, "reset", self._reset_returned_connection
+                )
             # Engine (or a view of the same engine/pool) in AUTOCOMMIT mode.
             # Standalone queries use this to avoid a BEGIN/COMMIT round-trip
             # per call, matching legacy `databases`-library semantics. Explicit
@@ -113,6 +123,35 @@ class DatabaseConnection:
                     self, force_rollback=self._force_rollback
                 )
                 await self._global_transaction.__aenter__()
+
+    def _reset_returned_connection(
+        self,
+        dbapi_connection: Any,
+        connection_record: Any,
+        reset_state: PoolResetState,
+    ) -> None:
+        """
+        Pool ``reset`` listener that replaces the pool's rollback on return
+        with ``lazy_pool_reset``. It rolls back the same connections the pool
+        would, except the ones the dialect rules know have no open
+        transaction::
+
+            await Album.objects.get(id=1)  # MySQL: no ROLLBACK after the SELECT
+
+        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
+        :type dbapi_connection: Any
+        :param connection_record: pool record of the connection
+        :type connection_record: Any
+        :param reset_state: why and how the connection is reset
+        :type reset_state: PoolResetState
+        """
+        # Same conditions as the pool's own rollback: a connection that cannot
+        # be used from here is terminated instead, and one whose transaction
+        # SQLAlchemy just closed needs no second rollback.
+        if not reset_state.asyncio_safe or reset_state.transaction_was_reset:
+            return
+        if self.rules.needs_rollback_on_return(dbapi_connection=dbapi_connection):
+            dbapi_connection.rollback()
 
     async def _open_min_connections(self) -> None:
         """
