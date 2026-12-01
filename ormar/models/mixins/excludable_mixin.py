@@ -205,7 +205,8 @@ class ExcludableMixin(RelationMixin):
         """
         model = cast(type["Model"], cls)
         model_excludable = excludable.get(model_cls=model, alias=alias)
-        fields_names = cls.extract_db_own_fields()
+        # through fields are not columns: they are never in a row
+        fields_names = cls.extract_db_own_fields() - cls.extract_through_names()
         if model_excludable.include:
             fields_to_keep = model_excludable.include.intersection(fields_names)
         else:
