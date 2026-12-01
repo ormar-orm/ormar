@@ -1,12 +1,21 @@
+import asyncio
+
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 
+import ormar
+from ormar.databases.connection import DatabaseConnection
 from ormar.databases.native.adapters import select_adapter
 from ormar.databases.native.adapters.asyncmy import AsyncmyAdapter
 from ormar.databases.native.compiler import NativeCompiler
 from tests.lifespan import init_tests
-from tests.settings import DATABASE_URL, MYSQL_DRIVER, create_config
+from tests.settings import (
+    ASYNC_DATABASE_URL,
+    DATABASE_URL,
+    MYSQL_DRIVER,
+    create_config,
+)
 from tests.test_databases import native_adapter_cases as cases
 
 pytestmark = pytest.mark.skipif(
@@ -16,6 +25,15 @@ pytestmark = pytest.mark.skipif(
 
 base_ormar_config = create_config()
 items = cases.make_items_table(base_ormar_config.metadata)
+
+
+class PoolNote(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="pool_notes")
+
+    id: int = ormar.Integer(primary_key=True)
+    text: str = ormar.String(max_length=100)
+
+
 create_test_database = init_tests(base_ormar_config)
 
 
@@ -109,3 +127,69 @@ async def test_attribute_error_is_translated_as_disconnect(database, adapter):
         assert database.engine.dialect.is_disconnect(
             translated, raw.dbapi_connection, None
         )
+
+
+async def server_counters(conn) -> dict:
+    rows = await conn.exec_driver_sql(
+        "SHOW GLOBAL STATUS WHERE Variable_name IN ('Com_select', 'Com_rollback')"
+    )
+    return {name: int(value) for name, value in rows}
+
+
+@pytest.mark.asyncio
+async def test_standalone_get_takes_one_round_trip(database):
+    note = await PoolNote.objects.create(text="a")
+    async with database.engine.connect() as conn:
+        before = await server_counters(conn)
+    for _ in range(5):
+        assert (await PoolNote.objects.get(id=note.id)).text == "a"
+    async with database.engine.connect() as conn:
+        after = await server_counters(conn)
+    # the counter checkouts go through SQLAlchemy, which rolls back the
+    # transaction it began on each of them, before the first SHOW finishes
+    # counting and after the second one
+    assert after["Com_select"] - before["Com_select"] == 5
+    assert after["Com_rollback"] - before["Com_rollback"] == 1
+
+
+def single_connection_database() -> DatabaseConnection:
+    return DatabaseConnection(ASYNC_DATABASE_URL, pool_size=1, max_overflow=0)
+
+
+@pytest.mark.asyncio
+async def test_open_transaction_is_rolled_back_on_return():
+    async with single_connection_database() as database:
+        # the AUTOCOMMIT connections standalone queries run on; the ones
+        # ``database.connection()`` gives are not in autocommit, so they are
+        # always rolled back
+        async with database._autocommit_engine.connect() as conn:
+            driver = (await conn.get_raw_connection()).driver_connection
+            assert driver.get_autocommit()
+            async with driver.cursor() as cursor:
+                await cursor.execute("START TRANSACTION")
+                await cursor.execute("INSERT INTO pool_notes (text) VALUES ('x')")
+            assert driver.get_transaction_status()
+
+        async with database._autocommit_engine.connect() as conn:
+            assert (await conn.get_raw_connection()).driver_connection is driver
+            assert not driver.get_transaction_status()
+            async with driver.cursor() as cursor:
+                await cursor.execute("SELECT COUNT(*) FROM pool_notes WHERE text = 'x'")
+                assert (await cursor.fetchone())[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_connection_cancelled_mid_query_is_not_reused():
+    async with single_connection_database() as database:
+        async with database._autocommit_engine.connect() as conn:
+            driver = (await conn.get_raw_connection()).driver_connection
+            cursor = driver.cursor()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(cursor.execute("SELECT SLEEP(2)"), 0.1)
+            # asyncmy closed the socket, its status flags still say idle
+            assert not driver.connected
+            assert driver.get_autocommit() and not driver.get_transaction_status()
+
+        async with database._autocommit_engine.connect() as conn:
+            assert (await conn.exec_driver_sql("SELECT 1")).scalar() == 1
+            assert (await conn.get_raw_connection()).driver_connection is not driver
