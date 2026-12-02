@@ -74,6 +74,10 @@
 
     A model whose relation metadata was read before a many to many relation to it was declared (or, for the owner of a relation to a `ForwardRef`, before `update_forward_refs()`) kept an outdated list of through fields. Its rows loaded through the relation (`target.owners.all()`) then came without the through model. Declaring the relation and `update_forward_refs()` now refresh the cached relation metadata of both models.
 
+* **Transactions on an engine with `isolation_level="AUTOCOMMIT"` really open one**
+
+    On MySQL and PostgreSQL `database.transaction()` stayed in autocommit, so a rollback undid nothing. It now opens a real transaction.
+
 ### ⚡ Performance
 
 * **Rows of models without relations are built in one tight loop**
@@ -95,6 +99,10 @@
     The connection pool rolled back every connection returned to it, and asyncmy sends that `ROLLBACK` to the server even when no transaction is open, so each standalone query (`get()`, `all()`, `create()`, ...) cost two round trips. With asyncmy and native execution a returned connection is now rolled back only when the driver reports an open transaction, autocommit off or a lost connection. 10 concurrent `get()` calls by primary key on MySQL 8.4 run about 1.3× faster and use about a fifth less CPU. Other drivers are unchanged.
 
     Trade-off: session state changed on the raw driver connection (`get_raw_connection().driver_connection`) that asyncmy does not track, a one-shot `SET TRANSACTION READ ONLY` / `SET TRANSACTION ISOLATION LEVEL ...` or `SET autocommit=0`, is no longer rolled back on return. Pass `pool_reset_on_return="rollback"` to `DatabaseConnection` to roll back every returned connection again. See [database connection](models/index.md#database-connection).
+
+* **Transactions on MySQL send four statements instead of seven**
+
+    A transaction now sends `SET autocommit=0`, its statements, `COMMIT`, `SET autocommit=1` instead of going through SQLAlchemy's isolation level switch (asyncmy with native execution; other setups add the pool's `ROLLBACK`, five). A one-insert transaction runs about 1.4× faster; transaction semantics are unchanged.
 
 ## 0.30.0
 
