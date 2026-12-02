@@ -60,6 +60,19 @@
     await Author.objects.filter(F("publisher__info")["staff"].as_integer() > 10).all()
     ```
 
+* **Aggregates of related rows: `ormar.Count`, `Sum`, `Avg`, `Min` and `Max`**
+
+    Compute one value per row of the queried model over its related rows, reached through a reverse foreign key or a many to many relation and optionally further through foreign keys. Chainable `.filter()` and `.exclude()`, taking the same arguments as on a queryset, restrict the aggregated rows of any of them, `Count` takes `distinct=True`. They are correlated subqueries usable wherever expressions are: compared in `filter()` / `exclude()`, as filter values, in `update()` and inside `Case` and functions. See [aggregates of related rows](queries/aggregations.md#aggregates-of-related-rows).
+
+    ```python
+    await Member.objects.filter(Count("bookings").filter(status="active") > 3).all()
+    await Member.objects.update(each=True, booked=Count("bookings"))
+    await Member.objects.update(
+        each=True,
+        spent=Sum("bookings__training__price").filter(paid=True).exclude(training__name="yoga"),
+    )
+    ```
+
 ### 🐛 Fixes
 
 * **Several filter groups in one `filter()` keep each other's joins**

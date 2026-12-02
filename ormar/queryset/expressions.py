@@ -42,12 +42,19 @@ type it is compared as or written into::
     Book.objects.filter(F("meta")["tags"][0].as_string() == "sea")
     Book.objects.filter(Book.meta["pages"].as_integer() > 100)
 
+Aggregates of related rows (``Count``, ``Sum``, ``Avg``, ``Min``, ``Max``)
+are correlated subqueries, computed per row of the queried model::
+
+    User.objects.filter(Count("bookings").filter(status="active") > 3)
+    User.objects.update(each=True, booked=Count("bookings"))
+
 ``Model.field`` accessors are expressions themselves, ``F("path")`` names a
 field by its path. ``Expression`` defines only dunders and underscored names,
 so it never shadows a field reached through a ``FieldAccessor``, which has
 lookup methods of its own instead of ``Comparable``.
 """
 
+import copy
 import itertools
 import operator
 import re
@@ -60,6 +67,7 @@ from typing import (
     NamedTuple,
     Optional,
     Sequence,
+    TypeVar,
     Union,
     cast,
 )
@@ -71,18 +79,22 @@ from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.sql.elements import BinaryExpression, BindParameter, ColumnElement
 from sqlalchemy.sql.functions import Function as SQLFunction
 from sqlalchemy.sql.functions import GenericFunction, ReturnTypeFromArgs, coalesce
-from sqlalchemy.sql.visitors import InternalTraversal
-from sqlalchemy.types import JSON, Float, NullType, TypeEngine
+from sqlalchemy.sql.selectable import Alias, Subquery
+from sqlalchemy.sql.visitors import InternalTraversal, replacement_traverse
+from sqlalchemy.types import JSON, Float, Integer, NullType, Numeric, TypeEngine
 from sqlalchemy.types import to_instance as type_instance
 
 import ormar  # noqa: I100, I202
 from ormar.exceptions import QueryDefinitionError
 
 if TYPE_CHECKING:  # pragma: no cover
-    from ormar import Model
+    from ormar import ForeignKeyField, ManyToManyField, Model
     from ormar.queryset.actions.filter_action import FilterAction
     from ormar.queryset.actions.query_action import QueryAction
     from ormar.queryset.clause import FilterGroup
+    from ormar.queryset.templates import SlotBinder
+
+AggregateT = TypeVar("AggregateT", bound="Aggregate")
 
 
 class Expression:
@@ -650,6 +662,250 @@ class Case(Comparable, Expression):
         return [*(when.then for when in self._whens), self._default]
 
 
+class AggregateSource(NamedTuple):
+    """
+    Rows an aggregate is computed over, resolved for a query (see
+    ``resolve_aggregate``).
+
+    :ivar parent: model the aggregate is computed for, one value per row
+    :ivar relation: reverse foreign key or many to many relation of ``parent``
+        the path starts with
+    :ivar root: model of the aggregated rows, the target of ``relation``
+    :ivar target: field of ``root`` or of a model reached from it through
+        foreign keys whose values are aggregated, None to count the rows
+    """
+
+    parent: type["Model"]
+    relation: "ForeignKeyField"
+    root: type["Model"]
+    target: Optional["QueryAction"]
+
+
+class Aggregate(Comparable, Expression):
+    """
+    Aggregate of the rows related to each row of the queried model, a
+    correlated scalar subquery::
+
+        Count("bookings")
+        # -> coalesce((SELECT count(*) FROM bookings AS bookings_1
+        #     WHERE bookings_1.member = members.id), 0)
+
+    The path starts with a reverse foreign key or a many to many relation of
+    the queried model and may continue through foreign keys to the aggregated
+    field (``Sum("bookings__training__price")``). ``filter()`` and
+    ``exclude()`` restrict the aggregated rows, taking the arguments of
+    ``QuerySet.filter()`` and ``QuerySet.exclude()`` of the related model:
+    keyword filters and filter groups (``ormar.and_()``, ``ormar.or_()``,
+    ``Booking.status == "paid"``) reading the related model's own fields and
+    fields reached from it through foreign keys. Each returns a new aggregate
+    and calls chain with AND::
+
+        Count("bookings").filter(status="active").exclude(training__name="yoga")
+        Sum("bookings__training__price").filter(ormar.or_(paid=True, status="new"))
+
+    Usable wherever expressions are: as the filtered side
+    (``Count("bookings") > 3``), as filter values, in ``update()`` values and
+    inside ``Case`` and functions, not in upsert ``update_values``.
+    """
+
+    _sql_name = ""
+
+    def __init__(self, path: str) -> None:
+        """
+        :param path: relation path from the queried model, ending in the
+            aggregated field
+        :type path: str
+        :raises QueryDefinitionError: if the path is not a string
+        """
+        name = type(self).__name__
+        if not isinstance(path, str) or not path:
+            raise QueryDefinitionError(f"{name}() takes a relation path string")
+        self._path = path
+        self._distinct = False
+        # condition on the aggregated rows built by ``filter()`` and
+        # ``exclude()``, None to aggregate all related rows
+        self.condition: Optional["FilterGroup"] = None
+        # set on the copies resolved for a query (see ``resolve_aggregate``)
+        self.number = 0
+        self.actions: list["FilterAction"] = []
+        self.source: Optional[AggregateSource] = None
+
+    def filter(  # noqa: A003
+        self: AggregateT, *args: "FilterGroup", **kwargs: Any
+    ) -> AggregateT:
+        """
+        Return a copy aggregating only the related rows matching the
+        arguments, written like those of ``QuerySet.filter()`` of the related
+        model; joined with the conditions of earlier calls by AND.
+
+        :param args: filter groups (``ormar.and_()``, ``ormar.or_()``,
+            ``Booking.status == "paid"``)
+        :type args: FilterGroup
+        :param kwargs: keyword filters of the related model
+        :type kwargs: Any
+        :raises QueryDefinitionError: if a positional argument is not a
+            filter group
+        :return: restricted copy of the aggregate
+        :rtype: Aggregate
+        """
+        return self._restricted(groups=args, kwargs=kwargs, exclude=False)
+
+    def exclude(  # noqa: A003
+        self: AggregateT, *args: "FilterGroup", **kwargs: Any
+    ) -> AggregateT:
+        """
+        Return a copy leaving out the related rows matching all the arguments
+        together, like ``QuerySet.exclude()``: ``exclude(a=1, b=2)`` keeps the
+        rows where ``NOT (a = 1 AND b = 2)``; joined with the conditions of
+        earlier calls by AND.
+
+        :param args: filter groups
+        :type args: FilterGroup
+        :param kwargs: keyword filters of the related model
+        :type kwargs: Any
+        :raises QueryDefinitionError: if a positional argument is not a
+            filter group
+        :return: restricted copy of the aggregate
+        :rtype: Aggregate
+        """
+        return self._restricted(groups=args, kwargs=kwargs, exclude=True)
+
+    def _restricted(
+        self: AggregateT,
+        groups: tuple["FilterGroup", ...],
+        kwargs: dict[str, Any],
+        exclude: bool,
+    ) -> AggregateT:
+        """
+        Copy the aggregate with the condition of ``filter()`` or ``exclude()``
+        added. The given groups are copied (see ``FilterGroup.copy_tree``) and
+        nested in a new group, negated for ``exclude()``, so neither they nor
+        this aggregate change.
+
+        :param groups: filter groups
+        :type groups: tuple[FilterGroup, ...]
+        :param kwargs: keyword filters
+        :type kwargs: dict[str, Any]
+        :param exclude: negate the condition
+        :type exclude: bool
+        :raises QueryDefinitionError: if a group is not a filter group
+        :return: restricted copy of the aggregate
+        :rtype: Aggregate
+        """
+        filter_group = ormar.queryset.clause.FilterGroup
+        method = "exclude" if exclude else "filter"
+        for group in groups:
+            if not isinstance(group, filter_group):
+                raise QueryDefinitionError(
+                    f"{type(self).__name__}().{method}() takes filter groups "
+                    f"(ormar.and_(), ormar.or_(), Model.field == value) as "
+                    f"positional arguments, other values need to be passed by "
+                    f"keyword arguments"
+                )
+        duplicate = copy.copy(self)
+        if not groups and not kwargs:
+            return duplicate
+        condition = filter_group(
+            *(group.copy_tree() for group in groups), _exclude=exclude, **kwargs
+        )
+        duplicate.condition = (
+            condition
+            if self.condition is None
+            else filter_group(self.condition, condition)
+        )
+        return duplicate
+
+    def slot_prefix(self, slot: str) -> str:
+        """
+        :param slot: slot name of the expression
+        :type slot: str
+        :return: prefix of the slot names of the filter values,
+            ``{slot}_a{number}_``
+        :rtype: str
+        """
+        return f"{slot}_a{self.number}_"
+
+    def _measure(self, column: Any) -> Any:
+        """
+        :param column: aggregated column, None to count the rows
+        :type column: Any
+        :return: SQL aggregate function of the column
+        :rtype: Any
+        """
+        return getattr(sqlalchemy.func, self._sql_name)(column)
+
+
+class Count(Aggregate):
+    """
+    Number of related rows, ``0`` when there are none. A path ending in a
+    field counts the rows where it is not ``NULL``, a path ending in a
+    relation the related rows reached through it; ``distinct=True`` counts
+    distinct values (``Count("bookings__training", distinct=True)``).
+    """
+
+    _sql_name = "count"
+
+    def __init__(self, path: str, distinct: bool = False) -> None:
+        """
+        :param path: relation path from the queried model, ending in a relation
+            or a field
+        :type path: str
+        :param distinct: count distinct values
+        :type distinct: bool
+        """
+        super().__init__(path=path)
+        self._distinct = distinct
+
+    def _measure(self, column: Any) -> Any:
+        """
+        :param column: counted column, None to count the rows
+        :type column: Any
+        :return: SQL ``count``
+        :rtype: Any
+        """
+        if column is None:
+            return sqlalchemy.func.count()
+        if self._distinct:
+            column = sqlalchemy.distinct(expr=column)
+        return sqlalchemy.func.count(column)
+
+
+class Sum(Aggregate):
+    """Sum of a field of the related rows, ``NULL`` when there are none."""
+
+    _sql_name = "sum"
+
+
+class Avg(Aggregate):
+    """
+    Average of a field of the related rows as a decimal, ``NULL`` when there
+    are none.
+    """
+
+    _sql_name = "avg"
+
+    def _measure(self, column: Any) -> Any:
+        """
+        :param column: averaged column
+        :type column: Any
+        :return: SQL ``avg`` typed as a decimal
+        :rtype: Any
+        """
+        return sqlalchemy.func.avg(column, type_=Numeric())
+
+
+class Min(Aggregate):
+    """Smallest value of a field of the related rows, ``NULL`` when none."""
+
+    _sql_name = "min"
+
+
+class Max(Aggregate):
+    """Largest value of a field of the related rows, ``NULL`` when none."""
+
+    _sql_name = "max"
+
+
 def is_null_case(node: Any) -> bool:
     """
     :param node: expression node
@@ -679,6 +935,67 @@ def fields_read(node: Any) -> list[str]:
     ]
     for action in expression_conditions(node=node):
         names += action.fields_read()
+    return names
+
+
+def expression_aggregates(
+    node: Any, nested: bool = False
+) -> Iterator[tuple[Aggregate, bool]]:
+    """
+    Yield the aggregates of a resolved expression, the ones in ``When``
+    conditions and in the filters of other aggregates included, each with
+    whether it is nested in an aggregate's filter, so computed for the rows of
+    another aggregate instead of for the queried row.
+
+    :param node: resolved expression node or a value
+    :type node: Any
+    :param nested: the expression is in an aggregate's filter
+    :type nested: bool
+    :return: aggregates with whether they are nested
+    :rtype: Iterator[tuple[Aggregate, bool]]
+    """
+    for holder in condition_holders(node=node):
+        if isinstance(holder, Aggregate):
+            yield holder, nested
+        for action in holder.actions:
+            for value in (getattr(action, "lhs", None), action.filter_value):
+                yield from expression_aggregates(
+                    node=value, nested=nested or isinstance(holder, Aggregate)
+                )
+
+
+def other_rows_fields_read(node: Any, model: type["Model"]) -> list[str]:
+    """
+    Return the fields of ``model`` the aggregates of a resolved expression
+    read from other rows than the queried row: the aggregated fields and the
+    fields their filters read, of rows of ``model`` reached as the related
+    rows (a relation of a model to itself) or through foreign keys, but not
+    through the foreign key back to the queried row
+    (``Sum("bookings__member__booked")``).
+
+    :param node: resolved expression node or a value
+    :type node: Any
+    :param model: queried model
+    :type model: type[Model]
+    :return: field names
+    :rtype: list[str]
+    """
+    names = []
+    for aggregate, nested in expression_aggregates(node=node):
+        source = cast(AggregateSource, aggregate.source)
+        back = (
+            None
+            if nested or source.relation.is_multi
+            else [source.relation.get_related_name()]
+        )
+        reads = [path for action in aggregate.actions for path in action.path_actions()]
+        if source.target is not None:
+            reads.append(source.target)
+        names += [
+            read.field_name
+            for read in reads
+            if read.target_model is model and read.related_parts != back
+        ]
     return names
 
 
@@ -848,7 +1165,8 @@ SQL_FUNCTIONS: dict[str, Callable[..., Any]] = {
 def expression_leaves(node: Any) -> Iterator[Any]:
     """
     Yield the fields (``F``, ``Inserted``, ``JsonPath``) and literals of an
-    expression, left to right; ``Random()`` is neither.
+    expression, left to right; ``Random()`` and aggregates, which read
+    related models only, are neither.
 
     :param node: expression node
     :type node: Any
@@ -865,7 +1183,7 @@ def expression_leaves(node: Any) -> Iterator[Any]:
         for value in node._values():
             if not is_sql_constant(value=value):
                 yield from expression_leaves(node=value)
-    elif not isinstance(node, Random):
+    elif not isinstance(node, (Random, Aggregate)):
         yield node
 
 
@@ -892,6 +1210,44 @@ def expression_whens(node: Any) -> Iterator[When]:
         yield from expression_whens(node=node._default)
 
 
+def condition_holders(node: Any) -> Iterator[Union[When, Aggregate]]:
+    """
+    Yield the ``When`` branches and aggregates of an expression, the ones in
+    the values of its ``Case`` branches included, each numbered to name the
+    slots of its condition (see ``resolve_expression``). Not the ones in
+    ``When`` conditions or in the filters of aggregates, which are bound with
+    the filter actions holding them.
+
+    :param node: expression node or a value
+    :type node: Any
+    :return: branches and aggregates
+    :rtype: Iterator[Union[When, Aggregate]]
+    """
+    if isinstance(node, Aggregate):
+        yield node
+    elif isinstance(node, Combined):
+        yield from condition_holders(node=node._left)
+        yield from condition_holders(node=node._right)
+    elif isinstance(node, Function):
+        for argument in node._arguments:
+            yield from condition_holders(node=argument)
+    elif isinstance(node, Case):
+        yield from node._whens
+        for value in node._values():
+            yield from condition_holders(node=value)
+
+
+def numbered_nodes(node: Any) -> int:
+    """
+    :param node: expression node or a value
+    :type node: Any
+    :return: number of ``When`` branches and aggregates of the expression
+        (see ``condition_holders``)
+    :rtype: int
+    """
+    return sum(1 for _ in condition_holders(node=node))
+
+
 def expression_conditions(node: Any) -> Iterator["FilterAction"]:
     """
     Yield the filter actions of the ``When`` conditions in a resolved
@@ -909,10 +1265,12 @@ def expression_conditions(node: Any) -> Iterator["FilterAction"]:
 
 def condition_params(node: Any, slot: str) -> dict[str, Any]:
     """
-    Return the values bound by the ``When`` conditions of a resolved
-    expression, named like ``case_clause`` names them::
+    Return the values bound by the ``When`` conditions and the aggregate
+    filters of a resolved expression, named like ``case_clause`` and
+    ``aggregate_clause`` name them::
 
         Case(When(id=7, then=1))  # slot ormar_v0 -> {"ormar_v0_w0_0": 7}
+        Count("items").filter(qty__gt=2)  # -> {"ormar_v0_a0_0": 2}
 
     :param node: resolved expression node or a value
     :type node: Any
@@ -922,10 +1280,10 @@ def condition_params(node: Any, slot: str) -> dict[str, Any]:
     :rtype: dict[str, Any]
     """
     params: dict[str, Any] = {}
-    for when in expression_whens(node=node):
+    for holder in condition_holders(node=node):
         params.update(
             ormar.queryset.templates.action_params(
-                actions=when.actions, prefix=when.slot_prefix(slot=slot)
+                actions=holder.actions, prefix=holder.slot_prefix(slot=slot)
             )
         )
     return params
@@ -946,10 +1304,13 @@ def expression_key(node: Any) -> Any:
         F("a")["b"][0].as_string()  # -> ("json", "a", (str, int), "string")
         Case(When(id=7, then=1), default=None)
         # -> ("case", ((<condition key>, False, int),), ("constant", None))
+        Count("items").filter(qty__gt=2)
+        # -> ("aggregate", "count", "items", False, <filter key>)
 
-    The conditions of a ``Case`` are keyed like filter clauses (see
-    ``clauses_cache_key``), with whether they are written as a membership test
-    (see ``When.matched_rows``), so the expression has to be resolved.
+    The conditions of a ``Case`` and the filters of aggregates are keyed
+    like filter clauses (see ``clauses_cache_key``), a ``When`` with
+    whether it is written as a membership test (see ``When.matched_rows``),
+    so the expression has to be resolved.
 
     :param node: expression node
     :type node: Any
@@ -984,6 +1345,16 @@ def expression_key(node: Any) -> Any:
                 for when in node._whens
             ),
             case_value_key(value=node._default),
+        )
+    if isinstance(node, Aggregate):
+        return (
+            "aggregate",
+            node._sql_name,
+            node._path,
+            node._distinct,
+            ormar.queryset.templates.clauses_cache_key(clauses=[node.condition])
+            if node.condition is not None
+            else None,
         )
     if isinstance(node, Random):
         return ("random",)
@@ -1102,6 +1473,8 @@ def expression_clause(
         return inserted[columns[node._path].column.name]
     if isinstance(node, Random):
         return RandomFloat()
+    if isinstance(node, Aggregate):
+        return aggregate_clause(node=node, slot=slot)
     index = index or itertools.count()
     if isinstance(node, JsonPath):
         return json_path_clause(
@@ -1303,6 +1676,25 @@ def case_clause(
     return sqlalchemy.case(*zip(conditions, then_clauses), else_=default_clause)
 
 
+def condition_binder(
+    holder: Union[When, Aggregate], slot: Optional[str]
+) -> Optional["SlotBinder"]:
+    """
+    :param holder: resolved branch or aggregate
+    :type holder: Union[When, Aggregate]
+    :param slot: slot name of a statement template, if built for one
+    :type slot: Optional[str]
+    :return: binder naming the values of the holder's condition
+        ``{prefix}{n}`` (see ``slot_prefix``), None outside templates
+    :rtype: Optional[SlotBinder]
+    """
+    if slot is None:
+        return None
+    return ormar.queryset.templates.SlotBinder(
+        actions=holder.actions, prefix=holder.slot_prefix(slot=slot)
+    )
+
+
 def when_condition(when: When, slot: Optional[str], inserted: Any) -> Any:
     """
     Build the condition of a resolved ``When`` like a filter, or for a
@@ -1318,13 +1710,7 @@ def when_condition(when: When, slot: Optional[str], inserted: Any) -> Any:
     :return: SQL condition
     :rtype: Any
     """
-    binder = (
-        ormar.queryset.templates.SlotBinder(
-            actions=when.actions, prefix=when.slot_prefix(slot=slot)
-        )
-        if slot is not None
-        else None
-    )
+    binder = condition_binder(holder=when, slot=slot)
     if when.matched_rows is not None:
         return ormar.queryset.queries.matched_rows_clause(
             model_cls=when.matched_rows.model,
@@ -1334,6 +1720,189 @@ def when_condition(when: When, slot: Optional[str], inserted: Any) -> Any:
             binder=binder,
         )
     return when.condition.get_text_clause(binder=binder, inserted=inserted)
+
+
+def aggregate_clause(node: Aggregate, slot: Optional[str]) -> Any:
+    """
+    Build the correlated scalar subquery of a resolved aggregate (see
+    ``resolve_aggregate``)::
+
+        Sum("bookings__training__price").filter(paid=True)
+        # -> (SELECT sum(t_trainings.price) FROM bookings AS bookings_1
+        #     LEFT OUTER JOIN trainings AS t_trainings
+        #     ON t_trainings.id = bookings_1.training
+        #     WHERE bookings_1.paid = true AND bookings_1.member = members.id)
+
+    The rows are selected from ``aggregate_from``, the filter values named by
+    a ``SlotBinder`` with the prefix ``{slot}_a{number}_``. The tables are
+    then replaced (see ``AggregateTables``) and every column pair of the
+    relation correlates the subquery with the queried row. ``Count`` is
+    wrapped in ``coalesce(..., 0)``.
+
+    :param node: resolved aggregate
+    :type node: Aggregate
+    :param slot: slot name of a statement template, if built for one
+    :type slot: Optional[str]
+    :return: SQL scalar subquery
+    :rtype: Any
+    """
+    source = cast(AggregateSource, node.source)
+    root_table = source.root.ormar_config.table
+    parent_table = source.parent.ormar_config.table
+    select_from, correlated = aggregate_from(node=node)
+    measured = node._measure(
+        column=source.target.aliased_column if source.target is not None else None
+    )
+    subquery: Any = sqlalchemy.select(measured).select_from(select_from)
+    if node.condition is not None:
+        subquery = subquery.where(
+            node.condition.get_text_clause(
+                binder=condition_binder(holder=node, slot=slot)
+            )
+        )
+    rules = source.parent.ormar_config.database.rules
+    tables = AggregateTables(
+        root=root_table,
+        parent=parent_table,
+        derived=not rules.subquery_reads_written_table,
+    )
+    subquery = replacement_traverse(obj=subquery, opts={}, replace=tables.replace)
+    correlated = tables.replaced.get(correlated, correlated)
+    subquery = (
+        subquery.where(
+            *(
+                correlated.c[pair.target_column] == parent_table.c[pair.source_column]
+                for pair in source.relation.link.pairs
+            )
+        )
+        .correlate(parent_table)
+        .scalar_subquery()
+    )
+    if isinstance(node, Count):
+        return coalesce(subquery, sqlalchemy.literal_column(text="0", type_=Integer()))
+    return subquery
+
+
+class AggregateTables:
+    """
+    Replaces the tables of an aggregate's subquery before it is correlated:
+    the related table by an alias, so a relation of a model to itself
+    compares two tables, and, where an update or delete may not read the
+    table it writes in a subquery (MySQL error 1093), every table of the
+    queried model, aliased or not, by a derived table of it.
+    """
+
+    def __init__(self, root: Any, parent: Any, derived: bool) -> None:
+        """
+        :param root: table of the related model
+        :type root: Any
+        :param parent: table of the queried model
+        :type parent: Any
+        :param derived: read the queried model's table from derived tables
+        :type derived: bool
+        """
+        self.root = root
+        self.parent = parent
+        self.derived = derived
+        self.replaced: dict[Any, Any] = {}
+
+    def replacement(self, table: Any) -> Any:
+        """
+        :param table: table or alias read by the subquery
+        :type table: Any
+        :return: its replacement, the same one for every reference, None to
+            keep it
+        :rtype: Any
+        """
+        derived = self.derived and (
+            table is self.parent
+            or (isinstance(table, Alias) and table.element is self.parent)
+        )
+        if not derived and table is not self.root:
+            return None
+        if table not in self.replaced:
+            self.replaced[table] = (
+                sqlalchemy.select(self.parent).subquery(
+                    name=table.name if isinstance(table, Alias) else None
+                )
+                if derived
+                else self.root.alias()
+            )
+        return self.replaced[table]
+
+    def replace(self, element: Any, **kwargs: Any) -> Any:
+        """
+        :param element: element of the subquery (see ``replacement_traverse``)
+        :type element: Any
+        :param kwargs: options of the traversal
+        :type kwargs: Any
+        :return: the replacement of a replaced table or of its column, None
+            to keep the element and replace inside it; a derived table, made
+            by a nested aggregate, is kept as it is
+        :rtype: Any
+        """
+        if isinstance(element, Subquery):  # pragma: no cover
+            return element
+        if isinstance(element, sqlalchemy.Column):
+            table = self.replacement(table=element.table)
+            return None if table is None else table.c[element.name]
+        return self.replacement(table=element)
+
+
+def aggregate_from(node: Aggregate) -> tuple[Any, Any]:
+    """
+    Return the tables an aggregate reads its rows from: the related table, for
+    a many to many relation joined with the through table, and the tables of
+    the aggregated field and of the filter, joined through foreign keys and
+    aliased like in a select of the related model.
+
+    :param node: resolved aggregate
+    :type node: Aggregate
+    :return: joined tables and the table correlated with the queried row,
+        the through table or the related table
+    :rtype: tuple[Any, Any]
+    """
+    source = cast(AggregateSource, node.source)
+    root_table = source.root.ormar_config.table
+    select_from: Any = root_table
+    correlated: Any = root_table
+    if source.relation.is_multi:
+        relation = cast("ManyToManyField", source.relation)
+        through_model = relation.through
+        correlated = through_model.ormar_config.table.alias()
+        through_link = cast(
+            "ForeignKeyField",
+            through_model.ormar_config.model_fields[
+                relation.through_target_field_name()
+            ],
+        ).link
+        select_from = sqlalchemy.join(
+            left=select_from,
+            right=correlated,
+            onclause=sqlalchemy.and_(
+                *(
+                    correlated.c[pair.source_column] == root_table.c[pair.target_column]
+                    for pair in through_link.pairs
+                )
+            ),
+        )
+    paths = [path for action in node.actions for path in action.path_actions()]
+    if source.target is not None:
+        paths.append(source.target)
+    joined: set[str] = set()
+    for path in paths:
+        joins = ormar.queryset.write_statements.forward_joins(
+            model=source.root, path=path.related_parts
+        )
+        for alias, join in joins.items():
+            if alias not in joined:
+                joined.add(alias)
+                select_from = sqlalchemy.outerjoin(
+                    left=select_from,
+                    right=join.table,
+                    onclause=sqlalchemy.and_(*join.conditions),
+                )
+    return select_from, correlated
 
 
 def operand_clauses(
