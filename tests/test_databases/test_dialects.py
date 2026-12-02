@@ -63,8 +63,9 @@ def test_rules_flags():
     assert postgres_rules.cross_schema_foreign_keys
     assert sqlite_rules.foreign_keys_pragma and sqlite_rules.explicit_begin
     assert not mysql_rules.foreign_keys_pragma and not postgres_rules.explicit_begin
-    # MySQL sends BEGIN only on its AUTOCOMMIT engine, see test_explicit_begin
-    assert not mysql_rules.explicit_begin
+    assert mysql_rules.autocommit_switch and not mysql_rules.explicit_begin
+    assert not sqlite_rules.autocommit_switch
+    assert not postgres_rules.autocommit_switch
     assert sqlite_rules.random_order == postgres_rules.random_order == "random()"
     assert mysql_rules.random_order == "rand()"
 

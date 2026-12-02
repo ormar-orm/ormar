@@ -74,6 +74,10 @@
 
     A model whose relation metadata was read before a many to many relation to it was declared (or, for the owner of a relation to a `ForwardRef`, before `update_forward_refs()`) kept an outdated list of through fields. Its rows loaded through the relation (`target.owners.all()`) then came without the through model. Declaring the relation and `update_forward_refs()` now refresh the cached relation metadata of both models.
 
+* **Transactions on an engine with `isolation_level="AUTOCOMMIT"` really open one**
+
+    With `DatabaseConnection(url, isolation_level="AUTOCOMMIT")` on MySQL and PostgreSQL the connection of `database.transaction()` stayed in autocommit, so each statement committed on its own, a rollback undid nothing and savepoints failed. The connection now leaves autocommit for the transaction, as with the default engine.
+
 ### ⚡ Performance
 
 * **Rows of models with many to many relations are built without validation**
@@ -88,9 +92,9 @@
 
     Trade-off: session state changed on the raw driver connection (`get_raw_connection().driver_connection`) that asyncmy does not track, a one-shot `SET TRANSACTION READ ONLY` / `SET TRANSACTION ISOLATION LEVEL ...` or `SET autocommit=0`, is no longer rolled back on return. Pass `pool_reset_on_return="rollback"` to `DatabaseConnection` to roll back every returned connection again. See [database connection](models/index.md#database-connection).
 
-* **Transactions on MySQL take three statements**
+* **Transactions on MySQL send four statements instead of seven**
 
-    A transaction on MySQL switched the pooled connection out of autocommit and back: `SET AUTOCOMMIT = 0`, `SET SESSION TRANSACTION ISOLATION LEVEL ...` and a `COMMIT` before the first statement, then `COMMIT`, a `ROLLBACK` when the connection returned to the pool and `SET AUTOCOMMIT = 1`. It now opens with `BEGIN` on the connection in autocommit, like on SQLite, so a transaction with one insert sends `BEGIN`, `INSERT`, `COMMIT` instead of seven statements. A one-insert transaction runs about 1.6× faster against MySQL 8.0 in a local container. The transaction runs at the server's isolation level as before, savepoints are unchanged. With a user-set `isolation_level` the engine is not in autocommit and the transaction is SQLAlchemy's, as before.
+    A transaction on MySQL left the AUTOCOMMIT engine through SQLAlchemy's isolation level switch: `SET AUTOCOMMIT = 0`, `SET SESSION TRANSACTION ISOLATION LEVEL ...` and a `COMMIT` before the first statement, then `COMMIT`, a `ROLLBACK` when the connection returned to the pool and `SET AUTOCOMMIT = 1`. It now switches the driver connection itself, so a transaction with one insert sends `SET autocommit=0`, `INSERT`, `COMMIT`, `SET autocommit=1`. A one-insert transaction runs about 1.4× faster against MySQL 8.0 in a local container. Autocommit stays off for the whole transaction as before, so statements after an implicit commit (DDL, `TRUNCATE`) still run in a transaction that a rollback undoes. With a user-set `isolation_level` the transaction is SQLAlchemy's, as before.
 
 ## 0.30.0
 

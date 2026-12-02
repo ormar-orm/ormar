@@ -46,22 +46,14 @@ class Transaction:
         if self._depth == 0:
             connection = await self._database.engine.connect().__aenter__()
             try:
-                transaction = await connection.begin()
-                # An explicit BEGIN opens a real transaction on an AUTOCOMMIT
-                # connection, which stays in autocommit; SQLite needs it with
-                # any isolation level, or RELEASE SAVEPOINT with no outer
-                # transaction commits. Issued after conn.begin() to avoid
-                # conflicting with SQLAlchemy's autobegin.
-                if self._database.explicit_begin:  # pragma: nocover
-                    await connection.exec_driver_sql("BEGIN")
-                # Natively executed statements bypass SQLAlchemy, whose asyncpg
-                # adapter only starts the transaction on its own first statement.
-                await self._database.start_driver_transaction(connection=connection)
+                transaction = await self._database.begin_transaction(connection)
             except BaseException:
                 # __aexit__ does not run when __aenter__ fails (a dead pooled
                 # connection, a cancelled task): give the connection back
                 # before the task's queries could pick it up
-                await connection.close()
+                await self._database.release_transaction_connection(
+                    connection, ended=False, raise_errors=False
+                )
                 raise
             self._connection = connection
             self._transaction = transaction
@@ -83,17 +75,26 @@ class Transaction:
         traceback: Optional[TracebackType] = None,
     ) -> None:
         """Exit transaction context."""
+        failed = exc_type is not None
+        ended = False
         try:
             _transaction_depth.set(self._depth)
 
             # Handle transaction completion
             if self._transaction is not None:
-                if exc_type is not None or self._force_rollback:
+                if failed or self._force_rollback:
                     await self._transaction.rollback()
                 else:
                     await self._transaction.commit()
+            ended = True
+        except BaseException:
+            failed = True
+            raise
         finally:
             if self._depth == 0:
                 self._database.set_transaction_connection(None)
                 if self._connection is not None:
-                    await self._connection.close()
+                    # an error of the release does not replace the one raised
+                    await self._database.release_transaction_connection(
+                        self._connection, ended=ended, raise_errors=not failed
+                    )
