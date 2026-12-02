@@ -130,6 +130,20 @@ def state(instance):
     return values
 
 
+def test_cross_check_compares_every_slot():
+    slots = {
+        name
+        for klass in ormar.Model.__mro__
+        for name in getattr(klass, "__slots__", ())
+    }
+    assert set(cross_check.INTERNAL_ATTRIBUTES) == slots - {
+        "__dict__",
+        "__weakref__",
+        "_orm",
+    }
+    assert {"_orm_saved", "__pydantic_private__"} <= slots
+
+
 def test_plain_rows_need_plain_values_in_field_order():
     assert Item._plain_rows(plan=plan_of(Item)) is True
     assert Pair._plain_rows(plan=plan_of(Pair)) is True
@@ -344,9 +358,24 @@ def tampered(change):
         lambda item: object.__setattr__(item, "_orm_saved", False),
         lambda item: object.__setattr__(item, "__pydantic_fields_set__", {"id"}),
         lambda item: object.__setattr__(item, "__ormar_excludable__", None),
+        lambda item: object.__setattr__(item, "_orm_persisted", False),
+        lambda item: object.__delattr__(item, "__cached_hash__"),
+        lambda item: object.__setattr__(
+            item, "__dict__", dict(reversed(list(item.__dict__.items())))
+        ),
         None,
     ],
-    ids=["value", "type", "saved", "fields_set", "excludable", "count"],
+    ids=[
+        "value",
+        "type",
+        "saved",
+        "fields_set",
+        "excludable",
+        "persisted",
+        "unset_slot",
+        "field_order",
+        "count",
+    ],
 )
 @pytest.mark.asyncio
 async def test_cross_check_detects_plain_rows_mismatch(connected, monkeypatch, change):
