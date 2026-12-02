@@ -94,7 +94,7 @@
 
 * **Transactions on MySQL send four statements instead of seven**
 
-    A transaction now sends `SET autocommit=0`, its statements, `COMMIT`, `SET autocommit=1` instead of going through SQLAlchemy's isolation level switch. A one-insert transaction runs about 1.4× faster; transaction semantics are unchanged.
+    A transaction now sends `SET autocommit=0`, its statements, `COMMIT`, `SET autocommit=1` instead of going through SQLAlchemy's isolation level switch (asyncmy with native execution; other setups add the pool's `ROLLBACK`, five). A one-insert transaction runs about 1.4× faster; transaction semantics are unchanged.
 
 ## 0.30.0
 

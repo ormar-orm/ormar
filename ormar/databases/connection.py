@@ -346,16 +346,19 @@ class DatabaseConnection:
             still be open
         :type rollback: bool
         """
-        statements = (
-            ("ROLLBACK", "SET autocommit=1") if rollback else ("SET autocommit=1",)
-        )
         try:
             raw = await connection.get_raw_connection()
             driver: Any = raw.driver_connection
             async with execute_mutex(raw):
+                # a task sharing the transaction's connection (``gather`` in
+                # the transaction) may have written after its COMMIT or
+                # ROLLBACK, which opened a new transaction that
+                # ``SET autocommit=1`` would commit
+                rollback = rollback or driver.get_transaction_status()
                 async with driver.cursor() as cursor:
-                    for statement in statements:
-                        await cursor.execute(statement)
+                    if rollback:
+                        await cursor.execute("ROLLBACK")
+                    await cursor.execute("SET autocommit=1")
         except BaseException:
             await connection.invalidate()
             raise

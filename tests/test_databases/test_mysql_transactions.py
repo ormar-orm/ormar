@@ -18,7 +18,7 @@ from typing import Any, AsyncIterator, Dict, Optional
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncTransaction
 
 import ormar
 from ormar.databases import connection as connection_module
@@ -381,3 +381,35 @@ async def test_user_isolation_level_keeps_sqlalchemy_transaction():
                     await conn.execute(table.insert().values(name="savepoint"))
                 raise Rollback()
     assert await names_seen_elsewhere() == ["committed"]
+
+
+@pytest.mark.asyncio
+async def test_write_after_rollback_by_sharing_task_is_rolled_back(
+    database, monkeypatch
+):
+    rolled_back = asyncio.Event()
+    written = asyncio.Event()
+    rollback = AsyncTransaction.rollback
+
+    async def rollback_then_let_sibling_write(transaction):
+        await rollback(transaction)
+        rolled_back.set()
+        await written.wait()
+
+    async def sibling():
+        await rolled_back.wait()
+        try:
+            await Ledger.objects.create(name="after rollback")
+        finally:
+            written.set()
+
+    async def failing():
+        raise Rollback()
+
+    monkeypatch.setattr(AsyncTransaction, "rollback", rollback_then_let_sibling_write)
+    with pytest.raises(Rollback):
+        async with database.transaction():
+            await asyncio.gather(failing(), sibling())
+    monkeypatch.undo()
+    assert await pooled_autocommit(database) == 1
+    assert await names() == []
