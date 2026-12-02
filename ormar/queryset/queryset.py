@@ -2158,6 +2158,8 @@ class QuerySet(Generic[T]):
 
         ready_objects = []
         trusted = self.model.flat_row_model()
+        # a key the database generates has no parts to check
+        verify_key = not self.model.ormar_config.pk.autoincrement
         items = cast(Sequence[Union["T", dict[str, Any]]], objects)
         for index, item in enumerate(items):
             if isinstance(item, dict):
@@ -2165,7 +2167,8 @@ class QuerySet(Generic[T]):
             else:
                 values = dump_for_save(obj=item) if trusted else item.model_dump()
                 row = item.prepare_model_to_save(new_kwargs=values)
-                item._verify_key_parts_set(row=row)
+                if verify_key:
+                    item._verify_key_parts_set(row=row)
                 ready_objects.append(row)
             if index % 100 == 99:  # pragma: no cover
                 await asyncio.sleep(0)
@@ -2241,10 +2244,10 @@ class QuerySet(Generic[T]):
                     list_lengths=list_lengths,
                 )
                 bound_updates = {} if update_variables else update_params
-                params = [
-                    {**value_params(names=names, values=row), **bound_updates}
-                    for row in rows
-                ]
+                params = [value_params(names=names, values=row) for row in rows]
+                if bound_updates:
+                    for row_params in params:
+                        row_params.update(bound_updates)
                 if len(rows) == 1:
                     await executor.execute(query=statement, params=params[0])
                 else:
