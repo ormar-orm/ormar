@@ -44,22 +44,20 @@ class Transaction:
         # main engine, so ``connection.begin()`` and the nested
         # ``begin_nested()`` savepoints below both work.
         if self._depth == 0:
-            self._connection = await self._database.engine.connect().__aenter__()
-            explicit_begin = self._database.rules.explicit_begin
-            # SQLite gets an explicit BEGIN below, which opens a real transaction
-            # even on an AUTOCOMMIT connection, so its isolation level stays as is.
-            if not explicit_begin:  # pragma: nocover
-                await self._database.restore_transaction_isolation(self._connection)
-            self._database.set_transaction_connection(self._connection)
-            self._transaction = await self._connection.begin()
-            # SQLite requires an explicit BEGIN before SAVEPOINTs to prevent
-            # RELEASE SAVEPOINT from auto-committing when no outer transaction exists.
-            # Issue after conn.begin() to avoid conflicting with SQLAlchemy's autobegin.
-            if explicit_begin:  # pragma: nocover
-                await self._connection.exec_driver_sql("BEGIN")
-            # Natively executed statements bypass SQLAlchemy, whose asyncpg
-            # adapter only starts the transaction on its own first statement.
-            await self._database.start_driver_transaction(connection=self._connection)
+            connection = await self._database.engine.connect().__aenter__()
+            try:
+                transaction = await self._database.begin_transaction(connection)
+            except BaseException:
+                # __aexit__ does not run when __aenter__ fails (a dead pooled
+                # connection, a cancelled task): give the connection back
+                # before the task's queries could pick it up
+                await self._database.release_transaction_connection(
+                    connection, ended=False, raise_errors=False
+                )
+                raise
+            self._connection = connection
+            self._transaction = transaction
+            self._database.set_transaction_connection(connection)
         else:
             # Nested transaction - use savepoint
             self._connection = self._database.get_transaction_connection()
@@ -77,17 +75,26 @@ class Transaction:
         traceback: Optional[TracebackType] = None,
     ) -> None:
         """Exit transaction context."""
+        failed = exc_type is not None
+        ended = False
         try:
             _transaction_depth.set(self._depth)
 
             # Handle transaction completion
             if self._transaction is not None:
-                if exc_type is not None or self._force_rollback:
+                if failed or self._force_rollback:
                     await self._transaction.rollback()
                 else:
                     await self._transaction.commit()
+            ended = True
+        except BaseException:
+            failed = True
+            raise
         finally:
             if self._depth == 0:
                 self._database.set_transaction_connection(None)
                 if self._connection is not None:
-                    await self._connection.close()
+                    # an error of the release does not replace the one raised
+                    await self._database.release_transaction_connection(
+                        self._connection, ended=ended, raise_errors=not failed
+                    )
