@@ -11,6 +11,9 @@ the result the old way and fails if the two differ:
 - an instance built straight from a row (``_construct_from_row``) must equal
   the one built with validation, including the relations registered on both
   sides
+- an instance built by the plain rows loop (``_from_plain_rows``) must equal
+  the one built with validation and hold the same internal state as the one
+  ``_construct_from_row`` builds
 - ``dump_for_save`` must return the same values as ``model_dump()``
 
 Only tests that count built statements or constructed instances switch it off with
@@ -78,6 +81,22 @@ NUMBERED = re.compile(r"[$:](\d+)")
 ORIGINAL_SELECT_TEMPLATE = QuerySet.build_select_template
 ORIGINAL_WRITE_TEMPLATE = QuerySet.build_write_template
 ORIGINAL_CONSTRUCT_ROW = ModelRow.__dict__["construct_row_instance"].__func__
+ORIGINAL_FROM_PLAIN_ROWS = ModelRow.__dict__["_from_plain_rows"].__func__
+
+# instance attributes outside ``__dict__`` that loading a row sets
+INTERNAL_ATTRIBUTES = (
+    "_orm_saved",
+    "_orm_persisted",
+    "_orm_persisted_key",
+    "__cached_hash__",
+    "__setattr_fields__",
+    "__json_snapshot__",
+    "__pk_only__",
+    "__ormar_excludable__",
+    "__pydantic_fields_set__",
+    "__pydantic_extra__",
+    "__pydantic_private__",
+)
 ORIGINAL_INSERT_TEMPLATE = insert_template
 ORIGINAL_ROW_TEMPLATE = row_template
 ORIGINAL_DUMP_FOR_SAVE = queryset_module.dump_for_save
@@ -537,6 +556,91 @@ def checked_construct_row_instance(
     return instance
 
 
+def internal_state(instance: Any) -> Dict[str, Any]:
+    """
+    Return the state of an instance besides its field values: the internal
+    attributes, the field order and its relations manager (its type, the
+    relation fields it serves, the relations registered so far and whether
+    it belongs to the instance).
+
+    :param instance: model instance
+    :type instance: Any
+    :return: internal state by attribute name
+    :rtype: Dict[str, Any]
+    """
+    state = {
+        name: object.__getattribute__(instance, name) for name in INTERNAL_ATTRIBUTES
+    }
+    manager = object.__getattribute__(instance, "_orm")
+    state["field_order"] = list(instance.__dict__)
+    state["_orm"] = (
+        type(manager),
+        manager._field_map,
+        dict(manager._relations),
+        manager.owner.__dict__ is instance.__dict__,
+    )
+    return state
+
+
+def checked_from_plain_rows(
+    cls: Any, rows: Any, plan: RowExtractionPlan, excludable: Any
+) -> Any:
+    """
+    ``ModelRow._from_plain_rows`` where the rows must give one instance per
+    primary key (the first row of each), and every instance must hold the
+    same values of the same types and the same set fields as the instance
+    built with validation from its row, and the same internal state as the
+    instance ``_construct_from_row`` builds for ``from_flat_rows``.
+
+    :param cls: model class
+    :type cls: Any
+    :param rows: database rows of the main model only
+    :type rows: Any
+    :param plan: extraction plan of the main model
+    :type plan: RowExtractionPlan
+    :param excludable: structure of fields to include and exclude
+    :type excludable: Any
+    :raises AssertionError: when the plain rows and regular builds differ
+    :return: models built from the rows
+    :rtype: Any
+    """
+    instances = ORIGINAL_FROM_PLAIN_ROWS(
+        cls, rows=rows, plan=plan, excludable=excludable
+    )
+    if not ENABLED:
+        return instances
+    first_rows: Dict[Any, Dict[str, Any]] = {}
+    for row in rows:
+        item = {name: row[column] for column, name in plan.column_mappings}
+        first_rows.setdefault(plan.read_pk_from_item(item), item)  # type: ignore[misc]
+    if len(instances) != len(first_rows):
+        raise AssertionError(
+            f"Trusted row construction mismatch for {cls.__name__} "
+            f"(plain rows): {len(instances)} != {len(first_rows)} instances"
+        )
+    excluded = plan.excluded_field_names
+    for instance, values in zip(instances, first_rows.values()):
+        trusted = cls._construct_from_row(excluded=excluded, values=dict(values))
+        trusted.set_save_status(True)
+        object.__setattr__(trusted, "__ormar_excludable__", excludable)
+        built = cls._construct_with_excluded(excluded=excluded, **values)
+        if (
+            instance.__dict__ != trusted.__dict__
+            or instance.__dict__ != built.__dict__
+            or value_types(values=instance.__dict__)
+            != value_types(values=trusted.__dict__)
+            or value_types(values=instance.__dict__)
+            != value_types(values=built.__dict__)
+            or instance.__pydantic_fields_set__ != built.__pydantic_fields_set__
+            or internal_state(instance=instance) != internal_state(instance=trusted)
+        ):
+            raise AssertionError(
+                f"Trusted row construction mismatch for {cls.__name__} "
+                f"(plain rows): {instance.__dict__} != {trusted.__dict__}"
+            )
+    return instances
+
+
 def checked_dump_for_save(obj: Any) -> dict:
     """
     ``dump_for_save`` compared with ``model_dump()``, including the types of
@@ -584,6 +688,7 @@ def install() -> None:
     QuerySet.build_select_template = checked_select_template  # type: ignore[method-assign,assignment]
     QuerySet.build_write_template = checked_write_template  # type: ignore[method-assign,assignment]
     ModelRow.construct_row_instance = classmethod(checked_construct_row_instance)  # type: ignore[method-assign,assignment]
+    ModelRow._from_plain_rows = classmethod(checked_from_plain_rows)  # type: ignore[method-assign,assignment]
     for original, checked in (
         (ORIGINAL_INSERT_TEMPLATE, checked_insert_template),
         (ORIGINAL_ROW_TEMPLATE, checked_row_template),
