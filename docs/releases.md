@@ -76,7 +76,7 @@
 
 * **Transactions on an engine with `isolation_level="AUTOCOMMIT"` really open one**
 
-    With `DatabaseConnection(url, isolation_level="AUTOCOMMIT")` on MySQL and PostgreSQL the connection of `database.transaction()` stayed in autocommit, so each statement committed on its own, a rollback undid nothing and savepoints failed. The connection now leaves autocommit for the transaction, as with the default engine.
+    On MySQL and PostgreSQL `database.transaction()` stayed in autocommit, so a rollback undid nothing. It now opens a real transaction.
 
 ### ⚡ Performance
 
@@ -94,7 +94,7 @@
 
 * **Transactions on MySQL send four statements instead of seven**
 
-    A transaction on MySQL left the AUTOCOMMIT engine through SQLAlchemy's isolation level switch: `SET AUTOCOMMIT = 0`, `SET SESSION TRANSACTION ISOLATION LEVEL ...` and a `COMMIT` before the first statement, then `COMMIT`, a `ROLLBACK` when the connection returned to the pool and `SET AUTOCOMMIT = 1`. It now switches the driver connection itself, so a transaction with one insert sends `SET autocommit=0`, `INSERT`, `COMMIT`, `SET autocommit=1`. A one-insert transaction runs about 1.4× faster against MySQL 8.0 in a local container. Autocommit stays off for the whole transaction as before, so statements after an implicit commit (DDL, `TRUNCATE`) still run in a transaction that a rollback undoes. With a user-set `isolation_level` the transaction is SQLAlchemy's, as before.
+    A transaction now sends `SET autocommit=0`, its statements, `COMMIT`, `SET autocommit=1` instead of going through SQLAlchemy's isolation level switch. A one-insert transaction runs about 1.4× faster; transaction semantics are unchanged.
 
 ## 0.30.0
 
