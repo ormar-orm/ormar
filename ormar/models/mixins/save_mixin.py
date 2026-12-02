@@ -1,5 +1,5 @@
 import base64
-from typing import TYPE_CHECKING, Any, Collection, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Collection, NamedTuple, Optional, Union, cast
 
 from pydantic.plugin._schema_validator import (
     PluggableSchemaValidator,
@@ -15,7 +15,22 @@ from ormar.models.mixins import AliasMixin
 from ormar.models.mixins.relation_mixin import RelationMixin
 
 if TYPE_CHECKING:  # pragma: no cover
-    from ormar import ForeignKeyField, Model
+    from ormar import BaseField, ForeignKeyField, Model
+
+
+class SaveLayout(NamedTuple):
+    """
+    Fields of a model the preparation of each saved row looks at, computed
+    once per class (``SavePrepareMixin.save_layout``).
+
+    :ivar default_fields: ``(name, field)`` of the fields with a python default
+    :ivar server_default_fields: names of the fields with a server default
+    :ivar base64_fields: names of the bytes fields represented as base64 str
+    """
+
+    default_fields: tuple[tuple[str, "BaseField"], ...]
+    server_default_fields: tuple[str, ...]
+    base64_fields: frozenset[str]
 
 
 class SavePrepareMixin(RelationMixin, AliasMixin):
@@ -27,6 +42,7 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         _json_fields: set[str]
         _bytes_fields: set[str]
         _onupdate_fields: set[str]
+        _save_layout: Optional[SaveLayout]
         __pydantic_core_schema__: CoreSchema
         __ormar_fields_validators__: Optional[
             dict[str, Union[SchemaValidator, PluggableSchemaValidator]]
@@ -234,8 +250,11 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :return: dictionary of model that is about to be saved
         :rtype: dict
         """
+        related_names = cls.extract_related_names()
+        if not related_names:
+            return model_dict
         relation_values: dict[str, dict[str, Any]] = {}
-        for field in cls.extract_related_names():
+        for field in related_names:
             field_value = model_dict.get(field, None)
             if field_value is None and field in model_dict:
                 cls._expand_missing_relation(
@@ -307,17 +326,16 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :return: dictionary of model that is about to be saved
         :rtype: dict
         """
-        bytes_base64_fields = {
-            name
-            for name, field in cls.ormar_config.model_fields.items()
-            if field.represent_as_base64_str
-        }
-        for key, value in model_dict.items():
-            if key in cls._bytes_fields and isinstance(value, str):
+        if not cls._bytes_fields:
+            return model_dict
+        base64_fields = cls.save_layout().base64_fields
+        for key in cls._bytes_fields:
+            value = model_dict.get(key)
+            if isinstance(value, str):
                 model_dict[key] = (
-                    value.encode("utf-8")
-                    if key not in bytes_base64_fields
-                    else base64.b64decode(value)
+                    base64.b64decode(value)
+                    if key in base64_fields
+                    else value.encode("utf-8")
                 )
         return model_dict
 
@@ -385,6 +403,43 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
             model.__dict__.update(values)
 
     @classmethod
+    def save_layout(cls) -> SaveLayout:
+        """
+        Returns the fields the preparation of each saved row looks at,
+        computed once per class and kept in the class' own ``__dict__``, so a
+        model inheriting the fields builds its own layout. Dropped with the
+        column caches (``reset_column_caches``) and the relation caches
+        (``reset_relation_caches``), when the fields of the model change::
+
+            Book.save_layout().server_default_fields  # -> ("created",)
+
+        :return: fields with defaults and bytes fields stored as base64
+        :rtype: SaveLayout
+        """
+        layout = cls.__dict__.get("_save_layout")
+        if layout is None:
+            model_fields = cls.ormar_config.model_fields
+            layout = SaveLayout(
+                default_fields=tuple(
+                    (field_name, field)
+                    for field_name, field in model_fields.items()
+                    if field.has_default(use_server=False)
+                ),
+                server_default_fields=tuple(
+                    field_name
+                    for field_name, field in model_fields.items()
+                    if field.server_default is not None
+                ),
+                base64_fields=frozenset(
+                    field_name
+                    for field_name, field in model_fields.items()
+                    if field.represent_as_base64_str
+                ),
+            )
+            type.__setattr__(cls, "_save_layout", layout)
+        return cast(SaveLayout, layout)
+
+    @classmethod
     def populate_default_values(cls, new_kwargs: dict) -> dict:
         """
         Receives dictionary of model that is about to be saved and populates the default
@@ -396,14 +451,13 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :return: dictionary of model that is about to be saved
         :rtype: dict
         """
-        for field_name, field in cls.ormar_config.model_fields.items():
-            if field_name not in new_kwargs and field.has_default(use_server=False):
+        layout = cls.save_layout()
+        for field_name, field in layout.default_fields:
+            if field_name not in new_kwargs:
                 new_kwargs[field_name] = field.get_default()
-            # clear fields with server_default set as None
-            if (
-                field.server_default is not None
-                and new_kwargs.get(field_name, None) is None
-            ):
+        # clear fields with server_default set as None
+        for field_name in layout.server_default_fields:
+            if new_kwargs.get(field_name) is None:
                 new_kwargs.pop(field_name, None)
         return new_kwargs
 

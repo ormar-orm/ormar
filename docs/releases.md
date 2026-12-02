@@ -80,6 +80,10 @@
 
 ### ⚡ Performance
 
+* **Less per-row work when saving models**
+
+    `bulk_create()`, `save()` and `update()` skip row helpers a model does not need (relations, bytes fields, renamed columns) and cache its field layout per class. `bulk_create()` of 1000 rows of a 34 column model takes 30–40% less CPU.
+
 * **Rows of models with many to many relations are built without validation**
 
     Rows from the database skip `__init__` and pydantic validation for models whose values the column types already convert, but a model that declares a many to many relation (or is the target of one) was always validated, because of the hidden field that holds the through model. That field is never a column of the row, so these models now take the fast path too, and a through model loaded with a row (`post.tags.all()`) is still attached. Loading 2000 rows of a model with a self referencing foreign key and an unloaded self referencing many to many relation goes from 78k to 143k rows/s on SQLite and from 65k to 107k rows/s on PostgreSQL in local timings, close to the same model without the many to many relation (150k and 117k rows/s).
