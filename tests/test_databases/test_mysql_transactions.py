@@ -209,3 +209,18 @@ async def test_user_isolation_level_keeps_sqlalchemy_transaction():
                     await conn.execute(table.insert().values(name="savepoint"))
                 raise Rollback()
     assert await names_seen_elsewhere() == ["committed"]
+
+
+@pytest.mark.asyncio
+async def test_transaction_on_killed_connection_returns_it(database):
+    async with database.engine.connect() as conn:
+        thread = (await conn.exec_driver_sql("SELECT CONNECTION_ID()")).scalar()
+    async with base_ormar_config.engine.connect() as conn:
+        await conn.exec_driver_sql(f"KILL {thread}")
+    with pytest.raises(sa.exc.OperationalError):
+        async with database.transaction():
+            pass  # pragma: no cover
+    assert database.get_transaction_connection() is None
+    assert database.engine.pool.checkedout() == 0  # type: ignore[attr-defined]
+    await Ledger.objects.create(name="after")
+    assert await names() == ["after"]

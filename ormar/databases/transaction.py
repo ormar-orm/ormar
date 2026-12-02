@@ -44,19 +44,28 @@ class Transaction:
         # main engine, so ``connection.begin()`` and the nested
         # ``begin_nested()`` savepoints below both work.
         if self._depth == 0:
-            self._connection = await self._database.engine.connect().__aenter__()
-            self._database.set_transaction_connection(self._connection)
-            self._transaction = await self._connection.begin()
-            # An explicit BEGIN opens a real transaction on an AUTOCOMMIT
-            # connection, which stays in autocommit; SQLite needs it with any
-            # isolation level, or RELEASE SAVEPOINT with no outer transaction
-            # commits. Issued after conn.begin() to avoid conflicting with
-            # SQLAlchemy's autobegin.
-            if self._database.explicit_begin:  # pragma: nocover
-                await self._connection.exec_driver_sql("BEGIN")
-            # Natively executed statements bypass SQLAlchemy, whose asyncpg
-            # adapter only starts the transaction on its own first statement.
-            await self._database.start_driver_transaction(connection=self._connection)
+            connection = await self._database.engine.connect().__aenter__()
+            try:
+                transaction = await connection.begin()
+                # An explicit BEGIN opens a real transaction on an AUTOCOMMIT
+                # connection, which stays in autocommit; SQLite needs it with
+                # any isolation level, or RELEASE SAVEPOINT with no outer
+                # transaction commits. Issued after conn.begin() to avoid
+                # conflicting with SQLAlchemy's autobegin.
+                if self._database.explicit_begin:  # pragma: nocover
+                    await connection.exec_driver_sql("BEGIN")
+                # Natively executed statements bypass SQLAlchemy, whose asyncpg
+                # adapter only starts the transaction on its own first statement.
+                await self._database.start_driver_transaction(connection=connection)
+            except BaseException:
+                # __aexit__ does not run when __aenter__ fails (a dead pooled
+                # connection, a cancelled task): give the connection back
+                # before the task's queries could pick it up
+                await connection.close()
+                raise
+            self._connection = connection
+            self._transaction = transaction
+            self._database.set_transaction_connection(connection)
         else:
             # Nested transaction - use savepoint
             self._connection = self._database.get_transaction_connection()

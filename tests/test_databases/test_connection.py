@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from sqlalchemy import event, text
 
@@ -299,3 +301,66 @@ async def test_executor_reconnects_invalidated_connection():
 )
 def test_explicit_begin(url, options, explicit_begin):
     assert DatabaseConnection(url, **options).explicit_begin is explicit_begin
+
+
+class BeginFailed(Exception):
+    pass
+
+
+async def assert_no_transaction_left(database: DatabaseConnection) -> None:
+    assert database.get_transaction_connection() is None
+    assert database.engine.pool.checkedout() == 0  # type: ignore[attr-defined]
+    teams = await Team.objects.count()
+    async with database.transaction():
+        await Team.objects.create(name="after")
+    assert await Team.objects.count() == teams + 1
+    await Team.objects.delete(name="after")
+
+
+@pytest.mark.asyncio
+async def test_transaction_that_fails_to_begin_returns_its_connection(monkeypatch):
+    database = base_ormar_config.database
+
+    async def fail(connection):
+        raise BeginFailed()
+
+    async with database:
+        with monkeypatch.context() as patch:
+            patch.setattr(database, "start_driver_transaction", fail)
+            with pytest.raises(BeginFailed):
+                async with database.transaction():
+                    pass  # pragma: no cover
+        await assert_no_transaction_left(database)
+
+
+@pytest.mark.asyncio
+async def test_transaction_cancelled_while_beginning_returns_its_connection(
+    monkeypatch,
+):
+    database = base_ormar_config.database
+    beginning = asyncio.Event()
+    left_in_task = []
+
+    async def hang(connection):
+        beginning.set()
+        await asyncio.Event().wait()
+
+    async def enter():
+        try:
+            async with database.transaction():
+                pass  # pragma: no cover
+        except asyncio.CancelledError:
+            left_in_task.append(database.get_transaction_connection())
+            left_in_task.append(await Team.objects.count())
+            raise
+
+    async with database:
+        with monkeypatch.context() as patch:
+            patch.setattr(database, "start_driver_transaction", hang)
+            task = asyncio.create_task(enter())
+            await beginning.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert left_in_task == [None, await Team.objects.count()]
+        await assert_no_transaction_left(database)
