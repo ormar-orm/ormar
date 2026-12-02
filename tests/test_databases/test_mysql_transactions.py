@@ -14,6 +14,7 @@ The statements a connection sent are read from the server's per session
 import asyncio
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, Optional
+from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
@@ -302,15 +303,15 @@ async def test_failed_commit_drops_the_connection(database):
 
 @pytest.mark.asyncio
 async def test_failed_autocommit_restore_drops_the_connection(database, monkeypatch):
-    @asynccontextmanager
-    async def broken_mutex(raw):
-        raise RuntimeError("restore failed")
-        yield  # pragma: no cover
+    broken_mutex = MagicMock()
+    broken_mutex.__aenter__.side_effect = RuntimeError("restore failed")
 
     thread = (await on_driver(database, "SELECT CONNECTION_ID()"))[0][0]
     with pytest.raises(RuntimeError, match="restore failed"):
         async with database.transaction():
-            monkeypatch.setattr(connection_module, "execute_mutex", broken_mutex)
+            monkeypatch.setattr(
+                connection_module, "execute_mutex", lambda raw: broken_mutex
+            )
             await Ledger.objects.create(name="committed")
     monkeypatch.undo()
     assert await pooled_autocommit(database) == 1
@@ -323,8 +324,7 @@ async def test_failed_autocommit_restore_drops_the_connection(database, monkeypa
 async def test_transaction_on_killed_connection_returns_it(database):
     await kill((await on_driver(database, "SELECT CONNECTION_ID()"))[0][0])
     with pytest.raises(sa.exc.OperationalError):
-        async with database.transaction():
-            pass  # pragma: no cover
+        await database.transaction().__aenter__()
     assert database.get_transaction_connection() is None
     assert await pooled_autocommit(database) == 1
     await Ledger.objects.create(name="after")

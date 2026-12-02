@@ -386,8 +386,7 @@ async def test_transaction_that_fails_to_begin_returns_its_connection(monkeypatc
         with monkeypatch.context() as patch:
             patch.setattr(database, "start_driver_transaction", fail)
             with pytest.raises(BeginFailed):
-                async with database.transaction():
-                    pass  # pragma: no cover
+                await database.transaction().__aenter__()
         await assert_no_transaction_left(database)
 
 
@@ -405,8 +404,7 @@ async def test_transaction_cancelled_while_beginning_returns_its_connection(
 
     async def enter():
         try:
-            async with database.transaction():
-                pass  # pragma: no cover
+            await database.transaction().__aenter__()
         except asyncio.CancelledError:
             left_in_task.append(database.get_transaction_connection())
             left_in_task.append(await Team.objects.count())

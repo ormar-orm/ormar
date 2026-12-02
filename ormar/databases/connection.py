@@ -286,16 +286,16 @@ class DatabaseConnection:
         :rtype: AsyncTransaction
         """
         leaves_autocommit = self.rules.explicit_begin or self.autocommit_switch
-        if self._engine_in_autocommit and not leaves_autocommit:  # pragma: no cover
+        if self._engine_in_autocommit and not leaves_autocommit:
             await connection.execution_options(
                 isolation_level=connection.dialect.default_isolation_level
             )
         transaction = await connection.begin()
         # Issued after conn.begin() to avoid conflicting with SQLAlchemy's
         # autobegin.
-        if self.rules.explicit_begin:  # pragma: no cover
+        if self.rules.explicit_begin:
             await connection.exec_driver_sql("BEGIN")
-        elif self.autocommit_switch:  # pragma: no cover
+        elif self.autocommit_switch:
             await connection.exec_driver_sql("SET autocommit=0")
         # Natively executed statements bypass SQLAlchemy, whose asyncpg
         # adapter only starts the transaction on its own first statement.
@@ -332,7 +332,7 @@ class DatabaseConnection:
 
     async def _restore_autocommit(
         self, connection: AsyncConnection, *, rollback: bool
-    ) -> None:  # pragma: no cover
+    ) -> None:
         """
         Send ``SET autocommit=1`` on the driver connection, outside of
         SQLAlchemy, which would begin a transaction for it and end that one
