@@ -55,6 +55,38 @@
 
     Comparisons of `F()` and expressions now return filters: `F("a") == x` used to be `False`, `F("a") < x` raised `TypeError`.
 
+* **Conditional expressions: `ormar.Case` and `ormar.When`**
+
+    `Case(*whens, default=None)` takes the value of the first `When` whose condition holds. Conditions take the arguments of `filter()` (keyword filters, `and_()` / `or_()`, `Model.field == value`, comparisons of expressions); values are literals or expressions. Works in `update()`, in filter values and as the filtered side (conditions on own fields and on fields reached through foreign keys, rows without the related row take the next branch or the default), and in upsert `update_values` (conditions on own fields and `Inserted()` values). See [conditional expressions](queries/update.md#conditional-expressions) and [expressions on conflict](queries/create.md#expressions-on-conflict).
+
+    ```python
+    await Item.objects.filter(id__in=order).update(
+        rank=Case(*(When(id=pk, then=rank) for rank, pk in enumerate(order, 1)))
+    )
+    ```
+
+* **Filtering on JSON paths** (part of [#548](https://github.com/ormar-orm/ormar/issues/548))
+
+    `F("info")["address"]["street"]` and `Publisher.info["tags"][0]` read a value inside an `ormar.JSON` field with each database's JSON operators, cast with `as_string()`, `as_integer()`, `as_float()` or `as_boolean()` (required). A JSON path is an expression: compare it like `F()` expressions, use it as a filter value, in `update()` values and in upsert `update_values`; paths through foreign keys are joined. A missing key reads as `NULL`. See [filtering on JSON fields](queries/filter-and-sort.md#filtering-on-json-fields).
+
+    ```python
+    await Publisher.objects.filter(F("info")["city"].as_string() == "Warsaw").all()
+    await Author.objects.filter(F("publisher__info")["staff"].as_integer() > 10).all()
+    ```
+
+* **Aggregates of related rows: `ormar.Count`, `Sum`, `Avg`, `Min` and `Max`**
+
+    Compute one value per row of the queried model over its related rows, reached through a reverse foreign key or a many to many relation and optionally further through foreign keys. Chainable `.filter()` and `.exclude()`, taking the same arguments as on a queryset, restrict the aggregated rows of any of them, `Count` takes `distinct=True`. They are correlated subqueries usable wherever expressions are: compared in `filter()` / `exclude()`, as filter values, in `update()` and inside `Case` and functions. See [aggregates of related rows](queries/aggregations.md#aggregates-of-related-rows).
+
+    ```python
+    await Member.objects.filter(Count("bookings").filter(status="active") > 3).all()
+    await Member.objects.update(each=True, booked=Count("bookings"))
+    await Member.objects.update(
+        each=True,
+        spent=Sum("bookings__training__price").filter(paid=True).exclude(training__name="yoga"),
+    )
+    ```
+
 ### 🐛 Fixes
 
 * **Several filter groups in one `filter()` keep each other's joins**
@@ -64,6 +96,40 @@
 * **A many to many relation inherited from an abstract model works when the child has no explicit `tablename`** ([#1123](https://github.com/ormar-orm/ormar/issues/1123))
 
     The cloned through table name used the child's `tablename` from its config, which is empty until the default is built, and the class definition raised `TypeError`.
+
+* **Through models are attached to models used before their many to many relation was declared**
+
+    A model whose relation metadata was read before a many to many relation to it was declared (or, for the owner of a relation to a `ForwardRef`, before `update_forward_refs()`) kept an outdated list of through fields. Its rows loaded through the relation (`target.owners.all()`) then came without the through model. Declaring the relation and `update_forward_refs()` now refresh the cached relation metadata of both models.
+
+* **Transactions on an engine with `isolation_level="AUTOCOMMIT"` really open one**
+
+    On MySQL and PostgreSQL `database.transaction()` stayed in autocommit, so a rollback undid nothing. It now opens a real transaction.
+
+### ⚡ Performance
+
+* **Rows of models without relations are built in one tight loop**
+
+    A query without joins of a model with no relations, excluded fields or JSON snapshot (`partial_updates`) now sets each instance's final state directly, instead of going through the per-row construction steps. Loading 10k such rows takes about 30% less CPU (66 → 47 ms on PostgreSQL, 63 → 44 ms on MySQL in local timings).
+
+* **Less per-row work when saving models**
+
+    `bulk_create()`, `save()` and `update()` skip row helpers a model does not need (relations, bytes fields, renamed columns) and cache its field layout per class. `bulk_create()` of 1000 rows of a 34 column model takes 30–40% less CPU.
+
+* **Rows of models with many to many relations are built without validation**
+
+    Rows from the database skip `__init__` and pydantic validation for models whose values the column types already convert, but a model that declares a many to many relation (or is the target of one) was always validated, because of the hidden field that holds the through model. That field is never a column of the row, so these models now take the fast path too, and a through model loaded with a row (`post.tags.all()`) is still attached. Loading 2000 rows of a model with a self referencing foreign key and an unloaded self referencing many to many relation goes from 78k to 143k rows/s on SQLite and from 65k to 107k rows/s on PostgreSQL in local timings, close to the same model without the many to many relation (150k and 117k rows/s).
+
+    Models loaded with `fields()` no longer hold a `<through name>: None` key in `__dict__` (it showed in pickled state and `model_copy()`, not in dumps).
+
+* **Queries outside transactions on asyncmy take one round trip**
+
+    The connection pool rolled back every connection returned to it, and asyncmy sends that `ROLLBACK` to the server even when no transaction is open, so each standalone query (`get()`, `all()`, `create()`, ...) cost two round trips. With asyncmy and native execution a returned connection is now rolled back only when the driver reports an open transaction, autocommit off or a lost connection. 10 concurrent `get()` calls by primary key on MySQL 8.4 run about 1.3× faster and use about a fifth less CPU. Other drivers are unchanged.
+
+    Trade-off: session state changed on the raw driver connection (`get_raw_connection().driver_connection`) that asyncmy does not track, a one-shot `SET TRANSACTION READ ONLY` / `SET TRANSACTION ISOLATION LEVEL ...` or `SET autocommit=0`, is no longer rolled back on return. Pass `pool_reset_on_return="rollback"` to `DatabaseConnection` to roll back every returned connection again. See [database connection](models/index.md#database-connection).
+
+* **Transactions on MySQL send four statements instead of seven**
+
+    A transaction now sends `SET autocommit=0`, its statements, `COMMIT`, `SET autocommit=1` instead of going through SQLAlchemy's isolation level switch (asyncmy with native execution; other setups add the pool's `ROLLBACK`, five). A one-insert transaction runs about 1.4× faster; transaction semantics are unchanged.
 
 ## 0.30.0
 

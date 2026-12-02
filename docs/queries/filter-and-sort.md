@@ -263,6 +263,10 @@ await Track.objects.exclude(
 ).all()
 ```
 
+Aggregates of related rows (`ormar.Count`, `Sum`, `Avg`, `Min`, `Max`) are compared
+the same way, e.g. `filter(Count("tracks").filter(play_count__gt=0) > 10)`; see
+[aggregates of related rows](aggregations.md#aggregates-of-related-rows).
+
 The comparison operators and the lookups `iexact()`, `contains()`,
 `startswith()`, `endswith()` and their `i` variants take a literal or another
 expression as the value. A string is escaped and wrapped in `%` like in
@@ -344,6 +348,80 @@ On MySQL the default collations already ignore case and accents, so a plain
 The comparisons work on `F()`, arithmetic and functions only. A field accessor
 (`Model.field`) has comparisons of its own (see Python style filters), so wrap
 it in a function to filter on an expression of it: `Func("lower", Track.name) == "a"`.
+
+### Conditional expressions
+
+`ormar.Case` and `ormar.When` (see
+[conditional expressions in updates](update.md#conditional-expressions)) work as a
+filter value and as the filtered side. Their conditions take the arguments of
+`filter()`, fields of models reached through foreign keys are joined:
+
+```python
+from ormar import Case, F, When
+
+level = Case(When(score__gte=100, then="gold"), default="bronze")
+# WHERE players.level = CASE WHEN (players.score >= 100) THEN 'gold' ELSE 'bronze' END
+await Player.objects.filter(level=level).all()
+
+await Player.objects.filter(level.in_(["gold", "silver"])).all()
+await Player.objects.filter(
+    Case(When(team__name="red", then=F("score") * 2), default=F("score")) > 50
+).all()
+```
+
+A literal value of a branch is bound with the type of the filtered field, else of
+the first expression among the values.
+
+### Filtering on JSON fields
+
+Index an `ormar.JSON` field with object keys and array indexes, `F("info")["city"]`
+or `Publisher.info["city"]`, nested as `["address"]["street"]` or `["tags"][0]`,
+and cast the value to the type it is compared as: `as_string()`, `as_integer()`,
+`as_float()` or `as_boolean()`. The cast is required, as the dialects disagree on
+how an uncast JSON value compares. The path is read with the native JSON operators
+(`->>` / `#>>` on PostgreSQL, `JSON_EXTRACT` on SQLite and MySQL) and then cast, so
+`["staff"].as_string()` of a number `12` is `"12"` on every database:
+
+```python
+from ormar import F
+
+# WHERE CAST(publishers.info ->> 'city' AS VARCHAR) = 'Warsaw'
+await Publisher.objects.filter(F("info")["city"].as_string() == "Warsaw").all()
+await Publisher.objects.filter(Publisher.info["staff"].as_integer() > 10).all()
+await Publisher.objects.filter(F("info")["tags"][0].as_string().in_(["sea", "sky"])).all()
+
+# fields of related models are joined like in filter(publisher__name="alpha")
+await Author.objects.filter(F("publisher__info")["active"].as_boolean() == True).all()
+
+# a JSON path is an expression: a filter value and a value of update()
+await Publisher.objects.filter(city=F("info")["city"].as_string()).all()
+await Publisher.objects.update(each=True, staff=F("info")["staff"].as_integer())
+```
+
+The comparisons and lookups are the ones of [filtering on expressions](#filtering-on-expressions).
+A JSON path also works in the `update_values` of upserts (`create()` and
+`bulk_create()` with `on_conflict="update"`), where it reads the existing row.
+
+A missing key and a JSON `null` read as `NULL`, so `isnull(True)` matches both and
+`!=` matches neither. Some values read differently per database, so cast to the
+type the path stores (`as_float()` reads integers too):
+
+* a value that does not fit the cast: `as_integer()` of `"abc"` raises an error on
+  PostgreSQL and reads as `0` on SQLite and MySQL, of `4.7` it raises, gives `4`
+  on SQLite and `5` on MySQL;
+* booleans: `as_string()` of `true` is `"true"` on PostgreSQL and MySQL but `"1"`
+  on SQLite, and `as_boolean()` of the string `"true"` is true on PostgreSQL only;
+* MySQL reads a value that is not an array as an array of itself, so `[0]` of an
+  object or a string is the value itself there and `NULL` elsewhere (in a path of
+  two or more keys PostgreSQL reads `[0]` of an object as its key `"0"`, see below);
+* a key of digits is an object key in `["tags"]["0"]` and an array index in
+  `["tags"][0]` on SQLite and MySQL, while PostgreSQL reads both as either in a
+  path of two or more keys.
+
+Keys are non-negative array indexes or strings without `"`, `\`, `{`, `}`, commas or
+control characters, without surrounding whitespace and other than `null`, which the
+JSON path syntax of some database does not read literally. A JSON path is read
+only: it cannot be the target of `update()`, which writes whole columns.
 
 ### exclude
 

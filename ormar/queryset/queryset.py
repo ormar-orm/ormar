@@ -32,17 +32,22 @@ from ormar.queryset.actions.order_action import (
     RandomOrder,
     expand_pk_orders,
 )
-from ormar.queryset.actions.select_action import expression_columns
+from ormar.queryset.actions.select_action import (
+    expression_paths,
+    resolve_expression,
+)
 from ormar.queryset.clause import FilterGroup, QueryClause
 from ormar.queryset.expressions import (
     Expression,
     Random,
     expression_key,
     expression_params,
+    fields_read,
+    other_rows_fields_read,
 )
 from ormar.queryset.prefetch import Prefetch
 from ormar.queryset.queries.prefetch_query import PrefetchQuery
-from ormar.queryset.queries.query import Query
+from ormar.queryset.queries.query import Query, matched_rows_clause
 from ormar.queryset.templates import (
     PKS_SLOT,
     SlotBinder,
@@ -60,6 +65,8 @@ from ormar.queryset.templates import (
     release_values,
     template_cache_for,
     template_params,
+    update_assignment_params,
+    update_list_keys,
     update_values_key,
     update_values_params,
     value_params,
@@ -606,16 +613,8 @@ class QuerySet(Generic[T]):
     def matched_rows_clause(self, binder: Optional[SlotBinder]) -> Any:
         """
         Return the condition keeping the rows this queryset selects, by primary
-        key, for an update or delete filtering on related models::
-
-            tracks.id IN (SELECT ormar_matched.id FROM (
-                SELECT tracks.id FROM tracks LEFT OUTER JOIN albums AS ... ON ...
-                WHERE <filters>
-            ) AS ormar_matched)
-
-        The select is wrapped in a derived table, as MySQL does not let a
-        statement select from the table it updates or deletes from (error
-        1093). A composite primary key is compared as a tuple.
+        key, for an update or delete filtering on related models (see
+        ``queries.matched_rows_clause``).
 
         :param binder: names filter values for templates, None binds them as
             plain values
@@ -623,23 +622,14 @@ class QuerySet(Generic[T]):
         :return: condition on the primary key columns
         :rtype: Any
         """
-        matched = (
-            Query(
-                model_cls=self.model,
-                filter_clauses=self.filter_clauses,
-                exclude_clauses=self.exclude_clauses,
-                select_related=self._select_related,
-                limit_count=None,
-                offset=None,
-                excludable=self._excludable,
-                order_bys=None,
-                limit_raw_sql=False,
-                binder=binder,
-            )
-            .build_primary_key_select()
-            .subquery("ormar_matched")
+        return matched_rows_clause(
+            model_cls=self.model,
+            filter_clauses=self.filter_clauses,
+            exclude_clauses=self.exclude_clauses,
+            select_related=self._select_related,
+            binder=binder,
+            excludable=self._excludable,
         )
-        return self.model_config.pk.row_value().in_(sqlalchemy.select(*matched.c))
 
     def limit_cache_key(self, limit: Optional[int]) -> tuple:
         """
@@ -1349,7 +1339,9 @@ class QuerySet(Generic[T]):
         the update touches the rows the same filters select in ``all()`` (limit
         and offset do not apply). Expressions may read fields of models reached
         through foreign keys (``position=F("album__rank")``); rows without a
-        related row on such a path are not updated and not counted.
+        related row on such a path are not updated and not counted. ``When``
+        conditions on related fields do not restrict the rows, a row without
+        the related row takes the next branch or the default.
 
         :param each: flag if whole table should be affected if no filter is passed
         :type each: bool
@@ -1473,21 +1465,18 @@ class QuerySet(Generic[T]):
             if field_name in self_fields
         }
         updates = self.model.populate_onupdate_value(updates)
-        expressions = {
-            field_name: value._node()
-            for field_name, value in updates.items()
-            if isinstance(value, Expression)
-        }
-        for name, node in expressions.items():
-            columns = expression_columns(node=node, model=self.model)
-            for column in columns.values():
+        expressions = {}
+        for name, value in updates.items():
+            if not isinstance(value, Expression):
+                continue
+            node, columns = resolve_expression(
+                node=value._node(), model=self.model, update=True
+            )
+            expressions[name] = node
+            for path in expression_paths(node=node, columns=columns):
                 # only validates the path here, the joins are built with the statement
-                forward_join_conditions(model=self.model, path=column.related_parts)
-            read = [
-                column.field_name
-                for column in columns.values()
-                if not column.related_parts
-            ]
+                forward_join_conditions(model=self.model, path=path.related_parts)
+            read = fields_read(node=node)
             if name in self.model.extract_related_names() or any(
                 field != name and field in updates for field in read
             ):
@@ -1495,6 +1484,21 @@ class QuerySet(Generic[T]):
                     f"update() cannot set '{name}' from an expression reading "
                     f"{read}: expressions set no relations and read no columns "
                     f"set by the same update."
+                )
+            other_rows = [
+                field
+                for field in other_rows_fields_read(node=node, model=self.model)
+                if field in updates
+            ]
+            if (
+                other_rows
+                and self.model.ormar_config.database.rules.subquery_reads_updated_rows
+            ):
+                raise QueryDefinitionError(
+                    f"update() cannot set '{name}' from an aggregate reading "
+                    f"{other_rows} of other {self.model.get_name(lower=False)} "
+                    f"rows on SQLite: SQLite evaluates the subquery row by row "
+                    f"and would read rows the update already changed."
                 )
         updates = self.model.validate_update_values(
             {
@@ -2154,6 +2158,8 @@ class QuerySet(Generic[T]):
 
         ready_objects = []
         trusted = self.model.flat_row_model()
+        # a key the database generates has no parts to check
+        verify_key = not self.model.ormar_config.pk.autoincrement
         items = cast(Sequence[Union["T", dict[str, Any]]], objects)
         for index, item in enumerate(items):
             if isinstance(item, dict):
@@ -2161,7 +2167,8 @@ class QuerySet(Generic[T]):
             else:
                 values = dump_for_save(obj=item) if trusted else item.model_dump()
                 row = item.prepare_model_to_save(new_kwargs=values)
-                item._verify_key_parts_set(row=row)
+                if verify_key:
+                    item._verify_key_parts_set(row=row)
                 ready_objects.append(row)
             if index % 100 == 99:  # pragma: no cover
                 await asyncio.sleep(0)
@@ -2189,28 +2196,37 @@ class QuerySet(Generic[T]):
         async with database.get_query_executor(
             transactional=several_statements
         ) as executor:
+            list_lengths: tuple[int, ...] = ()
             if update_variables:  # pragma: no cover
-                await executor.execute(
-                    query=cached_statement(
-                        model_cls=self.model,
-                        key=(
-                            "update_assignment",
-                            on_update_columns,
-                            update_values_key(update_values=conflict_values),
-                        ),
-                        builder=build_update_assignment,
-                        model=self.model,
-                        on_update=on_update_columns,
-                        update_values=conflict_values,
-                    ),
-                    params={
-                        **{
-                            f"ormar_on_update_{index}": on_update[column]
-                            for index, column in enumerate(on_update_columns)
-                        },
-                        **conflict_params,
-                    },
+                # an in list reads one variable per item, so the statements
+                # are cached per length of the lists
+                list_keys = update_list_keys(
+                    model=self.model, update_values=conflict_values
                 )
+                list_lengths = tuple(len(conflict_params[key]) for key, _ in list_keys)
+                assignment_params = update_assignment_params(
+                    on_update=on_update,
+                    update_params=conflict_params,
+                    list_keys=list_keys,
+                )
+                # only empty in lists bound: there is nothing to set
+                if assignment_params:
+                    await executor.execute(
+                        query=cached_statement(
+                            model_cls=self.model,
+                            key=(
+                                "update_assignment",
+                                on_update_columns,
+                                update_values_key(update_values=conflict_values),
+                                list_lengths,
+                            ),
+                            builder=build_update_assignment,
+                            model=self.model,
+                            on_update=on_update_columns,
+                            update_values=conflict_values,
+                        ),
+                        params=assignment_params,
+                    )
             for rows in rows_by_keys.values():
                 names = tuple(sorted(rows[0]))
                 # duplicates in one batch: the last wins, only while there is no
@@ -2225,12 +2241,13 @@ class QuerySet(Generic[T]):
                     on_update=on_update_columns,
                     update_values=conflict_values,
                     update_variables=update_variables,
+                    list_lengths=list_lengths,
                 )
                 bound_updates = {} if update_variables else update_params
-                params = [
-                    {**value_params(names=names, values=row), **bound_updates}
-                    for row in rows
-                ]
+                params = [value_params(names=names, values=row) for row in rows]
+                if bound_updates:
+                    for row_params in params:
+                        row_params.update(bound_updates)
                 if len(rows) == 1:
                     await executor.execute(query=statement, params=params[0])
                 else:
