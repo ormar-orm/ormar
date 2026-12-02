@@ -45,17 +45,14 @@ class Transaction:
         # ``begin_nested()`` savepoints below both work.
         if self._depth == 0:
             self._connection = await self._database.engine.connect().__aenter__()
-            explicit_begin = self._database.rules.explicit_begin
-            # SQLite gets an explicit BEGIN below, which opens a real transaction
-            # even on an AUTOCOMMIT connection, so its isolation level stays as is.
-            if not explicit_begin:  # pragma: nocover
-                await self._database.restore_transaction_isolation(self._connection)
             self._database.set_transaction_connection(self._connection)
             self._transaction = await self._connection.begin()
-            # SQLite requires an explicit BEGIN before SAVEPOINTs to prevent
-            # RELEASE SAVEPOINT from auto-committing when no outer transaction exists.
-            # Issue after conn.begin() to avoid conflicting with SQLAlchemy's autobegin.
-            if explicit_begin:  # pragma: nocover
+            # An explicit BEGIN opens a real transaction on an AUTOCOMMIT
+            # connection, which stays in autocommit; SQLite needs it with any
+            # isolation level, or RELEASE SAVEPOINT with no outer transaction
+            # commits. Issued after conn.begin() to avoid conflicting with
+            # SQLAlchemy's autobegin.
+            if self._database.explicit_begin:  # pragma: nocover
                 await self._connection.exec_driver_sql("BEGIN")
             # Natively executed statements bypass SQLAlchemy, whose asyncpg
             # adapter only starts the transaction on its own first statement.

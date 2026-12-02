@@ -306,8 +306,9 @@ class DialectRules:
     SQLite, which only lack the insert construct here.
     """
 
-    #: the engine runs in AUTOCOMMIT and only transactions leave it, because
-    #: switching a pooled connection into AUTOCOMMIT and back costs round trips
+    #: the engine runs in AUTOCOMMIT, because switching a pooled connection
+    #: into AUTOCOMMIT and back costs round trips; transactions open with an
+    #: explicit ``BEGIN`` on it, unless the user sets an ``isolation_level``
     autocommit_engine: ClassVar[bool] = False
     #: a skipping conflict insert returns the written primary key
     conflict_returning: ClassVar[bool] = True
@@ -320,8 +321,8 @@ class DialectRules:
     cross_schema_foreign_keys: ClassVar[bool] = True
     #: connections run ``PRAGMA foreign_keys=ON`` when opened
     foreign_keys_pragma: ClassVar[bool] = False
-    #: transactions send an explicit ``BEGIN`` so a released savepoint does
-    #: not commit
+    #: transactions send an explicit ``BEGIN`` with a user-set
+    #: ``isolation_level`` too, so a released savepoint does not commit
     explicit_begin: ClassVar[bool] = False
     #: function that orders rows randomly, used by ``order_by("?")``
     random_order: ClassVar[str] = "random()"

@@ -68,6 +68,12 @@ class DatabaseConnection:
         self._autocommit_by_default = (
             "isolation_level" not in options and self.rules.autocommit_engine
         )
+        #: transactions open with an explicit ``BEGIN``, which on the
+        #: AUTOCOMMIT engine starts one at the server's isolation level while
+        #: the connection stays in autocommit, instead of switching the
+        #: connection out of autocommit and back (four more statements on
+        #: MySQL); with a user-set isolation level only the rules ask for it
+        self.explicit_begin = self.rules.explicit_begin or self._autocommit_by_default
         # With a native driver that can tell an idle connection apart, the
         # pool's rollback of every returned connection is replaced by one
         # that skips idle connections (see ``_reset_returned_connection``).
@@ -231,9 +237,10 @@ class DatabaseConnection:
 
     async def restore_transaction_isolation(self, conn: AsyncConnection) -> None:
         """
-        Switch a freshly checked out connection to the server's default isolation
-        level when the engine runs in AUTOCOMMIT, so explicit transactions get
-        a real BEGIN / COMMIT. The pool resets it back to AUTOCOMMIT on checkin.
+        Switch a connection checked out by ``connection()`` to the server's
+        default isolation level when the engine runs in AUTOCOMMIT, so it is
+        not in autocommit, like a connection of an engine without it. The pool
+        resets it back to AUTOCOMMIT on checkin.
 
         :param conn: connection checked out from the main engine
         :type conn: AsyncConnection

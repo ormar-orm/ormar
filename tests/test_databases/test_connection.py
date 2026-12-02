@@ -278,3 +278,24 @@ async def test_executor_reconnects_invalidated_connection():
             executor = QueryExecutor(connection, database.native_backend)
             rows = await executor.fetch_all(Team.ormar_config.table.select())
             assert isinstance(rows, list)
+
+
+@pytest.mark.parametrize(
+    "url, options, explicit_begin",
+    [
+        # the AUTOCOMMIT engine opens transactions with BEGIN
+        ("mysql+asyncmy://user:pass@127.0.0.1:1/db", {}, True),
+        ("sqlite+aiosqlite:///db.sqlite", {}, True),
+        # a user-set isolation level keeps SQLAlchemy's transaction on MySQL,
+        # SQLite needs BEGIN so a released savepoint does not commit
+        (
+            "mysql+asyncmy://user:pass@127.0.0.1:1/db",
+            {"isolation_level": "READ COMMITTED"},
+            False,
+        ),
+        ("sqlite+aiosqlite:///db.sqlite", {"isolation_level": "SERIALIZABLE"}, True),
+        ("postgresql+asyncpg://user:pass@127.0.0.1:1/db", {}, False),
+    ],
+)
+def test_explicit_begin(url, options, explicit_begin):
+    assert DatabaseConnection(url, **options).explicit_begin is explicit_begin
