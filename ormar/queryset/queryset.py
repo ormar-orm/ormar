@@ -1219,8 +1219,9 @@ class QuerySet(Generic[T]):
         To filter for given row use filter/exclude methods before values,
         to limit number of rows use limit/offset or paginate before values.
 
-        Annotations are returned after the fields: all of them without
-        ``fields``, else the ones named in ``fields``.
+        Annotations are returned too: all of them when no ``fields`` are
+        given, otherwise only the ones named in ``fields``. They always come
+        after the fields.
 
         Note that it always return a list even for one row from database.
 

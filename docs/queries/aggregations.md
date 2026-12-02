@@ -432,9 +432,11 @@ await User.objects.annotate(active=Count("bookings")).values(["name", "active"])
   not fields: `model_dump()` does not return them and `save()` / `update()` do not
   write them. They are not kept by `copy()`, `pickle` or `model_copy()` and
   `load()` does not refresh them; query the model again to read new values.
-* `values()` and `values_list()` return the annotations after the fields: all of
-  them without `fields`, else the ones named in `fields` (`values(["name",
-  "active"])`, `values_list("active", flatten=True)`).
+* `values()` and `values_list()` return annotations too. Called without
+  arguments they return every field and every annotation. Called with field
+  names they return only what you name, annotations included:
+  `values(["name", "active"])`, `values_list("active", flatten=True)`.
+  Annotations always come after the fields in the result.
 * `order_by("-active")` orders by an annotation; call it after the `annotate()`
   adding the name. With `select_related()` and `limit()` the annotation also
   picks the limited main models; `first()`, `last()` and negative slices work
