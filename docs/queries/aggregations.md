@@ -403,11 +403,10 @@ Count("bookings__training", distinct=True).filter(status="active")
 
 ## Annotations
 
-`annotate(**expressions)` adds values computed by the database to each returned
-row, by name, e.g. users ordered by the number of their active bookings. Any
-expression works: aggregates of related rows, `Func`, `Case`, and arithmetic of
-fields of the model and of models reached through foreign keys (joined like
-`select_related()`).
+`annotate(name=expression)` adds a value computed by the database to each returned
+row, e.g. the number of active bookings of each user. Any expression works:
+aggregates of related rows, `Func`, `Case`, and arithmetic of fields (fields of
+models reached through foreign keys are joined like in `select_related()`).
 
 ```python
 import ormar
@@ -421,42 +420,81 @@ users = (
     .limit(20)
     .all()
 )
-ormar.annotations_of(users[0])["active"]  # -> 3
+# SELECT users.id, users.name,
+#        coalesce((SELECT count(*) FROM bookings AS bookings_1
+#                  WHERE bookings_1.status = 'active'
+#                    AND bookings_1.user = users.id), 0) AS active
+# FROM users ORDER BY active DESC, users.id LIMIT 20
 
-await User.objects.annotate(active=Count("bookings")).values(["name", "active"])
-# -> [{"name": "Alice", "active": 3}, ...]
+ormar.annotations_of(users[0])["active"]  # -> 3
 ```
 
-* `ormar.annotations_of(model)` returns a read-only mapping of the annotations of a
-  model loaded by an annotated queryset (empty for other models). Annotations are
-  not fields: `model_dump()` does not return them and `save()` / `update()` do not
-  write them. They are not kept by `copy()`, `pickle` or `model_copy()` and
-  `load()` does not refresh them; query the model again to read new values.
-* `values()` and `values_list()` return annotations too. Called without
-  arguments they return every field and every annotation. Called with field
-  names they return only what you name, annotations included:
-  `values(["name", "active"])`, `values_list("active", flatten=True)`.
-  Annotations always come after the fields in the result.
-* `order_by("-active")` orders by an annotation; call it after the `annotate()`
-  adding the name. With `select_related()` and `limit()` the annotation also
-  picks the limited main models; `first()`, `last()` and negative slices work
-  like with fields. Where `NULL` values go depends on the database: first in
-  ascending order on SQLite and MySQL, last on PostgreSQL. `Count` is never
-  `NULL`; wrap other expressions in `Coalesce` to choose.
-* Annotation names are not filter keys: to filter by the value compare the
-  expression itself, `filter(Count("bookings") > 3)`.
-* An annotation name cannot be a field, relation or column name of the model or
-  another annotation, and cannot contain `__`.
-* `count()`, `exists()` and `sum()` / `avg()` / `min()` / `max()` ignore the
-  annotations and the orders by them.
-* With `select_related()` of a reverse relation the rows of a model repeat, each
-  with the same value; the model keeps one.
-* Annotations belong to the queried model only: `prefetch_related()` models get
-  none and a `Prefetch` queryset cannot be annotated.
-* Types: `Count` is an `int`, `Avg` a `Decimal`, `Sum` of an integer field an
-  `int`, `Min`, `Max` and `Sum` of other fields the type of the field. Other
-  expressions are returned as the database driver returns them, e.g. a `Sum`
-  inside arithmetic is a decimal on MySQL.
+### Reading the values
+
+`ormar.annotations_of(model)` returns the annotations of a model as a read-only
+mapping. It is empty for a model loaded without `annotate()`.
+
+Annotations are not fields of the model:
+
+* `model_dump()` does not include them and `save()` / `update()` do not write them.
+* `copy()`, `model_copy()` and `pickle` drop them, and `load()` does not refresh
+  them. To get fresh values, query the model again.
+
+`values()` and `values_list()` return annotations as well:
+
+```python
+# no arguments: all fields, then all annotations
+await User.objects.annotate(active=Count("bookings")).values()
+# -> [{"id": 1, "name": "Alice", "active": 3}, ...]
+
+# with names: only what you name, annotations included
+await User.objects.annotate(active=Count("bookings")).values(["name", "active"])
+# -> [{"name": "Alice", "active": 3}, ...]
+
+await User.objects.annotate(active=Count("bookings")).values_list(
+    "active", flatten=True
+)
+# -> [3, 0, ...]
+```
+
+Annotations always come after the fields, whatever order you name them in.
+
+### Value types
+
+* `Count` is an `int`.
+* `Sum` of an integer field is an `int`; `Sum` of other fields, `Min` and `Max`
+  have the type of the field.
+* `Avg` is a `Decimal`.
+* Other expressions come back as the database driver returns them, e.g. a `Sum`
+  inside arithmetic is a `Decimal` on MySQL.
+
+### Ordering
+
+Order by an annotation with its name, after the `annotate()` call that adds it:
+`order_by("-active")`. See [ordering by annotations](filter-and-sort.md#ordering-by-annotations).
+
+### Filtering
+
+An annotation name is not a filter key. Compare the expression itself instead:
+
+```python
+await User.objects.filter(Count("bookings") > 3).all()
+# SELECT users.id, users.name FROM users
+# WHERE coalesce((SELECT count(*) FROM bookings AS bookings_1
+#                 WHERE bookings_1.user = users.id), 0) > 3
+# ORDER BY users.id
+```
+
+### Limitations
+
+* A name cannot repeat a field, relation or column name of the model or another
+  annotation, and cannot contain `__`.
+* `count()`, `exists()`, `sum()`, `avg()`, `min()` and `max()` ignore
+  annotations and orders by them.
+* Only the queried model is annotated: models loaded with `prefetch_related()` get
+  no annotations, and a `Prefetch` queryset cannot be annotated.
+* With `select_related()` of a reverse relation each model appears in several
+  rows, all with the same value; the model keeps it once.
 
 ## QuerysetProxy methods
 

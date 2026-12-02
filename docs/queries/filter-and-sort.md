@@ -1067,8 +1067,8 @@ picks random main models and each keeps all its related rows.
 
 #### Ordering by annotations
 
-An annotation added with [annotate()](aggregations.md#annotations) is ordered by its
-name, after the `annotate()` call:
+Order by an annotation added with [annotate()](aggregations.md#annotations) using
+its name. Call `order_by()` after the `annotate()` that adds the name:
 
 ```python
 users = (
@@ -1076,17 +1076,23 @@ users = (
     .order_by(["-active", "name"])
     .all()
 )
+# SELECT users.id, users.name,
+#        coalesce((SELECT count(*) FROM bookings AS bookings_1
+#                  WHERE bookings_1.user = users.id), 0) AS active
+# FROM users ORDER BY active DESC, users.name
 ```
 
-Like an order on a field of the queried model it replaces the default primary key
-order. `NULL` values come first in ascending order on SQLite and MySQL and last on
-PostgreSQL.
+* It replaces the default primary key order, like an order on a field.
+* With `select_related()` and `limit()`, the limit picks the main models by the
+  annotation too. `first()`, `last()` and negative slices work as with fields.
+* `NULL` values come first in ascending order on SQLite and MySQL and last on
+  PostgreSQL. `Count` is never `NULL`; wrap other expressions in `Coalesce` to
+  decide where rows without a value go.
 
 !!!note
-    A name without relations (`"-active"`) has to be a field, a column or an
-    annotation of the queried model. Since 0.31.0 any other name raises
-    `QueryDefinitionError` when `order_by()` is called, before it failed only when
-    the query ran.
+    Since 0.31.0 `order_by()` checks names right away: a name without relations
+    (`"-active"`) that is not a field, column or annotation of the queried model
+    raises `QueryDefinitionError`. Before, the query failed only when it ran.
 
 #### Controlling NULL placement with `nulls_ordering`
 
