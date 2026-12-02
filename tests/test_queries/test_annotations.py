@@ -8,6 +8,7 @@ import pytest_asyncio
 import ormar
 from ormar import Avg, Case, Count, F, Func, Max, Min, Sum, When
 from ormar.exceptions import QueryDefinitionError
+from ormar.queryset.annotations import annotation_value, resolve_annotation
 from ormar.queryset.templates import template_cache_for
 from tests.lifespan import init_tests
 from tests.settings import create_config
@@ -523,3 +524,20 @@ async def test_order_by_column_names_and_unknown_names(users):
     assert names == ["Bob", "Carol", "Alice"]
     with pytest.raises(QueryDefinitionError, match="no field, column or annotation"):
         User.objects.order_by("missing")
+
+
+def test_sum_of_integer_field_converts_driver_decimal_to_int():
+    # MySQL returns SUM() of an integer column as DECIMAL, other drivers as int
+    total = resolve_annotation(
+        name="total", expression=Sum("bookings__price"), model=User, index=0
+    )
+    converted = annotation_value(annotation=total, value=decimal.Decimal("70"))
+    assert converted == 70
+    assert type(converted) is int
+    assert annotation_value(annotation=total, value=70) == 70
+    assert annotation_value(annotation=total, value=None) is None
+    average = resolve_annotation(
+        name="avg", expression=Avg("bookings__price"), model=User, index=1
+    )
+    value = decimal.Decimal("23.33")
+    assert annotation_value(annotation=average, value=value) is value

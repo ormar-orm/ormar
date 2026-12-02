@@ -16,10 +16,11 @@ queryset's annotations.
 """
 
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Mapping, NamedTuple, Optional, cast
+from typing import Any, Mapping, NamedTuple, Optional, cast
 
 import sqlalchemy
 
+import ormar
 from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.actions.order_action import OrderAction, order_text_clause
 from ormar.queryset.actions.select_action import (
@@ -35,10 +36,6 @@ from ormar.queryset.expressions import (
     expression_key,
     expression_params,
 )
-
-if TYPE_CHECKING:  # pragma: no cover
-    from ormar import Model
-
 
 #: prefix of the slot names of annotations, ``ormar_a{i}``
 ANNOTATION_SLOT_PREFIX = "ormar_a"
@@ -60,7 +57,7 @@ class Annotation(NamedTuple):
     slot: str
 
 
-def column_names(model: type["Model"]) -> set[str]:
+def column_names(model: type["ormar.Model"]) -> set[str]:
     """
     :param model: queried model
     :type model: type[Model]
@@ -71,7 +68,7 @@ def column_names(model: type["Model"]) -> set[str]:
 
 
 def check_annotation_name(
-    name: str, model: type["Model"], annotations: Mapping[str, Annotation]
+    name: str, model: type["ormar.Model"], annotations: Mapping[str, Annotation]
 ) -> None:
     """
     Reject a name used by a field, relation or column of the model or by
@@ -101,7 +98,7 @@ def check_annotation_name(
 
 
 def resolve_annotation(
-    name: str, expression: Any, model: type["Model"], index: int
+    name: str, expression: Any, model: type["ormar.Model"], index: int
 ) -> Annotation:
     """
     Resolve an expression of ``annotate()`` from the queried model. Its
@@ -173,7 +170,9 @@ def annotation_clause(annotation: Annotation) -> Any:
 
 
 def annotation_orders(
-    columns: list[Any], annotations: Mapping[str, Annotation], model: type["Model"]
+    columns: list[Any],
+    annotations: Mapping[str, Annotation],
+    model: type["ormar.Model"],
 ) -> list[Any]:
     """
     Replace the order strings naming annotations with their order actions.
@@ -224,7 +223,7 @@ class AnnotationOrderAction(OrderAction):
     """
 
     def __init__(
-        self, annotation: Annotation, descending: bool, model_cls: type["Model"]
+        self, annotation: Annotation, descending: bool, model_cls: type["ormar.Model"]
     ) -> None:
         """
         :param annotation: ordered annotation
@@ -275,7 +274,9 @@ class AnnotationOrderAction(OrderAction):
         direction = f" {self.direction}" if self.direction else ""
         return order_text_clause(f"{quoter.quote(self.annotation.name)}{direction}")
 
-    def check_if_filter_apply(self, target_model: type["Model"], alias: str) -> bool:
+    def check_if_filter_apply(
+        self, target_model: type["ormar.Model"], alias: str
+    ) -> bool:
         """
         :param target_model: model of a joined table
         :type target_model: type[Model]
@@ -345,7 +346,7 @@ def annotation_value(annotation: Annotation, value: Any) -> Any:
     target_type = result_type(node=annotation.node)
     if value is None or target_type is None or isinstance(value, target_type):
         return value
-    return target_type(value)  # pragma: no cover - MySQL only
+    return target_type(value)
 
 
 def coerced_annotations(
@@ -380,7 +381,7 @@ def row_annotations(row: Any, annotations: Mapping[str, Annotation]) -> dict[str
 
 
 def attach_annotations(
-    instance: "Model", row: Any, annotations: Mapping[str, Annotation]
+    instance: "ormar.Model", row: Any, annotations: Mapping[str, Annotation]
 ) -> None:
     """
     Keep the annotations of a row on the model built from it, read with
@@ -400,7 +401,7 @@ def attach_annotations(
     )
 
 
-def annotations_of(instance: "Model") -> Mapping[str, Any]:
+def annotations_of(instance: "ormar.Model") -> Mapping[str, Any]:
     """
     Return the values ``annotate()`` computed for a model loaded by a
     queryset, by annotation name::
