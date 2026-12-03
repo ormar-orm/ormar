@@ -1082,12 +1082,26 @@ users = (
 # FROM users ORDER BY active DESC, users.name
 ```
 
-* It replaces the default primary key order, like an order on a field.
-* With `select_related()` and `limit()`, the limit picks the main models by the
-  annotation too. `first()`, `last()` and negative slices work as with fields.
-* `NULL` values come first in ascending order on SQLite and MySQL and last on
-  PostgreSQL. `Count` is never `NULL`; wrap other expressions in `Coalesce` to
-  decide where rows without a value go.
+Like ordering by a field, this replaces the default `ORDER BY users.id`.
+
+`limit()` together with `select_related()` limits users, not joined rows, so
+`.order_by("-active").limit(10)` returns the 10 users with the most bookings, each
+with all its related rows. `first()`, `last()` and negative slices also follow
+the annotation.
+
+An annotation can be `NULL`, e.g. `Max` for a user without bookings (`Count`
+never is). Ascending order puts such rows first on SQLite and MySQL but last on
+PostgreSQL. For the same order everywhere, give them a value with `Coalesce`:
+
+```python
+users = (
+    await User.objects.annotate(
+        most_seats=ormar.Coalesce(ormar.Max("bookings__seats"), 0)
+    )
+    .order_by("-most_seats")
+    .all()
+)
+```
 
 !!!note
     Since 0.31.0 `order_by()` checks names right away: a name without relations
