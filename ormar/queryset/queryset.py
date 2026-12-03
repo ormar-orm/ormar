@@ -28,27 +28,17 @@ from ormar.exceptions import (
 from ormar.models.row_registry import RowRegistry
 from ormar.queryset import FieldAccessor, SelectAction
 from ormar.queryset.actions.order_action import (
+    AnnotationOrderAction,
     OrderAction,
     RandomOrder,
     expand_pk_orders,
 )
+from ormar.queryset.actions.query_action import join_paths
 from ormar.queryset.actions.select_action import (
     expression_paths,
     resolve_expression,
 )
-from ormar.queryset.annotations import (
-    Annotation,
-    AnnotationOrderAction,
-    annotation_orders,
-    annotations_cache_key,
-    annotations_params,
-    attach_annotations,
-    check_annotation_name,
-    coerced_annotations,
-    resolve_annotation,
-    row_annotations,
-    split_annotation_fields,
-)
+from ormar.queryset.annotations import NO_ANNOTATIONS, Annotations
 from ormar.queryset.clause import FilterGroup, QueryClause
 from ormar.queryset.expressions import (
     Expression,
@@ -90,11 +80,7 @@ from ormar.queryset.utils import (
     get_relationship_alias_model_and_str,
     normalize_slice,
 )
-from ormar.queryset.values_columns import (
-    ValuesColumns,
-    extract_values,
-    values_column_map,
-)
+from ormar.queryset.values_columns import extract_values, values_column_map
 from ormar.queryset.write_statements import (
     BulkUpdateWrite,
     DeleteWrite,
@@ -161,7 +147,7 @@ class QuerySet(Generic[T]):
         reverse_result: bool = False,
         prefetch_querysets: Optional[dict[str, "QuerySet"]] = None,
         row_lock: Optional[dict[str, bool]] = None,
-        annotations: Optional[dict[str, Annotation]] = None,
+        annotations: Optional[Annotations] = None,
     ) -> None:
         self.proxy_source_model = proxy_source_model
         self.model_cls = model_cls
@@ -179,7 +165,7 @@ class QuerySet(Generic[T]):
             {} if prefetch_querysets is None else prefetch_querysets
         )
         self.row_lock = row_lock or {}
-        self._annotations: dict[str, Annotation] = annotations or {}
+        self._annotations: Annotations = annotations or NO_ANNOTATIONS
 
     @property
     def model_config(self) -> "OrmarConfig":
@@ -220,7 +206,7 @@ class QuerySet(Generic[T]):
         reverse_result: Optional[bool] = None,
         prefetch_querysets: Optional[dict[str, "QuerySet"]] = None,
         row_lock: Optional[dict[str, bool]] = None,
-        annotations: Optional[dict[str, Annotation]] = None,
+        annotations: Optional[Annotations] = None,
     ) -> "QuerySet":
         """
         Method that returns new instance of queryset based on passed params,
@@ -306,22 +292,21 @@ class QuerySet(Generic[T]):
         registry = RowRegistry()
         result_rows = []
         for i, row in enumerate(rows):
-            instance = self.model.from_row(
-                row=row,
-                select_related=self._select_related,
-                excludable=self._excludable,
-                source_model=self.model,
-                proxy_source_model=self.proxy_source_model,
-                plan_cache=plan_cache,
-                registry=registry,
-            )
-            if self._annotations and instance is not None:
-                attach_annotations(
-                    instance=instance, row=row, annotations=self._annotations
+            result_rows.append(
+                self.model.from_row(
+                    row=row,
+                    select_related=self._select_related,
+                    excludable=self._excludable,
+                    source_model=self.model,
+                    proxy_source_model=self.proxy_source_model,
+                    plan_cache=plan_cache,
+                    registry=registry,
                 )
-            result_rows.append(instance)
+            )
             if i % 100 == 99:  # pragma: no cover
                 await asyncio.sleep(0)
+        if self._annotations:
+            self._annotations.attach(instances=result_rows, rows=rows)
 
         if result_rows:
             return self.model.merge_instances_list(  # type: ignore[return-value]
@@ -348,6 +333,7 @@ class QuerySet(Generic[T]):
         """
         result: list["T"] = []
         registry = RowRegistry()
+        annotations = self._annotations
         for start in range(0, len(rows), FLAT_ROWS_CHUNK):
             if start:
                 await asyncio.sleep(0)
@@ -361,11 +347,8 @@ class QuerySet(Generic[T]):
                     registry=registry,
                 ),
             )
-            if self._annotations:
-                for instance, row in zip(instances, chunk):
-                    attach_annotations(
-                        instance=instance, row=row, annotations=self._annotations
-                    )
+            if annotations:
+                annotations.attach(instances=instances, rows=chunk)
             result.extend(instances)
         return result
 
@@ -456,7 +439,7 @@ class QuerySet(Generic[T]):
             limit_raw_sql=self.limit_sql_raw,
             limit_count=limit if limit is not None else self.limit_count,
             binder=binder,
-            annotations=list(self._annotations.values()),
+            annotations=self._annotations,
         )
         exp = qry.build_select_expression()
         if self.row_lock:
@@ -501,11 +484,22 @@ class QuerySet(Generic[T]):
         :type order_bys: Optional[list]
         :param wrap: turns the built select into the executed statement
         :type wrap: Optional[Callable[[sqlalchemy.sql.Select], Any]]
+        A wrapped statement returns no rows, so it is built without the
+        annotations and the orders by them.
+
         :raises QueryDefinitionError: if a ``select_for_update`` queryset runs
             outside a transaction or as count, exists or an aggregate
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
+        if wrap is not None and self._annotations:
+            return self._without_annotations().build_select_template(
+                variant=variant,
+                limit=limit,
+                offset=offset,
+                order_bys=order_bys,
+                wrap=wrap,
+            )
         if self.row_lock:
             if wrap is not None:
                 raise QueryDefinitionError(
@@ -524,7 +518,8 @@ class QuerySet(Generic[T]):
             limit=limit if limit is not None else self.limit_count,
             offset=offset or self.query_offset,
         )
-        params.update(annotations_params(annotations=self._annotations))
+        if self._annotations:
+            params.update(self._annotations.params())
         key = self.select_cache_key(
             variant=variant, limit=limit, offset=offset, order_bys=order_bys
         )
@@ -703,7 +698,7 @@ class QuerySet(Generic[T]):
         * limit and offset presence - see ``limit_cache_key``
         * ``limit_raw_sql`` - limit on raw rows instead of main models
         * ``row_lock`` - the ``select_for_update`` options
-        * annotations - see ``annotations_cache_key``
+        * annotations - see ``Annotations.cache_key``
 
         Any new queryset option that changes the built SQL has to be added
         here; the cross check of the test suite fails when one is missing.
@@ -730,7 +725,7 @@ class QuerySet(Generic[T]):
             bool(offset or self.query_offset),
             self.limit_sql_raw,
             tuple(self.row_lock.items()),
-            annotations_cache_key(annotations=self._annotations),
+            self._annotations.cache_key(),
         )
 
     def filter(  # noqa: A003
@@ -1128,10 +1123,9 @@ class QuerySet(Generic[T]):
         """
         if not isinstance(columns, list):
             columns = [columns]
-        columns = annotation_orders(
-            columns=columns, annotations=self._annotations, model=self.model
+        orders_by = expand_pk_orders(
+            model_cls=self.model, columns=columns, annotations=self._annotations
         )
-        orders_by = expand_pk_orders(model_cls=self.model, columns=columns)
 
         order_bys = self.order_bys + [x for x in orders_by if x not in self.order_bys]
         return self.rebuild_self(order_bys=order_bys)
@@ -1166,36 +1160,22 @@ class QuerySet(Generic[T]):
         :return: QuerySet
         :rtype: QuerySet
         """
-        annotations = dict(self._annotations)
-        select_related = self._select_related
-        for name, expression in expressions.items():
-            check_annotation_name(name=name, model=self.model, annotations=annotations)
-            annotation = resolve_annotation(
-                name=name,
-                expression=expression,
-                model=self.model,
-                index=len(annotations),
-            )
-            for path in expression_paths(
-                node=annotation.node, columns=annotation.columns
-            ):
-                select_related = path.update_select_related(
-                    select_related=select_related
-                )
-            annotations[name] = annotation
+        annotations = self._annotations.add(model=self.model, expressions=expressions)
+        select_related = join_paths(
+            select_related=self._select_related,
+            paths=(path for name in expressions for path in annotations[name].paths()),
+        )
         return self.rebuild_self(annotations=annotations, select_related=select_related)
 
-    def without_annotations(self) -> "QuerySet[T]":
+    def _without_annotations(self) -> "QuerySet[T]":
         """
         :return: the queryset without annotations and the orders by them,
             for ``count()``, ``exists()`` and the aggregates, which return no
             rows
         :rtype: QuerySet
         """
-        if not self._annotations:
-            return self
         return self.rebuild_self(
-            annotations={},
+            annotations=NO_ANNOTATIONS,
             order_bys=[
                 order
                 for order in self.order_bys
@@ -1203,14 +1183,12 @@ class QuerySet(Generic[T]):
             ],
         )
 
-    async def values(  # noqa: CCR001
+    async def values(
         self,
         fields: Union[list, str, set, dict, None] = None,
         exclude_through: bool = False,
         _as_dict: bool = True,
         _flatten: bool = False,
-        _annotation_names: Optional[list[str]] = None,
-        _model_columns: bool = True,
     ) -> list:
         """
         Return a list of dictionaries with column values in order of the fields
@@ -1231,51 +1209,18 @@ class QuerySet(Generic[T]):
         :type _flatten: bool
         :param _as_dict: internal parameter if return dict or tuples
         :type _as_dict: bool
-        :param _annotation_names: internal parameter, the annotations named
-            in ``fields`` (None for all of them)
-        :type _annotation_names: Optional[list[str]]
-        :param _model_columns: internal parameter, False when ``fields``
-            named only annotations
-        :type _model_columns: bool
         :param fields: field name or list of field names to extract from db
         :type fields:  Union[list, str, set, dict]
         """
-        passed: dict[str, Any] = {
-            "_as_dict": _as_dict,
-            "_flatten": _flatten,
-            "exclude_through": exclude_through,
-        }
-        if fields and self._annotations:
-            model_fields, annotation_names = split_annotation_fields(
-                fields=fields, annotations=self._annotations
-            )
-            return await (
-                self.fields(columns=model_fields) if model_fields else self
-            ).values(
-                **passed,
-                _annotation_names=annotation_names,
-                _model_columns=bool(model_fields),
-            )
-        passed.update(
-            _annotation_names=_annotation_names, _model_columns=_model_columns
-        )
-        if fields:
-            return await self.fields(columns=fields).values(**passed)
-        missing_joins = self._excludable.included_relation_paths().difference(
-            self._select_related
-        )
-        if missing_joins:
-            return await self.select_related(related=sorted(missing_joins)).values(
-                **passed
-            )
-        excludable = self._excludable.with_projection_exclusions(
+        queryset, annotation_names, model_columns = self._values_queryset(fields=fields)
+        excludable = queryset._excludable.with_projection_exclusions(
             source_model=self.model,
-            select_related=self._select_related,
+            select_related=queryset._select_related,
         )
         projected = (
-            self
-            if excludable is self._excludable
-            else self.rebuild_self(excludable=excludable)
+            queryset
+            if excludable is queryset._excludable
+            else queryset.rebuild_self(excludable=excludable)
         )
         template = projected.build_select_template()
         async with self.model_config.database.get_query_executor() as executor:
@@ -1283,44 +1228,55 @@ class QuerySet(Generic[T]):
         if not rows:
             return []
         columns = values_column_map(
-            model_cls=self.model_cls,  # type: ignore
-            select_related=self._select_related,
+            model_cls=self.model,
+            select_related=queryset._select_related,
             excludable=excludable,
             exclude_through=exclude_through,
-            column_names=list(rows[0].keys()),  # type: ignore
+            column_names=list(rows[0].keys()) if model_columns else [],  # type: ignore
+            annotation_names=annotation_names,
         )
-        returned = (
-            list(self._annotations) if _annotation_names is None else _annotation_names
-        )
-        if returned:
-            coerced = coerced_annotations(
-                annotations={name: self._annotations[name] for name in returned}
-            )
-            if coerced:
-                rows = [
-                    {**row, **row_annotations(row=row, annotations=coerced)}
-                    for row in rows
-                ]
-            columns = ValuesColumns(
-                names=(
-                    *(columns.names if _model_columns else ()),
-                    *((name, name) for name in returned),
-                ),
-                key_parts=columns.key_parts if _model_columns else {},
-            )
         result = extract_values(rows=rows, columns=columns, as_dict=_as_dict)
+        names = columns.returned_names()
+        if annotation_names:
+            result = self._annotations.convert_values(
+                values=result, names=names, as_dict=_as_dict
+            )
         if _as_dict:
             return result
-        returned_count = (
-            len({name for _, name in columns.names})
-            if returned
-            else self._excludable.include_entry_count()
-        )
-        if _flatten and returned_count != 1:
+        if _flatten and len(names) != 1:
             raise QueryDefinitionError(
                 "You cannot flatten values_list if more than one field is selected!"
             )
         return result if not _flatten else [x[0] for x in result]
+
+    def _values_queryset(self, fields: Any) -> tuple["QuerySet[T]", list[str], bool]:
+        """
+        Split the ``fields`` of ``values()`` into the model's fields and the
+        names of annotations, and return the queryset selecting those fields
+        with the relations they read joined. A queryset returning only
+        annotations selects only the primary key of the model.
+
+        :param fields: field name, list, set or dict of fields, None for all
+        :type fields: Any
+        :return: the queryset, the names of the returned annotations and
+            whether fields of the models are returned
+        :rtype: tuple[QuerySet, list[str], bool]
+        """
+        queryset, names, model_columns = self, list(self._annotations), True
+        if fields:
+            model_fields, names = self._annotations.split_fields(fields=fields)
+            model_columns = model_fields is not None
+            queryset = self.fields(
+                columns=model_fields
+                if model_columns
+                else list(self.model_config.pk.fields)
+            )
+        missing_joins = queryset._excludable.included_relation_paths().difference(
+            queryset._select_related
+        )
+        if missing_joins:
+            queryset = queryset.select_related(related=sorted(missing_joins))
+        return queryset, names, model_columns
 
     async def values_list(
         self,
@@ -1362,7 +1318,7 @@ class QuerySet(Generic[T]):
         :return: result of the check
         :rtype: bool
         """
-        template = self.without_annotations().build_select_template(
+        template = self.build_select_template(
             variant=("exists",), wrap=exists_statement
         )
         async with self.model_config.database.get_query_executor() as executor:
@@ -1392,9 +1348,7 @@ class QuerySet(Generic[T]):
             distinct=distinct,
             pk_column_names=self.model_config.pk.column_aliases(),
         )
-        template = self.without_annotations().build_select_template(
-            variant=("count", distinct), wrap=wrap
-        )
+        template = self.build_select_template(variant=("count", distinct), wrap=wrap)
         async with self.model_config.database.get_query_executor() as executor:
             result = await executor.fetch_val(
                 query=template.statement, params=template.params
@@ -1420,7 +1374,7 @@ class QuerySet(Generic[T]):
         wrap = functools.partial(
             aggregate_statement, func_name=func_name, select_columns=select_columns
         )
-        template = self.without_annotations().build_select_template(
+        template = self.build_select_template(
             variant=("aggregate", func_name, tuple(columns)), wrap=wrap
         )
         async with self.model_config.database.get_query_executor() as executor:

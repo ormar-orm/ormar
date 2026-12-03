@@ -283,7 +283,9 @@ def checked_select_template(
         order_bys=order_bys,
         wrap=wrap,
     )
-    if ENABLED:
+    # a wrapped statement of an annotated queryset is built, and checked, by
+    # the call on the queryset without the annotations
+    if ENABLED and not (wrap is not None and self._annotations):
         fresh = self.build_select_expression(
             limit=limit, offset=offset, order_bys=order_bys
         )

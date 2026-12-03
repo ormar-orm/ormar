@@ -8,7 +8,7 @@ from sqlalchemy.sql.roles import FromClauseRole
 import ormar  # noqa I100
 from ormar.models.helpers.models import group_related_list
 from ormar.queryset.actions.filter_action import FilterAction
-from ormar.queryset.annotations import annotation_clause
+from ormar.queryset.annotations import NO_ANNOTATIONS
 from ormar.queryset.join import SqlJoin
 from ormar.queryset.queries import FilterQuery, LimitQuery, OffsetQuery, OrderQuery
 from ormar.relations.aliases import prefixed_columns
@@ -17,7 +17,7 @@ if TYPE_CHECKING:  # pragma no cover
     from ormar import Model
     from ormar.models.excludable import ExcludableItems
     from ormar.queryset import OrderAction
-    from ormar.queryset.annotations import Annotation
+    from ormar.queryset.annotations import Annotations
     from ormar.queryset.templates import SlotBinder
 
 
@@ -46,7 +46,7 @@ class Query:
         order_bys: Optional[list["OrderAction"]],
         limit_raw_sql: bool,
         binder: Optional["SlotBinder"] = None,
-        annotations: Optional[list["Annotation"]] = None,
+        annotations: Optional["Annotations"] = None,
     ) -> None:
         self.query_offset = offset
         self.limit_count = limit_count
@@ -68,7 +68,7 @@ class Query:
 
         self.limit_raw_sql = limit_raw_sql
         self.binder = binder
-        self.annotations = annotations or []
+        self.annotations = annotations or NO_ANNOTATIONS
 
     def _init_sorted_orders(self) -> None:
         """
@@ -131,10 +131,7 @@ class Query:
         :rtype: sqlalchemy.sql.selectable.Select
         """
         self._join_related_models()
-        self.columns.extend(
-            annotation_clause(annotation=annotation).label(annotation.name)
-            for annotation in self.annotations
-        )
+        columns = [*self.columns, *self.annotations.columns()]
 
         if self._pagination_query_required():
             limit_qry, on_clause = self._build_pagination_condition()
@@ -142,7 +139,7 @@ class Query:
                 cast("FromClauseRole", self.select_from), limit_qry, on_clause
             )
 
-        expr = sqlalchemy.sql.select(*self.columns)
+        expr = sqlalchemy.sql.select(*columns)
         expr = expr.select_from(cast("FromClauseRole", self.select_from))
 
         expr = self._apply_expression_modifiers(expr)

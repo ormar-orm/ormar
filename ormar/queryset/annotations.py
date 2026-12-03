@@ -15,27 +15,26 @@ bound as ``ormar_a{i}_*`` slots, ``i`` being its position among the
 queryset's annotations.
 """
 
+from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any, Mapping, NamedTuple, Optional, cast
-
-import sqlalchemy
+from typing import Any, Callable, Iterable, Iterator, NamedTuple, Optional
 
 import ormar
 from ormar.exceptions import QueryDefinitionError
-from ormar.queryset.actions.order_action import OrderAction, order_text_clause
+from ormar.queryset.actions.query_action import QueryAction
 from ormar.queryset.actions.select_action import (
     SelectAction,
-    multi_row_relation,
+    check_condition_path,
+    expression_paths,
     resolve_expression,
 )
 from ormar.queryset.expressions import (
-    AggregateSource,
     Expression,
-    Sum,
     expression_clause,
     expression_key,
     expression_params,
 )
+from ormar.queryset.utils import is_model_name
 
 #: prefix of the slot names of annotations, ``ormar_a{i}``
 ANNOTATION_SLOT_PREFIX = "ormar_a"
@@ -49,22 +48,45 @@ class Annotation(NamedTuple):
     :ivar node: resolved expression (see ``resolve_expression``)
     :ivar columns: fields the expression reads by path
     :ivar slot: slot name of its bound values, ``ormar_a{i}``
+    :ivar key: name and expression shape, its part of the select cache key
+    :ivar params: values it binds, by slot name (see ``expression_params``)
+    :ivar convert: converts a value returned by the database where drivers
+        differ (see ``Expression._result_type``), None to keep it
     """
 
     name: str
     node: Any
     columns: dict[str, SelectAction]
     slot: str
+    key: tuple
+    params: dict[str, Any]
+    convert: Optional[Callable[[Any], Any]]
 
+    def clause(self) -> Any:
+        """
+        :return: SQL of the expression, its literals bound as slots
+        :rtype: Any
+        """
+        return expression_clause(node=self.node, columns=self.columns, slot=self.slot)
 
-def column_names(model: type["ormar.Model"]) -> set[str]:
-    """
-    :param model: queried model
-    :type model: type[Model]
-    :return: database column names of the model's table
-    :rtype: set[str]
-    """
-    return {column.name for column in model.ormar_config.table.columns}
+    def paths(self) -> list[QueryAction]:
+        """
+        :return: the relation paths the expression joins (see
+            ``expression_paths``)
+        :rtype: list[QueryAction]
+        """
+        return expression_paths(node=self.node, columns=self.columns)
+
+    def value(self, value: Any) -> Any:
+        """
+        :param value: value returned by the database
+        :type value: Any
+        :return: the value converted with ``convert``
+        :rtype: Any
+        """
+        if value is None or self.convert is None:
+            return value
+        return self.convert(value)
 
 
 def check_annotation_name(
@@ -87,8 +109,7 @@ def check_annotation_name(
             f"annotate(): '{name}' contains '__', which separates relations, "
             f"give the annotation another name"
         )
-    config = model.ormar_config
-    if name in config.model_fields or name == "pk" or name in column_names(model):
+    if is_model_name(model=model, name=name):
         raise QueryDefinitionError(
             f"annotate(): '{name}' is a field or column of "
             f"{model.get_name(lower=False)}, give the annotation another name"
@@ -125,280 +146,198 @@ def resolve_annotation(
         )
     node, columns = resolve_expression(node=expression._node(), model=model)
     for path, column in columns.items():
-        check_forward_path(name=name, path=path, column=column)
+        check_condition_path(
+            model=column.source_model,
+            path=column.related_parts,
+            upsert=False,
+            owner=f"annotate({name}=...) expressions",
+            hint=f"; aggregate F('{path}') with Count(), Sum()...",
+        )
+    slot = f"{ANNOTATION_SLOT_PREFIX}{index}"
     return Annotation(
         name=name,
         node=node,
         columns=columns,
-        slot=f"{ANNOTATION_SLOT_PREFIX}{index}",
+        slot=slot,
+        key=(name, expression_key(node=node)),
+        params=expression_params(value=node, slot=slot),
+        convert=node._result_type(),
     )
 
 
-def check_forward_path(name: str, path: str, column: SelectAction) -> None:
+class Annotations(Mapping[str, Annotation]):
     """
-    Allow a field of an annotation to be read through foreign keys only,
-    which match at most one row.
-
-    :param name: name of the annotation
-    :type name: str
-    :param path: field path as written in the expression
-    :type path: str
-    :param column: resolved field
-    :type column: SelectAction
-    :raises QueryDefinitionError: if the path follows a reverse, many to many
-        or through relation
+    Immutable annotations of a queryset by name, in the order they were
+    added. ``add()`` returns a new instance; the cache key and the bound
+    values are collected once, when it is built.
     """
-    relation = multi_row_relation(model=column.source_model, path=column.related_parts)
-    if relation is not None:
-        raise QueryDefinitionError(
-            f"annotate({name}=...): F('{path}') follows the reverse or many to "
-            f"many relation '{relation}', annotations read related models only "
-            f"through foreign keys; aggregate it with Count(), Sum()..."
-        )
 
+    __slots__ = ("_items", "_cache_key", "_params")
 
-def annotation_clause(annotation: Annotation) -> Any:
-    """
-    :param annotation: resolved annotation
-    :type annotation: Annotation
-    :return: SQL of the expression, its literals bound as slots
-    :rtype: Any
-    """
-    return expression_clause(
-        node=annotation.node, columns=annotation.columns, slot=annotation.slot
-    )
+    def __init__(self, items: Iterable[Annotation] = ()) -> None:
+        """
+        :param items: resolved annotations, in order
+        :type items: Iterable[Annotation]
+        """
+        self._items = {annotation.name: annotation for annotation in items}
+        self._cache_key = tuple(annotation.key for annotation in self._items.values())
+        self._params = {
+            name: value
+            for annotation in self._items.values()
+            for name, value in annotation.params.items()
+        }
 
+    def __getitem__(self, name: str) -> Annotation:
+        return self._items[name]
 
-def annotation_orders(
-    columns: list[Any],
-    annotations: Mapping[str, Annotation],
-    model: type["ormar.Model"],
-) -> list[Any]:
-    """
-    Replace the order strings naming annotations with their order actions.
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._items)
 
-    :param columns: arguments of ``order_by()``
-    :type columns: list[Any]
-    :param annotations: annotations of the queryset
-    :type annotations: Mapping[str, Annotation]
-    :param model: queried model
-    :type model: type[Model]
-    :raises QueryDefinitionError: if a string names neither a field, a
-        column nor an annotation, e.g. one annotated only after ``order_by()``
-    :return: the arguments with annotations resolved
-    :rtype: list[Any]
-    """
-    resolved = []
-    for column in columns:
-        name = column.lstrip("-") if isinstance(column, str) else ""
-        if name in annotations:
-            column = AnnotationOrderAction(
-                annotation=annotations[name],
-                descending=column.startswith("-"),
-                model_cls=model,
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def add(
+        self, model: type["ormar.Model"], expressions: Mapping[str, Any]
+    ) -> "Annotations":
+        """
+        :param model: queried model
+        :type model: type[Model]
+        :param expressions: expressions by annotation name
+        :type expressions: Mapping[str, Any]
+        :raises QueryDefinitionError: if a name is taken (see
+            ``check_annotation_name``) or an expression is not allowed (see
+            ``resolve_annotation``)
+        :return: these annotations followed by the expressions resolved
+        :rtype: Annotations
+        """
+        items = dict(self._items)
+        for name, expression in expressions.items():
+            check_annotation_name(name=name, model=model, annotations=items)
+            items[name] = resolve_annotation(
+                name=name, expression=expression, model=model, index=len(items)
             )
-        elif (
-            name
-            and "__" not in name
-            and name not in ("pk", "?")
-            and name not in model.ormar_config.model_fields
-            and name not in column_names(model)
-        ):
-            raise QueryDefinitionError(
-                f"order_by('{column}'): {model.get_name(lower=False)} has no "
-                f"field, column or annotation '{name}'; annotate() has to come "
-                f"before the order_by() naming it"
-            )
-        resolved.append(column)
-    return resolved
+        return Annotations(items=items.values())
 
+    def cache_key(self) -> tuple:
+        """
+        :return: names and expression shapes of the annotations, in order
+        :rtype: tuple
+        """
+        return self._cache_key
 
-class AnnotationOrderAction(OrderAction):
-    """
-    Orders the rows of the queried model by an annotation, created for
-    ``order_by("-active")`` naming one. Like an order on the model's own
-    field it replaces the default primary key order. The select orders by
-    the label of the annotation, the limited sub query of ``select_related``
-    pagination by the expression itself.
-    """
+    def params(self) -> dict[str, Any]:
+        """
+        :return: values the annotations bind, by slot name; not to be changed
+        :rtype: dict[str, Any]
+        """
+        return self._params
 
-    def __init__(
-        self, annotation: Annotation, descending: bool, model_cls: type["ormar.Model"]
+    def columns(self) -> list[Any]:
+        """
+        :return: the selected expressions, labelled with their names
+        :rtype: list[Any]
+        """
+        return [
+            annotation.clause().label(name) for name, annotation in self._items.items()
+        ]
+
+    def row_values(self, row: Any) -> dict[str, Any]:
+        """
+        :param row: database row
+        :type row: Any
+        :return: values of the annotations in the row, by name
+        :rtype: dict[str, Any]
+        """
+        return {
+            name: annotation.value(row[name])
+            for name, annotation in self._items.items()
+        }
+
+    def attach(
+        self, instances: Iterable[Optional["ormar.Model"]], rows: Iterable[Any]
     ) -> None:
         """
-        :param annotation: ordered annotation
-        :type annotation: Annotation
-        :param descending: order from the largest value
-        :type descending: bool
-        :param model_cls: queried model
-        :type model_cls: type[Model]
+        Keep the annotations of each row on the model built from it, read
+        with ``annotations_of()``.
+
+        :param instances: models built from the rows, None for a row without
+            one
+        :type instances: Iterable[Optional[Model]]
+        :param rows: database rows
+        :type rows: Iterable[Any]
         """
-        self.annotation = annotation
-        prefix = "-" if descending else ""
-        super().__init__(order_str=f"{prefix}{annotation.name}", model_cls=model_cls)
-        self.is_source_model_order = True
+        for instance, row in zip(instances, rows):
+            if instance is not None:
+                object.__setattr__(
+                    instance, "__ormar_annotations__", self.row_values(row=row)
+                )
 
-    def _split_value_into_parts(self, order_str: str) -> None:
-        self.direction = "desc" if order_str.startswith("-") else ""
-        self.field_name = order_str.lstrip("-")
-        self.related_parts = []
-
-    def get_field_name_text(self) -> str:
+    def split_fields(self, fields: Any) -> tuple[Any, list[str]]:
         """
-        :return: name of the annotation, which keys the ordering of the
-            limited sub query of the main model
-        :rtype: str
+        Split the ``fields`` of ``values()`` into the model's fields and the
+        names of annotations::
+
+            annotations.split_fields(fields=["name", "active"])
+            # -> (["name"], ["active"])
+
+        :param fields: field name, list, set or dict of fields
+        :type fields: Any
+        :return: the model's fields in the same form, None if there are none,
+            and the annotation names
+        :rtype: tuple[Any, list[str]]
         """
-        return self.annotation.name
+        if not self._items:
+            return fields, []
+        if isinstance(fields, str):
+            fields = [fields]
+        names = [name for name in fields if name in self._items]
+        if isinstance(fields, dict):
+            remaining: Any = {
+                name: value for name, value in fields.items() if name not in self._items
+            }
+        else:
+            remaining = type(fields)(name for name in fields if name not in self._items)
+        return remaining or None, names
 
-    def get_min_or_max(self) -> Any:
+    def convert_values(
+        self, values: list[Any], names: list[str], as_dict: bool
+    ) -> list[Any]:
         """
-        :return: the expression wrapped in the dialect's ordering aggregate,
-            as the limited sub query groups the rows by primary key
-        :rtype: Any
+        Convert the annotations of the extracted ``values()`` rows that need
+        it (see ``Annotation.convert``).
+
+        :param values: extracted rows, dicts by name or tuples
+        :type values: list[Any]
+        :param names: returned names, in the order of the tuples
+        :type names: list[str]
+        :param as_dict: the rows are dicts
+        :type as_dict: bool
+        :return: the rows with the values converted
+        :rtype: list[Any]
         """
-        clause = annotation_clause(annotation=self.annotation)
-        function = self.source_model.ormar_config.database.rules.ordering_aggregate(
-            field_type=bool if isinstance(clause.type, sqlalchemy.Boolean) else None,
-            descending=bool(self.direction),
-        )
-        ordered = getattr(sqlalchemy.func, function)(clause)
-        return ordered.desc() if self.direction else ordered
-
-    def get_text_clause(self) -> sqlalchemy.sql.expression.TextClause:
-        """
-        :return: the quoted label of the annotation with the direction
-        :rtype: sqlalchemy.sql.elements.TextClause
-        """
-        quoter = self.source_model.ormar_config.database.dialect.identifier_preparer
-        direction = f" {self.direction}" if self.direction else ""
-        return order_text_clause(f"{quoter.quote(self.annotation.name)}{direction}")
-
-    def check_if_filter_apply(
-        self, target_model: type["ormar.Model"], alias: str
-    ) -> bool:
-        """
-        :param target_model: model of a joined table
-        :type target_model: type[Model]
-        :param alias: alias of the joined table
-        :type alias: str
-        :return: False, an annotation orders no joined table
-        :rtype: bool
-        """
-        return False
+        converted = [
+            (position, name, self._items[name])
+            for position, name in enumerate(names)
+            if name in self._items and self._items[name].convert is not None
+        ]
+        if not converted:
+            return values
+        if as_dict:
+            for row in values:
+                for _, name, annotation in converted:
+                    row[name] = annotation.value(row[name])
+            return values
+        result = []
+        for row in values:
+            items = list(row)
+            for position, _, annotation in converted:
+                items[position] = annotation.value(items[position])
+            result.append(tuple(items))
+        return result
 
 
-def annotations_cache_key(annotations: Mapping[str, Annotation]) -> tuple:
-    """
-    :param annotations: annotations of a queryset
-    :type annotations: Mapping[str, Annotation]
-    :return: names and expression shapes of the annotations, in order
-    :rtype: tuple
-    """
-    return tuple(
-        (name, expression_key(node=annotation.node))
-        for name, annotation in annotations.items()
-    )
-
-
-def annotations_params(annotations: Mapping[str, Annotation]) -> dict[str, Any]:
-    """
-    :param annotations: annotations of a queryset
-    :type annotations: Mapping[str, Annotation]
-    :return: values the annotations bind, by slot name (see
-        ``expression_params``)
-    :rtype: dict[str, Any]
-    """
-    params: dict[str, Any] = {}
-    for annotation in annotations.values():
-        params.update(expression_params(value=annotation.node, slot=annotation.slot))
-    return params
-
-
-def result_type(node: Any) -> Optional[type]:
-    """
-    Return the Python type an annotation is converted to where drivers
-    differ: ``int`` for a ``Sum`` of an integer field, which MySQL returns as
-    a ``DECIMAL``. ``Count`` is an ``int``, ``Avg`` a ``Decimal`` and
-    ``Min`` / ``Max`` take the field's type on every dialect already.
-
-    :param node: resolved expression
-    :type node: Any
-    :return: the type, None to keep the value the driver returns
-    :rtype: Optional[type]
-    """
-    if not isinstance(node, Sum):
-        return None
-    target = cast(SelectAction, cast(AggregateSource, node.source).target)
-    field = target.target_model.ormar_config.model_fields[target.field_name]
-    return int if field.__type__ is int else None
-
-
-def annotation_value(annotation: Annotation, value: Any) -> Any:
-    """
-    :param annotation: resolved annotation
-    :type annotation: Annotation
-    :param value: value returned by the database
-    :type value: Any
-    :return: the value as its result type (see ``result_type``)
-    :rtype: Any
-    """
-    target_type = result_type(node=annotation.node)
-    if value is None or target_type is None or isinstance(value, target_type):
-        return value
-    return target_type(value)
-
-
-def coerced_annotations(
-    annotations: Mapping[str, Annotation],
-) -> dict[str, Annotation]:
-    """
-    :param annotations: annotations of a queryset
-    :type annotations: Mapping[str, Annotation]
-    :return: the annotations whose values are converted (see ``result_type``)
-    :rtype: dict[str, Annotation]
-    """
-    return {
-        name: annotation
-        for name, annotation in annotations.items()
-        if result_type(node=annotation.node) is not None
-    }
-
-
-def row_annotations(row: Any, annotations: Mapping[str, Annotation]) -> dict[str, Any]:
-    """
-    :param row: database row
-    :type row: Any
-    :param annotations: annotations of the queryset
-    :type annotations: Mapping[str, Annotation]
-    :return: values of the annotations in the row, by name
-    :rtype: dict[str, Any]
-    """
-    return {
-        name: annotation_value(annotation=annotation, value=row[name])
-        for name, annotation in annotations.items()
-    }
-
-
-def attach_annotations(
-    instance: "ormar.Model", row: Any, annotations: Mapping[str, Annotation]
-) -> None:
-    """
-    Keep the annotations of a row on the model built from it, read with
-    ``annotations_of()``.
-
-    :param instance: model built from the row
-    :type instance: Model
-    :param row: database row
-    :type row: Any
-    :param annotations: annotations of the queryset
-    :type annotations: Mapping[str, Annotation]
-    """
-    object.__setattr__(
-        instance,
-        "__ormar_annotations__",
-        row_annotations(row=row, annotations=annotations),
-    )
+#: annotations of a queryset without ``annotate()``
+NO_ANNOTATIONS = Annotations()
 
 
 def annotations_of(instance: "ormar.Model") -> Mapping[str, Any]:
@@ -419,33 +358,3 @@ def annotations_of(instance: "ormar.Model") -> Mapping[str, Any]:
     :rtype: Mapping[str, Any]
     """
     return MappingProxyType(getattr(instance, "__ormar_annotations__", None) or {})
-
-
-def split_annotation_fields(
-    fields: Any, annotations: Mapping[str, Annotation]
-) -> tuple[Any, list[str]]:
-    """
-    Split the ``fields`` of ``values()`` into the model's fields and the
-    names of annotations::
-
-        split_annotation_fields(fields=["name", "active"], annotations=...)
-        # -> (["name"], ["active"])
-
-    :param fields: field name, list, set or dict of fields
-    :type fields: Any
-    :param annotations: annotations of the queryset
-    :type annotations: Mapping[str, Annotation]
-    :return: the model's fields in the same form, None if there are none,
-        and the annotation names
-    :rtype: tuple[Any, list[str]]
-    """
-    if isinstance(fields, str):
-        fields = [fields]
-    names = [name for name in fields if name in annotations]
-    if isinstance(fields, dict):
-        remaining: Any = {
-            name: value for name, value in fields.items() if name not in annotations
-        }
-    else:
-        remaining = type(fields)(name for name in fields if name not in annotations)
-    return remaining or None, names

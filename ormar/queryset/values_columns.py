@@ -5,7 +5,7 @@ Maps prefixed columns of a raw query to the relation string keys returned by
 
 from dataclasses import dataclass
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
 
 from ormar.relations.aliases import alias_for
 
@@ -28,6 +28,13 @@ class ValuesColumns:
 
     names: tuple[tuple[str, str], ...]
     key_parts: dict[tuple[str, str], "ReturnedColumn"]
+
+    def returned_names(self) -> list[str]:
+        """
+        :return: the returned names, each once, in query order
+        :rtype: list[str]
+        """
+        return list(dict.fromkeys(name for _, name in self.names))
 
 
 @dataclass(frozen=True)
@@ -185,10 +192,12 @@ def values_column_map(
     excludable: "ExcludableItems",
     exclude_through: bool,
     column_names: list[str],
+    annotation_names: Sequence[str] = (),
 ) -> ValuesColumns:
     """
     Maps prefixed columns of a raw query to relation strings
-    (relation names connected with dunders), skipping excluded columns.
+    (relation names connected with dunders), skipping excluded columns,
+    followed by the returned annotations, labelled with their names.
 
     Sample: translates: "t1a2b3c_name" -> into: "posts__user__name"
 
@@ -202,6 +211,8 @@ def values_column_map(
     :type exclude_through: bool
     :param column_names: list of column names with prefixes from query
     :type column_names: list[str]
+    :param annotation_names: returned annotations, in order
+    :type annotation_names: Sequence[str]
     :return: query columns and the names they are returned under
     :rtype: ValuesColumns
     """
@@ -236,6 +247,7 @@ def values_column_map(
             names.append(entry)
             if returned.relation is not None:
                 key_parts[entry] = returned
+    names.extend((name, name) for name in annotation_names)
     return ValuesColumns(names=tuple(names), key_parts=key_parts)
 
 

@@ -1,6 +1,6 @@
 import copy
 import decimal
-from typing import Optional
+from typing import Any, Optional
 
 import pytest
 import pytest_asyncio
@@ -8,7 +8,7 @@ import pytest_asyncio
 import ormar
 from ormar import Avg, Case, Count, F, Func, Max, Min, Sum, When
 from ormar.exceptions import QueryDefinitionError
-from ormar.queryset.annotations import annotation_value, resolve_annotation
+from ormar.queryset.annotations import resolve_annotation
 from ormar.queryset.templates import template_cache_for
 from tests.lifespan import init_tests
 from tests.settings import create_config
@@ -126,16 +126,21 @@ async def test_annotate_count_via_values(users):
         {"name": "Bob", "booking_count": 2},
         {"name": "Carol", "booking_count": 0},
     ]
-    for count in (
-        Count("bookings__id", distinct=True),
-        Count("bookings", distinct=True),
-    ):
-        rows = (
-            await User.objects.annotate(booking_count=count)
-            .order_by("name")
-            .values_list("booking_count", flatten=True)
-        )
-        assert rows == [3, 2, 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "count",
+    [Count("bookings__id", distinct=True), Count("bookings", distinct=True)],
+    ids=["field", "relation"],
+)
+async def test_annotate_distinct_count(users, count):
+    rows = (
+        await User.objects.annotate(booking_count=count)
+        .order_by("name")
+        .values_list("booking_count", flatten=True)
+    )
+    assert rows == [3, 2, 0]
 
 
 @pytest.mark.asyncio
@@ -263,28 +268,46 @@ async def test_annotate_values_without_field_subset(users):
         .values_list(["name", "active"])
     )
     assert rows == [("Alice", 2), ("Bob", 1), ("Carol", 0)]
-    rows = (
-        await User.objects.annotate(active=ACTIVE)
-        .order_by("name")
-        .values({"name", "active"})
-    )
-    assert rows[0] == {"name": "Alice", "active": 2}
-    rows = (
-        await User.objects.annotate(active=ACTIVE)
-        .order_by("name")
-        .values({"name": ..., "active": ...})
-    )
-    assert rows[1] == {"name": "Bob", "active": 1}
-    with pytest.raises(QueryDefinitionError):
-        await User.objects.annotate(active=ACTIVE).values_list(
-            ["name", "active"], flatten=True
-        )
-    for queryset in (
-        User.objects.annotate(active=ACTIVE),
-        User.objects.annotate(active=ACTIVE).fields("name"),
-    ):
-        with pytest.raises(QueryDefinitionError):
-            await queryset.values_list(flatten=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [["name", "active"], {"name", "active"}, {"name": ..., "active": ...}],
+    ids=["list", "set", "dict"],
+)
+async def test_annotate_values_fields_forms(users, fields):
+    rows = await User.objects.annotate(active=ACTIVE).order_by("name").values(fields)
+    assert rows == [
+        {"name": "Alice", "active": 2},
+        {"name": "Bob", "active": 1},
+        {"name": "Carol", "active": 0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_annotate_values_of_annotations_only(users):
+    queryset = User.objects.annotate(active=ACTIVE, total=Sum("bookings__price"))
+    rows = await queryset.order_by("name").values_list(["total", "active"])
+    assert rows == [(70, 2), (5, 1), (None, 0)]
+    assert type(rows[0][0]) is int
+    rows = await queryset.fields("name").order_by("name").values("active")
+    assert rows == [{"active": 2}, {"active": 1}, {"active": 0}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "queryset, fields",
+    [
+        (User.objects.annotate(active=ACTIVE), ["name", "active"]),
+        (User.objects.annotate(active=ACTIVE), None),
+        (User.objects.annotate(active=ACTIVE).fields("name"), None),
+    ],
+    ids=["field-and-annotation", "all", "fields-and-annotation"],
+)
+async def test_annotate_values_list_flatten_of_many_columns(users, queryset, fields):
+    with pytest.raises(QueryDefinitionError, match="cannot flatten"):
+        await queryset.values_list(fields, flatten=True)
 
 
 @pytest.mark.asyncio
@@ -402,28 +425,46 @@ async def test_case_func_and_arithmetic(users):
     assert [user.name for user in found] == ["Carol", "Alice"]
 
 
+@pytest.mark.parametrize(
+    "name", ["name", "bookings", "tags", "club", "pk", "user_score"]
+)
+def test_annotation_names_of_fields_and_columns(name):
+    with pytest.raises(QueryDefinitionError, match="field or column"):
+        User.objects.annotate(**{name: Count("bookings")})
+
+
+@pytest.mark.parametrize(
+    "build, match",
+    [
+        (
+            lambda: User.objects.annotate(active=ACTIVE).annotate(active=Count("tags")),
+            "already annotated",
+        ),
+        (lambda: User.objects.annotate(active=1), "takes an expression"),
+        (lambda: User.objects.annotate(club__fee=F("club__fee")), "contains '__'"),
+        (
+            lambda: User.objects.annotate(price=F("bookings__price")),
+            "follows the reverse or many to many relation 'bookings'; "
+            "aggregate F\\('bookings__price'\\)",
+        ),
+        (
+            lambda: User.objects.order_by("-active").annotate(active=ACTIVE),
+            "annotate\\(\\) has to come",
+        ),
+    ],
+    ids=["duplicate", "not-expression", "dunder", "reverse-relation", "order-first"],
+)
+def test_invalid_annotations(build, match):
+    with pytest.raises(QueryDefinitionError, match=match):
+        build()
+
+
 @pytest.mark.asyncio
-async def test_invalid_annotations(users):
-    for name in ("name", "bookings", "tags", "club", "pk", "user_score"):
-        with pytest.raises(QueryDefinitionError, match="field or column"):
-            User.objects.annotate(**{name: Count("bookings")})
-    with pytest.raises(QueryDefinitionError, match="already annotated"):
-        User.objects.annotate(active=ACTIVE).annotate(active=Count("tags"))
-    with pytest.raises(QueryDefinitionError, match="takes an expression"):
-        User.objects.annotate(active=1)
-    with pytest.raises(QueryDefinitionError, match="contains '__'"):
-        User.objects.annotate(club__fee=F("club__fee"))
+async def test_invalid_annotations_of_relations(users):
     red = await Tag.objects.get(name="red")
-    for queryset in (User.objects, red.users):
-        with pytest.raises(
-            QueryDefinitionError,
-            match="F\\('bookings__price'\\) follows the reverse or many to many "
-            "relation 'bookings'",
-        ):
-            queryset.annotate(price=F("bookings__price"))
-    with pytest.raises(QueryDefinitionError, match="annotate\\(\\) has to come"):
-        User.objects.order_by("-active").annotate(active=ACTIVE)
-    with pytest.raises(QueryDefinitionError):
+    with pytest.raises(QueryDefinitionError, match="relation 'bookings'"):
+        red.users.annotate(price=F("bookings__price"))
+    with pytest.raises(QueryDefinitionError, match="annotate"):
         await User.objects.prefetch_related(
             ormar.Prefetch("bookings", queryset=Booking.objects.annotate(n=F("id")))
         ).all()
@@ -463,39 +504,37 @@ async def test_prefetch_related_keeps_main_annotations(users):
     assert by_name(found)["Alice"] == {"active": 2}
 
 
+async def annotated_values(name: str, **expressions: Any) -> list:
+    return (
+        await User.objects.annotate(**expressions)
+        .order_by("name")
+        .values_list(name, flatten=True)
+    )
+
+
 @pytest.mark.asyncio
 async def test_templates_are_shared_by_annotation_values(users):
     cache = template_cache_for(model_cls=User)
     cache.clear()
     for status, expected in (("active", [2, 1, 0]), ("cancelled", [1, 1, 0])):
-        queryset = User.objects.annotate(
+        matched = await annotated_values(
+            "matched",
             matched=Count("bookings").filter(status=status),
             shifted=F("score") + 1,
-        ).order_by("name")
-        assert await queryset.values_list("matched", flatten=True) == expected
-    assert len(cache.entries) == 1
-    await (
-        User.objects.annotate(
-            matched=Count("bookings").filter(price__gt=1), shifted=F("score") + 1
         )
-        .order_by("name")
-        .values_list("matched", flatten=True)
+        assert matched == expected
+    assert len(cache.entries) == 1
+    await annotated_values(
+        "matched",
+        matched=Count("bookings").filter(price__gt=1),
+        shifted=F("score") + 1,
     )
     assert len(cache.entries) == 2
-    await (
-        User.objects.annotate(
-            other=Count("bookings").filter(status="x"), shifted=F("score") + 1
-        )
-        .order_by("name")
-        .values_list("other", flatten=True)
+    await annotated_values(
+        "other", other=Count("bookings").filter(status="x"), shifted=F("score") + 1
     )
     assert len(cache.entries) == 3
-    shifted = (
-        await User.objects.annotate(shifted=F("score") + 5)
-        .order_by("name")
-        .values_list("shifted", flatten=True)
-    )
-    assert shifted == [8, 17, 12]
+    assert await annotated_values("shifted", shifted=F("score") + 5) == [8, 17, 12]
     assert len(cache.entries) == 4
 
 
@@ -531,13 +570,13 @@ def test_sum_of_integer_field_converts_driver_decimal_to_int():
     total = resolve_annotation(
         name="total", expression=Sum("bookings__price"), model=User, index=0
     )
-    converted = annotation_value(annotation=total, value=decimal.Decimal("70"))
+    converted = total.value(decimal.Decimal("70"))
     assert converted == 70
     assert type(converted) is int
-    assert annotation_value(annotation=total, value=70) == 70
-    assert annotation_value(annotation=total, value=None) is None
+    assert total.value(70) == 70
+    assert total.value(None) is None
     average = resolve_annotation(
         name="avg", expression=Avg("bookings__price"), model=User, index=1
     )
     value = decimal.Decimal("23.33")
-    assert annotation_value(annotation=average, value=value) is value
+    assert average.value(value) is value
