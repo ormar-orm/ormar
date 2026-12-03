@@ -90,8 +90,9 @@ def reset_relation_caches(model: type["Model"]) -> None:
     """
     Drop the lazily cached relation metadata of a model that gains a reverse
     relation, so models already used before a related model was defined see
-    the new relation (and lose trusted row construction). The cached relation
-    paths of every model connected to it are rebuilt on next use too.
+    the new relation (and check trusted row construction and the fields saved
+    rows are prepared with again). The cached relation paths of every model
+    connected to it are rebuilt on next use too.
 
     :param model: model receiving a reverse relation
     :type model: type[Model]
@@ -99,7 +100,10 @@ def reset_relation_caches(model: type["Model"]) -> None:
     model._related_names = None
     model._related_fields = None
     model._related_field_map = None
+    model._through_names = None
     model._trusted_rows = None
+    model._renames_columns = None
+    model._save_layout = None
     RelationGraph.changed()
 
 
