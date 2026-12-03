@@ -24,10 +24,13 @@ class ValuesColumns:
         one name, a column several fields share is listed once per field
     :ivar key_parts: resolved column by ``(label, name)``, for the columns of
         foreign keys stored in several columns
+    :ivar through_names: returned names read from through tables of many to
+        many relations
     """
 
     names: tuple[tuple[str, str], ...]
     key_parts: dict[tuple[str, str], "ReturnedColumn"]
+    through_names: frozenset[str]
 
     def returned_names(self) -> list[str]:
         """
@@ -35,6 +38,24 @@ class ValuesColumns:
         :rtype: list[str]
         """
         return list(dict.fromkeys(name for _, name in self.names))
+
+
+@dataclass(frozen=True)
+class JoinedTable:
+    """
+    A table joined in the query, as returned by ``values()``.
+
+    :ivar label: relation string labelling the columns of the table
+    :ivar model: model of the table
+    :ivar columns: names of the columns of the table to return
+    :ivar is_through: flag if the table is the through table of a many to
+        many relation
+    """
+
+    label: str
+    model: type["Model"]
+    columns: set[str]
+    is_through: bool = False
 
 
 @dataclass(frozen=True)
@@ -128,10 +149,10 @@ def joined_table_columns(
     select_related: list[str],
     excludable: "ExcludableItems",
     exclude_through: bool,
-) -> dict[str, tuple[str, type["Model"], set[str]]]:
+) -> dict[str, JoinedTable]:
     """
     Maps the alias of each joined table to the relation string used to label
-    its columns and the set of its columns that should be returned.
+    its columns, its model and the set of its columns that should be returned.
 
     Through tables of many to many relations are labelled with the through
     model name following the parent relation string.
@@ -146,10 +167,10 @@ def joined_table_columns(
     :type excludable: ExcludableItems
     :param exclude_through: flag if through models should be excluded
     :type exclude_through: bool
-    :return: dictionary of table alias to label and allowed columns
-    :rtype: dict[str, tuple[str, set[str]]]
+    :return: dictionary of table alias to the joined table
+    :rtype: dict[str, JoinedTable]
     """
-    tables: dict[str, tuple[str, type["Model"], set[str]]] = dict()
+    tables: dict[str, JoinedTable] = dict()
     for related in select_related:
         current_model, parent_str = model_cls, ""
         for relation in related.split("__"):
@@ -161,21 +182,24 @@ def joined_table_columns(
             if field.is_multi and not exclude_through:
                 through_name = field.through.get_name()
                 through_alias = alias_for(f"{related_str}__{through_name}")
-                tables[through_alias] = (
-                    f"{parent_str}__{through_name}" if parent_str else through_name,
-                    field.through,
-                    allowed_columns(
+                tables[through_alias] = JoinedTable(
+                    label=(
+                        f"{parent_str}__{through_name}" if parent_str else through_name
+                    ),
+                    model=field.through,
+                    columns=allowed_columns(
                         model_cls=field.through,
                         excludable=excludable,
                         alias=through_alias,
                         is_excluded=parent_excludable.is_excluded(through_name),
                     ),
+                    is_through=True,
                 )
             alias = alias_for(related_str)
-            tables[alias] = (
-                related_str,
-                field.to,
-                allowed_columns(
+            tables[alias] = JoinedTable(
+                label=related_str,
+                model=field.to,
+                columns=allowed_columns(
                     model_cls=field.to,
                     excludable=excludable,
                     alias=alias,
@@ -229,14 +253,15 @@ def values_column_map(
     )
     names: list[tuple[str, str]] = []
     key_parts: dict[tuple[str, str], ReturnedColumn] = dict()
+    through_names: set[str] = set()
     for column_name in column_names:
         prefix, _, column = column_name.partition("_")
-        if prefix in tables:
-            label, table_model, columns = tables[prefix]
+        table = tables.get(prefix)
+        if table is not None:
             resolved = resolve_column(
-                model_cls=table_model, column=column, allowed=columns
+                model_cls=table.model, column=column, allowed=table.columns
             )
-            name_prefix = f"{label}__"
+            name_prefix = f"{table.label}__"
         else:
             resolved = resolve_column(
                 model_cls=model_cls, column=column_name, allowed=own_columns
@@ -247,8 +272,14 @@ def values_column_map(
             names.append(entry)
             if returned.relation is not None:
                 key_parts[entry] = returned
+            if table is not None and table.is_through:
+                through_names.add(entry[1])
     names.extend((name, name) for name in annotation_names)
-    return ValuesColumns(names=tuple(names), key_parts=key_parts)
+    return ValuesColumns(
+        names=tuple(names),
+        key_parts=key_parts,
+        through_names=frozenset(through_names),
+    )
 
 
 def extract_values(rows: list[Any], columns: ValuesColumns, as_dict: bool) -> list[Any]:

@@ -1244,9 +1244,14 @@ class QuerySet(Generic[T]):
         if _as_dict:
             return result
         if _flatten and len(names) != 1:
-            raise QueryDefinitionError(
+            message = (
                 "You cannot flatten values_list if more than one field is selected!"
             )
+            if len(names) - len(columns.through_names) == 1:
+                message += (
+                    " Pass exclude_through=True to skip the through model columns."
+                )
+            raise QueryDefinitionError(message)
         return result if not _flatten else [x[0] for x in result]
 
     def _values_queryset(self, fields: Any) -> tuple["QuerySet[T]", list[str], bool]:

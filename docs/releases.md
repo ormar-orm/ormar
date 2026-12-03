@@ -118,6 +118,10 @@
 
     On MySQL and PostgreSQL `database.transaction()` stayed in autocommit, so a rollback undid nothing. It now opens a real transaction.
 
+* **`values_list(flatten=True)` counts the returned fields**
+
+    Flattening without fields now works when only one field is left (e.g. after `exclude_fields()`). A many to many path like `"tags__name"` without `exclude_through=True` raises `QueryDefinitionError` that suggests it, instead of silently returning the through model ids, and `values_list("tags", flatten=True)` raises `QueryDefinitionError` instead of `IndexError`.
+
 ### ⚡ Performance
 
 * **Rows of models without relations are built in one tight loop**
