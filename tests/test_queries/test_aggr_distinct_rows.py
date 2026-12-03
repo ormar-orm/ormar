@@ -120,264 +120,359 @@ async def aggregate(queryset, func_name, columns):
     return None if result is None else float(result)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "func_name, expected", [("sum", 18), ("avg", 6)], ids=["sum", "avg"]
-)
-async def test_own_field_counts_once_per_row_with_reverse_join(func_name, expected):
-    async with base_ormar_config.database:
-        await sample_data()
-        querysets = [
-            Writer.objects,
-            Writer.objects.select_related("articles"),
-            Writer.objects.select_related("articles__topics"),
+def case(queryset_factory, columns, expected, case_id):
+    """One aggregate case: queryset, columns and results by function name."""
+    return pytest.param(queryset_factory, columns, expected, id=case_id)
+
+
+SUM_AND_AVG_CASES = [
+    case(
+        lambda instances: Writer.objects,
+        "rating",
+        {"sum": 18, "avg": 6},
+        "own-no-join",
+    ),
+    case(
+        lambda instances: Writer.objects.select_related("articles"),
+        "rating",
+        {"sum": 18, "avg": 6},
+        "own-equal-values-reverse-join",
+    ),
+    case(
+        lambda instances: Writer.objects.select_related("articles__topics"),
+        "rating",
+        {"sum": 18, "avg": 6},
+        "own-nested-join",
+    ),
+    case(
+        lambda instances: Writer.objects.filter(articles__score__gt=0),
+        "rating",
+        {"sum": 10, "avg": 5},
+        "own-reverse-filter-join",
+    ),
+    case(
+        lambda instances: Writer.objects.filter(articles__topics__priority__gt=0),
+        "rating",
+        {"sum": 5, "avg": 5},
+        "own-nested-filter-join",
+    ),
+    case(
+        lambda instances: Article.objects,
+        "writer__rating",
+        {"sum": 15, "avg": 5},
+        "forward",
+    ),
+    case(
+        lambda instances: Article.objects.select_related("topics"),
+        "writer__rating",
+        {"sum": 15, "avg": 5},
+        "forward-many-to-many-join",
+    ),
+    case(
+        lambda instances: Writer.objects.select_related("articles__topics"),
+        "articles__score",
+        {"sum": 18, "avg": 6},
+        "reverse-nested-join",
+    ),
+    case(
+        lambda instances: Writer.objects,
+        "articles__topics__priority",
+        {"sum": 9, "avg": 3},
+        "reverse-many-to-many",
+    ),
+    case(
+        lambda instances: Topic.objects,
+        "articles__writer__rating",
+        {"sum": 15, "avg": 5},
+        "many-to-many-forward",
+    ),
+    *(
+        case(
+            queryset_factory,
+            column,
+            expected,
+            f"{queryset_id}-{column}",
+        )
+        for queryset_id, queryset_factory in [
+            ("articles", lambda instances: Article.objects),
+            (
+                "articles-joined",
+                lambda instances: Article.objects.select_related(["writer", "topics"]),
+            ),
+            (
+                "articles-nested-joined",
+                lambda instances: Article.objects.select_related(
+                    ["writer__articles", "topics"]
+                ),
+            ),
         ]
-        for queryset in querysets:
-            assert await aggregate(queryset, func_name, "rating") == expected
-        auto_joined = await aggregate(
-            Writer.objects, func_name, ["rating", "articles__score"]
-        )
-        assert auto_joined["rating"] == expected
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "func_name, expected", [("sum", 10), ("avg", 5)], ids=["sum", "avg"]
-)
-async def test_own_field_counts_once_per_row_with_filter_join(func_name, expected):
-    async with base_ormar_config.database:
-        await sample_data()
-        queryset = Writer.objects.filter(articles__score__gt=0)
-        assert await aggregate(queryset, func_name, "rating") == expected
-        queryset = Writer.objects.filter(articles__topics__priority__gt=0)
-        assert await aggregate(queryset, func_name, "rating") == 5
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "func_name, expected", [("sum", 15), ("avg", 5)], ids=["sum", "avg"]
-)
-async def test_forward_path_counts_once_per_row_of_queried_model(func_name, expected):
-    async with base_ormar_config.database:
-        await sample_data()
-        querysets = [Article.objects, Article.objects.select_related("topics")]
-        for queryset in querysets:
-            assert await aggregate(queryset, func_name, "writer__rating") == expected
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "func_name, expected",
-    [
-        ("sum", {"score": 18, "priority": 9, "rating": 15}),
-        ("avg", {"score": 6, "priority": 3, "rating": 5}),
-    ],
-    ids=["sum", "avg"],
-)
-async def test_deeper_to_many_chains(func_name, expected):
-    async with base_ormar_config.database:
-        await sample_data()
-        queryset = Writer.objects.select_related("articles__topics")
-        assert (
-            await aggregate(queryset, func_name, "articles__score")
-            == (expected["score"])
-        )
-        assert (
-            await aggregate(Writer.objects, func_name, "articles__topics__priority")
-            == (expected["priority"])
-        )
-        assert (
-            await aggregate(Topic.objects, func_name, "articles__writer__rating")
-            == (expected["rating"])
-        )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "func_name, expected",
-    [
-        ("sum", {"sort": 60, "filtered": 50, "priority": 5, "score": 15}),
-        ("avg", {"sort": 20, "filtered": 25, "priority": 2.5, "score": 5}),
-    ],
-    ids=["sum", "avg"],
-)
-async def test_many_to_many_and_through_fields(func_name, expected):
-    async with base_ormar_config.database:
-        await sample_data()
-        querysets = [
-            Article.objects,
-            Article.objects.select_related(["writer", "topics"]),
-            Article.objects.select_related(["writer__articles", "topics"]),
+        for column, expected in [
+            ("topics__articletopic__sort_order", {"sum": 60, "avg": 20}),
+            ("topics__priority", {"sum": 9, "avg": 3}),
         ]
-        for queryset in querysets:
-            sort_order = await aggregate(
-                queryset, func_name, "topics__articletopic__sort_order"
-            )
-            assert sort_order == expected["sort"]
-            priority = await aggregate(queryset, func_name, "topics__priority")
-            assert priority == {"sum": 9, "avg": 3}[func_name]
-        writer_queryset = Writer.objects.select_related("articles")
-        sort_order = await aggregate(
-            writer_queryset, func_name, "articles__topics__articletopic__sort_order"
-        )
-        assert sort_order == expected["sort"]
-        filtered_queryset = Article.objects.filter(topics__priority__gt=1)
-        sort_order = await aggregate(
-            filtered_queryset, func_name, "topics__articletopic__sort_order"
-        )
-        assert sort_order == expected["filtered"]
-        result = await aggregate(
-            Topic.objects, func_name, ["priority", "articles__score"]
-        )
-        assert result == {
-            "priority": expected["priority"],
-            "articles__score": expected["score"],
-        }
+    ),
+    case(
+        lambda instances: Writer.objects.select_related("articles"),
+        "articles__topics__articletopic__sort_order",
+        {"sum": 60, "avg": 20},
+        "reverse-through",
+    ),
+    case(
+        lambda instances: Article.objects.filter(topics__priority__gt=1),
+        "topics__articletopic__sort_order",
+        {"sum": 50, "avg": 25},
+        "through-filter-join",
+    ),
+    case(
+        lambda instances: Writer.objects,
+        ["rating", "articles__score"],
+        {
+            "sum": {"rating": 18, "articles__score": 18},
+            "avg": {"rating": 6, "articles__score": 6},
+        },
+        "own-and-reverse",
+    ),
+    case(
+        lambda instances: Topic.objects,
+        ["priority", "articles__score"],
+        {
+            "sum": {"priority": 5, "articles__score": 15},
+            "avg": {"priority": 2.5, "articles__score": 5},
+        },
+        "own-and-many-to-many",
+    ),
+    case(
+        lambda instances: Article.objects,
+        ["score", "writer__rating", "topics__priority"],
+        {
+            "sum": {"score": 18, "writer__rating": 15, "topics__priority": 9},
+            "avg": {"score": 6, "writer__rating": 5, "topics__priority": 3},
+        },
+        "own-forward-and-many-to-many",
+    ),
+    case(
+        lambda instances: Writer.objects,
+        ["rating", "articles__score", "articles__topics__priority"],
+        {
+            "sum": {
+                "rating": 18,
+                "articles__score": 18,
+                "articles__topics__priority": 9,
+            },
+            "avg": {"rating": 6, "articles__score": 6, "articles__topics__priority": 3},
+        },
+        "own-reverse-and-nested-many-to-many",
+    ),
+    case(
+        lambda instances: instances["writer"].articles,
+        ["score", "topics__priority"],
+        {
+            "sum": {"score": 12, "topics__priority": 9},
+            "avg": {"score": 6, "topics__priority": 3},
+        },
+        "reverse-queryset-proxy",
+    ),
+    case(
+        lambda instances: instances["topic"].articles,
+        ["score", "writer__rating"],
+        {
+            "sum": {"score": 12, "writer__rating": 10},
+            "avg": {"score": 6, "writer__rating": 5},
+        },
+        "many-to-many-queryset-proxy",
+    ),
+    case(
+        lambda instances: instances["article"].topics,
+        "priority",
+        {"sum": 5, "avg": 2.5},
+        "many-to-many-queryset-proxy-own",
+    ),
+    case(
+        lambda instances: Writer.objects.select_related("articles"),
+        ["bonus", "articles__score"],
+        {
+            "sum": {"bonus": 6, "articles__score": 18},
+            "avg": {"bonus": 3, "articles__score": 6},
+        },
+        "null-values-skipped",
+    ),
+    case(
+        lambda instances: Writer.objects.select_related("articles").filter(
+            bonus__isnull=True
+        ),
+        "bonus",
+        {"sum": None, "avg": None},
+        "only-null-values",
+    ),
+    case(
+        lambda instances: (
+            Writer.objects.select_related("articles").order_by("id").limit(2)
+        ),
+        "rating",
+        {"sum": 10, "avg": 5},
+        "limit",
+    ),
+    case(
+        lambda instances: (
+            Writer.objects.select_related("articles").order_by("id").limit(2)
+        ),
+        ["rating", "articles__score"],
+        {
+            "sum": {"rating": 10, "articles__score": 18},
+            "avg": {"rating": 5, "articles__score": 6},
+        },
+        "limit-own-and-reverse",
+    ),
+    case(
+        lambda instances: (
+            Writer.objects.select_related("articles").order_by("id").offset(1).limit(2)
+        ),
+        "rating",
+        {"sum": 13, "avg": 6.5},
+        "offset-and-limit",
+    ),
+]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "func_name, expected",
-    [
-        ("sum", {"capacity": 20, "crates__weight": 9, "warehouse": 30}),
-        ("avg", {"capacity": 10, "crates__weight": 3, "warehouse": 10}),
-    ],
-    ids=["sum", "avg"],
-)
-async def test_composite_primary_keys(func_name, expected):
-    async with base_ormar_config.database:
-        first_warehouse = await Warehouse(region=1, code=7, capacity=10).save()
-        second_warehouse = await Warehouse(region=2, code=7, capacity=10).save()
-        await Crate(aisle=1, slot=1, weight=2, warehouse=first_warehouse).save()
-        await Crate(aisle=1, slot=2, weight=2, warehouse=first_warehouse).save()
-        await Crate(aisle=2, slot=1, weight=5, warehouse=second_warehouse).save()
-        queryset = Warehouse.objects.select_related("crates")
-        assert (
-            await aggregate(queryset, func_name, "capacity") == (expected["capacity"])
-        )
-        result = await aggregate(
-            Warehouse.objects, func_name, ["capacity", "crates__weight"]
-        )
-        assert result == {
-            "capacity": expected["capacity"],
-            "crates__weight": expected["crates__weight"],
-        }
-        assert (
-            await aggregate(Crate.objects, func_name, "warehouse__capacity")
-            == (expected["warehouse"])
-        )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "func_name, expected",
-    [
-        ("sum", {"score": 18, "writer__rating": 15, "topics__priority": 9}),
-        ("avg", {"score": 6, "writer__rating": 5, "topics__priority": 3}),
-    ],
-    ids=["sum", "avg"],
-)
-async def test_multiple_columns_mixing_own_forward_and_reverse(func_name, expected):
-    async with base_ormar_config.database:
-        await sample_data()
-        result = await aggregate(
-            Article.objects, func_name, ["score", "writer__rating", "topics__priority"]
-        )
-        assert result == expected
-        result = await aggregate(
-            Writer.objects,
-            func_name,
-            ["rating", "articles__score", "articles__topics__priority"],
-        )
-        assert result == {
-            "rating": {"sum": 18, "avg": 6}[func_name],
-            "articles__score": expected["score"],
-            "articles__topics__priority": expected["topics__priority"],
-        }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "func_name, expected",
-    [
-        ("sum", {"score": 12, "priority": 9, "rating": 10, "topics": 5}),
-        ("avg", {"score": 6, "priority": 3, "rating": 5, "topics": 2.5}),
-    ],
-    ids=["sum", "avg"],
-)
-async def test_queryset_proxy(func_name, expected):
+@pytest.mark.parametrize("func_name", ["sum", "avg"])
+@pytest.mark.parametrize("queryset_factory, columns, expected", SUM_AND_AVG_CASES)
+async def test_sum_and_avg_count_each_row_once(
+    func_name, queryset_factory, columns, expected
+):
     async with base_ormar_config.database:
         instances = await sample_data()
-        result = await aggregate(
-            instances["writer"].articles, func_name, ["score", "topics__priority"]
-        )
-        assert result == {
-            "score": expected["score"],
-            "topics__priority": expected["priority"],
-        }
-        result = await aggregate(
-            instances["topic"].articles, func_name, ["score", "writer__rating"]
-        )
-        assert result == {
-            "score": expected["score"],
-            "writer__rating": expected["rating"],
-        }
-        priority = await aggregate(instances["article"].topics, func_name, "priority")
-        assert priority == expected["topics"]
+        queryset = queryset_factory(instances)
+        assert await aggregate(queryset, func_name, columns) == expected[func_name]
+
+
+async def composite_key_data() -> None:
+    """
+    Warehouses of capacity 10 keyed by (region, code), the first one with
+    crates weighing 2 and 2, the second one with a crate weighing 5.
+    """
+    first_warehouse = await Warehouse(region=1, code=7, capacity=10).save()
+    second_warehouse = await Warehouse(region=2, code=7, capacity=10).save()
+    await Crate(aisle=1, slot=1, weight=2, warehouse=first_warehouse).save()
+    await Crate(aisle=1, slot=2, weight=2, warehouse=first_warehouse).save()
+    await Crate(aisle=2, slot=1, weight=5, warehouse=second_warehouse).save()
+
+
+async def self_reference_data() -> None:
+    """
+    A person aged 10 with children aged 10 and 20, the first child with
+    children aged 30 and 40.
+    """
+    root = await Person(age=10).save()
+    first_child = await Person(age=10, parent=root).save()
+    await Person(age=20, parent=root).save()
+    await Person(age=30, parent=first_child).save()
+    await Person(age=40, parent=first_child).save()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("func_name", ["sum", "avg"])
+@pytest.mark.parametrize(
+    "data_factory, queryset_factory, columns, expected",
+    [
+        pytest.param(
+            composite_key_data,
+            lambda: Warehouse.objects.select_related("crates"),
+            "capacity",
+            {"sum": 20, "avg": 10},
+            id="composite-key-own",
+        ),
+        pytest.param(
+            composite_key_data,
+            lambda: Warehouse.objects,
+            ["capacity", "crates__weight"],
+            {
+                "sum": {"capacity": 20, "crates__weight": 9},
+                "avg": {"capacity": 10, "crates__weight": 3},
+            },
+            id="composite-key-own-and-reverse",
+        ),
+        pytest.param(
+            composite_key_data,
+            lambda: Crate.objects,
+            "warehouse__capacity",
+            {"sum": 30, "avg": 10},
+            id="composite-key-forward",
+        ),
+        pytest.param(
+            self_reference_data,
+            lambda: Person.objects.select_related("children"),
+            "age",
+            {"sum": 110, "avg": 22},
+            id="self-reference-own",
+        ),
+        pytest.param(
+            self_reference_data,
+            lambda: Person.objects,
+            ["age", "children__age"],
+            {
+                "sum": {"age": 110, "children__age": 100},
+                "avg": {"age": 22, "children__age": 25},
+            },
+            id="self-reference-own-and-reverse",
+        ),
+        pytest.param(
+            self_reference_data,
+            lambda: Person.objects.select_related("children__children"),
+            ["children__age", "children__children__age"],
+            {
+                "sum": {"children__age": 100, "children__children__age": 70},
+                "avg": {"children__age": 25, "children__children__age": 35},
+            },
+            id="self-reference-nested",
+        ),
+        pytest.param(
+            self_reference_data,
+            lambda: Person.objects,
+            "parent__age",
+            {"sum": 40, "avg": 10},
+            id="self-reference-forward",
+        ),
+    ],
+)
+async def test_sum_and_avg_count_each_row_once_with_other_keys(
+    func_name, data_factory, queryset_factory, columns, expected
+):
+    async with base_ormar_config.database:
+        await data_factory()
+        queryset = queryset_factory()
+        assert await aggregate(queryset, func_name, columns) == expected[func_name]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("func_name", ["sum", "avg", "max", "min"])
-async def test_empty_results_are_none(func_name):
+@pytest.mark.parametrize(
+    "columns, expected",
+    [
+        ("rating", None),
+        (["rating", "articles__score"], {"rating": None, "articles__score": None}),
+    ],
+    ids=["one-column", "several-columns"],
+)
+async def test_empty_results_are_none(func_name, columns, expected):
     async with base_ormar_config.database:
         await sample_data()
         queryset = Writer.objects.select_related("articles").filter(rating__gt=100)
-        assert await aggregate(queryset, func_name, "rating") is None
-        result = await aggregate(queryset, func_name, ["rating", "articles__score"])
-        assert result == {"rating": None, "articles__score": None}
-
-
-@pytest.mark.asyncio
-async def test_avg_counts_rows_with_equal_values():
-    """
-    Writers rated 5, 5 and 8 average to 6: rows with equal values count each,
-    only the rows repeated by a join are dropped.
-    """
-    async with base_ormar_config.database:
-        await sample_data()
-        queryset = Writer.objects.select_related("articles")
-        assert await aggregate(queryset, "avg", "rating") == 6
-        assert await aggregate(queryset, "sum", "rating") == 18
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "func_name, expected_bonus, expected_score",
-    [("sum", 6, 18), ("avg", 3, 6)],
-    ids=["sum", "avg"],
-)
-async def test_null_values_are_skipped(func_name, expected_bonus, expected_score):
-    async with base_ormar_config.database:
-        await sample_data()
-        queryset = Writer.objects.select_related("articles")
-        result = await aggregate(queryset, func_name, ["bonus", "articles__score"])
-        assert result == {"bonus": expected_bonus, "articles__score": expected_score}
-        nobody = Writer.objects.select_related("articles").filter(bonus__isnull=True)
-        assert await aggregate(nobody, func_name, "bonus") is None
+        assert await aggregate(queryset, func_name, columns) == expected
 
 
 @pytest.fixture()
 def recorded_statements(monkeypatch):
     """
-    Records ``(function name, SQL)`` of every aggregate statement built, with
-    the template caches of the models cleared so that each call builds one.
+    Records the SQL of every aggregate statement built, with the template
+    caches of the models cleared so that each call builds one.
     """
     statements = []
     original_statement = queryset_module.aggregate_statement
 
-    def record_statement(select, **statement_kwargs):
-        statement = original_statement(select, **statement_kwargs)
-        statements.append((statement_kwargs["func_name"], str(statement)))
+    def record_statement(**statement_kwargs):
+        statement = original_statement(**statement_kwargs)
+        statements.append(str(statement))
         return statement
 
     monkeypatch.setattr(queryset_module, "aggregate_statement", record_statement)
@@ -394,108 +489,71 @@ def recorded_statements(monkeypatch):
         ("min", {"rating": 5, "articles__score": 3, "articles__topics__priority": 1}),
     ],
 )
+@pytest.mark.parametrize(
+    "queryset_factory",
+    [
+        lambda: Writer.objects,
+        lambda: Writer.objects.select_related("articles__topics"),
+    ],
+    ids=["auto-joined", "select-related"],
+)
 async def test_max_and_min_read_joined_rows_directly(
-    func_name, expected, recorded_statements
+    func_name, expected, queryset_factory, recorded_statements
 ):
     async with base_ormar_config.database:
         await sample_data()
-        columns = list(expected)
-        queryset = Writer.objects.select_related("articles__topics")
-        assert await aggregate(queryset, func_name, columns) == expected
-        assert await aggregate(Writer.objects, func_name, columns) == expected
-        await aggregate(queryset, "sum", columns)
-    recorded_funcs = {recorded_func for recorded_func, _ in recorded_statements}
-    assert recorded_funcs == {func_name, "sum"}
-    for recorded_func, statement in recorded_statements:
-        assert ("DISTINCT" in statement) == (recorded_func == "sum")
+        result = await aggregate(queryset_factory(), func_name, list(expected))
+        assert result == expected
+    assert recorded_statements
+    assert all("DISTINCT" not in sql for sql in recorded_statements)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("func_name", ["sum", "avg"])
-async def test_joins_not_repeating_rows_skip_distinct(func_name, recorded_statements):
+@pytest.mark.parametrize(
+    "queryset_factory, columns, distinct_count",
+    [
+        pytest.param(
+            lambda instances: Article.objects.select_related("writer"),
+            ["score", "writer__rating"],
+            0,
+            id="forward-join",
+        ),
+        pytest.param(
+            lambda instances: instances["writer"].articles,
+            "score",
+            0,
+            id="queryset-proxy",
+        ),
+        pytest.param(
+            lambda instances: Writer.objects,
+            "articles__score",
+            0,
+            id="reverse-own-path",
+        ),
+        pytest.param(
+            lambda instances: Writer.objects,
+            "articles__topics__priority",
+            0,
+            id="nested-own-path",
+        ),
+        pytest.param(
+            lambda instances: Writer.objects,
+            ["rating", "articles__score"],
+            1,
+            id="own-repeated-by-reverse-join",
+        ),
+    ],
+)
+async def test_only_columns_repeated_by_joins_read_distinct_rows(
+    func_name, queryset_factory, columns, distinct_count, recorded_statements
+):
     """
     Forward joins and to-many joins on the aggregated column's own path do not
     repeat its rows, so the joined select is aggregated directly.
     """
     async with base_ormar_config.database:
         instances = await sample_data()
-        await aggregate(
-            Article.objects.select_related("writer"),
-            func_name,
-            ["score", "writer__rating"],
-        )
-        await aggregate(instances["writer"].articles, func_name, "score")
-        await aggregate(Writer.objects, func_name, "articles__score")
-        await aggregate(Writer.objects, func_name, "articles__topics__priority")
-        assert recorded_statements
-        assert all("DISTINCT" not in sql for _, sql in recorded_statements)
-        recorded_statements.clear()
-        result = await aggregate(
-            Writer.objects, func_name, ["rating", "articles__score"]
-        )
-        assert result == {
-            "rating": {"sum": 18, "avg": 6}[func_name],
-            "articles__score": {"sum": 18, "avg": 6}[func_name],
-        }
-        assert all(sql.count("DISTINCT") == 1 for _, sql in recorded_statements)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "func_name, expected",
-    [
-        ("sum", {"first_two": 10, "last_two": 13, "score": 18}),
-        ("avg", {"first_two": 5, "last_two": 6.5, "score": 6}),
-    ],
-    ids=["sum", "avg"],
-)
-async def test_limit_and_offset_count_each_limited_row_once(func_name, expected):
-    async with base_ormar_config.database:
-        await sample_data()
-        queryset = Writer.objects.select_related("articles").order_by("id")
-        first_two = queryset.limit(2)
-        assert await aggregate(first_two, func_name, "rating") == expected["first_two"]
-        result = await aggregate(first_two, func_name, ["rating", "articles__score"])
-        assert result == {
-            "rating": expected["first_two"],
-            "articles__score": expected["score"],
-        }
-        last_two = queryset.offset(1).limit(2)
-        assert await aggregate(last_two, func_name, "rating") == expected["last_two"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "func_name, expected",
-    [
-        (
-            "sum",
-            {"age": 110, "children": 100, "grandchildren": 70, "parent": 40},
-        ),
-        ("avg", {"age": 22, "children": 25, "grandchildren": 35, "parent": 10}),
-    ],
-    ids=["sum", "avg"],
-)
-async def test_self_referencing_relation(func_name, expected):
-    async with base_ormar_config.database:
-        root = await Person(age=10).save()
-        first_child = await Person(age=10, parent=root).save()
-        await Person(age=20, parent=root).save()
-        await Person(age=30, parent=first_child).save()
-        await Person(age=40, parent=first_child).save()
-        queryset = Person.objects.select_related("children")
-        assert await aggregate(queryset, func_name, "age") == expected["age"]
-        result = await aggregate(Person.objects, func_name, ["age", "children__age"])
-        assert result == {"age": expected["age"], "children__age": expected["children"]}
-        nested_queryset = Person.objects.select_related("children__children")
-        result = await aggregate(
-            nested_queryset, func_name, ["children__age", "children__children__age"]
-        )
-        assert result == {
-            "children__age": expected["children"],
-            "children__children__age": expected["grandchildren"],
-        }
-        assert (
-            await aggregate(Person.objects, func_name, "parent__age")
-            == (expected["parent"])
-        )
+        await aggregate(queryset_factory(instances), func_name, columns)
+    assert recorded_statements
+    assert all(sql.count("DISTINCT") == distinct_count for sql in recorded_statements)
