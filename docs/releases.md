@@ -124,7 +124,7 @@
 
 * **`max()`, `min()`, `sum()` and `avg()` work on fields with a custom column name**
 
-    The aggregate read the field name instead of the database column, so `Player.objects.max("score")` on `score = ormar.Integer(name="user_score")` failed with an SQL error, also through relations (`select_related("league").max("league__level")`) and many to many through fields. The column name is used now.
+    They take ormar field names like the rest of the API, but did not translate them to the column name in SQL, so `Player.objects.max("score")` on `score = ormar.Integer(name="user_score")` failed with an SQL error, also through relations (`select_related("league").max("league__level")`) and many to many through fields. The field name is now translated to its column.
 
 ### ⚡ Performance
 
