@@ -23,6 +23,7 @@ from ormar.models.excludable import ExcludableItems
 from ormar.models.helpers.models import group_related_list
 from ormar.models.row_registry import RegistryKey, RowRegistry, selects_multi_relation
 from ormar.relations.aliases import alias_for
+from ormar.relations.relation_manager import RelationsManager
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.fields import ForeignKeyField
@@ -223,7 +224,8 @@ class ModelRow(NewBaseModel):
         Foreign key values become pk-only related models, one per related pk
         shared by every row of the query (kept in ``registry``), registered
         on both sides. Repeated primary keys (views or tables without a
-        unique pk) keep the first row, like merging does.
+        unique pk) keep the first row, like merging does. Rows of plain column
+        values only (see ``_plain_rows``) are built by ``_from_plain_rows``.
 
         :param rows: database rows of the main model only
         :type rows: Sequence[Any]
@@ -240,6 +242,8 @@ class ModelRow(NewBaseModel):
         plan = cls.get_or_build_row_plan(
             table_prefix="", excludable=excludable, plan_cache=plan_cache
         )
+        if cls._plain_rows(plan=plan):
+            return cls._from_plain_rows(rows=rows, plan=plan, excludable=excludable)
         mappings = plan.column_mappings
         foreign_keys = plan.foreign_key_names
         read_pk = cast(Callable[[Mapping[str, Any]], Any], plan.read_pk_from_item)
@@ -261,6 +265,91 @@ class ModelRow(NewBaseModel):
             object.__setattr__(instance, "_orm_saved", True)
             object.__setattr__(instance, "_orm_persisted", True)
             object.__setattr__(instance, "__ormar_excludable__", excludable)
+            instances.append(instance)
+        return instances
+
+    @classmethod
+    def _plain_rows(cls, plan: RowExtractionPlan) -> bool:
+        """
+        Return whether rows read with the plan hold plain column values only,
+        so ``_from_plain_rows`` can build them: the model has
+        ``trusted_row_construction()`` and no relations, the plan selects
+        every field in field order, excludes nothing and reads no foreign
+        keys, and loaded instances need no JSON snapshot (``partial_updates``).
+
+        For such rows ``_construct_from_row`` registers no relations, takes
+        no snapshot and uses the row dict itself as the ``__dict__``.
+
+        :param plan: extraction plan of the main model
+        :type plan: RowExtractionPlan
+        :return: whether ``_from_plain_rows`` builds the rows
+        :rtype: bool
+        """
+        return (
+            bool(cls.__dict__.get("_trusted_rows"))
+            and plan.holds_required_fields
+            and not plan.excluded_field_names
+            and not plan.foreign_key_names
+            and not plan.multi_column_keys
+            and not cls._row_relation_names
+            and not cls._row_through_names
+            and not (cls._json_fields and cls.ormar_config.partial_updates)
+            and tuple(name for _, name in plan.column_mappings) == cls._row_field_order
+        )
+
+    @classmethod
+    def _from_plain_rows(
+        cls,
+        rows: Sequence[Any],
+        plan: RowExtractionPlan,
+        excludable: ExcludableItems,
+    ) -> list["Model"]:
+        """
+        ``from_flat_rows`` for rows that ``_plain_rows`` accepts. Each instance
+        gets the state ``_construct_from_row`` and ``from_flat_rows`` leave
+        behind, set directly in one loop: the row dict as ``__dict__``, its
+        fields as ``model_fields_set``, an empty relations manager, saved and
+        persisted status and the query's excludable items. Repeated primary
+        keys keep the first row.
+
+        :param rows: database rows of the main model only
+        :type rows: Sequence[Any]
+        :param plan: extraction plan of the main model
+        :type plan: RowExtractionPlan
+        :param excludable: structure of fields to include and exclude
+        :type excludable: ExcludableItems
+        :return: models built from the rows
+        :rtype: list[Model]
+        """
+        mappings = plan.column_mappings
+        read_pk = cast(Callable[[Mapping[str, Any]], Any], plan.read_pk_from_item)
+        field_map = cls.extract_related_field_map()
+        new = cast(Callable[[type], "Model"], cls.__new__)
+        set_attribute = object.__setattr__
+        seen: set[Any] = set()
+        instances: list["Model"] = []
+        for row in rows:
+            item = {field_name: row[column] for column, field_name in mappings}
+            pk = read_pk(item)
+            if pk in seen:
+                continue
+            seen.add(pk)
+            instance = new(cls)
+            set_attribute(instance, "_orm_saved", True)
+            set_attribute(instance, "_orm_persisted", True)
+            set_attribute(instance, "_orm_persisted_key", None)
+            set_attribute(instance, "__cached_hash__", None)
+            set_attribute(instance, "__setattr_fields__", set())
+            set_attribute(instance, "__json_snapshot__", None)
+            set_attribute(
+                instance, "_orm", RelationsManager(field_map=field_map, owner=instance)
+            )
+            set_attribute(instance, "__pk_only__", False)
+            set_attribute(instance, "__ormar_excludable__", excludable)
+            set_attribute(instance, "__dict__", item)
+            set_attribute(instance, "__pydantic_fields_set__", set(item))
+            set_attribute(instance, "__pydantic_extra__", None)
+            set_attribute(instance, "__pydantic_private__", None)
             instances.append(instance)
         return instances
 

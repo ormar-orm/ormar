@@ -58,6 +58,9 @@ class DriverAdapter(abc.ABC):
     # True when the driver's executemany is all-or-nothing even outside a
     # transaction, so a single-batch bulk_create can skip opening one
     atomic_execute_many = False
+    # True when a connection returned to the pool is rolled back only if
+    # ``needs_rollback_on_return`` says so, instead of on every return
+    lazy_pool_reset = False
 
     def __init__(self, dialect: Dialect) -> None:
         """
@@ -65,6 +68,19 @@ class DriverAdapter(abc.ABC):
         :type dialect: Dialect
         """
         self.dialect = dialect
+
+    @staticmethod
+    def needs_rollback_on_return(dbapi_connection: Any) -> bool:
+        """
+        Tell if a connection returned to the pool has to be rolled back before
+        it is reused. Only asked when ``lazy_pool_reset`` is set.
+
+        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
+        :type dbapi_connection: Any
+        :return: the connection has to be rolled back
+        :rtype: bool
+        """
+        return True
 
     @abc.abstractmethod
     async def fetch_all(

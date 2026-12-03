@@ -4,6 +4,6 @@ repos:
       - id: pre-commit-local
         name: format
         entry: make pre-commit
-        language: python
+        language: system
         pass_filenames: false
 

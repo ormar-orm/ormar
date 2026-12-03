@@ -11,13 +11,20 @@ from ormar.queryset.actions import (
 )
 from ormar.queryset.clause import NullsOrdering, and_, or_
 from ormar.queryset.expressions import (
+    Avg,
+    Case,
     Coalesce,
+    Count,
     F,
     Func,
     Greatest,
     Inserted,
     Least,
+    Max,
+    Min,
     Random,
+    Sum,
+    When,
 )
 from ormar.queryset.field_accessor import FieldAccessor
 from ormar.queryset.prefetch import Prefetch
@@ -37,13 +44,20 @@ __all__ = [
     "NullsOrdering",
     "and_",
     "or_",
+    "Avg",
+    "Case",
     "Coalesce",
+    "Count",
     "F",
     "Func",
     "Greatest",
     "Inserted",
     "Least",
+    "Max",
+    "Min",
     "Random",
+    "Sum",
+    "When",
     "FieldAccessor",
     "Prefetch",
     "random",
