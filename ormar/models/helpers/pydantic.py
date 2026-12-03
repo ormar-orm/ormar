@@ -115,28 +115,27 @@ def apply_not_null_defaults(attrs: dict, model_fields: dict, model_name: str) ->
         or ormar_config.not_null_defaults is False
     ):
         return model_fields
-    field_names = [
-        field_name
+    literal_fields = {
+        field_name: field
         for field_name, field in model_fields.items()
         if not field.nullable_explicit
         and field.get_literal_server_default() is not None
-    ]
-    if not field_names:
+    }
+    if not literal_fields:
         return model_fields
     if ormar_config.not_null_defaults is None:
         warnings.warn(
             OrmarDefaultChangeSince031(
                 get_not_null_defaults_message(
-                    model_name=model_name,
-                    fields=[model_fields[field_name] for field_name in field_names],
+                    model_name=model_name, fields=list(literal_fields.values())
                 )
             ),
             stacklevel=3,
         )
         return model_fields
     updated_fields = dict(model_fields)
-    for field_name in field_names:
-        field = copy.copy(model_fields[field_name])
+    for field_name, literal_field in literal_fields.items():
+        field = copy.copy(literal_field)
         field.nullable = False
         if not field.sql_nullable_explicit:
             field.sql_nullable = False
