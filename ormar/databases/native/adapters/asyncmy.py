@@ -44,6 +44,44 @@ class AsyncmyAdapter(DriverAdapter):
         self.driver_errors = (dbapi.Error, AttributeError)  # type: ignore[union-attr]
         self.unbuffered_cursor = dbapi.asyncmy.cursors.SSCursor  # type: ignore
 
+    lazy_pool_reset = True
+
+    @staticmethod
+    def needs_rollback_on_return(dbapi_connection: Any) -> bool:
+        """
+        asyncmy sends ``ROLLBACK`` to the server even when no transaction is
+        open, which doubles the round trips of a standalone query. The
+        connection keeps the autocommit and in-transaction flags of the server
+        status, so it is rolled back unless it is still connected and they say
+        autocommit with no open transaction::
+
+            SELECT ... (autocommit, no transaction) -> returned as is
+            START TRANSACTION; UPDATE ...           -> ROLLBACK
+            cancelled in the middle of a query      -> ROLLBACK, which fails,
+                                                       so the pool drops it
+
+        asyncmy refreshes the flags from OK replies with a non-zero status
+        (``START TRANSACTION``, ``COMMIT``, writes), not from result sets, so
+        some session changes made on the driver connection directly are not
+        seen and are no longer rolled back on return: a one-shot
+        ``SET TRANSACTION READ ONLY`` / ``SET TRANSACTION ISOLATION LEVEL``,
+        and ``SET autocommit=0``, whose reply has a status of 0. ormar's own
+        queries and ``database.connection()`` (which is not in autocommit)
+        are not affected; the ``pool_reset_on_return="rollback"`` engine
+        option keeps the rollback of every returned connection.
+
+        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
+        :type dbapi_connection: Any
+        :return: the connection has to be rolled back
+        :rtype: bool
+        """
+        driver = dbapi_connection.driver_connection
+        return (
+            not driver.connected
+            or not driver.get_autocommit()
+            or driver.get_transaction_status()
+        )
+
     async def fetch_all(
         self, raw: Any, bound: BoundStatement, as_tuples: bool = False
     ) -> List[Any]:

@@ -82,6 +82,13 @@ await Product.objects.update(each=True, price=F("price") * 2 + F("shipping"))
   column it sets is fine.
 * The database computes the value, so pydantic validators of the field do not run.
 
+Aggregates of related rows are expressions too, e.g. to store a counter
+(see [aggregates of related rows](aggregations.md#aggregates-of-related-rows)):
+
+```python
+await Member.objects.update(each=True, booked=Count("bookings"))
+```
+
 The same expressions update a conflicting row in
 [`create(on_conflict="update", update_values=...)`](create.md#expressions-on-conflict),
 where `ormar.Inserted("field")` reads the value the insert tried to write.
@@ -165,6 +172,59 @@ It compiles to `random()` on PostgreSQL, `rand()` on MySQL and on SQLite to its
 integer `random()` scaled into the same range. Use it with float or decimal
 columns: an integer column rounds the value on PostgreSQL and MySQL, while SQLite
 stores the fraction.
+
+#### Conditional expressions
+
+`ormar.Case(*whens, default=None)` takes the value of the first `ormar.When` whose
+condition holds, else `default` (`NULL` when not given). A condition takes the same
+arguments as `filter()`: keyword filters with operators, `ormar.and_()` /
+`ormar.or_()` groups, `Model.field == value` and comparisons of expressions. The
+value `then` and the `default` are literals or expressions.
+
+```python
+from ormar import Case, F, When
+
+# write the position of each id in a list in one statement
+order = [7, 3, 5]
+await Item.objects.filter(id__in=order).update(
+    rank=Case(*(When(id=pk, then=rank) for rank, pk in enumerate(order, 1)))
+)
+
+await Player.objects.update(
+    each=True,
+    level=Case(
+        When(score__gte=100, then="gold"),
+        When(ormar.or_(score__gte=50, team=red_team), then="silver"),
+        default="bronze",
+    ),
+)
+await Player.objects.update(
+    each=True, active=Case(When(last_seen__lt=cutoff, then=False), default=F("active"))
+)
+```
+
+* Conditions read the model's own fields and fields of models reached through
+  foreign keys (`When(team__name="red")`, `When(team__league__name="east")`), not
+  reverse or many to many relations. A row without the related row (a `NULL` foreign
+  key) falls through to the next `When` or the `default`, like in `filter()`: such a
+  condition checks the updated row against the rows it matches in a subquery with
+  outer joins, so the update joins only the tables its values read
+  (`then=F("team__rank")`, where rows without a team are not updated, see above).
+* Each `When` condition on a related model evaluates a subquery over the rows it
+  matches, so for selective updates of big tables an index on the foreign key column
+  helps.
+* Like other expressions, a `Case` cannot read a column set by the same `update()`,
+  in its conditions neither.
+* `None`, `True` and `False` are written into the SQL, other literals are bound with
+  the type of the updated column. A `Case` whose values are all `None` is cast to
+  that type.
+* `Case` works in upsert [`update_values`](create.md#expressions-on-conflict) too,
+  where conditions read only the model's own fields and `Inserted()` values, and in
+  filters (see
+  [conditional expressions](filter-and-sort.md#conditional-expressions)).
+* Every number of `When` branches builds its own statement, kept in the model's
+  statement cache (512 statements per model), so a list of a few hundred different
+  lengths can push other statements out of it.
 
 ## update_returning
 

@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
 
 import ormar_rust_utils
 
@@ -56,6 +56,7 @@ class AliasMixin:
     _shared_value_keys: dict[str, SharedKey]
     _shared_plain_fields: tuple[SharedPlainField, ...]
     _column_readers: dict[str, "ColumnReader"]
+    _renames_columns: Optional[bool]
 
     @classmethod
     def _build_alias_cache(cls) -> None:
@@ -157,9 +158,10 @@ class AliasMixin:
     @classmethod
     def reset_column_caches(cls) -> None:
         """
-        Drop the cached column mappings of the model and the layout of its
-        primary key, e.g. after forward references are resolved and a foreign
-        key's columns are known.
+        Drop the cached column mappings of the model, the layout of its
+        primary key and the fields its saved rows are prepared with, e.g.
+        after forward references are resolved and a foreign key's columns are
+        known.
         """
         for name in (
             "_field_to_alias_map",
@@ -171,6 +173,8 @@ class AliasMixin:
             "_shared_plain_fields",
             "_table_column_pairs",
             "_column_readers",
+            "_renames_columns",
+            "_save_layout",
         ):
             if name in cls.__dict__:
                 delattr(cls, name)
@@ -437,6 +441,29 @@ class AliasMixin:
             return cls._alias_to_field_map.get(alias, alias)
 
     @classmethod
+    def renames_columns(cls) -> bool:
+        """
+        Tells if any field of the model is stored in a column named
+        differently (``name=`` on the field), computed once per class and
+        kept in the class' own ``__dict__``, so a model inheriting the fields
+        checks its own ones::
+
+            Author.renames_columns()  # -> False
+            Book.renames_columns()  # -> True, a field is declared with name=
+
+        :return: True when a column name differs from its field name
+        :rtype: bool
+        """
+        renames = cls.__dict__.get("_renames_columns")
+        if renames is None:
+            renames = any(
+                field.get_alias() != field_name
+                for field_name, field in cls.ormar_config.model_fields.items()
+            )
+            type.__setattr__(cls, "_renames_columns", renames)
+        return cast(bool, renames)
+
+    @classmethod
     def translate_columns_to_aliases(cls, new_kwargs: dict) -> dict:
         """
         Translates dictionary of model fields changing field names into aliases.
@@ -447,6 +474,8 @@ class AliasMixin:
         :return: dict with aliases and their values
         :rtype: dict
         """
+        if not cls.renames_columns():
+            return new_kwargs
         try:
             field_to_alias = cls._field_to_alias_map
         except AttributeError:
