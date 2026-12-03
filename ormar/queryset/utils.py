@@ -468,6 +468,20 @@ def update_dict_from_list(curr_dict: dict, list_to_update: Union[list, set]) -> 
     return updated_dict
 
 
+def is_model_name(model: type["Model"], name: str) -> bool:
+    """
+    :param model: queried model
+    :type model: type[Model]
+    :param name: name without relations
+    :type name: str
+    :return: whether the name is a field, ``pk`` or a database column of the
+        model
+    :rtype: bool
+    """
+    config = model.ormar_config
+    return name in config.model_fields or name == "pk" or name in config.table.columns
+
+
 def get_relationship_alias_model_and_str(
     source_model: type["Model"], related_parts: list
 ) -> tuple[str, type["Model"], str, bool]:

@@ -1,15 +1,18 @@
 import copy
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 import sqlalchemy
 from sqlalchemy import text
 
-from ormar.queryset.actions.query_action import QueryAction  # noqa: I100, I202
+from ormar.exceptions import QueryDefinitionError  # noqa: I100, I202
+from ormar.queryset.actions.query_action import QueryAction
 from ormar.queryset.expressions import Random
+from ormar.queryset.utils import is_model_name
 
 if TYPE_CHECKING:  # pragma: nocover
     from ormar import Model
+    from ormar.queryset.annotations import Annotation
 
 
 #: order string of a random order, as in Django
@@ -245,6 +248,73 @@ class RandomOrderAction(OrderAction):
         return order_text_clause(self._random_order())
 
 
+class AnnotationOrderAction(OrderAction):
+    """
+    Orders the rows of the queried model by an annotation, created for
+    ``order_by("-active")`` naming one. Like an order on the model's own
+    field it replaces the default primary key order. The select orders by
+    the label of the annotation, the limited sub query of ``select_related``
+    pagination by the expression itself.
+    """
+
+    def __init__(
+        self, annotation: "Annotation", order_str: str, model_cls: type["Model"]
+    ) -> None:
+        """
+        :param annotation: ordered annotation
+        :type annotation: Annotation
+        :param order_str: its name, ``-`` prefixed for descending order
+        :type order_str: str
+        :param model_cls: queried model
+        :type model_cls: type[Model]
+        """
+        self.annotation = annotation
+        super().__init__(order_str=order_str, model_cls=model_cls)
+
+    def get_field_name_text(self) -> str:
+        """
+        :return: name of the annotation, which keys the ordering of the
+            limited sub query of the main model
+        :rtype: str
+        """
+        return self.annotation.name
+
+    def get_min_or_max(self) -> Any:
+        """
+        :return: the expression wrapped in the dialect's ordering aggregate,
+            as the limited sub query groups the rows by primary key
+        :rtype: Any
+        """
+        clause = self.annotation.clause()
+        function = self.source_model.ormar_config.database.rules.ordering_aggregate(
+            field_type=bool if isinstance(clause.type, sqlalchemy.Boolean) else None,
+            descending=bool(self.direction),
+        )
+        ordered = getattr(sqlalchemy.func, function)(clause)
+        return ordered.desc() if self.direction else ordered
+
+    def get_text_clause(self) -> sqlalchemy.sql.expression.TextClause:
+        """
+        :return: the quoted label of the annotation with the direction
+        :rtype: sqlalchemy.sql.elements.TextClause
+        """
+        quoter = self.source_model.ormar_config.database.dialect.identifier_preparer
+        return order_text_clause(
+            self._build_order_expression(quoter.quote(self.annotation.name))
+        )
+
+    def check_if_filter_apply(self, target_model: type["Model"], alias: str) -> bool:
+        """
+        :param target_model: model of a joined table
+        :type target_model: type[Model]
+        :param alias: alias of the joined table
+        :type alias: str
+        :return: False, an annotation orders no joined table
+        :rtype: bool
+        """
+        return False
+
+
 class RandomOrder:
     """
     Random order of the queried model, the ``ormar.random()`` form of
@@ -316,17 +386,68 @@ def order_actions_for(
     ]
 
 
-def expand_pk_orders(model_cls: type["Model"], columns: list[Any]) -> list[OrderAction]:
+def named_orders(
+    order_str: str,
+    model_cls: type["Model"],
+    annotations: Mapping[str, "Annotation"],
+) -> list[OrderAction]:
+    """
+    Build the order actions of an order string of ``order_by()``: the order
+    by an annotation it names, else those of :func:`order_actions_for`.
+
+    :param order_str: order string, ``-`` prefixed for descending order
+    :type order_str: str
+    :param model_cls: ordered model
+    :type model_cls: type[Model]
+    :param annotations: annotations of the queryset
+    :type annotations: Mapping[str, Annotation]
+    :raises QueryDefinitionError: if a name without relations is neither a
+        field, a column nor an annotation, e.g. one annotated only after
+        ``order_by()``
+    :return: order actions
+    :rtype: list[OrderAction]
+    """
+    name = order_str.lstrip("-")
+    if name in annotations:
+        return [
+            AnnotationOrderAction(
+                annotation=annotations[name], order_str=order_str, model_cls=model_cls
+            )
+        ]
+    if (
+        name
+        and "__" not in name
+        and name != RANDOM_ORDER
+        and not is_model_name(model=model_cls, name=name)
+    ):
+        raise QueryDefinitionError(
+            f"order_by('{order_str}'): {model_cls.get_name(lower=False)} has no "
+            f"field, column or annotation '{name}'; annotate() has to come "
+            f"before the order_by() naming it"
+        )
+    return order_actions_for(order_str=order_str, model_cls=model_cls)
+
+
+def expand_pk_orders(
+    model_cls: type["Model"],
+    columns: list[Any],
+    annotations: Optional[Mapping[str, "Annotation"]] = None,
+) -> list[OrderAction]:
     """
     Turn an ``order_by`` list into order actions, expanding ``pk`` orders (also
     after relations and from ``Model.pk.asc()`` / ``Model.rel.pk.desc()``) into
-    the primary key fields with :func:`order_actions_for`.
+    the primary key fields with :func:`order_actions_for` and names of
+    annotations into their orders (see :func:`named_orders`).
 
     :param model_cls: ordered model
     :type model_cls: type[Model]
     :param columns: order strings, ``OrderAction``, ``RandomOrder`` or
         ``Random`` instances
     :type columns: list[Any]
+    :param annotations: annotations of the queryset, by name
+    :type annotations: Optional[Mapping[str, Annotation]]
+    :raises QueryDefinitionError: if a name without relations is neither a
+        field, a column nor an annotation
     :return: order actions with ``pk`` expanded
     :rtype: list[OrderAction]
     """
@@ -335,7 +456,13 @@ def expand_pk_orders(model_cls: type["Model"], columns: list[Any]) -> list[Order
         if isinstance(column, (RandomOrder, Random)):
             expanded.append(RandomOrderAction(model_cls=model_cls))
         elif isinstance(column, str):
-            expanded.extend(order_actions_for(order_str=column, model_cls=model_cls))
+            expanded.extend(
+                named_orders(
+                    order_str=column,
+                    model_cls=model_cls,
+                    annotations=annotations or {},
+                )
+            )
         elif column.field_name == "pk":
             expanded.extend(
                 order_actions_for(
