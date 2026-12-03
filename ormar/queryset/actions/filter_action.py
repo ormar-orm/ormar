@@ -9,7 +9,7 @@ from sqlalchemy.types import NullType
 
 import ormar  # noqa: I100, I202
 from ormar.exceptions import QueryDefinitionError
-from ormar.queryset.actions.query_action import QueryAction
+from ormar.queryset.actions.query_action import QueryAction, join_paths
 from ormar.queryset.actions.select_action import (
     SelectAction,
     expression_paths,
@@ -394,10 +394,10 @@ class FilterAction(QueryAction):
         :return: list of relation joins with implied joins from filter added
         :rtype: list[str]
         """
-        select_related = super().update_select_related(select_related=select_related)
-        for column in self.value_paths():
-            select_related = column.update_select_related(select_related=select_related)
-        return select_related
+        return join_paths(
+            select_related=super().update_select_related(select_related=select_related),
+            paths=self.value_paths(),
+        )
 
     def _split_value_into_parts(self, query_str: str) -> None:
         self.operator, path = split_filter_key(key=query_str)
@@ -654,9 +654,7 @@ class ExpressionFilterAction(FilterAction):
         :return: list of relation joins with implied joins from filter added
         :rtype: list[str]
         """
-        for column in self.path_actions():
-            select_related = column.update_select_related(select_related=select_related)
-        return select_related
+        return join_paths(select_related=select_related, paths=self.path_actions())
 
     def cache_key(self) -> tuple[Any, ...]:
         """

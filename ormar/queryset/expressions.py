@@ -91,6 +91,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from ormar import ForeignKeyField, ManyToManyField, Model
     from ormar.queryset.actions.filter_action import FilterAction
     from ormar.queryset.actions.query_action import QueryAction
+    from ormar.queryset.actions.select_action import SelectAction
     from ormar.queryset.clause import FilterGroup
     from ormar.queryset.templates import SlotBinder
 
@@ -114,6 +115,17 @@ class Expression:
         :rtype: Expression
         """
         return self
+
+    def _result_type(self) -> Optional[type]:
+        """
+        Python type a value of the resolved expression is converted to where
+        database drivers return different types (see ``Sum``), None to keep
+        the value the driver returns.
+
+        :return: the type or None
+        :rtype: Optional[type]
+        """
+        return None
 
     def _combine(self, op: Callable[[Any, Any], Any], other: Any) -> "Combined":
         """
@@ -874,6 +886,19 @@ class Sum(Aggregate):
     """Sum of a field of the related rows, ``NULL`` when there are none."""
 
     _sql_name = "sum"
+
+    def _result_type(self) -> Optional[type]:
+        """
+        A sum of an integer field is an ``int``: MySQL returns it as a
+        ``DECIMAL``, other drivers as an ``int``. ``Count`` is an ``int``,
+        ``Avg`` a ``Decimal`` and ``Min`` / ``Max`` take the field's type on
+        every dialect already.
+
+        :return: ``int`` for a resolved sum of an integer field, else None
+        :rtype: Optional[type]
+        """
+        target = cast("SelectAction", cast(AggregateSource, self.source).target)
+        return int if target.get_target_field_type() is int else None
 
 
 class Avg(Aggregate):
