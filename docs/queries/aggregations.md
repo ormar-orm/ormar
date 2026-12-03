@@ -19,18 +19,25 @@ Currently 6 aggregation functions are supported.
     * `QuerysetProxy.min(column)` method
     * `QuerysetProxy.max(columns)` method
 
-`sum`, `avg`, `min` and `max` join the relations of related columns they aggregate
-(e.g. `Author.objects.max("books__year")`), like filters do, so `select_related` is not needed.
+`sum`, `avg`, `min` and `max` join the relations of related columns they aggregate, like filters do,
+so `select_related` is not needed.
 
-A one-to-many or many-to-many join returns one row per related model, so the columns of the
-other tables repeat for each related row. `sum` and `avg` count each row once anyway: own fields
-of the queried model count once per queried row, so `Author.objects.select_related("books").sum("rating")`
-sums each author's rating once, however many books they have. Related fields count once per row
-of the relation path (for a many to many relation, once per link), so
-`Book.objects.sum("tags__priority")` adds the priority of a tag once for each book it is linked to,
-and in `Author.objects.sum(["rating", "books__year"])` the rating counts once per author and the
-year once per book. A field reached through foreign keys only (e.g. `Book.objects.sum("author__rating")`)
-counts once per row of the queried model.
+A one-to-many or many-to-many join returns one row per related model,
+so the columns of the other tables repeat for each related row.
+`sum` and `avg` still count each row once.
+Own fields of the queried model count once per queried row.
+Related fields count once per row of their relation path, and for a many-to-many relation once per link.
+Fields reached through foreign keys only count once per row of the queried model.
+
+```python
+# an author rated 5 with books from 2000 and 2010, an author rated 3 without books,
+# a tag of priority 2 linked to both books
+await Author.objects.max("books__year")  # 2010
+await Author.objects.select_related("books").sum("rating")  # 8, once per author
+await Author.objects.sum(["rating", "books__year"])  # {"rating": 8, "books__year": 4010}
+await Book.objects.sum("tags__priority")  # 4, once per link
+await Book.objects.sum("author__rating")  # 10, once per book
+```
 
 
 ## count
