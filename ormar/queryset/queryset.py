@@ -1328,7 +1328,7 @@ class QuerySet(Generic[T]):
         columns = [
             AggregateColumn(
                 label=select_action.result_label,
-                column_name=select_action.column_label,
+                column_name=select_action.get_text_clause().name,
                 row_key_names=(
                     select_action.row_key_names()
                     if select_action.repeated_by(many_paths=many_paths)
