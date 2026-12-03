@@ -137,6 +137,10 @@
 
     Flattening without fields now works when only one field is left (e.g. after `exclude_fields()`). A many to many path like `"tags__name"` without `exclude_through=True` raises `QueryDefinitionError` that suggests it, instead of silently returning the through model ids, and `values_list("tags", flatten=True)` raises `QueryDefinitionError` instead of `IndexError`.
 
+* **`max()`, `min()`, `sum()` and `avg()` work on fields with a custom column name**
+
+    They take ormar field names like the rest of the API, but did not translate them to the column name in SQL, so `Player.objects.max("score")` on `score = ormar.Integer(name="user_score")` failed with an SQL error, also through relations (`select_related("league").max("league__level")`) and many to many through fields. The field name is now translated to its column.
+
 ### ⚡ Performance
 
 * **Rows of models without relations are built in one tight loop**

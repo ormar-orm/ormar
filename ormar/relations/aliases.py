@@ -24,8 +24,11 @@ def build_prefixed_columns(
     :return: tuple of labelled columns
     :rtype: tuple[Label[Any], ...]
     """
-    alias = f"{alias}_" if alias else ""
-    aliased_fields = {f"{alias}{x}" for x in fields} if fields else set()
+    aliased_fields = (
+        {prefixed_column_name(alias=alias, column_name=x) for x in fields}
+        if fields
+        else set()
+    )
     all_columns = (
         table.columns
         if not fields
@@ -35,7 +38,25 @@ def build_prefixed_columns(
             if col.name in fields or col.name in aliased_fields
         ]
     )
-    return tuple(column.label(f"{alias}{column.name}") for column in all_columns)
+    return tuple(
+        column.label(prefixed_column_name(alias=alias, column_name=column.name))
+        for column in all_columns
+    )
+
+
+def prefixed_column_name(alias: str, column_name: str) -> str:
+    """
+    Returns the label of a column in a select: its name prefixed with the
+    alias of its table, or the plain name for the table of the queried model.
+
+    :param alias: alias of the table, empty for the queried model
+    :type alias: str
+    :param column_name: database name of the column
+    :type column_name: str
+    :return: label of the column
+    :rtype: str
+    """
+    return f"{alias}_{column_name}" if alias else column_name
 
 
 # bytes of the blake2s digest of a relation path in its alias: 10 hex digits,
