@@ -87,6 +87,19 @@
     )
     ```
 
+* **Annotations: `QuerySet.annotate()` and `ormar.annotations_of()`**
+
+    `QuerySet.annotate(**expressions)` selects any expression (aggregates, `Func`, `Case`, arithmetic of fields) for each row under a name: read it with `ormar.annotations_of(model)`, return it from `values()` / `values_list()` and order by it with `order_by()`, also with `select_related()` and `limit()`. Annotations are not dumped or saved. See [annotations](queries/aggregations.md#annotations).
+
+    ```python
+    members = await Member.objects.annotate(
+        active=Count("bookings").filter(status="active")
+    ).order_by("-active").limit(20).all()
+    ormar.annotations_of(members[0])["active"]
+    ```
+
+    `order_by()` now checks a name without relations when it is called: one that is neither a field, a column nor an annotation raises `QueryDefinitionError` at `order_by()` instead of failing when the query runs.
+
 ### 🐛 Fixes
 
 * **Several filter groups in one `filter()` keep each other's joins**
@@ -104,6 +117,10 @@
 * **Transactions on an engine with `isolation_level="AUTOCOMMIT"` really open one**
 
     On MySQL and PostgreSQL `database.transaction()` stayed in autocommit, so a rollback undid nothing. It now opens a real transaction.
+
+* **`values_list(flatten=True)` counts the returned fields**
+
+    Flattening without fields now works when only one field is left (e.g. after `exclude_fields()`). A many to many path like `"tags__name"` without `exclude_through=True` raises `QueryDefinitionError` that suggests it, instead of silently returning the through model ids, and `values_list("tags", flatten=True)` raises `QueryDefinitionError` instead of `IndexError`.
 
 * **`max()`, `min()`, `sum()` and `avg()` work on fields with a custom column name**
 

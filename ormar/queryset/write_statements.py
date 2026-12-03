@@ -24,6 +24,7 @@ from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.actions.select_action import (
     expression_columns,
     expression_paths,
+    multi_row_relation,
 )
 from ormar.queryset.expressions import Expression, expression_clause
 from ormar.queryset.queries import FilterQuery
@@ -456,16 +457,17 @@ def forward_joins(model: type["Model"], path: list[str]) -> dict[str, ForwardJoi
     :return: joined tables by table alias
     :rtype: dict[str, ForwardJoin]
     """
+    multi_row = multi_row_relation(model=model, path=path)
+    if multi_row is not None:
+        raise QueryDefinitionError(
+            f"update() expressions read related models only through foreign "
+            f"keys, '{'__'.join(path)}' follows the reverse or many to many "
+            f"relation '{multi_row}', which can match many rows."
+        )
     joins: dict[str, ForwardJoin] = {}
     source_table: Any = model.ormar_config.table
     for index, relation in enumerate(path):
         field = cast("ForeignKeyField", model.ormar_config.model_fields[relation])
-        if field.is_multi or field.virtual or field.is_through:
-            raise QueryDefinitionError(
-                f"update() expressions read related models only through foreign "
-                f"keys, '{'__'.join(path)}' follows the reverse or many to many "
-                f"relation '{relation}', which can match many rows."
-            )
         alias = alias_for("__".join(path[: index + 1]))
         target_table = prefixed_table(alias=alias, table=field.to.ormar_config.table)
         joins[alias] = ForwardJoin(
