@@ -864,13 +864,17 @@ class Model(ModelRow):
         self._orm.clear()
         # excluded own fields hold None without validation, a not nullable one
         # keeps its current value instead of failing validation on the copy
-        excluded_not_null_fields = {
-            field_name
-            for field_name, field in self.ormar_config.model_fields.items()
-            if not field.is_relation
-            and not field.nullable
-            and field_name not in instance.model_fields_set
-        }
+        excluded_not_null_fields = (
+            {
+                field_name
+                for field_name, field in self.ormar_config.model_fields.items()
+                if not field.is_relation
+                and not field.nullable
+                and field_name not in instance.model_fields_set
+            }
+            if exclude
+            else None
+        )
         self.update_from_dict(instance.model_dump(exclude=excluded_not_null_fields))
         self._reset_change_tracking()
         return self
