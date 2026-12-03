@@ -10,6 +10,7 @@ from typing import (
     Awaitable,
     Callable,
     Iterable,
+    Iterator,
     Optional,
     TypeVar,
     Union,
@@ -514,6 +515,29 @@ def get_relationship_alias_model_and_str(
     return table_prefix, target_model, relation_str, is_through
 
 
+def relation_steps(
+    source_model: type["Model"], related_parts: list[str]
+) -> Iterator[tuple[str, "BaseField"]]:
+    """
+    Walks a relation path from ``source_model`` and yields every relation on
+    it with the dunder path leading to it, e.g. ``("posts", <posts field>)``
+    and ``("posts__categories", <categories field>)`` for
+    ``["posts", "categories"]`` from ``Author``.
+
+    :param source_model: model from which the relation path starts
+    :type source_model: type[Model]
+    :param related_parts: relation names of the path
+    :type related_parts: list[str]
+    :return: dunder paths and fields of the relations on the path
+    :rtype: Iterator[tuple[str, BaseField]]
+    """
+    target_model = source_model
+    for position, relation in enumerate(related_parts):
+        related_field = target_model.ormar_config.model_fields[relation]
+        yield "__".join(related_parts[: position + 1]), related_field
+        target_model = related_field.to
+
+
 def to_many_relation_paths(
     source_model: type["Model"], relation_paths: list[str]
 ) -> set[str]:
@@ -530,17 +554,14 @@ def to_many_relation_paths(
     :return: dunder paths of the relations holding many models
     :rtype: set[str]
     """
-    many_paths: set[str] = set()
-    for relation_path in relation_paths:
-        target_model = source_model
-        path_parts: list[str] = []
-        for relation in relation_path.split("__"):
-            related_field = target_model.ormar_config.model_fields[relation]
-            path_parts.append(relation)
-            if related_field.kind.many:
-                many_paths.add("__".join(path_parts))
-            target_model = related_field.to
-    return many_paths
+    return {
+        path
+        for relation_path in relation_paths
+        for path, related_field in relation_steps(
+            source_model=source_model, related_parts=relation_path.split("__")
+        )
+        if related_field.kind.many
+    }
 
 
 def resolve_implicit_through_relation(

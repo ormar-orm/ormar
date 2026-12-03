@@ -1282,27 +1282,10 @@ class QuerySet(Generic[T]):
             return await self.select_related(
                 related=missing_joins
             )._query_aggr_function(func_name=func_name, columns=columns)
-        many_paths = (
-            to_many_relation_paths(
-                source_model=self.model, relation_paths=self._select_related
-            )
-            if func_name in ["sum", "avg"]
-            else set()
-        )
-        aggregate_columns = [
-            AggregateColumn(
-                label=select_action.result_label,
-                column_name=select_action.get_text_clause().name,
-                row_key_names=(
-                    select_action.row_key_names()
-                    if select_action.repeated_by(many_paths=many_paths)
-                    else ()
-                ),
-            )
-            for select_action in select_actions
-        ]
         wrap = functools.partial(
-            aggregate_statement, func_name=func_name, columns=aggregate_columns
+            self._aggregate_statement,
+            func_name=func_name,
+            select_actions=select_actions,
         )
         template = self.build_select_template(
             variant=("aggregate", func_name, tuple(columns)), wrap=wrap
@@ -1313,6 +1296,48 @@ class QuerySet(Generic[T]):
             )
         values_by_column = dict(zip(columns, result.values()))  # type: ignore
         return values_by_column if len(columns) > 1 else values_by_column[columns[0]]
+
+    def _aggregate_statement(
+        self,
+        select: sqlalchemy.sql.Select,
+        func_name: str,
+        select_actions: list[SelectAction],
+    ) -> Any:
+        """
+        Wraps the read select into the aggregate statement, marking for ``sum``
+        and ``avg`` the columns whose rows a one-to-many or many-to-many join
+        repeats (see ``aggregate_statement``). Runs only when the statement is
+        not cached yet.
+
+        :param select: read select of the queryset
+        :type select: sqlalchemy.sql.Select
+        :param func_name: aggregate function name
+        :type func_name: str
+        :param select_actions: aggregated columns
+        :type select_actions: list[SelectAction]
+        :return: aggregate statement
+        :rtype: Any
+        """
+        many_paths = (
+            to_many_relation_paths(
+                source_model=self.model, relation_paths=self._select_related
+            )
+            if func_name in ["sum", "avg"]
+            else set()
+        )
+        columns = [
+            AggregateColumn(
+                label=select_action.result_label,
+                column_name=select_action.column_label,
+                row_key_names=(
+                    select_action.row_key_names()
+                    if select_action.repeated_by(many_paths=many_paths)
+                    else ()
+                ),
+            )
+            for select_action in select_actions
+        ]
+        return aggregate_statement(select=select, func_name=func_name, columns=columns)
 
     async def max(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
         """

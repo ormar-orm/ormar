@@ -22,6 +22,7 @@ from ormar.queryset.expressions import (
     expression_leaves,
     expression_whens,
 )
+from ormar.queryset.utils import relation_steps
 from ormar.relations.aliases import alias_for, prefixed_column_name
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -111,20 +112,16 @@ class SelectAction(QueryAction):
         :rtype: tuple[str, ...]
         """
         tables: list[tuple[str, type["Model"]]] = [("", self.source_model)]
-        target_model = self.source_model
-        path_parts: list[str] = []
-        for relation in self.related_parts:
-            related_field = target_model.ormar_config.model_fields[relation]
-            path_parts.append(relation)
-            relation_path = "__".join(path_parts)
+        for relation_path, related_field in relation_steps(
+            source_model=self.source_model, related_parts=self.related_parts
+        ):
             if related_field.is_multi:
                 through_model = related_field.through
                 through_path = f"{relation_path}__{through_model.get_name()}"
                 tables.append((alias_for(through_path), through_model))
-            target_model = related_field.to
-            tables.append((alias_for(relation_path), target_model))
+            tables.append((alias_for(relation_path), related_field.to))
         return tuple(
-            f"{table_prefix}_{column_name}" if table_prefix else column_name
+            prefixed_column_name(alias=table_prefix, column_name=column_name)
             for table_prefix, model in tables
             for column_name in model.ormar_config.pk.column_aliases()
         )
