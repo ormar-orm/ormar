@@ -22,6 +22,7 @@ from ormar.queryset.expressions import (
     expression_leaves,
     expression_whens,
 )
+from ormar.relations.aliases import prefixed_column_name
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar import ForeignKeyField, Model
@@ -53,10 +54,20 @@ class SelectAction(QueryAction):
     def get_target_field_type(self) -> Any:
         return self.target_model.ormar_config.model_fields[self.field_name].__type__
 
+    @property
+    def column_label(self) -> str:
+        """
+        :return: label of the column in the read select, its database name
+            prefixed with the alias of its table
+        :rtype: str
+        """
+        return prefixed_column_name(
+            alias=self.table_prefix,
+            column_name=self.target_model.get_column_alias(field_name=self.field_name),
+        )
+
     def get_text_clause(self) -> sqlalchemy.sql.expression.ColumnClause:
-        alias = f"{self.table_prefix}_" if self.table_prefix else ""
-        column_name = self.target_model.get_column_alias(field_name=self.field_name)
-        return sqlalchemy.column(f"{alias}{column_name}")
+        return sqlalchemy.column(self.column_label)
 
     def apply_func(
         self, func: Callable, use_label: bool = True
