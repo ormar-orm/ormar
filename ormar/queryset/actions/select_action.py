@@ -532,7 +532,7 @@ def multi_row_relation(model: type["Model"], path: list[str]) -> Optional[str]:
 
 
 def check_condition_path(
-    model: type["Model"], path: list[str], upsert: bool, owner: str
+    model: type["Model"], path: list[str], upsert: bool, owner: str, hint: str = ""
 ) -> None:
     """
     Allow ``When`` conditions and aggregate filters to read related models
@@ -548,6 +548,8 @@ def check_condition_path(
     :type upsert: bool
     :param owner: what the condition belongs to, for error messages
     :type owner: str
+    :param hint: appended to the error of a reverse or many to many relation
+    :type hint: str
     :raises QueryDefinitionError: if the path follows a reverse, many to many
         or through relation, or reads a related model in an upsert
     """
@@ -556,7 +558,7 @@ def check_condition_path(
         raise QueryDefinitionError(
             f"{owner} read related models only through foreign "
             f"keys, '{'__'.join(path)}' follows the reverse or many to many "
-            f"relation '{relation}'"
+            f"relation '{relation}'{hint}"
         )
     if upsert and path:
         raise QueryDefinitionError(
