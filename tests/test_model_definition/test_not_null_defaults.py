@@ -126,28 +126,32 @@ def deprecations(caught: list[warnings.WarningMessage]) -> list[str]:
     ]
 
 
-def test_flag_makes_literal_defaults_not_null():
-    columns = Setting.ormar_config.table.columns
-    for field_name in NOT_NULL_FIELDS:
-        field = Setting.ormar_config.model_fields[field_name]
-        assert not field.nullable, field_name
-        assert not field.sql_nullable, field_name
-        assert not columns[field_name].nullable, field_name
-        assert columns[field_name].server_default is not None, field_name
-    for field_name in ["notes", "token", "optional_name", "secret"]:
-        assert Setting.ormar_config.model_fields[field_name].nullable, field_name
-        assert columns[field_name].nullable, field_name
+@pytest.mark.parametrize("field_name", NOT_NULL_FIELDS)
+def test_flag_makes_literal_defaults_not_null(field_name):
+    field = Setting.ormar_config.model_fields[field_name]
+    column = Setting.ormar_config.table.columns[field_name]
+    assert not field.nullable
+    assert not field.sql_nullable
+    assert not column.nullable
+    assert column.server_default is not None
 
 
-def test_explicit_nullable_wins():
-    fields = Setting.ormar_config.model_fields
-    columns = Setting.ormar_config.table.columns
-    assert fields["optional_name"].nullable
-    assert columns["optional_name"].nullable
-    assert fields["column_only"].nullable
-    assert not columns["column_only"].nullable
-    assert not fields["nullable_column"].nullable
-    assert columns["nullable_column"].nullable
+@pytest.mark.parametrize(
+    "field_name,field_nullable,column_nullable",
+    [
+        ("notes", True, True),
+        ("token", True, True),
+        ("secret", True, True),
+        ("optional_name", True, True),
+        ("column_only", True, False),
+        ("nullable_column", False, True),
+    ],
+)
+def test_other_fields_and_explicit_nullable_keep_their_setting(
+    field_name, field_nullable, column_nullable
+):
+    assert Setting.ormar_config.model_fields[field_name].nullable is field_nullable
+    assert Setting.ormar_config.table.columns[field_name].nullable is column_nullable
 
 
 def test_pydantic_types_are_not_optional_under_the_flag():
@@ -189,13 +193,16 @@ def test_config_copy_passes_the_flag_on():
     assert base_ormar_config.copy().not_null_defaults is None
 
 
-def test_inherited_fields_follow_each_concrete_config():
-    for field_name in ["active", "revision"]:
-        assert not StrictEntry.ormar_config.model_fields[field_name].nullable
-        assert not StrictEntry.ormar_config.table.columns[field_name].nullable
-        assert StrictEntry.model_fields[field_name].annotation in (bool, int)
-        assert LooseEntry.ormar_config.model_fields[field_name].nullable
-        assert LooseEntry.ormar_config.table.columns[field_name].nullable
+@pytest.mark.parametrize("field_name,field_type", [("active", bool), ("revision", int)])
+def test_inherited_fields_follow_each_concrete_config(field_name, field_type):
+    assert not StrictEntry.ormar_config.model_fields[field_name].nullable
+    assert not StrictEntry.ormar_config.table.columns[field_name].nullable
+    assert StrictEntry.model_fields[field_name].annotation is field_type
+    assert LooseEntry.ormar_config.model_fields[field_name].nullable
+    assert LooseEntry.ormar_config.table.columns[field_name].nullable
+
+
+def test_inherited_fields_keep_parent_and_explicit_setting():
     assert BaseEntry.ormar_config.model_fields["active"].nullable
     assert StrictEntry.ormar_config.model_fields["note"].nullable
     assert StrictEntry.ormar_config.table.columns["note"].nullable
@@ -270,23 +277,22 @@ def test_unset_flag_warns_once_per_model_listing_the_fields():
     assert Article.ormar_config.model_fields["ready"].nullable
 
 
-def test_set_flag_does_not_warn():
-    metadata = sqlalchemy.MetaData()
+@pytest.mark.parametrize("flag", [True, False])
+def test_set_flag_does_not_warn(flag):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        for flag in (True, False):
 
-            class Order(ormar.Model):
-                ormar_config = base_ormar_config.copy(
-                    metadata=metadata,
-                    tablename=f"orders_{flag}",
-                    not_null_defaults=flag,
-                )
+        class Order(ormar.Model):
+            ormar_config = base_ormar_config.copy(
+                metadata=sqlalchemy.MetaData(),
+                tablename="orders",
+                not_null_defaults=flag,
+            )
 
-                id: int = ormar.Integer(primary_key=True)
-                paid: bool = ormar.Boolean(default=False)
+            id: int = ormar.Integer(primary_key=True)
+            paid: bool = ormar.Boolean(default=False)
 
-            assert Order.ormar_config.model_fields["paid"].nullable is not flag
+    assert Order.ormar_config.model_fields["paid"].nullable is not flag
 
 
 @pytest.mark.parametrize(
