@@ -1,5 +1,8 @@
+import asyncio
+
 import pytest
 from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncTransaction
 
 import ormar
 from ormar.databases.connection import DatabaseConnection
@@ -278,3 +281,159 @@ async def test_executor_reconnects_invalidated_connection():
             executor = QueryExecutor(connection, database.native_backend)
             rows = await executor.fetch_all(Team.ormar_config.table.select())
             assert isinstance(rows, list)
+
+
+class BeginFailed(Exception):
+    pass
+
+
+MYSQL_URL = "mysql+asyncmy://user:pass@127.0.0.1:1/db"
+
+
+@pytest.mark.parametrize(
+    "url, options, autocommit_switch",
+    [
+        # MySQL transactions switch the AUTOCOMMIT engine's connection with
+        # SET autocommit, also when the user asks for AUTOCOMMIT
+        (MYSQL_URL, {}, True),
+        (MYSQL_URL, {"isolation_level": "AUTOCOMMIT"}, True),
+        (MYSQL_URL, {"isolation_level": "autocommit"}, True),
+        # other isolation levels keep SQLAlchemy's transaction
+        (MYSQL_URL, {"isolation_level": "READ COMMITTED"}, False),
+        # SQLite sends BEGIN, PostgreSQL leaves an AUTOCOMMIT engine through
+        # SQLAlchemy's isolation level switch
+        ("sqlite+aiosqlite:///db.sqlite", {}, False),
+        ("postgresql+asyncpg://user:pass@127.0.0.1:1/db", {}, False),
+        (
+            "postgresql+asyncpg://user:pass@127.0.0.1:1/db",
+            {"isolation_level": "AUTOCOMMIT"},
+            False,
+        ),
+    ],
+)
+def test_autocommit_switch(url, options, autocommit_switch):
+    assert DatabaseConnection(url, **options).autocommit_switch is autocommit_switch
+
+
+@pytest.mark.asyncio
+async def test_transactions_on_user_autocommit_engine_roll_back():
+    table = Team.ormar_config.table
+    database = DatabaseConnection(ASYNC_DATABASE_URL, isolation_level="AUTOCOMMIT")
+    async with database, base_ormar_config.database:
+        before = await Team.objects.count()
+        with pytest.raises(BeginFailed):
+            async with database.transaction():
+                conn = database.get_transaction_connection()
+                await conn.execute(table.insert().values(name="rolled back"))
+                async with database.transaction():
+                    await conn.execute(table.insert().values(name="savepoint"))
+                raise BeginFailed()
+        assert await Team.objects.count() == before
+        async with database.transaction():
+            conn = database.get_transaction_connection()
+            await conn.execute(table.insert().values(name="committed"))
+            with pytest.raises(BeginFailed):
+                async with database.transaction():
+                    await conn.execute(table.insert().values(name="savepoint"))
+                    raise BeginFailed()
+        assert await Team.objects.count() == before + 1
+        await Team.objects.delete(name="committed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raise_errors", [True, False])
+async def test_failed_autocommit_restore_still_releases(monkeypatch, raise_errors):
+    database = DatabaseConnection(ASYNC_DATABASE_URL)
+
+    async def fail(connection, rollback):
+        raise BeginFailed()
+
+    async with database:
+        monkeypatch.setattr(database, "autocommit_switch", True)
+        monkeypatch.setattr(database, "_restore_autocommit", fail)
+        connection = await database.engine.connect().__aenter__()
+        if raise_errors:
+            with pytest.raises(BeginFailed):
+                await database.release_transaction_connection(
+                    connection, ended=True, raise_errors=True
+                )
+        else:
+            await database.release_transaction_connection(
+                connection, ended=False, raise_errors=False
+            )
+        assert connection.closed
+        assert database.engine.pool.checkedout() == 0  # type: ignore[attr-defined]
+
+
+async def assert_no_transaction_left(database: DatabaseConnection) -> None:
+    assert database.get_transaction_connection() is None
+    assert database.engine.pool.checkedout() == 0  # type: ignore[attr-defined]
+    teams = await Team.objects.count()
+    async with database.transaction():
+        await Team.objects.create(name="after")
+    assert await Team.objects.count() == teams + 1
+    await Team.objects.delete(name="after")
+
+
+@pytest.mark.asyncio
+async def test_transaction_that_fails_to_begin_returns_its_connection(monkeypatch):
+    database = base_ormar_config.database
+
+    async def fail(connection):
+        raise BeginFailed()
+
+    async with database:
+        with monkeypatch.context() as patch:
+            patch.setattr(database, "start_driver_transaction", fail)
+            with pytest.raises(BeginFailed):
+                await database.transaction().__aenter__()
+        await assert_no_transaction_left(database)
+
+
+@pytest.mark.asyncio
+async def test_transaction_cancelled_while_beginning_returns_its_connection(
+    monkeypatch,
+):
+    database = base_ormar_config.database
+    beginning = asyncio.Event()
+    left_in_task = []
+
+    async def hang(connection):
+        beginning.set()
+        await asyncio.Event().wait()
+
+    async def enter():
+        try:
+            await database.transaction().__aenter__()
+        except asyncio.CancelledError:
+            left_in_task.append(database.get_transaction_connection())
+            left_in_task.append(await Team.objects.count())
+            raise
+
+    async with database:
+        with monkeypatch.context() as patch:
+            patch.setattr(database, "start_driver_transaction", hang)
+            task = asyncio.create_task(enter())
+            await beginning.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert left_in_task == [None, await Team.objects.count()]
+        await assert_no_transaction_left(database)
+
+
+@pytest.mark.asyncio
+async def test_transaction_that_fails_to_commit_returns_its_connection(monkeypatch):
+    database = base_ormar_config.database
+
+    async def fail(transaction):
+        raise BeginFailed()
+
+    async with database:
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncTransaction, "commit", fail)
+            with pytest.raises(BeginFailed):
+                async with database.transaction():
+                    await Team.objects.create(name="not committed")
+        await assert_no_transaction_left(database)
+        assert not await Team.objects.filter(name="not committed").exists()

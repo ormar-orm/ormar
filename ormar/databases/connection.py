@@ -5,15 +5,22 @@ DatabaseConnection module - provides async database connection management.
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional, Type
 
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
 from sqlalchemy.engine.interfaces import Dialect
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncTransaction,
+    create_async_engine,
+)
+from sqlalchemy.pool import PoolResetState
 
 from ormar.databases.dialects import DialectRules, rules_for
-from ormar.databases.native.adapters import select_adapter
+from ormar.databases.native.adapters import ADAPTERS, DriverAdapter, select_adapter
+from ormar.databases.native.adapters.base import execute_mutex
 from ormar.databases.native.backend import NativeBackend
 from ormar.databases.native.compiler import NativeCompiler
 from ormar.databases.query_executor import QueryExecutor
@@ -67,6 +74,29 @@ class DatabaseConnection:
         self._autocommit_by_default = (
             "isolation_level" not in options and self.rules.autocommit_engine
         )
+        # the engine runs in AUTOCOMMIT, by default or set by the user, so a
+        # transaction has to switch its connection out of it
+        isolation_level = options.get("isolation_level")
+        self._engine_in_autocommit = self._autocommit_by_default or (
+            isinstance(isolation_level, str) and isolation_level.upper() == "AUTOCOMMIT"
+        )
+        #: transactions switch the driver connection's autocommit off and on
+        #: again with ``SET autocommit`` (see ``begin_transaction``)
+        self.autocommit_switch = (
+            self.rules.autocommit_switch and self._engine_in_autocommit
+        )
+        # With a native driver that can tell an idle connection apart, the
+        # pool's rollback of every returned connection is replaced by one
+        # that skips idle connections (see ``_reset_returned_connection``).
+        adapter_cls = ADAPTERS.get(make_url(url).get_driver_name())
+        self._lazy_reset_adapter: Optional[Type[DriverAdapter]] = (
+            adapter_cls
+            if native_execution
+            and adapter_cls is not None
+            and adapter_cls.lazy_pool_reset
+            and "pool_reset_on_return" not in options
+            else None
+        )
 
         self._global_transaction: Optional[Transaction] = None
         self._native_execution = native_execution
@@ -75,12 +105,16 @@ class DatabaseConnection:
     async def connect(self) -> None:
         """Connect to the database by creating the async engine."""
         if self._engine is None:
-            engine_options = (
-                {**self._options, "isolation_level": "AUTOCOMMIT"}
-                if self._autocommit_by_default
-                else self._options
-            )
+            engine_options = dict(self._options)
+            if self._autocommit_by_default:
+                engine_options["isolation_level"] = "AUTOCOMMIT"
+            if self._lazy_reset_adapter is not None:
+                engine_options["pool_reset_on_return"] = None
             self._engine = create_async_engine(self._url, **engine_options)
+            if self._lazy_reset_adapter is not None:
+                event.listen(
+                    self._engine.sync_engine, "reset", self._reset_returned_connection
+                )
             # Engine (or a view of the same engine/pool) in AUTOCOMMIT mode.
             # Standalone queries use this to avoid a BEGIN/COMMIT round-trip
             # per call, matching legacy `databases`-library semantics. Explicit
@@ -113,6 +147,36 @@ class DatabaseConnection:
                     self, force_rollback=self._force_rollback
                 )
                 await self._global_transaction.__aenter__()
+
+    def _reset_returned_connection(
+        self,
+        dbapi_connection: Any,
+        connection_record: Any,
+        reset_state: PoolResetState,
+    ) -> None:
+        """
+        Pool ``reset`` listener that replaces the pool's rollback on return
+        when the native adapter has ``lazy_pool_reset``. It rolls back the
+        same connections the pool would, except the ones the adapter knows
+        are idle::
+
+            await Album.objects.get(id=1)  # asyncmy: no ROLLBACK after the SELECT
+
+        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
+        :type dbapi_connection: Any
+        :param connection_record: pool record of the connection
+        :type connection_record: Any
+        :param reset_state: why and how the connection is reset
+        :type reset_state: PoolResetState
+        """
+        # Same conditions as the pool's own rollback: a connection that cannot
+        # be used from here is terminated instead, and one whose transaction
+        # SQLAlchemy just closed needs no second rollback.
+        if not reset_state.asyncio_safe or reset_state.transaction_was_reset:
+            return
+        assert self._lazy_reset_adapter is not None
+        if self._lazy_reset_adapter.needs_rollback_on_return(dbapi_connection):
+            dbapi_connection.rollback()
 
     async def _open_min_connections(self) -> None:
         """
@@ -195,6 +259,109 @@ class DatabaseConnection:
             await conn.execution_options(
                 isolation_level=conn.dialect.default_isolation_level
             )
+
+    async def begin_transaction(self, connection: AsyncConnection) -> AsyncTransaction:
+        """
+        Begin a transaction on a connection checked out from the main engine
+        for an outermost ``Transaction``.
+
+        A connection of an AUTOCOMMIT engine (the default on SQLite and MySQL,
+        or ``isolation_level="AUTOCOMMIT"``) has to leave autocommit, or
+        statements commit on their own and a rollback undoes nothing:
+
+        * SQLite sends ``BEGIN`` with any isolation level, or
+          ``RELEASE SAVEPOINT`` with no outer transaction commits;
+        * MySQL switches the driver connection with ``SET autocommit=0`` and
+          back in ``release_transaction_connection``, two statements instead
+          of SQLAlchemy's isolation level switch, which also sets the
+          isolation level and commits, and rolls back on return. Statements
+          after an implicit commit (DDL, ``TRUNCATE``) still run in a
+          transaction;
+        * other backends switch the connection to the server's default
+          isolation level, which the pool resets on checkin.
+
+        :param connection: connection checked out from the main engine
+        :type connection: AsyncConnection
+        :return: the begun transaction
+        :rtype: AsyncTransaction
+        """
+        leaves_autocommit = self.rules.explicit_begin or self.autocommit_switch
+        if self._engine_in_autocommit and not leaves_autocommit:
+            await connection.execution_options(
+                isolation_level=connection.dialect.default_isolation_level
+            )
+        transaction = await connection.begin()
+        # Issued after conn.begin() to avoid conflicting with SQLAlchemy's
+        # autobegin.
+        if self.rules.explicit_begin:
+            await connection.exec_driver_sql("BEGIN")
+        elif self.autocommit_switch:
+            await connection.exec_driver_sql("SET autocommit=0")
+        # Natively executed statements bypass SQLAlchemy, whose asyncpg
+        # adapter only starts the transaction on its own first statement.
+        await self.start_driver_transaction(connection=connection)
+        return transaction
+
+    async def release_transaction_connection(
+        self, connection: AsyncConnection, *, ended: bool, raise_errors: bool
+    ) -> None:
+        """
+        Give the connection of an outermost ``Transaction`` back to the pool,
+        on MySQL back in autocommit first. A connection whose autocommit could
+        not be switched back is invalidated, so the pool never hands it out
+        with autocommit off.
+
+        :param connection: connection the transaction ran on
+        :type connection: AsyncConnection
+        :param ended: the transaction was committed or rolled back; if not
+            (it failed to start, to commit or to roll back) it is rolled back
+            first, as ``SET autocommit=1`` would commit it
+        :type ended: bool
+        :param raise_errors: raise an error of switching autocommit back;
+            False while another error is raised, which it would replace
+        :type raise_errors: bool
+        """
+        try:
+            if self.autocommit_switch and not connection.invalidated:
+                await self._restore_autocommit(connection, rollback=not ended)
+        except Exception:
+            if raise_errors:
+                raise
+        finally:
+            await connection.close()
+
+    async def _restore_autocommit(
+        self, connection: AsyncConnection, *, rollback: bool
+    ) -> None:
+        """
+        Send ``SET autocommit=1`` on the driver connection, outside of
+        SQLAlchemy, which would begin a transaction for it and end that one
+        with a ``ROLLBACK``. The reply refreshes asyncmy's status flags, so
+        the pool reset sees the connection idle (see
+        ``_reset_returned_connection``).
+
+        :param connection: connection the transaction ran on
+        :type connection: AsyncConnection
+        :param rollback: send ``ROLLBACK`` first, for a transaction that may
+            still be open
+        :type rollback: bool
+        """
+        try:
+            raw = await connection.get_raw_connection()
+            driver: Any = raw.driver_connection
+            async with execute_mutex(raw):
+                # a task sharing the transaction's connection (``gather`` in
+                # the transaction) may have written after its COMMIT or
+                # ROLLBACK, which opened a new transaction that
+                # ``SET autocommit=1`` would commit
+                rollback = rollback or driver.get_transaction_status()
+                async with driver.cursor() as cursor:
+                    if rollback:
+                        await cursor.execute("ROLLBACK")
+                    await cursor.execute("SET autocommit=1")
+        except BaseException:
+            await connection.invalidate()
+            raise
 
     def transaction(self, force_rollback: bool = False) -> Transaction:
         """
