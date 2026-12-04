@@ -1,5 +1,6 @@
 from enum import Enum
 from typing import TYPE_CHECKING, Generic, Optional, TypeVar, Union, cast
+from weakref import ProxyTypes
 
 import ormar  # noqa I100
 from ormar.exceptions import RelationshipInstanceError  # noqa I100
@@ -197,9 +198,18 @@ class Relation(Generic[T]):
         # probe — when a hash collision lands on a stale entry we need that
         # probe to populate ``_to_remove`` so the next ``get()`` triggers
         # ``_clean_related``.
-        if self._find_existing(child) is None:
+        existing_index = self._find_existing(child)
+        if existing_index is None:
             proxy.append(child)
             self._owner.__dict__[relation_name] = proxy
+        elif (
+            type(proxy[existing_index]) in ProxyTypes and type(child) not in ProxyTypes
+        ):
+            # Re-registering the reverse side can provide a strong reference
+            # after the forward side inserted a weak proxy. Keep the child
+            # alive from the collection that owns it; its back-reference stays
+            # weak and does not create a cycle.
+            proxy[existing_index] = child
 
     def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:
         """

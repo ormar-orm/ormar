@@ -1,4 +1,5 @@
-from typing import Optional
+import pickle
+from typing import ForwardRef, Optional
 
 import pytest
 import pytest_asyncio
@@ -22,6 +23,9 @@ class Course(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=50)
+    students: Optional[list[Student]] = ormar.ManyToMany(
+        Student, through=ForwardRef("Enrollment"), related_name="courses"
+    )
 
 
 class Enrollment(ormar.Model):
@@ -34,6 +38,9 @@ class Enrollment(ormar.Model):
         Course, primary_key=True, name="course_id", related_name="enrollments"
     )
     grade: Optional[int] = ormar.Integer(nullable=True)
+
+
+Course.update_forward_refs()
 
 
 class Profile(ormar.Model):
@@ -91,6 +98,25 @@ async def test_link_table_crud_and_queries():
     assert await math.enrollments.count() == 2
     await fetched.delete()
     assert await Enrollment.objects.count() == 1
+
+
+@pytest.mark.asyncio
+async def test_select_related_through_model_with_composite_pk_can_be_pickled():
+    student = await Student.objects.create(name="Ann")
+    course = await Course.objects.create(title="Math")
+    await course.students.add(student)
+
+    loaded = await Student.objects.select_related(["enrollments", "courses"]).get(
+        id=student.id
+    )
+
+    restored = pickle.loads(pickle.dumps(loaded))
+
+    enrollment = restored.enrollments[0]
+    assert enrollment.student.id == student.id
+    assert enrollment.course.id == course.id
+    assert enrollment.pk == (student.id, course.id)
+    assert [related_course.id for related_course in restored.courses] == [course.id]
 
 
 @pytest.mark.asyncio
