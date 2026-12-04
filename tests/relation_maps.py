@@ -1,0 +1,49 @@
+"""Reference relation maps for comparing with the default relation map."""
+
+from typing import Any
+
+import ormar
+
+
+def expanded_tree(model: type[ormar.Model], ancestors: tuple = ()) -> dict:
+    """
+    Reference relation tree with every path spelled out: a relation is
+    followed unless its target is on the path above the current model or it
+    points to an unresolved forward reference::
+
+        expanded_tree(model=Book)  # -> {"author": {"country": ...}, "tags": ...}
+
+    :param model: model of the current node
+    :type model: type[ormar.Model]
+    :param ancestors: models on the path above the current node
+    :type ancestors: tuple
+    :return: nested dict of relation names, ``...`` at the leaves
+    :rtype: dict
+    """
+    tree: dict = {}
+    for relation in sorted(model.extract_related_names()):
+        field = model.ormar_config.model_fields[relation]
+        if field.has_unresolved_forward_refs() or field.to in ancestors:
+            continue
+        tree[relation] = (
+            expanded_tree(model=field.to, ancestors=(*ancestors, model)) or Ellipsis
+        )
+    return tree
+
+
+def relation_map_to_dict(relation_map: Any) -> dict:
+    """
+    Spells out a relation map (a ``PathRelationMap`` node) as a nested dict::
+
+        relation_map_to_dict(relation_map=Book._default_relation_map())
+        # -> {"author": {"country": ...}, "tags": ...}
+
+    :param relation_map: relation map to expand
+    :type relation_map: Any
+    :return: nested dict of relation names, ``...`` at the leaves
+    :rtype: dict
+    """
+    return {
+        relation: Ellipsis if child is Ellipsis else relation_map_to_dict(child)
+        for relation, child in relation_map.items()
+    }

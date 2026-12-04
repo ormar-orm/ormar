@@ -2,7 +2,6 @@
 import json
 import re
 import typing
-import warnings
 from typing import Any, ForwardRef, Optional
 
 import pydantic
@@ -11,16 +10,9 @@ from fastapi import FastAPI
 
 import ormar
 from ormar.models import recursive_schema, traversal
-from ormar.models.mixins.relation_mixin import build_relation_tree
-from ormar.models.traversal import (
-    NO_ANCESTORS,
-    PathRelationMap,
-    RelationTraversalSettings,
-    relation_paths,
-    set_relation_traversal,
-)
-from ormar.warnings import OrmarDeprecationWarning
+from ormar.models.traversal import NO_ANCESTORS, PathRelationMap, relation_paths
 from tests.lifespan import init_tests
+from tests.relation_maps import expanded_tree
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -148,48 +140,6 @@ class Pending(ormar.Model):
 create_test_database = init_tests(base_ormar_config)
 
 
-def dump_in_mode(root: ormar.Model, mode: str, **kwargs: Any) -> dict:
-    """
-    Dumps a model with the given relation traversal mode.
-
-    :param root: model to dump
-    :type root: ormar.Model
-    :param mode: ``map`` or ``instance``
-    :type mode: str
-    :return: dump of the model
-    :rtype: dict
-    """
-    previous = RelationTraversalSettings.mode
-    RelationTraversalSettings.mode = mode
-    try:
-        return root.model_dump(**kwargs)
-    finally:
-        RelationTraversalSettings.mode = previous
-
-
-def expanded_tree(model: type[ormar.Model], ancestors: tuple = ()) -> dict:
-    """
-    Reference relation tree with every path spelled out: a relation is
-    followed unless its target is on the path above the current model.
-
-    :param model: model of the current node
-    :type model: type[ormar.Model]
-    :param ancestors: models on the path above the current node
-    :type ancestors: tuple
-    :return: nested dict of relation names, ``...`` at the leaves
-    :rtype: dict
-    """
-    tree: dict = {}
-    for relation in sorted(model.extract_related_names()):
-        target = model.ormar_config.model_fields[relation].to
-        if target in ancestors:
-            continue
-        tree[relation] = (
-            expanded_tree(model=target, ancestors=(*ancestors, model)) or Ellipsis
-        )
-    return tree
-
-
 def repeated_models(
     dump: dict, model: type[ormar.Model], ancestors: tuple = ()
 ) -> list:
@@ -269,19 +219,8 @@ def ring() -> RingA:
     return ring_a
 
 
-def test_old_tree_is_wrong_on_mutual_graph() -> None:
-    wrong = [
-        model
-        for model in MUTUAL
-        if build_relation_tree(model=model) != expanded_tree(model=model)
-    ]
-    assert wrong
-
-
 @pytest.mark.parametrize("root_index", range(MUTUAL_SIZE))
-def test_mutual_graph_dump_matches_expanded_tree(
-    root_index: int, instance_traversal: None
-) -> None:
+def test_mutual_graph_dump_matches_expanded_tree(root_index: int) -> None:
     instances = mutual_instances()
     root = instances[root_index]
     dump = root.model_dump()
@@ -289,28 +228,22 @@ def test_mutual_graph_dump_matches_expanded_tree(
     assert repeated_models(dump=dump, model=type(root)) == []
 
 
-def test_mutual_graph_old_dump_repeats_models(map_traversal: None) -> None:
-    dumps = [(type(root), root.model_dump()) for root in mutual_instances()]
-    repeated = [
-        path
-        for model, dump in dumps
-        for path in repeated_models(dump=dump, model=model)
-    ]
-    assert repeated
+def test_repeated_models_finds_a_model_repeated_on_the_path() -> None:
+    dump = manuscript().model_dump(relation_map={"author": {"written": ...}})
+    assert repeated_models(dump=dump, model=Manuscript) == ["written"]
 
 
 @pytest.mark.parametrize(
     "factory", [employees, manuscript, ring], ids=["self", "two_fks_m2m", "ring"]
 )
-def test_dump_equals_old_dump_where_old_tree_is_right(factory: Any) -> None:
+def test_dump_matches_expanded_tree(factory: Any) -> None:
     root = factory()
-    assert build_relation_tree(model=type(root)) == expanded_tree(model=type(root))
-    assert dump_in_mode(root=root, mode="instance") == dump_in_mode(
-        root=root, mode="map"
+    assert root.model_dump() == root.model_dump(
+        relation_map=expanded_tree(model=type(root))
     )
 
 
-def test_self_relations(instance_traversal: None) -> None:
+def test_self_relations() -> None:
     dump = employees().model_dump()
     assert dump["manager"]["name"] == "boss"
     assert "manager" not in dump["manager"]
@@ -319,7 +252,7 @@ def test_self_relations(instance_traversal: None) -> None:
     assert [coworker["name"] for coworker in dump["coworkers"]] == ["peer"]
 
 
-def test_two_fks_to_one_model_and_reverse(instance_traversal: None) -> None:
+def test_two_fks_to_one_model_and_reverse() -> None:
     draft = manuscript()
     dump = draft.model_dump()
     assert dump["author"] == {"id": 1, "name": "Ann"}
@@ -330,7 +263,7 @@ def test_two_fks_to_one_model_and_reverse(instance_traversal: None) -> None:
     assert "editor" not in writer_dump["written"][0]
 
 
-def test_cycle_stops_at_repeated_model(instance_traversal: None) -> None:
+def test_cycle_stops_at_repeated_model() -> None:
     dump = ring().model_dump()
     ring_b = dump["ring_bs"][0]
     assert "ring_a" not in ring_b
@@ -350,10 +283,10 @@ def test_cycle_stops_at_repeated_model(instance_traversal: None) -> None:
         {"exclude_none": True},
     ],
 )
-def test_include_exclude_unchanged(selector: dict) -> None:
+def test_include_exclude_match_expanded_tree(selector: dict) -> None:
     root = manuscript()
-    assert dump_in_mode(root=root, mode="instance", **selector) == dump_in_mode(
-        root=root, mode="map", **selector
+    assert root.model_dump(**selector) == root.model_dump(
+        relation_map=expanded_tree(model=type(root)), **selector
     )
 
 
@@ -406,47 +339,8 @@ def test_relation_paths_respect_depth() -> None:
     ]
 
 
-def test_unknown_mode() -> None:
-    with pytest.raises(ValueError, match="Unknown relation traversal mode"):
-        set_relation_traversal(mode="tree")
-
-
-def test_instance_is_the_default_and_map_is_deprecated() -> None:
-    assert traversal.DEFAULT_RELATION_TRAVERSAL == "instance"
-    previous = RelationTraversalSettings.mode
-    try:
-        with pytest.warns(DeprecationWarning, match="'map' relation traversal"):
-            set_relation_traversal(mode="map")
-        assert RelationTraversalSettings.mode == "map"
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            set_relation_traversal(mode="instance")
-        assert traversal.instance_traversal_enabled()
-    finally:
-        RelationTraversalSettings.mode = previous
-
-
-@pytest.mark.parametrize(
-    "value, mode, deprecated",
-    [(None, "instance", False), ("instance", "instance", False), ("map", "map", True)],
-)
-def test_mode_from_environment(
-    monkeypatch: pytest.MonkeyPatch, value: Optional[str], mode: str, deprecated: bool
-) -> None:
-    if value is None:
-        monkeypatch.delenv(traversal.RELATION_TRAVERSAL_ENV, raising=False)
-    else:
-        monkeypatch.setenv(traversal.RELATION_TRAVERSAL_ENV, value)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        assert traversal.relation_traversal_from_environment() == mode
-    assert [item.category for item in caught] == (
-        [OrmarDeprecationWarning] if deprecated else []
-    )
-
-
 @pytest.mark.asyncio
-async def test_save_related_and_load_all(instance_traversal: None) -> None:
+async def test_save_related_and_load_all() -> None:
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             draft = manuscript()
@@ -483,7 +377,7 @@ async def raw_row_count(queryset: Any) -> int:
 
 
 @pytest.mark.asyncio
-async def test_forward_follow_does_not_multiply_rows(instance_traversal: None) -> None:
+async def test_forward_follow_does_not_multiply_rows() -> None:
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             author = await Writer.objects.create(name="Ann")
@@ -534,9 +428,7 @@ def schema_models(schema: Any) -> set:
 
 
 @pytest.mark.parametrize("root_index", range(MUTUAL_SIZE))
-def test_recursive_pydantic_accepts_the_dump(
-    root_index: int, instance_traversal: None
-) -> None:
+def test_recursive_pydantic_accepts_the_dump(root_index: int) -> None:
     instances = mutual_instances()
     root = instances[root_index]
     schema = type(root).get_pydantic()
@@ -546,7 +438,7 @@ def test_recursive_pydantic_accepts_the_dump(
     assert len(schema_models(schema=schema)) <= relation_count + 1
 
 
-def test_recursive_pydantic_omits_back_relation(instance_traversal: None) -> None:
+def test_recursive_pydantic_omits_back_relation() -> None:
     schema = Manuscript.get_pydantic(omit_back_relations=True)
     author = schema.model_fields["author"].annotation
     author_schema = typing.get_args(author)[0]
@@ -560,7 +452,7 @@ def test_recursive_pydantic_omits_back_relation(instance_traversal: None) -> Non
     }
 
 
-def test_recursive_pydantic_self_reference(instance_traversal: None) -> None:
+def test_recursive_pydantic_self_reference() -> None:
     schema = Employee.get_pydantic()
     middle = employees()
     assert schema.model_validate(middle.model_dump()).manager.name == "boss"
@@ -574,7 +466,7 @@ def test_recursive_pydantic_self_reference(instance_traversal: None) -> None:
     assert nested.manager.manager.name == "c"
 
 
-def test_recursive_pydantic_selectors_and_depth(instance_traversal: None) -> None:
+def test_recursive_pydantic_selectors_and_depth() -> None:
     included = Manuscript.get_pydantic(include={"id": ..., "author": {"name"}})
     assert set(included.model_fields) == {"id", "author"}
     author_schema = typing.get_args(included.model_fields["author"].annotation)[0]
@@ -587,7 +479,7 @@ def test_recursive_pydantic_selectors_and_depth(instance_traversal: None) -> Non
     assert flat.model_validate({"id": 1, "title": "x", "author": {"id": 5}}).author == 5
 
 
-def test_recursive_pydantic_openapi(instance_traversal: None) -> None:
+def test_recursive_pydantic_openapi() -> None:
     app = FastAPI()
     for model in (*MUTUAL, Employee, Manuscript, RingA):
         app.add_api_route(
@@ -604,15 +496,11 @@ def test_recursive_pydantic_openapi(instance_traversal: None) -> None:
     assert len(components) < 100
 
 
-def test_recursive_pydantic_skips_unresolved_forward_refs(
-    instance_traversal: None,
-) -> None:
+def test_recursive_pydantic_skips_unresolved_forward_refs() -> None:
     assert set(Pending.get_pydantic().model_fields) == {"id"}
 
 
-def test_recursive_pydantic_without_back_relation_variants(
-    instance_traversal: None,
-) -> None:
+def test_recursive_pydantic_without_back_relation_variants() -> None:
     schema = Manuscript.get_pydantic(omit_back_relations=False)
     author_schema = typing.get_args(schema.model_fields["author"].annotation)[0]
     assert set(author_schema.model_fields) == {"id", "name", "written", "edited"}
@@ -668,9 +556,7 @@ def openapi_document(models: list[type[ormar.Model]]) -> str:
     return json.dumps(app.openapi(), sort_keys=True)
 
 
-def test_openapi_does_not_depend_on_the_order_of_calls(
-    instance_traversal: None,
-) -> None:
+def test_openapi_does_not_depend_on_the_order_of_calls() -> None:
     models: list[type[ormar.Model]] = [Manuscript, Writer, Label, Employee, *MUTUAL]
     reset_generated_schemas()
     forward = openapi_document(models=models)
@@ -680,7 +566,7 @@ def test_openapi_does_not_depend_on_the_order_of_calls(
     assert "Writer_nested" in json.loads(forward)["components"]["schemas"]
 
 
-def test_generated_names(instance_traversal: None) -> None:
+def test_generated_names() -> None:
     reset_generated_schemas()
     assert Manuscript.get_pydantic().__name__ == "Manuscript"
     assert Manuscript.get_pydantic() is Manuscript.get_pydantic()
@@ -696,7 +582,7 @@ def test_generated_names(instance_traversal: None) -> None:
     assert SameNameWriter.get_pydantic().__name__ == "Writer_2"
 
 
-def test_variant_keeps_its_name_when_rebuilt(instance_traversal: None) -> None:
+def test_variant_keeps_its_name_when_rebuilt() -> None:
     schema = Label.get_pydantic()
     traversal.RelationGraph.changed()
     rebuilt = Label.get_pydantic()
@@ -711,28 +597,9 @@ def test_canonical_selector_ignores_order() -> None:
     assert recursive_schema.canonical(["a", "b"]) == "{a:...,b:...}"
 
 
-def test_recursive_pydantic_validates_cyclic_instances(
-    instance_traversal: None,
-) -> None:
+def test_recursive_pydantic_validates_cyclic_instances() -> None:
     middle = employees()
     validated = Employee.get_pydantic().model_validate(middle)
     assert validated.manager.name == "boss"
     assert validated.reports[0].name == "junior"
     assert validated.model_dump(exclude_unset=True) == middle.model_dump()
-
-
-def test_recursive_pydantic_in_map_mode_with_new_parameters(
-    map_traversal: None,
-) -> None:
-    shallow = Manuscript.get_pydantic(max_depth=1)
-    assert shallow.__name__ == "Manuscript_depth1"
-    assert "author" in Manuscript.get_pydantic(omit_back_relations=False).model_fields
-
-
-def test_map_mode_keeps_the_old_follow_and_schema(map_traversal: None) -> None:
-    assert Manuscript._follow_relation_paths() == Manuscript._iterate_related_models()
-    assert "labels" in Manuscript._follow_relation_paths()
-    assert "labels" not in Manuscript._follow_relation_paths(max_depth=5)
-    flat = Manuscript.get_pydantic(flatten_fields="author")
-    assert flat is Manuscript.get_pydantic(flatten_fields="author")
-    assert flat.model_validate({"id": 1, "title": "x", "author": {"id": 5}}).author == 5

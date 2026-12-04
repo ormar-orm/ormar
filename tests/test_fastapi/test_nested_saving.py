@@ -6,8 +6,8 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 import ormar
-from ormar.queryset.utils import translate_list_to_dict
 from tests.lifespan import init_tests, lifespan
+from tests.relation_maps import expanded_tree
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -68,7 +68,7 @@ def auto_exclude_id_field(to_exclude: Any) -> Union[dict, set]:
 
 
 def generate_exclude_for_ids(model: type[ormar.Model]) -> dict:
-    to_exclude_base = translate_list_to_dict(model._iterate_related_models())
+    to_exclude_base = expanded_tree(model=model)
     return cast(dict, auto_exclude_id_field(to_exclude=to_exclude_base))
 
 

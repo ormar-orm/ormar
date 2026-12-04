@@ -1,7 +1,5 @@
 import copy
-import string
 from functools import partial
-from random import choices
 from typing import TYPE_CHECKING, Annotated, Any, Optional, Union, cast
 
 import pydantic
@@ -10,16 +8,13 @@ from pydantic._internal._decorators import DecoratorInfos
 
 from ormar.fields import BaseField, ForeignKeyField, ManyToManyField
 from ormar.models.excludable import (
-    FlattenMap,
     filter_not_excluded_fields,
     normalize_to_dict,
     resolve_flatten_map,
-    skip_ellipsis,
 )
 from ormar.models.helpers.pydantic import extract_pk_value
 from ormar.models.mixins.relation_mixin import RelationMixin  # noqa: I100, I202
 from ormar.models.recursive_schema import RecursiveSchemaBuilder
-from ormar.models.traversal import instance_traversal_enabled
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar import Model
@@ -27,8 +22,6 @@ if TYPE_CHECKING:  # pragma: no cover
 
 
 class PydanticMixin(RelationMixin):
-    __cache__: dict[tuple[type, str, str, str], type[pydantic.BaseModel]] = {}
-
     if TYPE_CHECKING:  # pragma: no cover
         __pydantic_decorators__: DecoratorInfos
 
@@ -43,7 +36,7 @@ class PydanticMixin(RelationMixin):
         ] = None,
         flatten_all: bool = False,
         max_depth: Optional[int] = None,
-        omit_back_relations: Optional[bool] = None,
+        omit_back_relations: bool = False,
     ) -> type[pydantic.BaseModel]:
         """
         Returns a pydantic model out of ormar model.
@@ -78,7 +71,7 @@ class PydanticMixin(RelationMixin):
         :param omit_back_relations: leave the relation back to the parent out
             of nested models (one nested model per (model, relation) pair),
             False by default (one nested model per model)
-        :type omit_back_relations: Optional[bool]
+        :type omit_back_relations: bool
         :raises QueryDefinitionError: on invalid flatten paths or when a
             flattened relation has sub-field include/exclude
         """
@@ -91,130 +84,31 @@ class PydanticMixin(RelationMixin):
             flatten_map.check_vs_selector(normalize_to_dict(include), "include")
             flatten_map.check_vs_selector(normalize_to_dict(exclude), "exclude")
 
-        if (
-            instance_traversal_enabled()
-            or max_depth is not None
-            or omit_back_relations is not None
-        ):
-            return RecursiveSchemaBuilder(
-                omit_back_relations=bool(omit_back_relations)
-            ).build(
-                model=cls,
-                include=include,
-                exclude=exclude,
-                flatten_map=flatten_map,
-                max_depth=max_depth,
-            )
-        return cls._convert_ormar_to_pydantic(
+        return RecursiveSchemaBuilder(omit_back_relations=omit_back_relations).build(
+            model=cls,
             include=include,
             exclude=exclude,
             flatten_map=flatten_map,
-            relation_map=cls._relation_tree(),
+            max_depth=max_depth,
         )
 
     @classmethod
-    def _convert_ormar_to_pydantic(
-        cls,
-        relation_map: dict[str, Any],
-        include: Union[set, dict, None] = None,
-        exclude: Union[set, dict, None] = None,
-        flatten_map: Optional[FlattenMap] = None,
-    ) -> type[pydantic.BaseModel]:
-        include = normalize_to_dict(include)
-        exclude = normalize_to_dict(exclude)
-        fields_dict: dict[str, Any] = dict()
-        defaults: dict[str, Any] = dict()
-        fields_to_process = filter_not_excluded_fields(
-            fields={*cls.ormar_config.model_fields.keys()},
-            include=include,
-            exclude=exclude,
-        )
-        fields_to_process.sort(
-            key=lambda x: list(cls.ormar_config.model_fields.keys()).index(x)
-        )
+    def _determine_pydantic_field_type(cls, name: str, defaults: dict) -> Any:
+        """
+        Returns the pydantic annotation of a non relation field and registers
+        its default value in the defaults of the generated pydantic model.
 
-        cache_key = (cls, str(include), str(exclude), str(flatten_map))
-        if cache_key in cls.__cache__:
-            return cls.__cache__[cache_key]
-
-        for name in fields_to_process:
-            field = cls._determine_pydantic_field_type(
-                name=name,
-                defaults=defaults,
-                include=include,
-                exclude=exclude,
-                flatten_map=flatten_map,
-                relation_map=relation_map,
-            )
-            if field is not None:
-                fields_dict[name] = field
-        model = type(
-            f"{cls.__name__}_{''.join(choices(string.ascii_uppercase, k=3))}",
-            (pydantic.BaseModel,),
-            {"__annotations__": fields_dict, **defaults},
-        )
-        model = cast(type[pydantic.BaseModel], model)
-        cls._copy_computed_fields(model=model, include=include, exclude=exclude)
-        cls._copy_field_validators(model=model)
-        cls.__cache__[cache_key] = model
-        return model
-
-    @classmethod
-    def _determine_pydantic_field_type(
-        cls,
-        name: str,
-        defaults: dict,
-        include: Union[set, dict, None],
-        exclude: Union[set, dict, None],
-        flatten_map: Optional[FlattenMap],
-        relation_map: dict[str, Any],
-    ) -> Any:
+        :param name: name of the field
+        :type name: str
+        :param defaults: default values of the generated pydantic model
+        :type defaults: dict
+        :return: pydantic annotation of the field
+        :rtype: Any
+        """
         field = cls.ormar_config.model_fields[name]
-        target: Any = None
-        if field.is_relation and name in relation_map:
-            if flatten_map and flatten_map.is_field_flattened(name):
-                target = cls._determine_flattened_relation_field_type(
-                    name=name, field=field, defaults=defaults
-                )
-            else:
-                target = cls._determined_included_relation_field_type(
-                    name=name,
-                    field=field,
-                    include=include,
-                    exclude=exclude,
-                    flatten_map=flatten_map.descend(name) if flatten_map else None,
-                    defaults=defaults,
-                    relation_map=relation_map,
-                )
-        elif not field.is_relation:
-            defaults[name] = cls.model_fields[name].default  # type: ignore
-            target = field.__type__
-        if target is not None and field.nullable:
-            target = Optional[target]
-        return target
-
-    @classmethod
-    def _determined_included_relation_field_type(
-        cls,
-        name: str,
-        field: Union[BaseField, ForeignKeyField, ManyToManyField],
-        include: Union[set, dict, None],
-        exclude: Union[set, dict, None],
-        flatten_map: Optional[FlattenMap],
-        defaults: dict,
-        relation_map: dict[str, Any],
-    ) -> Any:
-        target = field.to._convert_ormar_to_pydantic(
-            include=skip_ellipsis(include, name),
-            exclude=skip_ellipsis(exclude, name),
-            flatten_map=flatten_map,
-            relation_map=cast(
-                dict[str, Any], skip_ellipsis(relation_map, name, default=dict())
-            ),
-        )
-        return cls._wrap_relation_field_type(
-            name=name, field=field, target=target, defaults=defaults
-        )
+        defaults[name] = cls.model_fields[name].default  # type: ignore
+        target = field.__type__
+        return Optional[target] if field.nullable else target
 
     @classmethod
     def _determine_flattened_relation_field_type(
@@ -310,17 +204,13 @@ class PydanticMixin(RelationMixin):
             model.__pydantic_decorators__.computed_fields[name] = copy.copy(decorator)
 
     @classmethod
-    def _copy_field_validators(
-        cls, model: type[pydantic.BaseModel], rebuild: bool = True
-    ) -> None:
+    def _copy_field_validators(cls, model: type[pydantic.BaseModel]) -> None:
         """
         Copy field validators from ormar model to generated pydantic model.
+        The model is rebuilt later, when its forward references are resolved.
 
         :param model: pydantic model generated from the ormar model
         :type model: type[pydantic.BaseModel]
-        :param rebuild: rebuild the model right away, False when its forward
-            references are resolved later
-        :type rebuild: bool
         """
         filed_names = list(model.model_fields.keys())
         cls.copy_selected_validators_type(
@@ -338,8 +228,6 @@ class PydanticMixin(RelationMixin):
         model.__pydantic_decorators__.model_validators.update(
             copy.deepcopy(model_validators)
         )
-        if rebuild:
-            model.model_rebuild(force=True)
 
     @classmethod
     def copy_selected_validators_type(
