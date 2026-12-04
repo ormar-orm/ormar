@@ -93,7 +93,10 @@ def aggregate_statement(
     A one-to-many or many-to-many join repeats the rows of the other tables, so
     a column with ``row_key_names`` is aggregated over the distinct rows it is
     read from, identified by the primary keys on its relation path. Every
-    column then gets its own subquery, all in one statement::
+    column then gets its own subquery, all in one statement. In the example
+    below, from ``Writer.objects.sum(["rating", "articles__score"])``,
+    ``<alias>`` is the alias of the joined ``articles`` table (see
+    ``alias_for``), which prefixes the labels of its columns::
 
         SELECT (
             SELECT sum(rating) FROM (
@@ -101,7 +104,7 @@ def aggregate_statement(
             ) AS distinct_rows_0
         ) AS rating,
         (
-            SELECT sum(t1a2b3c4d5_score) FROM (<select>) AS subquery_for_sum_1
+            SELECT sum(<alias>_score) FROM (<select>) AS subquery_for_sum_1
         ) AS articles__score
 
     :param select: read select of the queryset

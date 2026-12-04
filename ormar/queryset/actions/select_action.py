@@ -104,9 +104,10 @@ class SelectAction(QueryAction):
         Returns the labels of the primary key columns of the queried model and of
         every table joined on the way to the column, through tables of many to
         many relations included. Together they identify one row of the related
-        model the column is read from, e.g. ``("id", "t1a2b3c4d5_id")`` for
-        ``articles__score`` from ``Writer``, so the rows repeated by other joins
-        can be dropped.
+        model the column is read from, so the rows repeated by other joins can
+        be dropped. For ``articles__score`` from ``Writer`` these are ``"id"``
+        of the writer and ``"<alias>_id"`` of the article, where ``<alias>`` is
+        the alias of the joined ``articles`` table (see ``alias_for``).
 
         :return: primary key column labels in the joined select
         :rtype: tuple[str, ...]
