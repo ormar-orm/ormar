@@ -37,6 +37,7 @@ class Article(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     score: int = ormar.Integer()
     writer: Optional[Writer] = ormar.ForeignKey(Writer, related_name="articles")
+    writer_alt: Optional[Writer] = ormar.ForeignKey(Writer, related_name="alt_articles")
     topics = ormar.ManyToMany(Topic, through=ArticleTopic, related_name="articles")
 
 
@@ -99,6 +100,12 @@ async def aggregate(queryset_factory, func_name, columns):
             "writer__rating",
             {"max": 8, "min": 5, "sum": 18, "avg": 6},
             id="forward",
+        ),
+        pytest.param(
+            lambda writer: Article.objects.select_related("writer_alt"),
+            "writer__rating",
+            {"max": 8, "min": 5, "sum": 18, "avg": 6},
+            id="forward-other-relation-name-starts-with-it",
         ),
         pytest.param(
             lambda writer: Writer.objects,

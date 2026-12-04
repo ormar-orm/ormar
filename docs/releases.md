@@ -149,6 +149,8 @@
 
     `Author.objects.max("posts__score")` failed with an SQL error unless the relation was joined with `select_related()` or a filter. The aggregate joins the relations of its columns now, like `values()` and filters do.
 
+    A relation whose name starts with the name of another one (`team` and `teams`) no longer hides it: with `select_related("teams")`, `max("team__score")` did not join `team` and failed with an SQL error.
+
 ### ⚡ Performance
 
 * **Rows of models without relations are built in one tight loop**
