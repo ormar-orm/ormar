@@ -117,6 +117,10 @@
 
 ### 🐛 Fixes
 
+* **`~` on a filter group returns a negated copy**
+
+    `~group` negated the group in place, so `group` itself excluded its rows afterwards. The original group is left unchanged now.
+
 * **`load_all(exclude=...)` works with excluded own fields that have `nullable=False`**
 
     Excluding such a field of the model raised `ValidationError`, as the reload copied its `None` back with validation. Now the field keeps its current value, including a local change that was not saved yet; other excluded own fields are still set to `None`. Excluded fields of related models behave as before.

@@ -1,5 +1,7 @@
 from typing import Optional
 
+import pytest
+
 import ormar
 from tests.lifespan import init_tests
 from tests.settings import create_config
@@ -52,6 +54,30 @@ def test_and_group():
         f"{result.actions[1].table_prefix}"
         f"_books.title = 'bb')"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "negate, expected",
+    [
+        pytest.param(lambda group: ~group, ["bb"], id="single"),
+        pytest.param(lambda group: ~~group, ["aa"], id="double"),
+    ],
+)
+async def test_invert_returns_a_copy(negate, expected):
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await Author(name="aa").save()
+            await Author(name="bb").save()
+            group = ormar.and_(name="aa") | ormar.and_(name="cc")
+
+            negated = negate(group)
+
+            assert negated is not group
+            assert [a.name for a in await Author.objects.filter(negated).all()] == (
+                expected
+            )
+            assert [a.name for a in await Author.objects.filter(group).all()] == ["aa"]
 
 
 def test_nested_and():
