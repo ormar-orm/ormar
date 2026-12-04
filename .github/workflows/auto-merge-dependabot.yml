@@ -1,6 +1,6 @@
 # Based on https://docs.github.com/en/code-security/supply-chain-security/keeping-your-dependencies-updated-automatically/automating-dependabot-with-github-actions#enable-auto-merge-on-a-pull-request
 name: Dependabot auto-approve and auto-merge
-on: pull_request_target
+on: pull_request
 
 permissions:
     pull-requests: write
@@ -10,15 +10,15 @@ jobs:
     autoapprove:
       name: Auto Approve a PR by dependabot
       runs-on: ubuntu-latest
+      if: github.event.pull_request.user.login == 'dependabot[bot]'
       steps:
         - name: Auto approve
           uses: hmarr/auto-approve-action@v4.0.0
-          if: github.actor == 'dependabot[bot]'
           with:
             github-token: ${{ secrets.GITHUB_TOKEN }}
     dependabot:
         runs-on: ubuntu-latest
-        if: ${{ github.actor == 'dependabot[bot]' }}
+        if: github.event.pull_request.user.login == 'dependabot[bot]'
         steps:
             - name: Dependabot metadata
               id: metadata
