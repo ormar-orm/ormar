@@ -3501,4 +3501,4 @@ sqlite = ["aiosqlite"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.11.0"
-content-hash = "b30d289f1a61bc9df02c1d5e74ea102d57cdf3b936231c04afd102fada2d3d5a"
+content-hash = "2848f22d7a50aa485936bce4419fabb00d5064906bc9057ec2353ba5a422fe37"
