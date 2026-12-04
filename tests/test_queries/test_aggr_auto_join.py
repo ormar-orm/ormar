@@ -4,7 +4,6 @@ import pytest
 import pytest_asyncio
 
 import ormar
-from ormar.exceptions import QueryDefinitionError
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -241,40 +240,49 @@ async def test_max_and_min_join_to_many_relation_of_other_columns(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("func_name", ["sum", "avg"])
 @pytest.mark.parametrize(
-    "queryset_factory, columns, message",
+    "queryset_factory, expected",
     [
         pytest.param(
             lambda writer: Article.objects,
-            ["writer__rating", "topics__priority"],
-            "'writer__rating'",
+            {
+                "sum": {"writer__rating": 18, "topics__priority": 9},
+                "avg": {"writer__rating": 6, "topics__priority": 3},
+            },
             id="forward-and-many-to-many",
         ),
         pytest.param(
             lambda writer: Writer.objects,
-            ["rating", "articles__score"],
-            "'rating'.*'articles'",
+            {
+                "sum": {"rating": 13, "articles__score": 18},
+                "avg": {"rating": 6.5, "articles__score": 6},
+            },
             id="own-and-reverse",
         ),
         pytest.param(
             lambda writer: Writer.objects,
-            ["articles__score", "articles__topics__priority"],
-            "'articles__score'",
+            {
+                "sum": {"articles__score": 18, "articles__topics__priority": 9},
+                "avg": {"articles__score": 6, "articles__topics__priority": 3},
+            },
             id="reverse-and-nested-many-to-many",
         ),
         pytest.param(
             lambda writer: writer.articles,
-            ["score", "topics__priority"],
-            "'score'.*'topics'",
+            {
+                "sum": {"score": 12, "topics__priority": 9},
+                "avg": {"score": 6, "topics__priority": 3},
+            },
             id="queryset-proxy",
         ),
     ],
 )
-async def test_sum_and_avg_reject_join_to_many_relation_of_other_columns(
-    func_name, queryset_factory, columns, message
+async def test_sum_and_avg_join_to_many_relation_of_other_columns(
+    func_name, queryset_factory, expected
 ):
     async with base_ormar_config.database:
-        with pytest.raises(QueryDefinitionError, match=message):
-            await aggregate(queryset_factory, func_name, columns)
+        columns = list(expected[func_name])
+        result = await aggregate(queryset_factory, func_name, columns)
+        assert result == expected[func_name]
 
 
 @pytest.mark.asyncio
@@ -285,31 +293,43 @@ async def test_sum_and_avg_reject_join_to_many_relation_of_other_columns(
         pytest.param(
             lambda writer: Writer.objects.select_related("articles"),
             "rating",
-            18,
+            13,
             id="own-field-select-related",
         ),
         pytest.param(
             lambda writer: Writer.objects.select_related("articles"),
             ["rating", "articles__score"],
-            {"rating": 18, "articles__score": 18},
+            {"rating": 13, "articles__score": 18},
             id="own-and-reverse-select-related",
+        ),
+        pytest.param(
+            lambda writer: Writer.objects,
+            ["rating", "articles__score"],
+            {"rating": 13, "articles__score": 18},
+            id="own-and-reverse-auto-joined",
         ),
         pytest.param(
             lambda writer: Article.objects.select_related(["writer", "topics"]),
             ["writer__rating", "topics__priority"],
-            {"writer__rating": 23, "topics__priority": 9},
+            {"writer__rating": 18, "topics__priority": 9},
             id="forward-and-many-to-many-select-related",
         ),
         pytest.param(
             lambda writer: Writer.objects.filter(articles__score__gt=0),
             "rating",
-            18,
+            13,
             id="own-field-filter",
+        ),
+        pytest.param(
+            lambda writer: Writer.objects.filter(articles__score__gt=6),
+            "rating",
+            5,
+            id="own-field-filter-dropping-rows",
         ),
         pytest.param(
             lambda writer: Writer.objects.select_related("articles__topics"),
             "articles__score",
-            21,
+            18,
             id="reverse-nested-select-related",
         ),
         pytest.param(
@@ -320,13 +340,13 @@ async def test_sum_and_avg_reject_join_to_many_relation_of_other_columns(
         ),
     ],
 )
-async def test_sum_counts_rows_of_joined_reverse_relations(
+async def test_sum_counts_each_row_once_with_joined_reverse_relations(
     queryset_factory, columns, expected
 ):
     """
     A reverse or many to many join of ``select_related()`` or a filter returns
-    one row per related model, so the own fields of the queried model repeat for
-    each related row and ``sum()`` counts them once per row.
+    one row per related model, ``sum()`` still counts each row of the model a
+    column is read from once.
     """
     async with base_ormar_config.database:
         assert await aggregate(queryset_factory, "sum", columns) == expected

@@ -19,15 +19,25 @@ Currently 6 aggregation functions are supported.
     * `QuerysetProxy.min(column)` method
     * `QuerysetProxy.max(columns)` method
 
-`sum`, `avg`, `min` and `max` join the relations of related columns they aggregate
-(e.g. `Author.objects.max("books__year")`), like filters do, so `select_related` is not needed.
-As with `select_related`, a one-to-many or many-to-many join returns one row per related model,
-so the columns of the queried model repeat for each related row and `sum` / `avg` count them once per row.
+`sum`, `avg`, `min` and `max` join the relations of related columns they aggregate, like filters do,
+so `select_related` is not needed.
 
-To not return such inflated results silently, `sum` and `avg` raise `QueryDefinitionError` when a
-one-to-many or many-to-many relation they join themselves would repeat another of their columns,
-e.g. `Author.objects.sum(["rating", "books__year"])`. Call `sum` / `avg` separately for these columns.
-Joins of `select_related` and filters are kept as they are.
+A one-to-many or many-to-many join returns one row per related model,
+so the columns of the other tables repeat for each related row.
+`sum` and `avg` still count each row once.
+Own fields of the queried model count once per queried row.
+Related fields count once per row of their relation path, and for a many-to-many relation once per link.
+Fields reached through foreign keys only count once per row of the queried model.
+
+```python
+# an author rated 5 with books from 2000 and 2010, an author rated 3 without books,
+# a tag of priority 2 linked to both books
+await Author.objects.max("books__year")  # 2010
+await Author.objects.select_related("books").sum("rating")  # 8, once per author
+await Author.objects.sum(["rating", "books__year"])  # {"rating": 8, "books__year": 4010}
+await Book.objects.sum("tags__priority")  # 4, once per link
+await Book.objects.sum("author__rating")  # 10, once per book
+```
 
 
 ## count
