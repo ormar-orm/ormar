@@ -173,6 +173,24 @@ class Relation(Generic[T]):
                 self._to_remove.update(missing)
             return self.related_models.index(child)
 
+    def replaced_model(self, new: "Model") -> Optional["Model"]:
+        """
+        :param new: model about to be added to the relation
+        :type new: Model
+        :return: the live model a relation holding one model keeps, when ``new``
+            is a different model that replaces it
+        :rtype: Optional[Model]
+        """
+        previous = self.related_models
+        if (
+            self._type != RelationType.PRIMARY
+            or previous is None
+            or is_dead_proxy(previous)
+            or previous == new
+        ):
+            return None
+        return cast("Model", previous)
+
     def add(self, child: "Model") -> None:
         """
         Adds child Model to relation, either sets child as related model or adds

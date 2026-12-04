@@ -117,6 +117,10 @@
 
 ### 🐛 Fixes
 
+* **Setting a foreign key to `None` or to another parent updates the previous parent** ([#1919](https://github.com/ormar-orm/ormar/issues/1919))
+
+    `track.album = None`, `track.album = other_album`, `other_album.tracks = [track]` or `Album(tracks=[track])` left the track in the already loaded `album.tracks`. It is removed from there now; one to one relations go through the same path. Thanks to @moneebullah25 for the fix ([#1920](https://github.com/ormar-orm/ormar/pull/1920)).
+
 * **`~` on a filter group returns a negated copy**
 
     `~group` negated the group in place, so `group` itself excluded its rows afterwards. The original group is left unchanged now.
