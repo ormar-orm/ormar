@@ -78,19 +78,47 @@ class RelationsManager:
         :param field: field with relation definition
         :type field: ForeignKeyField
         """
+        # one side becomes a weak proxy below, which never equals a model
+        owner, other = (child, parent) if field.virtual else (parent, child)
         parent, child, child_name, to_name = get_relations_sides_and_names(
             field, parent, child
         )
 
-        # print('adding parent', parent.get_name(), child.get_name(), child_name)
         parent_relation = parent._orm._get(child_name)
         if parent_relation:
+            RelationsManager._unlink_replaced(
+                relation=parent_relation, owner=owner, new=other, back_name=to_name
+            )
             parent_relation.add(child)  # type: ignore
 
-        # print('adding child', child.get_name(), parent.get_name(), to_name)
         child_relation = child._orm._get(to_name)
         if child_relation:
+            RelationsManager._unlink_replaced(
+                relation=child_relation, owner=other, new=owner, back_name=child_name
+            )
             child_relation.add(parent)
+
+    @staticmethod
+    def _unlink_replaced(
+        relation: Relation, owner: "Model", new: "Model", back_name: str
+    ) -> None:
+        """
+        Before a relation holding one model gets ``new``, removes ``owner`` from
+        the other side of the model it held, so a track moved to another album
+        is no longer listed in the old ``album.tracks``.
+
+        :param relation: relation of ``owner`` that gets ``new``
+        :type relation: Relation
+        :param owner: model the relation belongs to
+        :type owner: Model
+        :param new: model added to the relation
+        :type new: Model
+        :param back_name: name of the relation on the other side
+        :type back_name: str
+        """
+        previous = relation.replaced_model(new=new)
+        if previous is not None:
+            previous._orm.remove(back_name, owner)
 
     def remove(
         self, name: str, child: Union["NewBaseModel", type["NewBaseModel"]]
