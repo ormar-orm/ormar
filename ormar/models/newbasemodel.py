@@ -47,6 +47,7 @@ from ormar.models.helpers.rebuild import (
 )
 from ormar.models.helpers.relations import (
     expand_reverse_relationship,
+    reset_relation_caches,
     verify_deferred_related_names,
 )
 from ormar.models.helpers.sqlalchemy import (
@@ -56,7 +57,6 @@ from ormar.models.helpers.sqlalchemy import (
 )
 from ormar.models.metaclass import ModelMetaclass
 from ormar.models.modelproxy import ModelTableProxy
-from ormar.models.relation_graph import RelationGraph
 from ormar.models.utils import Extra
 from ormar.queryset.field_accessor import FieldAccessor
 from ormar.relations.relation import Relation
@@ -135,6 +135,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         "_orm",
         "__pk_only__",
         "__ormar_excludable__",
+        "__ormar_annotations__",
         "__cached_hash__",
         "__pydantic_extra__",
         "__pydantic_fields_set__",
@@ -169,6 +170,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         _relation_field_names: Optional[frozenset[str]]
         _required_row_fields: frozenset[str]
         _row_relation_names: tuple[str, ...]
+        _row_through_names: tuple[str, ...]
         _row_field_order: tuple[str, ...]
         _trusted_rows: Optional[bool]
         ormar_config: OrmarConfig
@@ -309,7 +311,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         when nothing on the model could change a value or has side effects,
         so the model must have none of:
 
-        - through fields or a custom ``__init__``
+        - a custom ``__init__``
         - validators of any kind, private attributes or ``model_post_init``
         - extra fields (``extra="allow"``)
         - fields whose pydantic type differs from the column type, encrypted
@@ -339,10 +341,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             return cast(bool, cached)
         decorators = cls.__pydantic_decorators__
         model_fields = cls.ormar_config.model_fields
+        through_names = cls.extract_through_names()
         trusted = (
             cls.__init__ is NewBaseModel.__init__
-            and not cls.extract_through_names()
-            and set(cls.model_fields) == set(model_fields)
+            and set(cls.model_fields) == set(model_fields).difference(through_names)
             and all(
                 (field.is_relation or field.__pydantic_type__ is field.__type__)
                 and not field.encrypt_secret
@@ -368,6 +370,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             ),
         )
         type.__setattr__(cls, "_row_relation_names", tuple(cls.extract_related_names()))
+        type.__setattr__(cls, "_row_through_names", tuple(through_names))
         type.__setattr__(cls, "_row_field_order", tuple(cls.model_fields))
         type.__setattr__(cls, "_trusted_rows", trusted)
         return trusted
@@ -414,7 +417,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         Relation values (a related model, or the raw pk of a foreign key) are
         expanded to models and registered on both sides, like ``__init__``
-        does after validation. An empty reverse relation becomes ``[]``::
+        does after validation. An empty reverse relation becomes ``[]``.
+        A through model of a many-to-many relation (in rows loaded through
+        that relation, e.g. ``post.tags.all()``) is not a pydantic field: it
+        is registered as a relation only, like ``__init__`` does::
 
             book = Book._construct_from_row(
                 excluded=frozenset(), values={"id": 1, "title": "t", "author": 2}
@@ -435,6 +441,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(instance, "__pk_only__", False)
         object.__setattr__(instance, "__ormar_excludable__", None)
         relation_fields = cls.ormar_config.model_fields
+        through = {
+            name: values.pop(name) for name in cls._row_through_names if name in values
+        }
         related = {
             name: relation_fields[name].expand_relationship(
                 value=values[name], child=instance, to_register=False
@@ -461,6 +470,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 relation_fields[name].expand_relationship(
                     value=model, child=instance, to_register=True
                 )
+        for name, model in through.items():
+            relation_fields[name].expand_relationship(
+                value=model, child=instance, to_register=True
+            )
         if cls._json_fields and cls.ormar_config.partial_updates:
             instance._snapshot_json_fields()
         return instance
@@ -1014,7 +1027,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 update_column_definition(model=cls, field=field)
         populate_config_sqlalchemy_table_if_required(config=cls.ormar_config)
         cls.reset_column_caches()
-        RelationGraph.changed()
+        # resolved relations add fields (e.g. through shortcuts) to the model
+        reset_relation_caches(model=cast(type["Model"], cls))
         rebuild_primary_key(model=cls)
         rebuild_model(model=cast(type["Model"], cls))
         cls.ormar_config.requires_ref_update = False

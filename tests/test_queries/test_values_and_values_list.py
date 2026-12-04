@@ -294,6 +294,57 @@ async def test_nested_flatten_and_exception():
 
 
 @pytest.mark.asyncio
+async def test_flatten_without_fields_returns_the_only_remaining_column():
+    async with base_ormar_config.database:
+        ids = await User.objects.exclude_fields("name").values_list(flatten=True)
+        assert ids == [1]
+
+
+M2M_FLATTEN_QUERIES = [
+    pytest.param(
+        lambda exclude_through: User.objects.values_list(
+            "roles__name", flatten=True, exclude_through=exclude_through
+        ),
+        id="m2m_field",
+    ),
+    pytest.param(
+        lambda exclude_through: User.objects.fields("roles__name").values_list(
+            flatten=True, exclude_through=exclude_through
+        ),
+        id="m2m_fields",
+    ),
+    pytest.param(
+        lambda exclude_through: Category.objects.values_list(
+            "created_by__roles__name", flatten=True, exclude_through=exclude_through
+        ),
+        id="nested_m2m_field",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", M2M_FLATTEN_QUERIES)
+async def test_flatten_m2m_field_with_through_columns_raises(query):
+    async with base_ormar_config.database:
+        with pytest.raises(QueryDefinitionError, match="exclude_through=True"):
+            await query(exclude_through=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", M2M_FLATTEN_QUERIES)
+async def test_flatten_m2m_field_with_exclude_through(query):
+    async with base_ormar_config.database:
+        assert await query(exclude_through=True) == ["admin", "editor"]
+
+
+@pytest.mark.asyncio
+async def test_flatten_m2m_relation_name_raises():
+    async with base_ormar_config.database:
+        with pytest.raises(QueryDefinitionError, match="field is selected!$"):
+            await User.objects.values_list("roles", flatten=True)
+
+
+@pytest.mark.asyncio
 async def test_empty_result():
     async with base_ormar_config.database:
         roles = await Role.objects.filter(Role.name == "test").values_list()

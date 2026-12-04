@@ -11,6 +11,7 @@ While a template is built, ``SlotBinder`` puts slots in place of the values
     # {"ormar_p0": "a", "ormar_limit": 5}
 """
 
+import functools
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -293,10 +294,8 @@ def value_binds(table: sqlalchemy.Table, names: Tuple[str, ...]) -> Dict[Any, An
     :rtype: Dict[Any, Any]
     """
     return {
-        table.c[name]: sqlalchemy.bindparam(
-            key=f"ormar_v{index}", type_=table.c[name].type
-        )
-        for index, name in enumerate(names)
+        table.c[name]: sqlalchemy.bindparam(key=slot, type_=table.c[name].type)
+        for slot, name in zip(value_slots(count=len(names)), names)
     }
 
 
@@ -315,4 +314,20 @@ def value_params(names: Tuple[str, ...], values: Mapping[str, Any]) -> Dict[str,
     :return: values by bind parameter name
     :rtype: Dict[str, Any]
     """
-    return {f"ormar_v{index}": values[name] for index, name in enumerate(names)}
+    return dict(zip(value_slots(count=len(names)), map(values.__getitem__, names)))
+
+
+@functools.lru_cache(maxsize=None)
+def value_slots(count: int) -> Tuple[str, ...]:
+    """
+    Return the bind parameter names of ``count`` written values, built once
+    per count::
+
+        value_slots(count=3)  # -> ("ormar_v0", "ormar_v1", "ormar_v2")
+
+    :param count: number of written columns
+    :type count: int
+    :return: bind parameter names, ``ormar_v{i}``
+    :rtype: Tuple[str, ...]
+    """
+    return tuple(f"ormar_v{index}" for index in range(count))

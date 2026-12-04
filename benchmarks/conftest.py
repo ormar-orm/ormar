@@ -3,7 +3,7 @@ import random
 import string
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Optional
+from typing import Any, ForwardRef, Optional
 
 import nest_asyncio
 import pytest
@@ -130,6 +130,28 @@ class Document(ormar.Model):
     payload: dict = ormar.JSON()
 
 
+JournalRef = ForwardRef("Journal")
+
+
+class Journal(ormar.Model):
+    """Model with a self-referencing foreign key and many-to-many relation."""
+
+    ormar_config = base_ormar_config.copy(tablename="journals")
+
+    id: int = ormar.Integer(primary_key=True)
+    level: int = ormar.SmallInteger(index=True)
+    text: str = ormar.String(max_length=255)
+    parent: Optional[JournalRef] = ormar.ForeignKey(  # type: ignore
+        JournalRef, related_name="children", nullable=True
+    )
+    related: Optional[list[JournalRef]] = ormar.ManyToMany(  # type: ignore
+        JournalRef, related_name="related_from"
+    )
+
+
+Journal.update_forward_refs()
+
+
 def make_document_payload() -> dict:
     """
     Builds a JSON document of roughly 5KB.
@@ -214,6 +236,14 @@ async def wide_records_in_db(num_models: int):
     ]
     await WideRecord.objects.bulk_create(records)
     return await WideRecord.objects.all()
+
+
+@pytest_asyncio.fixture
+async def journals_in_db(num_models: int):
+    await Journal.objects.bulk_create(
+        [Journal(level=10, text=f"journal {i}") for i in range(0, num_models)]
+    )
+    return await Journal.objects.all()
 
 
 @pytest_asyncio.fixture

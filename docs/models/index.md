@@ -255,6 +255,21 @@ on first use:
 database = DatabaseConnection(DATABASE_URL, pool_size=20, min_connections=5)
 ```
 
+With asyncmy and native execution (the default for `mysql+asyncmy://` urls), a
+connection returned to the pool is rolled back only when the driver reports an open
+transaction, autocommit off or a lost connection, so a standalone query costs one
+round trip instead of two (the query and a `ROLLBACK`). Other drivers keep the
+SQLAlchemy pool's rollback of every returned connection.
+
+!!!note
+    asyncmy only sees the transaction state from some server replies, so session
+    state changed with statements run on the driver connection itself
+    (`get_raw_connection().driver_connection`) is no longer rolled back on return:
+    a one-shot `SET TRANSACTION READ ONLY` or `SET TRANSACTION ISOLATION LEVEL ...`,
+    and `SET autocommit=0`. ormar's own queries and `database.connection()` are not
+    affected. Pass `pool_reset_on_return="rollback"` to roll back every returned
+    connection again.
+
 JSON columns are serialized and deserialized with [orjson][orjson] by default
 (values orjson rejects, like integers over 64 bits or `NaN`, fall back to the
 standard library `json`). Pass your own functions, e.g. to keep integers over

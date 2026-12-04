@@ -11,6 +11,9 @@ the result the old way and fails if the two differ:
 - an instance built straight from a row (``_construct_from_row``) must equal
   the one built with validation, including the relations registered on both
   sides
+- the instances built by the plain rows loop (``_from_plain_rows``) must
+  equal the ones the regular loop of ``from_flat_rows`` builds from the same
+  rows, including every internal attribute
 - ``dump_for_save`` must return the same values as ``model_dump()``
 
 Only tests that count built statements or constructed instances switch it off with
@@ -28,6 +31,7 @@ from sqlalchemy.sql import Executable
 
 import ormar
 from ormar.models.model_row import ModelRow, RowExtractionPlan
+from ormar.models.row_registry import RowRegistry
 from ormar.queryset import FilterQuery
 from ormar.queryset import queryset as queryset_module
 from ormar.queryset.actions.select_action import (
@@ -78,6 +82,23 @@ NUMBERED = re.compile(r"[$:](\d+)")
 ORIGINAL_SELECT_TEMPLATE = QuerySet.build_select_template
 ORIGINAL_WRITE_TEMPLATE = QuerySet.build_write_template
 ORIGINAL_CONSTRUCT_ROW = ModelRow.__dict__["construct_row_instance"].__func__
+ORIGINAL_FROM_PLAIN_ROWS = ModelRow.__dict__["_from_plain_rows"].__func__
+
+ORIGINAL_PLAIN_ROWS = ModelRow.__dict__["_plain_rows"].__func__
+
+# set while the plain rows check builds its reference with the regular loop
+FORCE_REGULAR_ROWS = False
+
+# instance attributes outside ``__dict__``: every slot of the model classes,
+# so a slot the regular construction sets and the plain rows loop misses
+# shows up as a difference (the relations manager is compared separately)
+INTERNAL_ATTRIBUTES = tuple(
+    name
+    for klass in reversed(ormar.Model.__mro__)
+    for name in getattr(klass, "__slots__", ())
+    if name not in ("__dict__", "__weakref__", "_orm")
+)
+UNSET = object()
 ORIGINAL_INSERT_TEMPLATE = insert_template
 ORIGINAL_ROW_TEMPLATE = row_template
 ORIGINAL_DUMP_FOR_SAVE = queryset_module.dump_for_save
@@ -262,7 +283,9 @@ def checked_select_template(
         order_bys=order_bys,
         wrap=wrap,
     )
-    if ENABLED:
+    # a wrapped statement of an annotated queryset is built, and checked, by
+    # the call on the queryset without the annotations
+    if ENABLED and not (wrap is not None and self._annotations):
         fresh = self.build_select_expression(
             limit=limit, offset=offset, order_bys=order_bys
         )
@@ -537,6 +560,103 @@ def checked_construct_row_instance(
     return instance
 
 
+def internal_state(instance: Any) -> Dict[str, Any]:
+    """
+    Return the state of an instance besides its field values: the internal
+    attributes, the field order and its relations manager (its type, the
+    relation fields it serves, the relations registered so far and whether
+    it belongs to the instance).
+
+    :param instance: model instance
+    :type instance: Any
+    :return: internal state by attribute name
+    :rtype: Dict[str, Any]
+    """
+    state = {}
+    for name in INTERNAL_ATTRIBUTES:
+        try:
+            state[name] = object.__getattribute__(instance, name)
+        except AttributeError:
+            state[name] = UNSET
+    manager = object.__getattribute__(instance, "_orm")
+    state["field_order"] = list(instance.__dict__)
+    state["_orm"] = (
+        type(manager),
+        manager._field_map,
+        dict(manager._relations),
+        manager.owner.__dict__ is instance.__dict__,
+    )
+    return state
+
+
+def checked_plain_rows(cls: Any, plan: RowExtractionPlan) -> bool:
+    """
+    ``ModelRow._plain_rows``, answering ``False`` while the plain rows check
+    builds its reference, so that ``from_flat_rows`` takes its regular loop.
+
+    :param cls: model class
+    :type cls: Any
+    :param plan: extraction plan of the main model
+    :type plan: RowExtractionPlan
+    :return: whether ``_from_plain_rows`` builds the rows
+    :rtype: bool
+    """
+    return not FORCE_REGULAR_ROWS and ORIGINAL_PLAIN_ROWS(cls, plan=plan)
+
+
+def checked_from_plain_rows(
+    cls: Any, rows: Any, plan: RowExtractionPlan, excludable: Any
+) -> Any:
+    """
+    ``ModelRow._from_plain_rows`` compared with the regular loop of
+    ``from_flat_rows`` over the same rows: the same number of instances (the
+    first row of each primary key) holding the same values of the same types
+    in the same order and the same internal state. The regular loop is
+    itself checked against the build with validation
+    (``checked_construct_row_instance``).
+
+    :param cls: model class
+    :type cls: Any
+    :param rows: database rows of the main model only
+    :type rows: Any
+    :param plan: extraction plan of the main model
+    :type plan: RowExtractionPlan
+    :param excludable: structure of fields to include and exclude
+    :type excludable: Any
+    :raises AssertionError: when the plain rows and regular builds differ
+    :return: models built from the rows
+    :rtype: Any
+    """
+    global FORCE_REGULAR_ROWS
+    instances = ORIGINAL_FROM_PLAIN_ROWS(
+        cls, rows=rows, plan=plan, excludable=excludable
+    )
+    if not ENABLED:
+        return instances
+    FORCE_REGULAR_ROWS = True
+    try:
+        regular = cls.from_flat_rows(
+            rows=rows,
+            excludable=excludable,
+            plan_cache=None,
+            registry=RowRegistry(),
+        )
+    finally:
+        FORCE_REGULAR_ROWS = False
+    if len(instances) != len(regular) or any(
+        instance.__dict__ != other.__dict__
+        or value_types(values=instance.__dict__) != value_types(values=other.__dict__)
+        or internal_state(instance=instance) != internal_state(instance=other)
+        for instance, other in zip(instances, regular)
+    ):
+        raise AssertionError(
+            f"Trusted row construction mismatch for {cls.__name__} "
+            f"(plain rows): {[i.__dict__ for i in instances]} != "
+            f"{[i.__dict__ for i in regular]}"
+        )
+    return instances
+
+
 def checked_dump_for_save(obj: Any) -> dict:
     """
     ``dump_for_save`` compared with ``model_dump()``, including the types of
@@ -584,6 +704,8 @@ def install() -> None:
     QuerySet.build_select_template = checked_select_template  # type: ignore[method-assign,assignment]
     QuerySet.build_write_template = checked_write_template  # type: ignore[method-assign,assignment]
     ModelRow.construct_row_instance = classmethod(checked_construct_row_instance)  # type: ignore[method-assign,assignment]
+    ModelRow._from_plain_rows = classmethod(checked_from_plain_rows)  # type: ignore[method-assign,assignment]
+    ModelRow._plain_rows = classmethod(checked_plain_rows)  # type: ignore[method-assign,assignment]
     for original, checked in (
         (ORIGINAL_INSERT_TEMPLATE, checked_insert_template),
         (ORIGINAL_ROW_TEMPLATE, checked_row_template),

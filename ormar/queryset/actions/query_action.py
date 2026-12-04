@@ -1,5 +1,5 @@
 import abc
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterable
 
 import sqlalchemy
 
@@ -81,6 +81,9 @@ class QueryAction(abc.ABC):
         That way If you want to just filter by relation you do not have to provide
         select_related separately.
 
+        A relation counts as joined when a path names it or goes through it,
+        compared by whole relation names (``teams`` does not join ``team``).
+
         :param select_related: list of relation join strings
         :type select_related: list[str]
         :return: list of relation joins with implied joins from filter added
@@ -88,7 +91,8 @@ class QueryAction(abc.ABC):
         """
         select_related = select_related[:]
         if self.related_str and not any(
-            rel.startswith(self.related_str) for rel in select_related
+            rel == self.related_str or rel.startswith(f"{self.related_str}__")
+            for rel in select_related
         ):
             select_related.append(self.related_str)
         return select_related
@@ -104,3 +108,18 @@ class QueryAction(abc.ABC):
             self.related_str,
             self.is_through,
         ) = get_relationship_alias_model_and_str(self.source_model, self.related_parts)
+
+
+def join_paths(select_related: list[str], paths: Iterable[QueryAction]) -> list[str]:
+    """
+    :param select_related: list of relation join strings
+    :type select_related: list[str]
+    :param paths: actions each resolving one relation path
+    :type paths: Iterable[QueryAction]
+    :return: the joins with the relations of the paths added (see
+        ``QueryAction.update_select_related``)
+    :rtype: list[str]
+    """
+    for path in paths:
+        select_related = path.update_select_related(select_related=select_related)
+    return select_related

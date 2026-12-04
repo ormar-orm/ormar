@@ -2,6 +2,35 @@
 
 ## 0.31.0
 
+### ✨ Breaking changes
+
+* **Simple literal defaults are set as the column default in the database**
+
+    A `default` of `bool`, `int`, `float`, `Decimal`, or `str` on a `String` field now also gives the column a `DEFAULT` in the database. Before, `ormar.Boolean(default=False)` made a nullable column without a default, so adding it to an existing table left `NULL` in the old rows (and in rows inserted outside ormar). Callables, `Text`, `JSON`, `LargeBinary`, `Enum`, `UUID`, date and time fields, encrypted fields, primary keys and relations are not changed, an explicit `server_default` wins, and nullability stays the same. Runtime behaviour does not change: the field's `server_default` stays `None` and ormar still fills the default in python.
+
+    Only the DDL changes: `create_all()` emits the `DEFAULT`, and new Alembic migrations add it to new columns. Alembic shows a diff for existing columns only with `compare_server_default=True`, see [column defaults](models/migrations.md#column-defaults-compare_server_default).
+
+    A literal default that does not fit the column (a string longer than `max_length`, an `Integer` / `SmallInteger` out of range) now fails at `CREATE TABLE` on MySQL and at `ADD COLUMN` on PostgreSQL instead of only when a row is saved. An out of range `Decimal` default still fails only on insert.
+
+    ```python
+    is_active: bool = ormar.Boolean(default=False)  # is_active BOOLEAN DEFAULT false
+    ```
+
+* **`sum()` and `avg()` count each row once when the query joins a reverse or many to many relation**
+
+    A reverse foreign key or many to many join (from `select_related()`, a filter or a related column) returns one row per related model, and `sum()` / `avg()` counted the repeated rows: `Writer.objects.select_related("articles").sum("rating")` added the rating of a writer with 2 articles twice. Each column repeated by such a join is now aggregated over its distinct rows: own fields count once per queried row, related fields once per row of the relation path (for a many to many relation, once per link, e.g. `Article.objects.sum("topics__priority")`), and fields reached through foreign keys only once per queried row (`Article.objects.sum("writer__rating")`). With `limit()` / `offset()` each limited row counts once. Results of such queries were inflated before and change now. `max()` and `min()` are not affected.
+
+### ⚠️ Deprecations
+
+* **Fields with a literal default become NOT NULL in 0.32**
+
+    A field with a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a `String` field) is nullable today, and each model with such fields now emits a `DeprecationWarning` listing them. In 0.32 they become `NOT NULL` with a non-`Optional` pydantic type. Opt in now with `OrmarConfig(not_null_defaults=True)` (`copy()` passes it on), keep the old behaviour with `nullable=True` on the field, or with `not_null_defaults=False` for the whole config. Existing columns need a backfill before the migration, see [NOT NULL literal defaults](models/migrations.md#not-null-literal-defaults-not_null_defaults). Projects running pytest with `filterwarnings = error` fail at collection until they set `not_null_defaults` (either value).
+
+    ```python
+    base_ormar_config = ormar.OrmarConfig(..., not_null_defaults=True)
+    is_active: bool = ormar.Boolean(default=False)  # is_active BOOLEAN DEFAULT false NOT NULL
+    ```
+
 ### 🆕 Features
 
 * **`tablename_factory` in `OrmarConfig` and snake case table names** ([#1123](https://github.com/ormar-orm/ormar/issues/1123))
@@ -60,7 +89,37 @@
     await Author.objects.filter(F("publisher__info")["staff"].as_integer() > 10).all()
     ```
 
+* **Aggregates of related rows: `ormar.Count`, `Sum`, `Avg`, `Min` and `Max`**
+
+    Compute one value per row of the queried model over its related rows, reached through a reverse foreign key or a many to many relation and optionally further through foreign keys. Chainable `.filter()` and `.exclude()`, taking the same arguments as on a queryset, restrict the aggregated rows of any of them, `Count` takes `distinct=True`. They are correlated subqueries usable wherever expressions are: compared in `filter()` / `exclude()`, as filter values, in `update()` and inside `Case` and functions. See [aggregates of related rows](queries/aggregations.md#aggregates-of-related-rows).
+
+    ```python
+    await Member.objects.filter(Count("bookings").filter(status="active") > 3).all()
+    await Member.objects.update(each=True, booked=Count("bookings"))
+    await Member.objects.update(
+        each=True,
+        spent=Sum("bookings__training__price").filter(paid=True).exclude(training__name="yoga"),
+    )
+    ```
+
+* **Annotations: `QuerySet.annotate()` and `ormar.annotations_of()`**
+
+    `QuerySet.annotate(**expressions)` selects any expression (aggregates, `Func`, `Case`, arithmetic of fields) for each row under a name: read it with `ormar.annotations_of(model)`, return it from `values()` / `values_list()` and order by it with `order_by()`, also with `select_related()` and `limit()`. Annotations are not dumped or saved. See [annotations](queries/aggregations.md#annotations).
+
+    ```python
+    members = await Member.objects.annotate(
+        active=Count("bookings").filter(status="active")
+    ).order_by("-active").limit(20).all()
+    ormar.annotations_of(members[0])["active"]
+    ```
+
+    `order_by()` now checks a name without relations when it is called: one that is neither a field, a column nor an annotation raises `QueryDefinitionError` at `order_by()` instead of failing when the query runs.
+
 ### 🐛 Fixes
+
+* **`load_all(exclude=...)` works with excluded own fields that have `nullable=False`**
+
+    Excluding such a field of the model raised `ValidationError`, as the reload copied its `None` back with validation. Now the field keeps its current value, including a local change that was not saved yet; other excluded own fields are still set to `None`. Excluded fields of related models behave as before.
 
 * **Several filter groups in one `filter()` keep each other's joins**
 
@@ -69,6 +128,54 @@
 * **A many to many relation inherited from an abstract model works when the child has no explicit `tablename`** ([#1123](https://github.com/ormar-orm/ormar/issues/1123))
 
     The cloned through table name used the child's `tablename` from its config, which is empty until the default is built, and the class definition raised `TypeError`.
+
+* **Through models are attached to models used before their many to many relation was declared**
+
+    A model whose relation metadata was read before a many to many relation to it was declared (or, for the owner of a relation to a `ForwardRef`, before `update_forward_refs()`) kept an outdated list of through fields. Its rows loaded through the relation (`target.owners.all()`) then came without the through model. Declaring the relation and `update_forward_refs()` now refresh the cached relation metadata of both models.
+
+* **Transactions on an engine with `isolation_level="AUTOCOMMIT"` really open one**
+
+    On MySQL and PostgreSQL `database.transaction()` stayed in autocommit, so a rollback undid nothing. It now opens a real transaction.
+
+* **`values_list(flatten=True)` counts the returned fields**
+
+    Flattening without fields now works when only one field is left (e.g. after `exclude_fields()`). A many to many path like `"tags__name"` without `exclude_through=True` raises `QueryDefinitionError` that suggests it, instead of silently returning the through model ids, and `values_list("tags", flatten=True)` raises `QueryDefinitionError` instead of `IndexError`.
+
+* **`max()`, `min()`, `sum()` and `avg()` work on fields with a custom column name**
+
+    They take ormar field names like the rest of the API, but did not translate them to the column name in SQL, so `Player.objects.max("score")` on `score = ormar.Integer(name="user_score")` failed with an SQL error, also through relations (`select_related("league").max("league__level")`) and many to many through fields. The field name is now translated to its column.
+
+* **`max()`, `min()`, `sum()` and `avg()` join the relations of related columns**
+
+    `Author.objects.max("posts__score")` failed with an SQL error unless the relation was joined with `select_related()` or a filter. The aggregate joins the relations of its columns now, like `values()` and filters do.
+
+    A relation whose name starts with the name of another one (`team` and `teams`) no longer hides it: with `select_related("teams")`, `max("team__score")` did not join `team` and failed with an SQL error.
+
+### ⚡ Performance
+
+* **Rows of models without relations are built in one tight loop**
+
+    A query without joins of a model with no relations, excluded fields or JSON snapshot (`partial_updates`) now sets each instance's final state directly, instead of going through the per-row construction steps. Loading 10k such rows takes about 30% less CPU (66 → 47 ms on PostgreSQL, 63 → 44 ms on MySQL in local timings).
+
+* **Less per-row work when saving models**
+
+    `bulk_create()`, `save()` and `update()` skip row helpers a model does not need (relations, bytes fields, renamed columns) and cache its field layout per class. `bulk_create()` of 1000 rows of a 34 column model takes 30–40% less CPU.
+
+* **Rows of models with many to many relations are built without validation**
+
+    Rows from the database skip `__init__` and pydantic validation for models whose values the column types already convert, but a model that declares a many to many relation (or is the target of one) was always validated, because of the hidden field that holds the through model. That field is never a column of the row, so these models now take the fast path too, and a through model loaded with a row (`post.tags.all()`) is still attached. Loading 2000 rows of a model with a self referencing foreign key and an unloaded self referencing many to many relation goes from 78k to 143k rows/s on SQLite and from 65k to 107k rows/s on PostgreSQL in local timings, close to the same model without the many to many relation (150k and 117k rows/s).
+
+    Models loaded with `fields()` no longer hold a `<through name>: None` key in `__dict__` (it showed in pickled state and `model_copy()`, not in dumps).
+
+* **Queries outside transactions on asyncmy take one round trip**
+
+    The connection pool rolled back every connection returned to it, and asyncmy sends that `ROLLBACK` to the server even when no transaction is open, so each standalone query (`get()`, `all()`, `create()`, ...) cost two round trips. With asyncmy and native execution a returned connection is now rolled back only when the driver reports an open transaction, autocommit off or a lost connection. 10 concurrent `get()` calls by primary key on MySQL 8.4 run about 1.3× faster and use about a fifth less CPU. Other drivers are unchanged.
+
+    Trade-off: session state changed on the raw driver connection (`get_raw_connection().driver_connection`) that asyncmy does not track, a one-shot `SET TRANSACTION READ ONLY` / `SET TRANSACTION ISOLATION LEVEL ...` or `SET autocommit=0`, is no longer rolled back on return. Pass `pool_reset_on_return="rollback"` to `DatabaseConnection` to roll back every returned connection again. See [database connection](models/index.md#database-connection).
+
+* **Transactions on MySQL send four statements instead of seven**
+
+    A transaction now sends `SET autocommit=0`, its statements, `COMMIT`, `SET autocommit=1` instead of going through SQLAlchemy's isolation level switch (asyncmy with native execution; other setups add the pool's `ROLLBACK`, five). A one-insert transaction runs about 1.4× faster; transaction semantics are unchanged.
 
 ## 0.30.0
 

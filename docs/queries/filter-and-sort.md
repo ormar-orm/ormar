@@ -263,6 +263,10 @@ await Track.objects.exclude(
 ).all()
 ```
 
+Aggregates of related rows (`ormar.Count`, `Sum`, `Avg`, `Min`, `Max`) are compared
+the same way, e.g. `filter(Count("tracks").filter(play_count__gt=0) > 10)`; see
+[aggregates of related rows](aggregations.md#aggregates-of-related-rows).
+
 The comparison operators and the lookups `iexact()`, `contains()`,
 `startswith()`, `endswith()` and their `i` variants take a literal or another
 expression as the value. A string is escaped and wrapped in `%` like in
@@ -1060,6 +1064,49 @@ picks random main models and each keeps all its related rows.
 !!!note
     The database sorts the whole filtered table to pick the rows, so on large
     tables filter the rows first.
+
+#### Ordering by annotations
+
+Order by an annotation added with [annotate()](aggregations.md#annotations) using
+its name. Call `order_by()` after the `annotate()` that adds the name:
+
+```python
+users = (
+    await User.objects.annotate(active=ormar.Count("bookings"))
+    .order_by(["-active", "name"])
+    .all()
+)
+# SELECT users.id, users.name,
+#        coalesce((SELECT count(*) FROM bookings AS bookings_1
+#                  WHERE bookings_1.user = users.id), 0) AS active
+# FROM users ORDER BY active DESC, users.name
+```
+
+Like ordering by a field, this replaces the default `ORDER BY users.id`.
+
+`limit()` together with `select_related()` limits users, not joined rows, so
+`.order_by("-active").limit(10)` returns the 10 users with the most bookings, each
+with all its related rows. `first()`, `last()` and negative slices also follow
+the annotation.
+
+An annotation can be `NULL`, e.g. `Max` for a user without bookings (`Count`
+never is). Ascending order puts such rows first on SQLite and MySQL but last on
+PostgreSQL. For the same order everywhere, give them a value with `Coalesce`:
+
+```python
+users = (
+    await User.objects.annotate(
+        most_seats=ormar.Coalesce(ormar.Max("bookings__seats"), 0)
+    )
+    .order_by("-most_seats")
+    .all()
+)
+```
+
+!!!note
+    Since 0.31.0 `order_by()` checks names right away: a name without relations
+    (`"-active"`) that is not a field, column or annotation of the queried model
+    raises `QueryDefinitionError`. Before, the query failed only when it ran.
 
 #### Controlling NULL placement with `nulls_ordering`
 

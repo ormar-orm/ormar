@@ -243,7 +243,9 @@ await Post.objects.values_list(["name", "category__name"])
 If you select only one column/field you can pass `flatten=True` which will return you a list of values instead of list of one element tuples.
 
 !!!warning
-    Setting `flatten=True` if more than one (or none which means all) fields are selected will raise `QueryDefinitionError` exception.
+    Setting `flatten=True` when more than one field is returned will raise `QueryDefinitionError` exception.
+    Without `fields` all fields of the model are returned, so it works only when one field is left (e.g. after `exclude_fields()`).
+    A many-to-many path (like `tags__name`) also returns the through model columns, so pass `exclude_through=True` to flatten it.
 
 You can limit the number of rows by providing conditions in `filter()` and `exclude()`, but note that even if only one row (or no rows!) match your criteria you will return a list in response.
 

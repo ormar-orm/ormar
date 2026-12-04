@@ -10,6 +10,7 @@ from typing import (
     Awaitable,
     Callable,
     Iterable,
+    Iterator,
     Optional,
     TypeVar,
     Union,
@@ -467,6 +468,20 @@ def update_dict_from_list(curr_dict: dict, list_to_update: Union[list, set]) -> 
     return updated_dict
 
 
+def is_model_name(model: type["Model"], name: str) -> bool:
+    """
+    :param model: queried model
+    :type model: type[Model]
+    :param name: name without relations
+    :type name: str
+    :return: whether the name is a field, ``pk`` or a database column of the
+        model
+    :rtype: bool
+    """
+    config = model.ormar_config
+    return name in config.model_fields or name == "pk" or name in config.table.columns
+
+
 def get_relationship_alias_model_and_str(
     source_model: type["Model"], related_parts: list
 ) -> tuple[str, type["Model"], str, bool]:
@@ -512,6 +527,55 @@ def get_relationship_alias_model_and_str(
     relation_str = "__".join(related_parts)
     table_prefix = alias_for("__".join(table_path_parts))
     return table_prefix, target_model, relation_str, is_through
+
+
+def relation_steps(
+    source_model: type["Model"], related_parts: list[str]
+) -> Iterator[tuple[str, "BaseField"]]:
+    """
+    Walks a relation path from ``source_model`` and yields every relation on
+    it with the dunder path leading to it, e.g. ``("posts", <posts field>)``
+    and ``("posts__categories", <categories field>)`` for
+    ``["posts", "categories"]`` from ``Author``.
+
+    :param source_model: model from which the relation path starts
+    :type source_model: type[Model]
+    :param related_parts: relation names of the path
+    :type related_parts: list[str]
+    :return: dunder paths and fields of the relations on the path
+    :rtype: Iterator[tuple[str, BaseField]]
+    """
+    target_model = source_model
+    for position, relation in enumerate(related_parts):
+        related_field = target_model.ormar_config.model_fields[relation]
+        yield "__".join(related_parts[: position + 1]), related_field
+        target_model = related_field.to
+
+
+def to_many_relation_paths(
+    source_model: type["Model"], relation_paths: list[str]
+) -> set[str]:
+    """
+    Returns the prefixes of relation paths that end on a relation holding many
+    models (reverse foreign key or many to many), e.g. ``{"posts",
+    "posts__categories"}`` for ``["posts__author", "posts__categories"]``
+    from ``Author``.
+
+    :param source_model: model from which the relation paths start
+    :type source_model: type[Model]
+    :param relation_paths: dunder relation paths
+    :type relation_paths: list[str]
+    :return: dunder paths of the relations holding many models
+    :rtype: set[str]
+    """
+    return {
+        path
+        for relation_path in relation_paths
+        for path, related_field in relation_steps(
+            source_model=source_model, related_parts=relation_path.split("__")
+        )
+        if related_field.kind.many
+    }
 
 
 def resolve_implicit_through_relation(

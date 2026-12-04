@@ -323,8 +323,19 @@ class DialectRules:
     #: transactions send an explicit ``BEGIN`` so a released savepoint does
     #: not commit
     explicit_begin: ClassVar[bool] = False
+    #: transactions on an AUTOCOMMIT engine switch the driver connection's
+    #: autocommit off and back on with ``SET autocommit`` instead of
+    #: SQLAlchemy's isolation level switch
+    autocommit_switch: ClassVar[bool] = False
     #: function that orders rows randomly, used by ``order_by("?")``
     random_order: ClassVar[str] = "random()"
+    #: a subquery of an update or delete reads the written table directly;
+    #: without it the table is read from a derived table (aggregates)
+    subquery_reads_written_table: ClassVar[bool] = True
+    #: a subquery of an update reads the rows the update already changed, as
+    #: the subquery is evaluated row by row (aggregates may not read the
+    #: columns the update sets from other rows of the written table)
+    subquery_reads_updated_rows: ClassVar[bool] = False
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -468,6 +479,7 @@ class SqliteRules(DialectRules):
     cross_schema_foreign_keys = False
     foreign_keys_pragma = True
     explicit_begin = True
+    subquery_reads_updated_rows = True
     # RETURNING came with SQLite 3.35, aiosqlite runs the stdlib sqlite3
     update_returning = sqlite3.sqlite_version_info >= (3, 35)
 
@@ -518,10 +530,12 @@ class MysqlRules(DialectRules):
     """
 
     autocommit_engine = True
+    autocommit_switch = True
     conflict_returning = False
     update_returning = False
     execute_many_with_trailing_binds = False
     random_order = "rand()"
+    subquery_reads_written_table = False
 
     def conflict_insert(
         self,

@@ -28,14 +28,17 @@ from ormar.exceptions import (
 from ormar.models.row_registry import RowRegistry
 from ormar.queryset import FieldAccessor, SelectAction
 from ormar.queryset.actions.order_action import (
+    AnnotationOrderAction,
     OrderAction,
     RandomOrder,
     expand_pk_orders,
 )
+from ormar.queryset.actions.query_action import join_paths
 from ormar.queryset.actions.select_action import (
     expression_paths,
     resolve_expression,
 )
+from ormar.queryset.annotations import NO_ANNOTATIONS, Annotations
 from ormar.queryset.clause import FilterGroup, QueryClause
 from ormar.queryset.expressions import (
     Expression,
@@ -43,12 +46,14 @@ from ormar.queryset.expressions import (
     expression_key,
     expression_params,
     fields_read,
+    other_rows_fields_read,
 )
 from ormar.queryset.prefetch import Prefetch
 from ormar.queryset.queries.prefetch_query import PrefetchQuery
 from ormar.queryset.queries.query import Query, matched_rows_clause
 from ormar.queryset.templates import (
     PKS_SLOT,
+    AggregateColumn,
     SlotBinder,
     StatementTemplate,
     aggregate_statement,
@@ -75,6 +80,7 @@ from ormar.queryset.utils import (
     get_or_create_with_retry,
     get_relationship_alias_model_and_str,
     normalize_slice,
+    to_many_relation_paths,
 )
 from ormar.queryset.values_columns import extract_values, values_column_map
 from ormar.queryset.write_statements import (
@@ -143,6 +149,7 @@ class QuerySet(Generic[T]):
         reverse_result: bool = False,
         prefetch_querysets: Optional[dict[str, "QuerySet"]] = None,
         row_lock: Optional[dict[str, bool]] = None,
+        annotations: Optional[Annotations] = None,
     ) -> None:
         self.proxy_source_model = proxy_source_model
         self.model_cls = model_cls
@@ -160,6 +167,7 @@ class QuerySet(Generic[T]):
             {} if prefetch_querysets is None else prefetch_querysets
         )
         self.row_lock = row_lock or {}
+        self._annotations: Annotations = annotations or NO_ANNOTATIONS
 
     @property
     def model_config(self) -> "OrmarConfig":
@@ -200,6 +208,7 @@ class QuerySet(Generic[T]):
         reverse_result: Optional[bool] = None,
         prefetch_querysets: Optional[dict[str, "QuerySet"]] = None,
         row_lock: Optional[dict[str, bool]] = None,
+        annotations: Optional[Annotations] = None,
     ) -> "QuerySet":
         """
         Method that returns new instance of queryset based on passed params,
@@ -213,6 +222,7 @@ class QuerySet(Generic[T]):
             "limit_raw_sql": "limit_sql_raw",
             "reverse_result": "_reverse_result",
             "prefetch_querysets": "_prefetch_querysets",
+            "annotations": "_annotations",
         }
         passed_args = locals()
 
@@ -236,6 +246,7 @@ class QuerySet(Generic[T]):
             reverse_result=replace_if_none("reverse_result"),
             prefetch_querysets=replace_if_none("prefetch_querysets"),
             row_lock=replace_if_none("row_lock"),
+            annotations=replace_if_none("annotations"),
         )
 
     async def _prefetch_related_models(
@@ -296,6 +307,8 @@ class QuerySet(Generic[T]):
             )
             if i % 100 == 99:  # pragma: no cover
                 await asyncio.sleep(0)
+        if self._annotations:
+            self._annotations.attach(instances=result_rows, rows=rows)
 
         if result_rows:
             return self.model.merge_instances_list(  # type: ignore[return-value]
@@ -322,21 +335,23 @@ class QuerySet(Generic[T]):
         """
         result: list["T"] = []
         registry = RowRegistry()
+        annotations = self._annotations
         for start in range(0, len(rows), FLAT_ROWS_CHUNK):
             if start:
                 await asyncio.sleep(0)
             chunk = rows[start : start + FLAT_ROWS_CHUNK]
-            result.extend(
-                cast(
-                    list["T"],
-                    self.model.from_flat_rows(
-                        rows=chunk,
-                        excludable=self._excludable,
-                        plan_cache=plan_cache,
-                        registry=registry,
-                    ),
-                )
+            instances = cast(
+                list["T"],
+                self.model.from_flat_rows(
+                    rows=chunk,
+                    excludable=self._excludable,
+                    plan_cache=plan_cache,
+                    registry=registry,
+                ),
             )
+            if annotations:
+                annotations.attach(instances=instances, rows=chunk)
+            result.extend(instances)
         return result
 
     def _resolve_filter_groups(
@@ -426,6 +441,7 @@ class QuerySet(Generic[T]):
             limit_raw_sql=self.limit_sql_raw,
             limit_count=limit if limit is not None else self.limit_count,
             binder=binder,
+            annotations=self._annotations,
         )
         exp = qry.build_select_expression()
         if self.row_lock:
@@ -470,11 +486,22 @@ class QuerySet(Generic[T]):
         :type order_bys: Optional[list]
         :param wrap: turns the built select into the executed statement
         :type wrap: Optional[Callable[[sqlalchemy.sql.Select], Any]]
+        A wrapped statement returns no rows, so it is built without the
+        annotations and the orders by them.
+
         :raises QueryDefinitionError: if a ``select_for_update`` queryset runs
             outside a transaction or as count, exists or an aggregate
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
+        if wrap is not None and self._annotations:
+            return self._without_annotations().build_select_template(
+                variant=variant,
+                limit=limit,
+                offset=offset,
+                order_bys=order_bys,
+                wrap=wrap,
+            )
         if self.row_lock:
             if wrap is not None:
                 raise QueryDefinitionError(
@@ -493,6 +520,8 @@ class QuerySet(Generic[T]):
             limit=limit if limit is not None else self.limit_count,
             offset=offset or self.query_offset,
         )
+        if self._annotations:
+            params.update(self._annotations.params())
         key = self.select_cache_key(
             variant=variant, limit=limit, offset=offset, order_bys=order_bys
         )
@@ -671,6 +700,7 @@ class QuerySet(Generic[T]):
         * limit and offset presence - see ``limit_cache_key``
         * ``limit_raw_sql`` - limit on raw rows instead of main models
         * ``row_lock`` - the ``select_for_update`` options
+        * annotations - see ``Annotations.cache_key``
 
         Any new queryset option that changes the built SQL has to be added
         here; the cross check of the test suite fails when one is missing.
@@ -697,6 +727,7 @@ class QuerySet(Generic[T]):
             bool(offset or self.query_offset),
             self.limit_sql_raw,
             tuple(self.row_lock.items()),
+            self._annotations.cache_key(),
         )
 
     def filter(  # noqa: A003
@@ -1082,17 +1113,77 @@ class QuerySet(Generic[T]):
 
         To sort randomly provide ``"?"``, ``ormar.random()`` or ``ormar.Random()``
 
+        To sort by an annotation provide its name, after the ``annotate()``
+        call adding it
+
         :param columns: columns by which models should be sorted
         :type columns: Union[list, str]
+        :raises QueryDefinitionError: if a name without relations is neither
+            a field nor an annotation
         :return: QuerySet
         :rtype: QuerySet
         """
         if not isinstance(columns, list):
             columns = [columns]
-        orders_by = expand_pk_orders(model_cls=self.model, columns=columns)
+        orders_by = expand_pk_orders(
+            model_cls=self.model, columns=columns, annotations=self._annotations
+        )
 
         order_bys = self.order_bys + [x for x in orders_by if x not in self.order_bys]
         return self.rebuild_self(order_bys=order_bys)
+
+    def annotate(self, **expressions: Any) -> "QuerySet[T]":
+        """
+        Add values computed by the database for each row, by name::
+
+            users = (
+                await User.objects.annotate(
+                    active=ormar.Count("bookings").filter(status="active")
+                )
+                .order_by(["-active", "id"])
+                .limit(20)
+                .all()
+            )
+            ormar.annotations_of(users[0])["active"]
+
+        An annotation is any expression: an aggregate of related rows
+        (``Count``, ``Sum``...), ``Func``, ``Case`` or arithmetic of fields
+        of the model and of models reached through foreign keys, which are
+        joined like ``select_related``. Read the values with
+        ``ormar.annotations_of()`` or name them in ``values()``, order by
+        them with ``order_by()`` called after ``annotate()``. They are not
+        fields: not dumped and not saved.
+
+        :param expressions: expressions by annotation name
+        :type expressions: Any
+        :raises QueryDefinitionError: if a name is a field, relation or
+            column of the model or already annotated, or a value is not an
+            expression or reads a reverse or many to many relation
+        :return: QuerySet
+        :rtype: QuerySet
+        """
+        annotations = self._annotations.add(model=self.model, expressions=expressions)
+        select_related = join_paths(
+            select_related=self._select_related,
+            paths=(path for name in expressions for path in annotations[name].paths()),
+        )
+        return self.rebuild_self(annotations=annotations, select_related=select_related)
+
+    def _without_annotations(self) -> "QuerySet[T]":
+        """
+        :return: the queryset without annotations and the orders by them,
+            for ``count()``, ``exists()`` and the aggregates, which return no
+            rows
+        :rtype: QuerySet
+        """
+        return self.rebuild_self(
+            annotations=NO_ANNOTATIONS,
+            order_bys=[
+                order
+                for order in self.order_bys
+                if not isinstance(order, AnnotationOrderAction)
+            ],
+        )
 
     async def values(
         self,
@@ -1108,6 +1199,10 @@ class QuerySet(Generic[T]):
         To filter for given row use filter/exclude methods before values,
         to limit number of rows use limit/offset or paginate before values.
 
+        Annotations are returned too: all of them when no ``fields`` are
+        given, otherwise only the ones named in ``fields``. They always come
+        after the fields.
+
         Note that it always return a list even for one row from database.
 
         :param exclude_through: flag if through models should be excluded
@@ -1119,25 +1214,15 @@ class QuerySet(Generic[T]):
         :param fields: field name or list of field names to extract from db
         :type fields:  Union[list, str, set, dict]
         """
-        if fields:
-            return await self.fields(columns=fields).values(
-                _as_dict=_as_dict, _flatten=_flatten, exclude_through=exclude_through
-            )
-        missing_joins = self._excludable.included_relation_paths().difference(
-            self._select_related
-        )
-        if missing_joins:
-            return await self.select_related(related=sorted(missing_joins)).values(
-                _as_dict=_as_dict, _flatten=_flatten, exclude_through=exclude_through
-            )
-        excludable = self._excludable.with_projection_exclusions(
+        queryset, annotation_names, model_columns = self._values_queryset(fields=fields)
+        excludable = queryset._excludable.with_projection_exclusions(
             source_model=self.model,
-            select_related=self._select_related,
+            select_related=queryset._select_related,
         )
         projected = (
-            self
-            if excludable is self._excludable
-            else self.rebuild_self(excludable=excludable)
+            queryset
+            if excludable is queryset._excludable
+            else queryset.rebuild_self(excludable=excludable)
         )
         template = projected.build_select_template()
         async with self.model_config.database.get_query_executor() as executor:
@@ -1145,20 +1230,60 @@ class QuerySet(Generic[T]):
         if not rows:
             return []
         columns = values_column_map(
-            model_cls=self.model_cls,  # type: ignore
-            select_related=self._select_related,
+            model_cls=self.model,
+            select_related=queryset._select_related,
             excludable=excludable,
             exclude_through=exclude_through,
-            column_names=list(rows[0].keys()),  # type: ignore
+            column_names=list(rows[0].keys()) if model_columns else [],  # type: ignore
+            annotation_names=annotation_names,
         )
         result = extract_values(rows=rows, columns=columns, as_dict=_as_dict)
+        names = columns.returned_names()
+        if annotation_names:
+            result = self._annotations.convert_values(
+                values=result, names=names, as_dict=_as_dict
+            )
         if _as_dict:
             return result
-        if _flatten and self._excludable.include_entry_count() != 1:
-            raise QueryDefinitionError(
+        if _flatten and len(names) != 1:
+            message = (
                 "You cannot flatten values_list if more than one field is selected!"
             )
+            if len(names) - len(columns.through_names) == 1:
+                message += (
+                    " Pass exclude_through=True to skip the through model columns."
+                )
+            raise QueryDefinitionError(message)
         return result if not _flatten else [x[0] for x in result]
+
+    def _values_queryset(self, fields: Any) -> tuple["QuerySet[T]", list[str], bool]:
+        """
+        Split the ``fields`` of ``values()`` into the model's fields and the
+        names of annotations, and return the queryset selecting those fields
+        with the relations they read joined. A queryset returning only
+        annotations selects only the primary key of the model.
+
+        :param fields: field name, list, set or dict of fields, None for all
+        :type fields: Any
+        :return: the queryset, the names of the returned annotations and
+            whether fields of the models are returned
+        :rtype: tuple[QuerySet, list[str], bool]
+        """
+        queryset, names, model_columns = self, list(self._annotations), True
+        if fields:
+            model_fields, names = self._annotations.split_fields(fields=fields)
+            model_columns = model_fields is not None
+            queryset = self.fields(
+                columns=model_fields
+                if model_columns
+                else list(self.model_config.pk.fields)
+            )
+        missing_joins = queryset._excludable.included_relation_paths().difference(
+            queryset._select_related
+        )
+        if missing_joins:
+            queryset = queryset.select_related(related=sorted(missing_joins))
+        return queryset, names, model_columns
 
     async def values_list(
         self,
@@ -1238,7 +1363,24 @@ class QuerySet(Generic[T]):
             return int(result) if result is not None else 0
 
     async def _query_aggr_function(self, func_name: str, columns: list) -> Any:
-        func = getattr(sqlalchemy.func, func_name)
+        """
+        Runs the aggregate function ``func_name`` on ``columns``, joining the
+        relations of related columns first.
+
+        ``sum`` and ``avg`` aggregate a column repeated by a one-to-many or
+        many-to-many join outside of its relation path over the distinct rows
+        it is read from, so each of them is counted once. ``max`` and ``min``
+        do not depend on repeated rows and read the joined select directly.
+
+        :param func_name: aggregate function name
+        :type func_name: str
+        :param columns: dunder paths of the aggregated columns
+        :type columns: list
+        :raises QueryDefinitionError: if a column does not exist or ``sum`` /
+            ``avg`` get a non numeric column
+        :return: aggregated value, or values by column if several were passed
+        :rtype: Any
+        """
         select_actions = [
             SelectAction(select_str=column, model_cls=self.model) for column in columns
         ]
@@ -1252,9 +1394,20 @@ class QuerySet(Generic[T]):
                 "You can use aggregate functions only on "
                 "existing columns of the target model"
             )
-        select_columns = [x.apply_func(func, use_label=True) for x in select_actions]
+        select_related = self._select_related
+        for select_action in select_actions:
+            select_related = select_action.update_select_related(
+                select_related=select_related
+            )
+        missing_joins = select_related[len(self._select_related) :]
+        if missing_joins:
+            return await self.select_related(
+                related=missing_joins
+            )._query_aggr_function(func_name=func_name, columns=columns)
         wrap = functools.partial(
-            aggregate_statement, func_name=func_name, select_columns=select_columns
+            self._aggregate_statement,
+            func_name=func_name,
+            select_actions=select_actions,
         )
         template = self.build_select_template(
             variant=("aggregate", func_name, tuple(columns)), wrap=wrap
@@ -1265,6 +1418,48 @@ class QuerySet(Generic[T]):
             )
         values_by_column = dict(zip(columns, result.values()))  # type: ignore
         return values_by_column if len(columns) > 1 else values_by_column[columns[0]]
+
+    def _aggregate_statement(
+        self,
+        select: sqlalchemy.sql.Select,
+        func_name: str,
+        select_actions: list[SelectAction],
+    ) -> Any:
+        """
+        Wraps the read select into the aggregate statement, marking for ``sum``
+        and ``avg`` the columns whose rows a one-to-many or many-to-many join
+        repeats (see ``aggregate_statement``). Runs only when the statement is
+        not cached yet.
+
+        :param select: read select of the queryset
+        :type select: sqlalchemy.sql.Select
+        :param func_name: aggregate function name
+        :type func_name: str
+        :param select_actions: aggregated columns
+        :type select_actions: list[SelectAction]
+        :return: aggregate statement
+        :rtype: Any
+        """
+        many_paths = (
+            to_many_relation_paths(
+                source_model=self.model, relation_paths=self._select_related
+            )
+            if func_name in ["sum", "avg"]
+            else set()
+        )
+        columns = [
+            AggregateColumn(
+                label=select_action.result_label,
+                column_name=select_action.get_text_clause().name,
+                row_key_names=(
+                    select_action.row_key_names()
+                    if select_action.repeated_by(many_paths=many_paths)
+                    else ()
+                ),
+            )
+            for select_action in select_actions
+        ]
+        return aggregate_statement(select=select, func_name=func_name, columns=columns)
 
     async def max(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
         """
@@ -1483,6 +1678,21 @@ class QuerySet(Generic[T]):
                     f"update() cannot set '{name}' from an expression reading "
                     f"{read}: expressions set no relations and read no columns "
                     f"set by the same update."
+                )
+            other_rows = [
+                field
+                for field in other_rows_fields_read(node=node, model=self.model)
+                if field in updates
+            ]
+            if (
+                other_rows
+                and self.model.ormar_config.database.rules.subquery_reads_updated_rows
+            ):
+                raise QueryDefinitionError(
+                    f"update() cannot set '{name}' from an aggregate reading "
+                    f"{other_rows} of other {self.model.get_name(lower=False)} "
+                    f"rows on SQLite: SQLite evaluates the subquery row by row "
+                    f"and would read rows the update already changed."
                 )
         updates = self.model.validate_update_values(
             {
@@ -2142,6 +2352,8 @@ class QuerySet(Generic[T]):
 
         ready_objects = []
         trusted = self.model.flat_row_model()
+        # a key the database generates has no parts to check
+        verify_key = not self.model.ormar_config.pk.autoincrement
         items = cast(Sequence[Union["T", dict[str, Any]]], objects)
         for index, item in enumerate(items):
             if isinstance(item, dict):
@@ -2149,7 +2361,8 @@ class QuerySet(Generic[T]):
             else:
                 values = dump_for_save(obj=item) if trusted else item.model_dump()
                 row = item.prepare_model_to_save(new_kwargs=values)
-                item._verify_key_parts_set(row=row)
+                if verify_key:
+                    item._verify_key_parts_set(row=row)
                 ready_objects.append(row)
             if index % 100 == 99:  # pragma: no cover
                 await asyncio.sleep(0)
@@ -2225,10 +2438,10 @@ class QuerySet(Generic[T]):
                     list_lengths=list_lengths,
                 )
                 bound_updates = {} if update_variables else update_params
-                params = [
-                    {**value_params(names=names, values=row), **bound_updates}
-                    for row in rows
-                ]
+                params = [value_params(names=names, values=row) for row in rows]
+                if bound_updates:
+                    for row_params in params:
+                        row_params.update(bound_updates)
                 if len(rows) == 1:
                     await executor.execute(query=statement, params=params[0])
                 else:

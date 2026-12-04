@@ -1,15 +1,18 @@
 import copy
 import decimal
 import itertools
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, Optional, cast
 
 import sqlalchemy
 
 from ormar.exceptions import QueryDefinitionError  # noqa: I202
 from ormar.queryset.actions.query_action import QueryAction
 from ormar.queryset.expressions import (
+    Aggregate,
+    AggregateSource,
     Case,
     Combined,
+    Count,
     F,
     Function,
     Inserted,
@@ -19,9 +22,13 @@ from ormar.queryset.expressions import (
     expression_leaves,
     expression_whens,
 )
+from ormar.queryset.utils import relation_steps
+from ormar.relations.aliases import alias_for, prefixed_column_name
 
 if TYPE_CHECKING:  # pragma: no cover
-    from ormar import Model
+    from ormar import ForeignKeyField, Model
+    from ormar.queryset.actions.filter_action import FilterAction
+    from ormar.queryset.clause import FilterGroup
 
 
 class SelectAction(QueryAction):
@@ -48,18 +55,77 @@ class SelectAction(QueryAction):
     def get_target_field_type(self) -> Any:
         return self.target_model.ormar_config.model_fields[self.field_name].__type__
 
-    def get_text_clause(self) -> sqlalchemy.sql.expression.ColumnClause:
-        alias = f"{self.table_prefix}_" if self.table_prefix else ""
-        return sqlalchemy.column(f"{alias}{self.field_name}")
+    @property
+    def column_label(self) -> str:
+        """
+        :return: label of the column in the read select, its database name
+            prefixed with the alias of its table
+        :rtype: str
+        """
+        return prefixed_column_name(
+            alias=self.table_prefix,
+            column_name=self.target_model.get_column_alias(field_name=self.field_name),
+        )
 
-    def apply_func(
-        self, func: Callable, use_label: bool = True
-    ) -> sqlalchemy.sql.expression.ColumnElement:
-        result = func(self.get_text_clause())
-        if use_label:
-            rel_prefix = f"{self.related_str}__" if self.related_str else ""
-            result = result.label(f"{rel_prefix}{self.field_name}")
-        return result
+    def get_text_clause(self) -> sqlalchemy.sql.expression.ColumnClause:
+        return sqlalchemy.column(self.column_label)
+
+    @property
+    def result_label(self) -> str:
+        """
+        :return: label of the aggregated column in the result row, its dunder path
+            without the through model name
+        :rtype: str
+        """
+        rel_prefix = f"{self.related_str}__" if self.related_str else ""
+        return f"{rel_prefix}{self.field_name}"
+
+    def repeated_by(self, many_paths: set[str]) -> bool:
+        """
+        Checks if a join of a relation holding many models repeats the rows the
+        column is read from, which is the case for every such relation that is
+        not on the column's own relation path, e.g. ``"articles"`` for
+        ``rating`` but not for ``articles__score`` from ``Writer``.
+
+        :param many_paths: dunder paths of the joined relations holding many
+            models
+        :type many_paths: set[str]
+        :return: whether some of the joins repeat the column's rows
+        :rtype: bool
+        """
+        return any(
+            self.related_str != many_path
+            and not self.related_str.startswith(f"{many_path}__")
+            for many_path in many_paths
+        )
+
+    def row_key_names(self) -> tuple[str, ...]:
+        """
+        Returns the labels of the primary key columns of the queried model and of
+        every table joined on the way to the column, through tables of many to
+        many relations included. Together they identify one row of the related
+        model the column is read from, so the rows repeated by other joins can
+        be dropped. For ``articles__score`` from ``Writer`` these are ``"id"``
+        of the writer and ``"<alias>_id"`` of the article, where ``<alias>`` is
+        the alias of the joined ``articles`` table (see ``alias_for``).
+
+        :return: primary key column labels in the joined select
+        :rtype: tuple[str, ...]
+        """
+        tables: list[tuple[str, type["Model"]]] = [("", self.source_model)]
+        for relation_path, related_field in relation_steps(
+            source_model=self.source_model, related_parts=self.related_parts
+        ):
+            if related_field.is_multi:
+                through_model = related_field.through
+                through_path = f"{relation_path}__{through_model.get_name()}"
+                tables.append((alias_for(through_path), through_model))
+            tables.append((alias_for(relation_path), related_field.to))
+        return tuple(
+            prefixed_column_name(alias=table_prefix, column_name=column_name)
+            for table_prefix, model in tables
+            for column_name in model.ormar_config.pk.column_aliases()
+        )
 
 
 def expression_columns(
@@ -147,14 +213,16 @@ def resolve_expression(
 ) -> tuple[Any, dict[str, SelectAction]]:
     """
     Resolve an expression for a query from ``model``: the fields it reads (see
-    ``expression_columns``) and the conditions of its ``When`` branches,
-    resolved into filter actions like ``filter()`` arguments. The actions are
-    kept on copies of the ``Case`` and ``When`` nodes and of the nodes
-    holding them, so an expression can be reused in other queries.
+    ``expression_columns``), the conditions of its ``When`` branches,
+    resolved into filter actions like ``filter()`` arguments, and its
+    aggregates (see ``resolve_aggregate``). The actions are kept on copies of
+    the ``Case``, ``When`` and aggregate nodes and of the nodes holding them,
+    so an expression can be reused in other queries.
 
-    Branches are numbered from ``first_branch`` to name the slots of their
-    conditions (see ``When.slot_prefix``); the two sides of a filter share
-    one slot, so the second side continues the numbering of the first.
+    Branches and aggregates are numbered from ``first_branch`` to name the
+    slots of their conditions (see ``When.slot_prefix``); the two sides of a
+    filter share one slot, so the second side continues the numbering of the
+    first.
 
     :param node: expression node
     :type node: Any
@@ -164,11 +232,12 @@ def resolve_expression(
     :type upsert: bool
     :param update: the expression is a value of ``update()``
     :type update: bool
-    :param first_branch: number of the first ``When`` branch
+    :param first_branch: number of the first ``When`` branch or aggregate
     :type first_branch: int
     :raises QueryDefinitionError: if a field is not allowed (see
         ``expression_columns``) or a condition reads a related model through a
-        reverse or many to many relation, or in an upsert any related model
+        reverse or many to many relation, or in an upsert any related model,
+        or an aggregate is not allowed (see ``resolve_aggregate``)
     :return: resolved expression and its fields by path
     :rtype: tuple[Any, dict[str, SelectAction]]
     """
@@ -190,8 +259,9 @@ def resolve_branches(
     numbers: Iterator[int],
 ) -> Any:
     """
-    Copy the nodes of an expression down to its ``When`` branches and resolve
-    the copies of the branches (see ``resolve_when``).
+    Copy the nodes of an expression down to its ``When`` branches and
+    aggregates and resolve the copies (see ``resolve_when`` and
+    ``resolve_aggregate``).
 
     :param node: expression node or a literal
     :type node: Any
@@ -244,7 +314,213 @@ def resolve_branches(
             numbers=numbers,
         )
         return case
+    if isinstance(node, Aggregate):
+        return resolve_aggregate(
+            aggregate=node, model=model, upsert=upsert, numbers=numbers
+        )
     return node
+
+
+def resolve_condition(
+    condition: "FilterGroup",
+    model: type["Model"],
+    upsert: bool,
+    owner: str,
+) -> tuple["FilterGroup", list["FilterAction"], list[str]]:
+    """
+    Resolve a copy of a condition into filter actions, in the order
+    ``FilterGroup.get_text_clause`` builds them, reading related models only
+    through foreign keys (see ``check_condition_path``).
+
+    :param condition: condition as given
+    :type condition: FilterGroup
+    :param model: model the condition filters
+    :type model: type[Model]
+    :param upsert: the condition is in ``update_values`` of an upsert
+    :type upsert: bool
+    :param owner: what the condition belongs to, for error messages
+    :type owner: str
+    :return: resolved copy of the condition, its filter actions and the
+        relations it joins
+    :rtype: tuple[FilterGroup, list[FilterAction], list[str]]
+    """
+    resolved = condition.copy_tree()
+    joins = resolved.resolve(model_cls=model, upsert=upsert)[1]
+    actions = list(resolved._iter())
+    for action in actions:
+        for path in action.path_actions():
+            check_condition_path(
+                model=model,
+                path=path.related_parts,
+                upsert=upsert,
+                owner=owner,
+            )
+    return resolved, actions, joins
+
+
+def resolve_aggregate(
+    aggregate: Aggregate,
+    model: type["Model"],
+    upsert: bool,
+    numbers: Iterator[int],
+) -> Aggregate:
+    """
+    Copy an aggregate with its rows resolved from ``model`` (see
+    ``aggregate_source``) and its filter resolved into filter actions of the
+    related model, like ``When`` conditions (see ``resolve_condition``).
+
+    :param aggregate: aggregate as given
+    :type aggregate: Aggregate
+    :param model: queried model
+    :type model: type[Model]
+    :param upsert: the expression is a value of an upsert's ``update_values``
+    :type upsert: bool
+    :param numbers: numbers of the branches and aggregates
+    :type numbers: Iterator[int]
+    :raises QueryDefinitionError: if the aggregate is in an upsert, its path
+        is not allowed (see ``aggregate_source``) or its filter reads a
+        related model through a reverse or many to many relation
+    :return: resolved aggregate
+    :rtype: Aggregate
+    """
+    name = type(aggregate).__name__
+    if upsert:
+        raise QueryDefinitionError(
+            f"{name}() is not allowed in update_values of an upsert"
+        )
+    duplicate = copy.copy(aggregate)
+    duplicate.number = next(numbers)
+    duplicate.source = aggregate_source(aggregate=aggregate, model=model)
+    if aggregate.condition is not None:
+        duplicate.condition, duplicate.actions, _ = resolve_condition(
+            condition=aggregate.condition,
+            model=duplicate.source.root,
+            upsert=False,
+            owner=f"{name}() filters",
+        )
+    return duplicate
+
+
+def aggregate_source(aggregate: Aggregate, model: type["Model"]) -> AggregateSource:
+    """
+    Resolve the path of an aggregate from ``model``: its first step is a
+    reverse foreign key or a many to many relation, the related model, the
+    next steps foreign keys, then the aggregated field. ``Count`` may end in
+    a relation, counting the rows of its model (all related rows when the
+    path is the first relation only).
+
+    :param aggregate: aggregate as given
+    :type aggregate: Aggregate
+    :param model: queried model
+    :type model: type[Model]
+    :raises QueryDefinitionError: if the path does not start with a reverse
+        foreign key or many to many relation, continues through another
+        relation than a foreign key, names a missing field, ends in a relation
+        for another aggregate than ``Count``, or a distinct ``Count`` of rows
+        has a primary key of several columns
+    :return: resolved rows of the aggregate
+    :rtype: AggregateSource
+    """
+    name = type(aggregate).__name__
+    first, *rest = aggregate._path.split("__")
+    relation = model.ormar_config.model_fields.get(first)
+    if (
+        relation is None
+        or not relation.is_relation
+        or not (relation.is_multi or relation.virtual)
+    ):
+        raise QueryDefinitionError(
+            f"{name}('{aggregate._path}') has to start with a reverse foreign key "
+            f"or many to many relation of {model.get_name(lower=False)}; to "
+            f"aggregate fields of the queried rows use queryset.{name.lower()}()"
+        )
+    if relation.is_through:
+        raise QueryDefinitionError(
+            f"{name}('{aggregate._path}') starts with a through model, name its "
+            f"many to many relation instead"
+        )
+    relation_field = cast("ForeignKeyField", relation)
+    root = relation.to
+    target_model = root
+    for position, part in enumerate(rest):
+        field = target_model.ormar_config.model_fields.get(part)
+        if field is None:
+            raise QueryDefinitionError(
+                f"{name}('{aggregate._path}'): {target_model.get_name(lower=False)} "
+                f"has no field '{part}'"
+            )
+        if not field.is_relation:
+            if position != len(rest) - 1:
+                raise QueryDefinitionError(
+                    f"{name}('{aggregate._path}'): '{part}' is not a relation"
+                )
+            return AggregateSource(
+                parent=model,
+                relation=relation_field,
+                root=root,
+                target=SelectAction(select_str="__".join(rest), model_cls=root),
+            )
+        if field.is_multi or field.virtual or field.is_through:
+            raise QueryDefinitionError(
+                f"{name}('{aggregate._path}') continues after its first relation "
+                f"only through foreign keys, '{part}' is a reverse or many to many "
+                f"relation"
+            )
+        target_model = field.to
+    if not isinstance(aggregate, Count):
+        raise QueryDefinitionError(
+            f"{name}('{aggregate._path}') has to end in a non-relation field"
+        )
+    return AggregateSource(
+        parent=model,
+        relation=relation_field,
+        root=root,
+        target=counted_relation(aggregate=aggregate, root=root, rest=rest),
+    )
+
+
+def counted_relation(
+    aggregate: Aggregate, root: type["Model"], rest: list[str]
+) -> Optional[SelectAction]:
+    """
+    Return the column ``Count`` counts for a path ending in a relation: none
+    (``count(*)``) for the related rows, or their primary key when distinct;
+    for a foreign key further on its own column, so the counted model is not
+    joined, or for a foreign key of several columns the first primary key
+    column of the joined model.
+
+    :param aggregate: resolved ``Count``
+    :type aggregate: Aggregate
+    :param root: related model the path starts from
+    :type root: type[Model]
+    :param rest: relations after the first one
+    :type rest: list[str]
+    :raises QueryDefinitionError: if a distinct count would compare several
+        columns
+    :return: counted column, None to count the rows
+    :rtype: Optional[SelectAction]
+    """
+    if rest:
+        source = SelectAction(select_str="__".join(rest), model_cls=root)
+        key = cast(
+            "ForeignKeyField",
+            source.target_model.ormar_config.model_fields[source.field_name],
+        )
+        if len(key.link.pairs) == 1:
+            return source
+        target_model = key.to
+    elif not aggregate._distinct:
+        return None
+    else:
+        target_model = root
+    key_fields = target_model.ormar_config.pk.fields
+    if aggregate._distinct and len(key_fields) > 1:
+        raise QueryDefinitionError(
+            f"{type(aggregate).__name__}('{aggregate._path}', distinct=True) "
+            f"counts rows of {target_model.get_name(lower=False)}, whose primary "
+            f"key has several columns: count a field instead"
+        )
+    return SelectAction(select_str="__".join([*rest, key_fields[0]]), model_cls=root)
 
 
 def resolve_when(
@@ -283,12 +559,12 @@ def resolve_when(
     """
     duplicate = copy.copy(when)
     duplicate.number = next(numbers)
-    duplicate.condition = when.condition.copy_tree()
-    joins = duplicate.condition.resolve(model_cls=model, upsert=upsert)[1]
-    duplicate.actions = list(duplicate.condition._iter())
-    for action in duplicate.actions:
-        for path in action.path_actions():
-            check_condition_path(model=model, path=path.related_parts, upsert=upsert)
+    duplicate.condition, duplicate.actions, joins = resolve_condition(
+        condition=when.condition,
+        model=model,
+        upsert=upsert,
+        owner="When() conditions",
+    )
     if update and joins:
         duplicate.matched_rows = MatchedRows(model=model, select_related=joins)
     duplicate.then = resolve_branches(
@@ -297,11 +573,33 @@ def resolve_when(
     return duplicate
 
 
-def check_condition_path(model: type["Model"], path: list[str], upsert: bool) -> None:
+def multi_row_relation(model: type["Model"], path: list[str]) -> Optional[str]:
     """
-    Allow ``When`` conditions to read related models only through foreign
-    keys, which match at most one row, and in an upsert none: an upsert has
-    no stored row to look its related rows up for.
+    :param model: model the path starts from
+    :type model: type[Model]
+    :param path: relation names leading to the read model
+    :type path: list[str]
+    :return: the first reverse, many to many or through relation of the path,
+        which can match many rows, None when it follows foreign keys only
+    :rtype: Optional[str]
+    """
+    target = model
+    for relation in path:
+        field = target.ormar_config.model_fields[relation]
+        if field.is_multi or field.virtual or field.is_through:
+            return relation
+        target = field.to
+    return None
+
+
+def check_condition_path(
+    model: type["Model"], path: list[str], upsert: bool, owner: str, hint: str = ""
+) -> None:
+    """
+    Allow ``When`` conditions and aggregate filters to read related models
+    only through foreign keys, which match at most one row, and ``When``
+    conditions in an upsert none: an upsert has no stored row to look its
+    related rows up for.
 
     :param model: queried model
     :type model: type[Model]
@@ -309,19 +607,20 @@ def check_condition_path(model: type["Model"], path: list[str], upsert: bool) ->
     :type path: list[str]
     :param upsert: the expression is a value of an upsert's ``update_values``
     :type upsert: bool
+    :param owner: what the condition belongs to, for error messages
+    :type owner: str
+    :param hint: appended to the error of a reverse or many to many relation
+    :type hint: str
     :raises QueryDefinitionError: if the path follows a reverse, many to many
         or through relation, or reads a related model in an upsert
     """
-    target = model
-    for relation in path:
-        field = target.ormar_config.model_fields[relation]
-        if field.is_multi or field.virtual or field.is_through:
-            raise QueryDefinitionError(
-                f"When() conditions read related models only through foreign "
-                f"keys, '{'__'.join(path)}' follows the reverse or many to many "
-                f"relation '{relation}'"
-            )
-        target = field.to
+    relation = multi_row_relation(model=model, path=path)
+    if relation is not None:
+        raise QueryDefinitionError(
+            f"{owner} read related models only through foreign "
+            f"keys, '{'__'.join(path)}' follows the reverse or many to many "
+            f"relation '{relation}'{hint}"
+        )
     if upsert and path:
         raise QueryDefinitionError(
             f"When() conditions in update_values of an upsert read only fields of "
@@ -334,7 +633,8 @@ def expression_paths(node: Any, columns: dict[str, SelectAction]) -> list[QueryA
     Return the actions resolving the relation paths an expression reads, the
     tables an update joins: its fields and the fields of its ``When``
     conditions, but not of the conditions an update matches in a subquery
-    (see ``When.matched_rows``).
+    (see ``When.matched_rows``). Aggregates read related models in their
+    own subqueries, so they add no paths.
 
     :param node: resolved expression node or a value
     :type node: Any
