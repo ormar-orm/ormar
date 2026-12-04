@@ -1,16 +1,9 @@
-import copy
-import gc
-import tracemalloc
-import typing
 from typing import Any, ForwardRef, Optional
 
-import pydantic
 import pytest
 
 import ormar
-from ormar.models.mixins.relation_mixin import RelationMixin
-from ormar.models.relation_graph import RelationGraph
-from ormar.queryset.utils import translate_list_to_dict
+from tests.relation_maps import default_map, expanded_tree
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -137,58 +130,6 @@ CycleC.update_forward_refs()
 RELATED_TO_SELF = [Person, Mentorship, Document, Badge, CycleA, CycleB, CycleC]
 
 
-def expanded_tree(model: type[ormar.Model]) -> dict:
-    """
-    The relation tree as ormar built it before: every relation path of the
-    model spelled out and translated to a nested dict.
-
-    :param model: model class
-    :type model: type[ormar.Model]
-    :return: nested dict of relation names
-    :rtype: dict
-    """
-    model.__relation_map__ = None
-    return translate_list_to_dict(list_to_trans=model._iterate_related_models())
-
-
-def all_models() -> list[type[ormar.Model]]:
-    """
-    Every concrete ormar model defined so far in the test session, leaving out
-    the classes whose definition raised.
-
-    :return: model classes
-    :rtype: list[type[ormar.Model]]
-    """
-    found: list[type[ormar.Model]] = []
-    pending = list(ormar.Model.__subclasses__())
-    while pending:
-        model = pending.pop()
-        pending.extend(model.__subclasses__())
-        if "__relation_tree__" in vars(model) and not model.ormar_config.abstract:
-            found.append(model)
-    return found
-
-
-def measure_build(build: Any) -> int:
-    """
-    Memory kept by the result of a tree build.
-
-    :param build: callable building the tree
-    :type build: Any
-    :return: bytes still allocated after the build
-    :rtype: int
-    """
-    gc.collect()
-    tracemalloc.start()
-    try:
-        result = build()
-        kept, _ = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    assert result
-    return kept
-
-
 def build_people() -> dict[str, ormar.Model]:
     """
     Instances of the self related models linked through every relation.
@@ -218,35 +159,13 @@ def build_people() -> dict[str, ormar.Model]:
     }
 
 
-def pydantic_shape(model: type[pydantic.BaseModel]) -> dict:
-    """
-    Field names of a generated pydantic model with the nested models expanded,
-    independent of the random names of the generated classes.
-
-    :param model: generated pydantic model
-    :type model: type[pydantic.BaseModel]
-    :return: field name to nested shape, or the annotation for plain fields
-    :rtype: dict
-    """
-    shape: dict[str, Any] = {}
-    for name, field in model.model_fields.items():
-        nested = [
-            argument
-            for argument in typing.get_args(field.annotation) or [field.annotation]
-            for argument in (typing.get_args(argument) or [argument])
-            if isinstance(argument, type) and issubclass(argument, pydantic.BaseModel)
-        ]
-        shape[name] = pydantic_shape(nested[0]) if nested else str(field.annotation)
-    return shape
-
-
 @pytest.mark.parametrize("model", RELATED_TO_SELF)
-def test_tree_of_self_related_models_equals_the_expanded_paths(model):
-    assert model._relation_tree() == expanded_tree(model=model)
+def test_default_map_of_self_related_models_equals_the_expanded_paths(model):
+    assert default_map(model=model) == expanded_tree(model=model)
 
 
 def test_relations_to_the_same_model_get_their_own_subtrees():
-    tree = Person._relation_tree()
+    tree = default_map(model=Person)
     assert {
         "manager",
         "reports",
@@ -268,15 +187,9 @@ def test_relations_to_the_same_model_get_their_own_subtrees():
     for relation in ("manager", "reports", "coworkers", "mentors", "mentees"):
         assert tree[relation] == reached_from_person
     assert tree["created_documents"] is Ellipsis
-    assert (
-        Document._relation_tree()["created_by"]
-        is not (Document._relation_tree()["updated_by"])
-    )
-    assert (
-        Document._relation_tree()["created_by"]
-        == (Document._relation_tree()["updated_by"])
-    )
-    assert CycleA._relation_tree() == {
+    document_tree = default_map(model=Document)
+    assert document_tree["created_by"] == document_tree["updated_by"]
+    assert default_map(model=CycleA) == {
         "next_b": {"next_c": ...},
         "previous_c": {"previous_b": ...},
     }
@@ -302,68 +215,12 @@ def test_dumps_of_self_related_models_match_the_expanded_paths(options):
         assert instance.model_dump(**options) == expected, name
 
 
-def test_pydantic_models_of_self_related_models_match_the_expanded_paths(
-    monkeypatch, map_traversal
-):
-    shared = {}
-    for model in RELATED_TO_SELF:
-        model.__cache__.clear()
-        shared[model] = pydantic_shape(model=model.get_pydantic())
-    monkeypatch.setattr(
-        RelationMixin, "_relation_tree", classmethod(expanded_tree), raising=True
-    )
-    for model in RELATED_TO_SELF:
-        model.__cache__.clear()
-        assert pydantic_shape(model=model.get_pydantic()) == shared[model]
-    Person.__cache__.clear()
-    bob = build_people()["bob"]
-    validated = Person.get_pydantic().model_validate(bob.model_dump())
-    assert validated.model_dump() == bob.model_dump()
-
-
-def test_tree_equals_the_expanded_paths_for_every_model():
-    models = all_models()
-    assert Leaf in models
-    for model in models:
-        assert model._relation_tree() == expanded_tree(model=model), model
-
-
-def test_dense_graph_tree_equals_the_expanded_paths():
-    assert len(Leaf._iterate_related_models()) == 9240
-    for model in GRAPH:
-        assert model._relation_tree() == expanded_tree(model=model)
-
-
-def test_repeated_subtrees_are_one_object():
-    tree = Leaf._relation_tree()
-    first = tree["fk_shared_tree_0"]["fk_from_2"]
-    assert isinstance(first, dict)
-    assert tree["fk_shared_tree_1"]["fk_shared_tree_0"]["fk_from_2"] is first
-    assert tree["m2m_shared_tree_3"]["fk_shared_tree_0"]["fk_from_2"] is first
-
-
-def test_tree_is_built_without_the_relation_paths():
-    RelationGraph.changed()
-    Leaf._relation_tree()
-    assert Leaf.__relation_map__ is None
-    assert Leaf._iterate_related_models()
-    assert Leaf.__relation_map__ is not None
-
-
-def test_dense_graph_tree_keeps_a_fraction_of_the_expanded_memory():
-    RelationGraph.changed()
-    shared = measure_build(build=Leaf._relation_tree)
-    expanded = measure_build(build=lambda: expanded_tree(model=Leaf))
-    assert shared < 256 * 1024
-    assert expanded > 20 * shared
-
-
-def test_dumps_do_not_modify_the_shared_tree():
+def test_dumps_do_not_modify_the_default_map():
     root = GRAPH[0](id=1)
     middle = GRAPH[1](id=1, fk_shared_tree_0=root, m2m_shared_tree_0=[root])
     leaf = Leaf(id=1, fk_shared_tree_0=root, fk_shared_tree_1=middle)
-    tree = Leaf._relation_tree()
-    snapshot = copy.deepcopy(tree)
+    node = Leaf._default_relation_map()
+    snapshot = set(node["fk_shared_tree_1"]["fk_shared_tree_0"])
     for options in (
         {},
         {"exclude": {"fk_shared_tree_0"}},
@@ -374,13 +231,14 @@ def test_dumps_do_not_modify_the_shared_tree():
         leaf.model_dump(**options)
         middle.model_dump(**options)
     Leaf.get_pydantic(exclude={"fk_shared_tree_1__fk_shared_tree_0"})
-    assert Leaf._relation_tree() is tree
-    assert tree == snapshot
+    assert Leaf._default_relation_map() is node
+    assert set(node["fk_shared_tree_1"]["fk_shared_tree_0"]) == snapshot
+    assert "fk_from_1" not in snapshot
 
 
-def test_tree_is_rebuilt_when_a_relation_is_registered():
-    tree = Leaf._relation_tree()
-    assert "extras" not in tree["fk_shared_tree_0"]
+def test_default_map_is_rebuilt_when_a_relation_is_registered():
+    node = Leaf._default_relation_map()
+    assert "extras" not in node["fk_shared_tree_0"]
 
     class Extra(ormar.Model):
         ormar_config = base_ormar_config.copy(tablename="shared_tree_extras")
@@ -388,8 +246,7 @@ def test_tree_is_rebuilt_when_a_relation_is_registered():
         id: int = ormar.Integer(primary_key=True)
         node: Optional[GRAPH[0]] = ormar.ForeignKey(GRAPH[0])  # type: ignore
 
-    rebuilt = Leaf._relation_tree()
-    assert rebuilt is not tree
+    rebuilt = Leaf._default_relation_map()
+    assert rebuilt is not node
     assert rebuilt["fk_shared_tree_0"]["extras"] is Ellipsis
-    assert rebuilt == expanded_tree(model=Leaf)
-    assert Extra._relation_tree() == expanded_tree(model=Extra)
+    assert default_map(model=Extra) == expanded_tree(model=Extra)

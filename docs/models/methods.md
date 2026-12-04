@@ -284,7 +284,7 @@ Of course the end result is a string with json representation and not a dictiona
 
 ## get_pydantic()
 
-`get_pydantic(include: Union[set, dict] = None, exclude: Union[set, dict] = None, flatten_fields: Union[set, list, str, tuple, dict, FieldAccessor] = None, flatten_all: bool = False, max_depth: Optional[int] = None, omit_back_relations: Optional[bool] = None)`
+`get_pydantic(include: Union[set, dict] = None, exclude: Union[set, dict] = None, flatten_fields: Union[set, list, str, tuple, dict, FieldAccessor] = None, flatten_all: bool = False, max_depth: Optional[int] = None, omit_back_relations: bool = False)`
 
 This method allows you to generate `pydantic` models from your ormar models without you needing to retype all the fields.
 
@@ -403,9 +403,7 @@ a `fastapi` endpoint with a `get_pydantic()` response model even when the loaded
 
 !!!note
     Until 0.30.0 nested models were a fixed-depth copy of the relation tree without the relation back to the parent,
-    and with random names. The deprecated `ORMAR_RELATION_TRAVERSAL=map` switch keeps that shape for one release
-    (unless `max_depth` or `omit_back_relations` is passed); it is removed in 0.31.0. Use `max_depth=1` or
-    `omit_back_relations=True` to keep a response close to the old shape.
+    and with random names. Use `max_depth=1` or `omit_back_relations=True` to keep a response close to the old shape.
 
 !!!warning
     Note that the generated pydantic model will inherit all **field** validators from the original `ormar` model, that includes the ormar choices validator as well as validators defined with `pydantic.validator` decorator.

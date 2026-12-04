@@ -6,6 +6,7 @@ import pytest
 import ormar
 from ormar.models.relation_graph import RelationGraph
 from tests.lifespan import init_tests
+from tests.relation_maps import default_map
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -37,8 +38,8 @@ class Pen(ormar.Model):
     writer: Optional[Writer] = ormar.ForeignKey(Writer)
 
 
-# relation paths cached while Note.letter is still a ForwardRef
-WRITER_PATHS_BEFORE = list(Writer._iterate_related_models())
+# relation paths computed while Note.letter is still a ForwardRef
+WRITER_PATHS_BEFORE = Writer._follow_relation_paths(follow_reverse=3)
 PEN_DUMP_BEFORE = Pen(id=1).model_dump()
 GRAPH_VERSION_BEFORE = RelationGraph.version
 
@@ -63,9 +64,12 @@ def test_relation_paths_skip_unresolved_forward_ref():
 
 def test_relation_paths_are_rebuilt_after_update_forward_refs():
     assert RelationGraph.version > GRAPH_VERSION_BEFORE
-    assert Writer._iterate_related_models() == ["notes__letter", "pens"]
-    assert Letter._iterate_related_models() == ["notes__writer__pens"]
-    assert Writer._relation_tree() == {"notes": {"letter": Ellipsis}, "pens": Ellipsis}
+    assert Writer._follow_relation_paths(follow_reverse=3) == ["notes__letter", "pens"]
+    assert Letter._follow_relation_paths(follow_reverse=3) == ["notes__writer__pens"]
+    assert default_map(Writer) == {
+        "notes": {"letter": Ellipsis},
+        "pens": Ellipsis,
+    }
 
 
 @pytest.mark.asyncio

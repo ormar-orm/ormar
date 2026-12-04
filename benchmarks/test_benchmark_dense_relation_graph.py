@@ -57,10 +57,6 @@ async def connect_graph_database():
         yield
 
 
-def test_dense_graph_has_many_relation_paths():
-    assert len(Leaf._iterate_related_models()) == 9240
-
-
 @pytest.mark.parametrize("num_models", [1, 10, 50])
 async def test_dumping_models_with_dense_relation_graph(aio_benchmark, num_models: int):
     leaves = [Leaf(id=i, name=f"leaf {i}") for i in range(num_models)]

@@ -20,6 +20,10 @@
 
     A reverse foreign key or many to many join (from `select_related()`, a filter or a related column) returns one row per related model, and `sum()` / `avg()` counted the repeated rows: `Writer.objects.select_related("articles").sum("rating")` added the rating of a writer with 2 articles twice. Each column repeated by such a join is now aggregated over its distinct rows: own fields count once per queried row, related fields once per row of the relation path (for a many to many relation, once per link, e.g. `Article.objects.sum("topics__priority")`), and fields reached through foreign keys only once per queried row (`Article.objects.sum("writer__rating")`). With `limit()` / `offset()` each limited row counts once. Results of such queries were inflated before and change now. `max()` and `min()` are not affected.
 
+* **The `map` relation traversal is removed**
+
+    As announced in 0.30.0, the deprecated `map` relation traversal and the relation tree cached on each model class are removed, together with the `ORMAR_RELATION_TRAVERSAL` environment variable and `ormar.models.traversal.set_relation_traversal()`. `model_dump()`, `save_related()`, `get_pydantic()` and `select_all(follow=True)` / `load_all(follow=True)` always use the path based traversal that is the default since 0.30.0. `ORMAR_RELATION_TRAVERSAL` set to anything other than `instance` now raises `ModelDefinitionError` when ormar is imported; unset it.
+
 ### ⚠️ Deprecations
 
 * **Fields with a literal default become NOT NULL in 0.32**

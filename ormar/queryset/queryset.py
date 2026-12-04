@@ -859,8 +859,7 @@ class QuerySet(Generic[T]):
         :type follow: bool
         :param max_depth: number of relations to follow at most with
             follow=True, forward foreign keys ``DEFAULT_FOLLOW_DEPTH`` (5) deep by
-            default (every relation without limit in the deprecated ``map``
-            traversal)
+            default
         :type max_depth: Optional[int]
         :param follow_reverse: number of first levels where follow=True also
             follows reverse and many to many relations, ``True`` = 1

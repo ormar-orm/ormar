@@ -325,12 +325,7 @@ class RecursiveSchemaBuilder:
                 continue
             if not field.is_relation:
                 fields_dict[field_name] = model._determine_pydantic_field_type(
-                    name=field_name,
-                    defaults=defaults,
-                    include=include,
-                    exclude=exclude,
-                    flatten_map=None,
-                    relation_map={},
+                    name=field_name, defaults=defaults
                 )
                 continue
             target = self.relation_type(
@@ -357,7 +352,7 @@ class RecursiveSchemaBuilder:
             },
         )
         model._copy_computed_fields(model=created, include=include, exclude=exclude)
-        model._copy_field_validators(model=created, rebuild=False)
+        model._copy_field_validators(model=created)
         return created
 
     def relation_type(  # noqa: CFQ002

@@ -259,6 +259,15 @@ def test_flatten_map_caches_and_invalidates_on_new_path():
     assert rebuilt.data == {"hq": ..., "cars": ...}
 
 
+def test_flatten_map_repr():
+    excludable = ExcludableItems()
+    excludable.build(items="hq", model_cls=Company, slot="flatten")
+    assert (
+        repr(excludable.flatten_map())
+        == "FlattenMap(data={'hq': Ellipsis}, flatten_all=False)"
+    )
+
+
 def test_flatten_has_flatten_entries_flag():
     excludable = ExcludableItems()
     assert not any(entry.flatten for entry in excludable.items.values())
