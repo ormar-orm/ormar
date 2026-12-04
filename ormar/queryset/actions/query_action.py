@@ -81,6 +81,9 @@ class QueryAction(abc.ABC):
         That way If you want to just filter by relation you do not have to provide
         select_related separately.
 
+        A relation counts as joined when a path names it or goes through it,
+        compared by whole relation names (``teams`` does not join ``team``).
+
         :param select_related: list of relation join strings
         :type select_related: list[str]
         :return: list of relation joins with implied joins from filter added
@@ -88,7 +91,8 @@ class QueryAction(abc.ABC):
         """
         select_related = select_related[:]
         if self.related_str and not any(
-            rel.startswith(self.related_str) for rel in select_related
+            rel == self.related_str or rel.startswith(f"{self.related_str}__")
+            for rel in select_related
         ):
             select_related.append(self.related_str)
         return select_related

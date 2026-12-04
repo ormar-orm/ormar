@@ -145,6 +145,8 @@
 
     `Author.objects.max("posts__score")` failed with an SQL error unless the relation was joined with `select_related()` or a filter. The aggregate joins the relations of its columns now, like `values()` and filters do. As with `select_related()`, a reverse or many to many join returns one row per related model. `sum()` and `avg()` raise `QueryDefinitionError` when a reverse or many to many relation they join themselves would repeat another of their columns (e.g. `sum(["rating", "posts__score"])`), instead of counting it once per related row; call them separately for these columns.
 
+    A relation whose name starts with the name of another one (`team` and `teams`) no longer hides it: with `select_related("teams")`, `max("team__score")` did not join `team` and failed with an SQL error.
+
 ### ⚡ Performance
 
 * **Rows of models without relations are built in one tight loop**
