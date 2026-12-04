@@ -1,5 +1,7 @@
 from typing import Optional
 
+import pytest
+
 import ormar
 from tests.lifespan import init_tests
 from tests.settings import create_config
@@ -54,26 +56,28 @@ def test_and_group():
     )
 
 
-def test_invert_returns_a_new_group():
-    """Negating a group must not change the original group."""
-    group = ormar.and_(name="aa")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "negate, expected",
+    [
+        pytest.param(lambda group: ~group, ["bb"], id="single"),
+        pytest.param(lambda group: ~~group, ["aa"], id="double"),
+    ],
+)
+async def test_invert_returns_a_copy(negate, expected):
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await Author(name="aa").save()
+            await Author(name="bb").save()
+            group = ormar.and_(name="aa") | ormar.and_(name="cc")
 
-    negated = ~group
+            negated = negate(group)
 
-    assert negated is not group
-    assert group.exclude is False
-    assert negated.exclude is True
-
-
-def test_double_invert_leaves_the_original_group_unchanged():
-    """Double negation returns a new, non-excluding group."""
-    group = ormar.and_(name="aa")
-
-    result = ~~group
-
-    assert group.exclude is False
-    assert result is not group
-    assert result.exclude is False
+            assert negated is not group
+            assert [a.name for a in await Author.objects.filter(negated).all()] == (
+                expected
+            )
+            assert [a.name for a in await Author.objects.filter(group).all()] == ["aa"]
 
 
 def test_nested_and():
