@@ -20,6 +20,17 @@
 
     A reverse foreign key or many to many join (from `select_related()`, a filter or a related column) returns one row per related model, and `sum()` / `avg()` counted the repeated rows: `Writer.objects.select_related("articles").sum("rating")` added the rating of a writer with 2 articles twice. Each column repeated by such a join is now aggregated over its distinct rows: own fields count once per queried row, related fields once per row of the relation path (for a many to many relation, once per link, e.g. `Article.objects.sum("topics__priority")`), and fields reached through foreign keys only once per queried row (`Article.objects.sum("writer__rating")`). With `limit()` / `offset()` each limited row counts once. Results of such queries were inflated before and change now. `max()` and `min()` are not affected.
 
+### ⚠️ Deprecations
+
+* **Fields with a literal default become NOT NULL in 0.32**
+
+    A field with a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a `String` field) is nullable today, and each model with such fields now emits a `DeprecationWarning` listing them. In 0.32 they become `NOT NULL` with a non-`Optional` pydantic type. Opt in now with `OrmarConfig(not_null_defaults=True)` (`copy()` passes it on), keep the old behaviour with `nullable=True` on the field, or with `not_null_defaults=False` for the whole config. Existing columns need a backfill before the migration, see [NOT NULL literal defaults](models/migrations.md#not-null-literal-defaults-not_null_defaults). Projects running pytest with `filterwarnings = error` fail at collection until they set `not_null_defaults` (either value).
+
+    ```python
+    base_ormar_config = ormar.OrmarConfig(..., not_null_defaults=True)
+    is_active: bool = ormar.Boolean(default=False)  # is_active BOOLEAN DEFAULT false NOT NULL
+    ```
+
 ### 🆕 Features
 
 * **`tablename_factory` in `OrmarConfig` and snake case table names** ([#1123](https://github.com/ormar-orm/ormar/issues/1123))
@@ -106,6 +117,10 @@
 
 ### 🐛 Fixes
 
+* **`load_all(exclude=...)` works with excluded own fields that have `nullable=False`**
+
+    Excluding such a field of the model raised `ValidationError`, as the reload copied its `None` back with validation. Now the field keeps its current value, including a local change that was not saved yet; other excluded own fields are still set to `None`. Excluded fields of related models behave as before.
+
 * **Several filter groups in one `filter()` keep each other's joins**
 
     `filter(Team.players.score > 7, Team.name == "Red")` kept only the joins of the last group, so a relation filtered in an earlier group was cross joined instead of joined. Every group's joins are kept now.
@@ -128,7 +143,7 @@
 
 * **`max()`, `min()`, `sum()` and `avg()` work on fields with a custom column name**
 
-    The aggregate read the field name instead of the database column, so `Player.objects.max("score")` on `score = ormar.Integer(name="user_score")` failed with an SQL error, also through relations (`select_related("league").max("league__level")`) and many to many through fields. The column name is used now.
+    They take ormar field names like the rest of the API, but did not translate them to the column name in SQL, so `Player.objects.max("score")` on `score = ormar.Integer(name="user_score")` failed with an SQL error, also through relations (`select_related("league").max("league__level")`) and many to many through fields. The field name is now translated to its column.
 
 * **`max()`, `min()`, `sum()` and `avg()` join the relations of related columns**
 
