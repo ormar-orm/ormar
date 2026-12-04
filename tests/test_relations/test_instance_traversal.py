@@ -603,3 +603,18 @@ def test_recursive_pydantic_validates_cyclic_instances() -> None:
     assert validated.manager.name == "boss"
     assert validated.reports[0].name == "junior"
     assert validated.model_dump(exclude_unset=True) == middle.model_dump()
+
+
+@pytest.mark.parametrize("mode", [None, "instance"])
+def test_traversal_setting_left_as_instance_is_accepted(monkeypatch, mode):
+    monkeypatch.delenv(traversal.REMOVED_TRAVERSAL_ENV, raising=False)
+    if mode is not None:
+        monkeypatch.setenv(traversal.REMOVED_TRAVERSAL_ENV, mode)
+    traversal.check_removed_traversal_setting()
+
+
+@pytest.mark.parametrize("mode", ["map", "other"])
+def test_removed_traversal_setting_fails_explicitly(monkeypatch, mode):
+    monkeypatch.setenv(traversal.REMOVED_TRAVERSAL_ENV, mode)
+    with pytest.raises(ormar.ModelDefinitionError, match="removed in ormar 0.31.0"):
+        traversal.check_removed_traversal_setting()

@@ -3,7 +3,7 @@ from typing import ForwardRef, Optional
 import pytest
 
 import ormar
-from tests.relation_maps import expanded_tree, relation_map_to_dict
+from tests.relation_maps import default_map, expanded_tree, relation_map_to_dict
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -82,9 +82,9 @@ def build_comment() -> Comment:
 
 @pytest.mark.parametrize("model", MODELS)
 def test_default_map_matches_the_expanded_tree(model):
-    default_map = model._default_relation_map()
-    assert relation_map_to_dict(relation_map=default_map) == expanded_tree(model=model)
-    assert model._default_relation_map() is default_map
+    relation_map = model._default_relation_map()
+    assert relation_map_to_dict(relation_map=relation_map) == expanded_tree(model=model)
+    assert model._default_relation_map() is relation_map
 
 
 @pytest.mark.parametrize("options", DUMP_OPTIONS)
@@ -107,17 +107,13 @@ def test_dump_with_default_map_is_identical_to_the_expanded_tree(options):
 
 def test_dumping_does_not_modify_the_default_map():
     comment = build_comment()
-    trees = {
-        model: relation_map_to_dict(relation_map=model._default_relation_map())
-        for model in MODELS
-    }
+    trees = {model: default_map(model) for model in MODELS}
     for options in DUMP_OPTIONS:
         comment.model_dump(**options)
         comment.post.model_dump(**options)
         Comment.get_pydantic(exclude={"post__author"})
     for model, tree in trees.items():
-        default_map = model._default_relation_map()
-        assert relation_map_to_dict(relation_map=default_map) == tree
+        assert default_map(model) == tree
 
 
 def test_default_map_follows_a_reverse_relation_registered_later():
@@ -139,10 +135,7 @@ def test_default_map_follows_a_reverse_relation_registered_later():
     review = Review(id=1, author=later_author)
     assert later_author.model_dump()["reviews"] == [{"id": review.id}]
     for model in [*MODELS, Review]:
-        default_map = model._default_relation_map()
-        assert relation_map_to_dict(relation_map=default_map) == expanded_tree(
-            model=model
-        )
+        assert default_map(model) == expanded_tree(model=model)
 
 
 def test_default_map_follows_a_resolved_forward_reference():
@@ -161,9 +154,5 @@ def test_default_map_follows_a_resolved_forward_reference():
 
     assert not Label._default_relation_map()
     Tag.update_forward_refs(Label=Label)
-    assert relation_map_to_dict(relation_map=Tag._default_relation_map()) == {
-        "label": ...
-    }
-    assert relation_map_to_dict(relation_map=Label._default_relation_map()) == {
-        "tags": ...
-    }
+    assert default_map(Tag) == {"label": ...}
+    assert default_map(Label) == {"tags": ...}

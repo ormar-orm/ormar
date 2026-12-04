@@ -47,3 +47,15 @@ def relation_map_to_dict(relation_map: Any) -> dict:
         relation: Ellipsis if child is Ellipsis else relation_map_to_dict(child)
         for relation, child in relation_map.items()
     }
+
+
+def default_map(model: type[ormar.Model]) -> dict:
+    """
+    The default relation map of a model spelled out as a nested dict.
+
+    :param model: model class
+    :type model: type[ormar.Model]
+    :return: nested dict of relation names, ``...`` at the leaves
+    :rtype: dict
+    """
+    return relation_map_to_dict(relation_map=model._default_relation_map())

@@ -1,6 +1,7 @@
 from typing import ForwardRef, Optional
 
 import pydantic
+import pytest
 from pydantic import computed_field
 from pydantic_core import PydanticUndefined
 
@@ -262,3 +263,11 @@ def test_getting_pydantic_model_propagates_computed_fields_through_relations():
     assert set(InnerTopic.model_computed_fields.keys()) == {"upper_name"}
     inner = InnerTopic(id=1, name="news")
     assert inner.model_dump()["upper_name"] == "NEWS"
+
+
+@pytest.mark.parametrize("omit_back_relations", [None, False])
+def test_omit_back_relations_none_is_the_default_schema(omit_back_relations):
+    assert (
+        Category.get_pydantic(omit_back_relations=omit_back_relations)
+        is Category.get_pydantic()
+    )

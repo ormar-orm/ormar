@@ -9,7 +9,7 @@ from ormar.exceptions import ModelDefinitionError
 from ormar.models.helpers.validation import generate_model_example
 from ormar.models.mixins.relation_mixin import RelationMixin
 from tests.lifespan import init_tests
-from tests.relation_maps import expanded_tree, relation_map_to_dict
+from tests.relation_maps import default_map, expanded_tree
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -443,8 +443,7 @@ async def dump_bulk_create_and_select_related() -> tuple[list, list]:
     "model", [Shift, Review, Seniority, Project, Membership, Member, Mention]
 )
 def test_default_map_matches_the_expanded_tree(model):
-    default_map = relation_map_to_dict(relation_map=model._default_relation_map())
-    assert default_map == expanded_tree(model=model)
+    assert default_map(model) == expanded_tree(model=model)
 
 
 def test_default_map_holds_relations_to_and_from_link_tables():
@@ -465,7 +464,6 @@ async def test_link_table_relations_match_with_the_expanded_tree(data, monkeypat
     monkeypatch.setattr(
         RelationMixin, "_default_relation_map", classmethod(expanded_tree)
     )
-    assert Shift._default_relation_map() is not Shift._default_relation_map()
     fresh = await dump_bulk_create_and_select_related()
     assert cached == fresh
     created, dumps = cached

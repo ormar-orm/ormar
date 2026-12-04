@@ -3,7 +3,7 @@ from typing import Any, ForwardRef, Optional
 import pytest
 
 import ormar
-from tests.relation_maps import expanded_tree, relation_map_to_dict
+from tests.relation_maps import default_map, expanded_tree
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -128,18 +128,6 @@ class CycleA(ormar.Model):
 CycleC.update_forward_refs()
 
 RELATED_TO_SELF = [Person, Mentorship, Document, Badge, CycleA, CycleB, CycleC]
-
-
-def default_map(model: type[ormar.Model]) -> dict:
-    """
-    The default relation map of a model spelled out as a nested dict.
-
-    :param model: model class
-    :type model: type[ormar.Model]
-    :return: nested dict of relation names
-    :rtype: dict
-    """
-    return relation_map_to_dict(relation_map=model._default_relation_map())
 
 
 def build_people() -> dict[str, ormar.Model]:

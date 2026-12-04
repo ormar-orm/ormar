@@ -4,7 +4,7 @@ import pytest
 
 import ormar
 from tests.lifespan import init_tests
-from tests.relation_maps import relation_map_to_dict
+from tests.relation_maps import default_map
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -43,16 +43,14 @@ async def test_save_related_with_exclude_keeps_the_default_map():
             publisher = await Publisher.objects.create(name="Pub")
             writer = await Writer.objects.create(name="Ann", publisher=publisher)
             novel = await Novel.objects.create(title="Book", writer=writer)
-            tree = relation_map_to_dict(relation_map=Novel._default_relation_map())
+            tree = default_map(Novel)
 
             novel.writer.name = "Bob"
             novel.writer.publisher.name = "Other"
             count = await novel.save_related(follow=True, exclude={"writer"})
 
             assert count == 0
-            assert (
-                relation_map_to_dict(relation_map=Novel._default_relation_map()) == tree
-            )
+            assert default_map(Novel) == tree
             assert (await Writer.objects.get(id=writer.id)).name == "Ann"
 
             count = await novel.save_related(
@@ -60,9 +58,7 @@ async def test_save_related_with_exclude_keeps_the_default_map():
             )
 
             assert count == 0
-            assert (
-                relation_map_to_dict(relation_map=Novel._default_relation_map()) == tree
-            )
+            assert default_map(Novel) == tree
 
             count = await novel.save_related(follow=True)
             assert count == 2

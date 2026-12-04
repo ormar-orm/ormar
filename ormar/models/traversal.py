@@ -8,17 +8,40 @@ models on the current path only, while the loaded instances are walked. Each
 class keeps a bounded number of shared nodes.
 """
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ormar.exceptions import ModelDefinitionError
 from ormar.models.relation_graph import RelationGraph
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.models.mixins.relation_mixin import RelationMixin
 
+REMOVED_TRAVERSAL_ENV = "ORMAR_RELATION_TRAVERSAL"
 DEFAULT_FOLLOW_DEPTH = 5
 PATH_NODE_CACHE_SIZE = 256
 NO_ANCESTORS: frozenset = frozenset()
+
+
+def check_removed_traversal_setting() -> None:
+    """
+    Fails when ``ORMAR_RELATION_TRAVERSAL`` still selects the ``map`` traversal
+    removed in 0.31.0, instead of silently traversing relations per instance.
+
+    :raises ModelDefinitionError: if the variable is set to another value than
+        ``instance``
+    """
+    mode = os.environ.get(REMOVED_TRAVERSAL_ENV)
+    if mode not in (None, "instance"):
+        raise ModelDefinitionError(
+            f"{REMOVED_TRAVERSAL_ENV}={mode} is not supported: the 'map' relation "
+            "traversal was removed in ormar 0.31.0 and relations are always "
+            f"traversed per instance. Unset {REMOVED_TRAVERSAL_ENV}."
+        )
+
+
+check_removed_traversal_setting()
 
 
 @dataclass(frozen=True)

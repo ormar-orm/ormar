@@ -498,9 +498,7 @@ class Model(ModelRow):
         """
         self.verify_writable()
         relation_map = (
-            relation_map
-            if relation_map is not None
-            else cast(builtins.dict, self._default_relation_map())
+            relation_map if relation_map is not None else self._default_relation_map()
         )
         if exclude and isinstance(exclude, set):
             exclude = translate_list_to_dict(exclude)
@@ -831,8 +829,7 @@ class Model(ModelRow):
 
         :param max_depth: number of relations to follow at most with
             follow=True, forward foreign keys ``DEFAULT_FOLLOW_DEPTH`` (5) deep by
-            default (every relation without limit in the deprecated ``map``
-            traversal)
+            default
         :type max_depth: Optional[int]
         :param follow_reverse: number of first levels where follow=True also
             follows reverse and many to many relations, ``True`` = 1

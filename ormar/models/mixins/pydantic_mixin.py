@@ -84,7 +84,9 @@ class PydanticMixin(RelationMixin):
             flatten_map.check_vs_selector(normalize_to_dict(include), "include")
             flatten_map.check_vs_selector(normalize_to_dict(exclude), "exclude")
 
-        return RecursiveSchemaBuilder(omit_back_relations=omit_back_relations).build(
+        return RecursiveSchemaBuilder(
+            omit_back_relations=bool(omit_back_relations)
+        ).build(
             model=cls,
             include=include,
             exclude=exclude,
