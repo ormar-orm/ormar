@@ -141,6 +141,10 @@
 
     On MySQL and PostgreSQL `database.transaction()` stayed in autocommit, so a rollback undid nothing. It now opens a real transaction.
 
+* **Transaction completion waits for native statements** ([#2054](https://github.com/ormar-orm/ormar/issues/2054))
+
+    On asyncmy and aiomysql, a transaction's `commit()` or `rollback()` could overlap a native query from another task using the same connection. Transaction completion now takes the same execution mutex as native statements.
+
 * **`values_list(flatten=True)` counts the returned fields**
 
     Flattening without fields now works when only one field is left (e.g. after `exclude_fields()`). A many to many path like `"tags__name"` without `exclude_through=True` raises `QueryDefinitionError` that suggests it, instead of silently returning the through model ids, and `values_list("tags", flatten=True)` raises `QueryDefinitionError` instead of `IndexError`.

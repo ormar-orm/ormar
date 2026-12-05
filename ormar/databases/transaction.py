@@ -82,10 +82,18 @@ class Transaction:
 
             # Handle transaction completion
             if self._transaction is not None:
-                if failed or self._force_rollback:
-                    await self._transaction.rollback()
-                else:
+                assert self._connection is not None
+                commit = not (failed or self._force_rollback)
+                if self._depth == 0:
+                    await self._database._finish_transaction(
+                        connection=self._connection,
+                        transaction=self._transaction,
+                        commit=commit,
+                    )
+                elif commit:
                     await self._transaction.commit()
+                else:
+                    await self._transaction.rollback()
             ended = True
         except BaseException:
             failed = True
