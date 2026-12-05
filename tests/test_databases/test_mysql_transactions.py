@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncTransaction
 import ormar
 from ormar.databases import connection as connection_module
 from ormar.databases.connection import DatabaseConnection
+from ormar.databases.native.adapters.base import execute_mutex
 from tests.lifespan import init_tests
 from tests.settings import ASYNC_DATABASE_URL, DATABASE_URL, MYSQL_DRIVER, create_config
 
@@ -305,12 +306,21 @@ async def test_failed_commit_drops_the_connection(database):
 async def test_failed_autocommit_restore_drops_the_connection(database, monkeypatch):
     broken_mutex = MagicMock()
     broken_mutex.__aenter__.side_effect = RuntimeError("restore failed")
+    original_execute_mutex = connection_module.execute_mutex
+    execute_mutex_calls = 0
+
+    def fail_autocommit_restore(raw):
+        nonlocal execute_mutex_calls
+        execute_mutex_calls += 1
+        if execute_mutex_calls == 1:
+            return original_execute_mutex(raw)
+        return broken_mutex
 
     thread = (await on_driver(database, "SELECT CONNECTION_ID()"))[0][0]
     with pytest.raises(RuntimeError, match="restore failed"):
         async with database.transaction():
             monkeypatch.setattr(
-                connection_module, "execute_mutex", lambda raw: broken_mutex
+                connection_module, "execute_mutex", fail_autocommit_restore
             )
             await Ledger.objects.create(name="committed")
     monkeypatch.undo()
@@ -390,11 +400,15 @@ async def test_write_after_rollback_by_sharing_task_is_rolled_back(
     rolled_back = asyncio.Event()
     written = asyncio.Event()
     rollback = AsyncTransaction.rollback
+    release = database.release_transaction_connection
 
     async def rollback_then_let_sibling_write(transaction):
         await rollback(transaction)
         rolled_back.set()
+
+    async def release_after_sibling_write(connection, *, ended, raise_errors):
         await written.wait()
+        await release(connection, ended=ended, raise_errors=raise_errors)
 
     async def sibling():
         await rolled_back.wait()
@@ -407,9 +421,42 @@ async def test_write_after_rollback_by_sharing_task_is_rolled_back(
         raise Rollback()
 
     monkeypatch.setattr(AsyncTransaction, "rollback", rollback_then_let_sibling_write)
+    monkeypatch.setattr(
+        database, "release_transaction_connection", release_after_sibling_write
+    )
     with pytest.raises(Rollback):
         async with database.transaction():
             await asyncio.gather(failing(), sibling())
     monkeypatch.undo()
     assert await pooled_autocommit(database) == 1
     assert await names() == []
+
+
+@pytest.mark.parametrize("rollback", (False, True), ids=("commit", "rollback"))
+@pytest.mark.asyncio
+async def test_transaction_completion_waits_for_native_statement_lock(
+    database, monkeypatch, rollback
+):
+    transaction = database.transaction()
+    await transaction.__aenter__()
+    connection = database.get_transaction_connection()
+    assert connection is not None
+    raw = await connection.get_raw_connection()
+
+    completion_started = asyncio.Event()
+    method_name = "rollback" if rollback else "commit"
+    original = getattr(AsyncTransaction, method_name)
+
+    async def record_completion(current: AsyncTransaction) -> None:
+        completion_started.set()
+        await original(current)
+
+    monkeypatch.setattr(AsyncTransaction, method_name, record_completion)
+    exit_args = (Rollback, Rollback(), None) if rollback else (None, None, None)
+    async with execute_mutex(raw):
+        completion = asyncio.create_task(transaction.__aexit__(*exit_args))
+        await asyncio.sleep(0.01)
+        completed_while_locked = completion_started.is_set()
+
+    await completion
+    assert not completed_while_locked

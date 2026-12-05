@@ -302,6 +302,28 @@ class DatabaseConnection:
         await self.start_driver_transaction(connection=connection)
         return transaction
 
+    async def _finish_transaction(
+        self,
+        connection: AsyncConnection,
+        transaction: AsyncTransaction,
+        *,
+        commit: bool,
+    ) -> None:
+        """Serialize transaction completion with native statements.
+
+        Native driver adapters use SQLAlchemy's execution mutex to ensure that
+        only one operation runs on a connection at a time. SQLAlchemy's
+        ``AsyncTransaction`` completion methods do not acquire that mutex, so
+        a sibling task executing on the same transaction connection could
+        overlap a commit or rollback.
+        """
+        raw = await connection.get_raw_connection()
+        async with execute_mutex(raw=raw):
+            if commit:
+                await transaction.commit()
+            else:
+                await transaction.rollback()
+
     async def release_transaction_connection(
         self, connection: AsyncConnection, *, ended: bool, raise_errors: bool
     ) -> None:
