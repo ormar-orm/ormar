@@ -303,13 +303,28 @@ await second.save()  # inserts a new row
 ```
 
 A shallow copy holds the same related models as the original.
-The related models do not change: the copy is not added to their relations.
+Making the copy does not change them: the copy is not added to their relations.
 
 ```python
 copied = book.model_copy()
 copied.author is book.author  # -> True
 len(book.author.books)  # -> 1, still only `book`
 ```
+
+Relation edits made through a shallow copy act on those shared related models.
+They behave like edits made through any other instance of the same row, so the original sees them too.
+
+```python
+author = await Author.objects.select_related("books").get(name="Frank Herbert")
+book = author.books[0]
+
+copied = author.model_copy()
+await copied.books.remove(book)
+book.author  # -> None
+book in author.books  # -> False, the original lost the book too
+```
+
+To edit relations without touching the original, use a deep copy.
 
 A deep copy (`model_copy(deep=True)`) copies the related models too, each one once.
 The copies are related to each other, and none of them refers to an original model.
@@ -329,7 +344,7 @@ copied in other_author.books  # -> True
 book.author.name  # -> "Frank Herbert", the original keeps its author
 ```
 
-Annotations added with `annotate()` are not copied.
+A copy keeps the annotations added with `annotate()`.
 
 ## get_pydantic()
 

@@ -201,23 +201,33 @@ class Relation(Generic[T]):
             proxy.append(child)
             self._owner.__dict__[relation_name] = proxy
 
-    def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:
+    def remove(
+        self, child: Union["NewBaseModel", type["NewBaseModel"]]
+    ) -> Optional["Model"]:
         """
         Removes child Model from relation, either sets None as related model or removes
         it from the list in RelationProxy depending on relation type.
 
+        The child is found by its key, so the removed model can be another
+        instance of the same row than ``child``.
+
         :param child: model to remove from relation
         :type child: Model
+        :return: the removed model (or a weak proxy to it), None if not found
+        :rtype: Optional[Model]
         """
         relation_name = self.field_name
         if self._type == RelationType.PRIMARY:
-            if self.related_models == child:
+            removed = self.related_models
+            if removed == child:
                 self.related_models = None
                 del self._owner.__dict__[relation_name]
-        else:
-            position = self._find_existing(child)
-            if position is not None:
-                self.related_models.pop(position)  # type: ignore
+                return cast("Model", removed)
+            return None
+        position = self._find_existing(child)
+        if position is not None:
+            return self.related_models.pop(position)  # type: ignore
+        return None
 
     def get(self) -> Optional[Union[list["Model"], "Model"]]:
         """

@@ -23,12 +23,12 @@ def is_dead_proxy(value: Any) -> bool:
     return False
 
 
-def is_same_model(stored: Any, model: "Model") -> bool:
+def is_same_model(stored: Any, model: Any) -> bool:
     """
     :param stored: a related model, or a weak proxy to one, held by a relation
     :type stored: Any
     :param model: model to look for
-    :type model: Model
+    :type model: Any
     :return: whether ``stored`` is ``model`` itself, not only a model with
         the same key
     :rtype: bool

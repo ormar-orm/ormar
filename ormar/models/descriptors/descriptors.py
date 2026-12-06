@@ -5,7 +5,6 @@ import ormar  # noqa: I100
 from ormar.fields.parsers import decode_bytes, encode_json
 from ormar.fields.relation_kind import FORWARD_ONE_TO_ONE, REVERSE_ONE_TO_ONE
 from ormar.relations.relation_manager import RelationsManager
-from ormar.relations.utils import is_same_model
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar import BaseField, Model
@@ -146,12 +145,6 @@ def unlink_previous_one_to_one(
         return
     previous = cast(Optional["Model"], instance._orm.get(field.name))
     if previous is None or (isinstance(value, ormar.Model) and previous == value):
-        return
-    if not is_same_model(
-        stored=previous._orm.get(field.get_related_name()), model=instance
-    ):
-        # previous points at another model with the same key (``instance`` is
-        # a copy), so there is nothing to unlink on it
         return
     if field.virtual:
         RelationsManager.remove_parent(

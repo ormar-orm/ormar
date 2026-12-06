@@ -118,7 +118,12 @@ class RelationProxy(Generic[T], list[T]):
         :type item: T
         """
         idx = self._relation_cache.get(prev_hash)
-        if idx is not None and is_same_model(stored=self[idx], model=item):
+        # the cache can be stale after plain list edits (``del proxy[0]``)
+        if (
+            idx is not None
+            and idx < len(self)
+            and is_same_model(stored=self[idx], model=item)
+        ):
             del self._relation_cache[prev_hash]
             self._relation_cache[new_hash] = idx
 
@@ -170,9 +175,12 @@ class RelationProxy(Generic[T], list[T]):
                     self._relation_cache.pop(hash_)
                     break
 
+        # shift the cached positions without hashing the later models, which
+        # can be weak proxies to models that no longer exist
         index_int = int(index)
-        for idx in range(index_int + 1, len(self)):
-            self._relation_cache[self[idx].__hash__()] -= 1
+        for hash_, idx in self._relation_cache.items():
+            if idx > index_int:
+                self._relation_cache[hash_] = idx - 1
 
         return super().pop(index)
 
@@ -382,14 +390,9 @@ class RelationProxy(Generic[T], list[T]):
         self.pop(index_to_remove)
 
         relation_name = self.related_field_name
-        relation = item._orm._get(relation_name)
-        # if relation is None:  # pragma nocover
-        #     raise ValueError(
-        #         f"{self._owner.get_name()} does not have relation {relation_name}"
-        #     )
-        if relation:
-            relation.remove(self._owner)
-        self.relation.remove(item)
+        self.relation.manager.remove_parent(
+            item=item, parent=self._owner, name=relation_name
+        )
         if self.type_ != ormar.RelationType.MULTIPLE:
             if keep_reversed:
                 setattr(item, relation_name, None)

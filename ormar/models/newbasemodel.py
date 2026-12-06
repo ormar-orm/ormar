@@ -578,10 +578,23 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         persisted, persisted_key = state.pop("__ormar_persisted__", (False, None))
         super().__setstate__(state)
         self._initialize_internal_attributes()
-        object.__setattr__(self, "_orm_persisted", persisted)
-        object.__setattr__(self, "_orm_persisted_key", persisted_key)
+        self._restore_persisted_state(persisted=persisted, persisted_key=persisted_key)
         for name, value in relations.items():
             setattr(self, name, value)
+
+    def _restore_persisted_state(self, persisted: bool, persisted_key: Any) -> None:
+        """
+        Restores whether a database row exists for the model and the key it is
+        stored under, after ``_initialize_internal_attributes`` reset them (in
+        an unpickled model or a copy).
+
+        :param persisted: whether the row exists
+        :type persisted: bool
+        :param persisted_key: key of the row if it differs from the current one
+        :type persisted_key: Any
+        """
+        object.__setattr__(self, "_orm_persisted", persisted)
+        object.__setattr__(self, "_orm_persisted_key", persisted_key)
 
     def __copy__(self) -> typing_extensions.Self:
         """
@@ -664,7 +677,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         Gives an instance made with ``__new__`` the state of this model, with
         every value and related model replaced by ``copy_value(value)``. The
         copy keeps the save and persisted state of the original, so a copy of
-        a loaded model updates the same row. Annotations are not copied.
+        a loaded model updates the same row.
 
         :param copied: instance to fill
         :type copied: NewBaseModel
@@ -673,6 +686,18 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :type copy_value: Callable[[Any], Any]
         """
         relation_fields = self.extract_related_field_map()
+
+        def copy_mapping(values: Optional[Mapping[str, Any]]) -> Optional[dict]:
+            if values is None:
+                return None
+            return {
+                name: copy_value(value)
+                for name, value in values.items()
+                if value is not PydanticUndefined
+            }
+
+        # relation values stay in place to keep the field order of the dump,
+        # ``RelationsManager.copy_to`` replaces them below
         object.__setattr__(
             copied,
             "__dict__",
@@ -681,9 +706,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 for name, value in self.__dict__.items()
             },
         )
-        private = getattr(self, "__pydantic_private__", None)
         object.__setattr__(
-            copied, "__pydantic_extra__", copy_value(copy.copy(self.__pydantic_extra__))
+            copied, "__pydantic_extra__", copy_mapping(self.__pydantic_extra__)
         )
         object.__setattr__(
             copied, "__pydantic_fields_set__", set(self.__pydantic_fields_set__)
@@ -691,18 +715,18 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(
             copied,
             "__pydantic_private__",
-            None
-            if private is None
-            else {
-                name: copy_value(value)
-                for name, value in private.items()
-                if value is not PydanticUndefined
-            },
+            copy_mapping(getattr(self, "__pydantic_private__", None)),
+        )
+        object.__setattr__(
+            copied,
+            "__ormar_annotations__",
+            copy_mapping(getattr(self, "__ormar_annotations__", None)),
         )
         copied._initialize_internal_attributes()
+        copied._restore_persisted_state(
+            persisted=self._orm_persisted, persisted_key=self._orm_persisted_key
+        )
         object.__setattr__(copied, "_orm_saved", self._orm_saved)
-        object.__setattr__(copied, "_orm_persisted", self._orm_persisted)
-        object.__setattr__(copied, "_orm_persisted_key", self._orm_persisted_key)
         object.__setattr__(copied, "__setattr_fields__", set(self.__setattr_fields__))
         object.__setattr__(
             copied, "__json_snapshot__", copy_value(self.__json_snapshot__)

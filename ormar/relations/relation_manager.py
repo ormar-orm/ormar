@@ -2,7 +2,11 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union
 from weakref import proxy
 
 from ormar.relations.relation import RELATION_TYPE_BY_KIND, Relation
-from ormar.relations.utils import get_relations_sides_and_names
+from ormar.relations.utils import (
+    get_relations_sides_and_names,
+    is_dead_proxy,
+    is_same_model,
+)
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.fields import ForeignKeyField
@@ -94,7 +98,7 @@ class RelationsManager:
 
     def remove(
         self, name: str, child: Union["NewBaseModel", type["NewBaseModel"]]
-    ) -> None:
+    ) -> Optional["Model"]:
         """
         Removes given child from relation with given name.
         Since you can have many relations between two models you need to pass a name
@@ -104,10 +108,13 @@ class RelationsManager:
         :type name: str
         :param child: child to remove from relation
         :type child: Union[Model, type[Model]]
+        :return: the removed model (or a weak proxy to it), None if not found
+        :rtype: Optional[Model]
         """
         relation = self._get(name)
         if relation:
-            relation.remove(child)
+            return relation.remove(child)
+        return None
 
     @staticmethod
     def remove_parent(
@@ -118,6 +125,16 @@ class RelationsManager:
         Since you can have many relations between two models you need to pass a name
         of relation from which you want to remove the parent.
 
+        Relations find models by their key, so a side can hold another instance
+        of the same row than the one given (e.g. the original of a shallow
+        copy). The removed instance is unlinked from the other side too, so no
+        model is left pointing at a model that no longer points back::
+
+            # book.author is ``author``, ``author_copy`` is its shallow copy
+            RelationsManager.remove_parent(item=book, parent=author_copy, name="author")
+            book.author  # -> None
+            book in author.books  # -> False
+
         :param item: model with parent registered
         :type item: Union[Model, type[Model]]
         :param parent: parent Model
@@ -126,8 +143,18 @@ class RelationsManager:
         :type name: str
         """
         relation_name = item.ormar_config.model_fields[name].get_related_name()
-        item._orm.remove(name, parent)
-        parent._orm.remove(relation_name, item)
+        removed_parent = item._orm.remove(name, parent)
+        removed_item = parent._orm.remove(relation_name, item)
+        for removed, given, removed_name, other in (
+            (removed_parent, parent, relation_name, item),
+            (removed_item, item, name, parent),
+        ):
+            if (
+                removed is not None
+                and not is_dead_proxy(removed)
+                and not is_same_model(stored=removed, model=given)
+            ):
+                removed._orm.remove(removed_name, other)
 
     def copy_to(
         self,

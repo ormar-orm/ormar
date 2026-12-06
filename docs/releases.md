@@ -174,7 +174,11 @@
 
     The copy lacked ormar's internal state, so reading a relation, `model_dump()`, `save()`, `update()`, `load()` and `delete()` raised `AttributeError`, and a deep copy of a model holding a related model raised `RecursionError`. A copy now works like the original and keeps its persisted state, so `update()` on a copy of a loaded model writes to the same row.
 
-    A shallow copy holds the same related models, and they do not change: the copy is not added to their relations. A deep copy copies the related models too, each one once, and relates the copies to each other only. The values in `model_copy(update=...)` are assigned like attributes, so they are validated and a related model is set on both sides. `copy.copy()` and `copy.deepcopy()` of a relation list (`author.books`) return a plain list. See [model_copy()](models/methods.md#model_copy).
+    A shallow copy holds the same related models. Making it does not change them, as the copy is not added to their relations, but relation edits made through the copy (`copied.books.remove(book)`) act on the shared models like edits through any other instance of the same row. A deep copy copies the related models too, each one once, and relates the copies to each other only, so use it to edit relations without touching the original. The values in `model_copy(update=...)` are assigned like attributes, so they are validated and a related model is set on both sides. A copy keeps the annotations added with `annotate()`. `copy.copy()` and `copy.deepcopy()` of a relation list (`author.books`) return a plain list. See [model_copy()](models/methods.md#model_copy).
+
+* **Removing a related model unlinks every instance of the row on both sides**
+
+    Relations find models by their key, so removing a model through one instance of a row (`other_author.books.remove(book)`, or assigning a new one-to-one partner) cleared only one side when the other side held a different instance of that row. `book.author` became `None` while `author.books` still held `book`. Both sides are unlinked now. Changing the key of one instance of a row no longer moves the relation cache entry of another instance with the same key, which made `book in author.books` false for the book still in the list.
 
 ### ⚡ Performance
 
