@@ -14,7 +14,7 @@ def is_proxy(value: Any) -> bool:
     :return: whether the value is a weak proxy
     :rtype: bool
     """
-    return isinstance(value, ProxyTypes)
+    return type(value) in ProxyTypes
 
 
 def referent(value: Any) -> Any:

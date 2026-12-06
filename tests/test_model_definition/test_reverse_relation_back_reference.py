@@ -233,10 +233,18 @@ def test_reverse_relation_built_from_dict(
         lambda: [Item(id=2, box={"id": 9})],
         lambda: [{"id": 2, "box": 9}],
         lambda: [{"id": 2, "box": {"id": 9}}],
+        lambda: [{"id": 2}],
+        lambda: [{"id": 2, "box": None}],
     ],
-    ids=["model", "dict_with_back_reference_pk", "dict_with_back_reference_dict"],
+    ids=[
+        "model",
+        "dict_with_back_reference_pk",
+        "dict_with_back_reference_dict",
+        "key_only_dict",
+        "key_only_dict_with_none",
+    ],
 )
-def test_validators_see_children_that_name_their_parent(
+def test_validators_see_children_built_without_the_parent(
     build_items: Callable[[], list],
 ):
     box = Box(id=1, items=build_items())

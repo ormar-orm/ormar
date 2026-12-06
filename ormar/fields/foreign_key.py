@@ -893,16 +893,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :rtype: Model
         """
         key_only_model = None
-        target_fields = self.target_fields()
-        related_names = self.to.extract_related_names()
-        own_keys = set(value.keys()) - related_names
-        nested_keys = value.keys() & related_names - {self.get_related_name()}
-        if (
-            own_keys == set(target_fields)
-            and all(value.get(field) is not None for field in target_fields)
-            and all(value[name] is None or value[name] == [] for name in nested_keys)
-            and not self.is_through
-        ):
+        if self.is_key_only_dict(value=value):
             key_only_model = self.to_key_only(**value)
             model = cast(
                 "Model",
@@ -936,11 +927,35 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             return value
         return {**value, cast(str, self.required_back_reference): parent}
 
+    def is_key_only_dict(self, value: dict) -> bool:
+        """
+        Checks if a dict of a related model holds only the referenced key fields
+        (all set), with other relations empty or only the relation back to the
+        owner. Such a dict builds a key-only model without validation.
+
+        :param value: dictionary of a related Model
+        :type value: dict
+        :return: whether the dict builds a key-only model
+        :rtype: bool
+        """
+        if self.is_through:
+            return False
+        target_fields = self.target_fields()
+        related_names = self.to.extract_related_names()
+        own_keys = set(value.keys()) - related_names
+        nested_keys = value.keys() & related_names - {self.get_related_name()}
+        return (
+            own_keys == set(target_fields)
+            and all(value.get(field) is not None for field in target_fields)
+            and all(value[name] is None or value[name] == [] for name in nested_keys)
+        )
+
     def lacks_back_reference(self, value: Any) -> bool:
         """
         Checks if a value of this reverse relation holds a dict of a related
         model that requires its parent but does not name it (the key is missing
-        or None). Such children can only be built once the parent is validated.
+        or None) and is not a key-only dict. Such children can only be built
+        once the parent is validated.
 
         :param value: value passed for the relation: a dict, a model or a list
         :type value: Any
@@ -951,9 +966,13 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         if back_reference is None:
             return False
         if isinstance(value, dict):
-            return value.get(back_reference) is None
+            return value.get(back_reference) is None and not self.is_key_only_dict(
+                value=value
+            )
         return isinstance(value, list) and any(
-            isinstance(item, dict) and item.get(back_reference) is None
+            isinstance(item, dict)
+            and item.get(back_reference) is None
+            and not self.is_key_only_dict(value=item)
             for item in value
         )
 

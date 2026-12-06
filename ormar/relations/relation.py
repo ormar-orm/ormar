@@ -166,7 +166,8 @@ class Relation(Generic[T]):
             # We need to clear the weakrefs that don't point to anything anymore
             # There's an assumption here that if some of the related models
             # went out of scope, then they all did, so we can just check the first one
-            if referent(self.related_models[0]) is None:
+            first = list.__getitem__(self.related_models, 0)
+            if type(first) in ProxyTypes and referent(first) is None:
                 missing = self.related_models._get_list_of_missing_weakrefs()
                 self._to_remove.update(missing)
             return self.related_models.index(child)
@@ -201,6 +202,9 @@ class Relation(Generic[T]):
             self._owner.__dict__[relation_name] = proxy
             return
         entry = list.__getitem__(proxy, existing_index)
+        if entry is child:
+            return
+        # ``type(...) in ProxyTypes`` is ``is_proxy`` inlined for this hot path
         if type(entry) in ProxyTypes and is_replaceable_entry(entry=entry, child=child):
             # A weak proxy to the same child is listed when its forward relation
             # was registered first (it was built with the owner as its parent):
