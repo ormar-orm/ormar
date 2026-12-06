@@ -86,6 +86,7 @@ def add_cached_properties(new_model: type["Model"]) -> None:
     new_model._pydantic_field_names = None
     new_model._extra_is_ignore = None
     new_model._allowed_kwarg_names = None
+    new_model._deferred_relation_names = None
 
 
 def add_property_fields(new_model: type["Model"], attrs: dict) -> None:  # noqa: CCR001

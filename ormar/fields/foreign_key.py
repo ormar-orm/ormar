@@ -31,7 +31,12 @@ from ormar.fields.link import (
     qualified_fk_reference,
 )
 from ormar.fields.referential_actions import ReferentialAction
-from ormar.fields.relation_kind import FOREIGN_KEY_KINDS, RelationKind
+from ormar.fields.relation_kind import (
+    FOREIGN_KEY_KINDS,
+    REVERSE_FOREIGN_KEY,
+    REVERSE_ONE_TO_ONE,
+    RelationKind,
+)
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel, T
@@ -910,36 +915,54 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             )
         else:
             model = self.to(
-                **self.with_required_back_reference(value=value, owner=child)
+                **self.with_required_back_reference(value=value, parent=child)
             )
         if to_register:
             self.register_relation(model=model, child=child)
         return key_only_model if key_only_model is not None else model
 
-    def with_required_back_reference(self, value: dict, owner: "Model") -> dict:
+    def with_required_back_reference(self, value: dict, parent: "Model") -> dict:
         """
-        Adds the owner under the back-reference of a reverse foreign key when the
-        related model requires it and the dictionary lacks it, e.g. a foreign key
-        that is part of the related model's primary key. Serialized reverse
-        relations omit the back-reference, so the related model could not be
-        validated without it. The passed dictionary is not modified.
+        Adds the parent under the back-reference of a reverse relation when the
+        related model requires it and the dictionary lacks it (or holds None),
+        e.g. a foreign key that is part of the related model's primary key.
+        Serialized reverse relations omit the back-reference, so the related
+        model could not be validated without it. The passed dictionary is not
+        modified.
 
         :param value: dictionary of a related Model
         :type value: dict
-        :param owner: model that holds this reverse relation
-        :type owner: Model
-        :return: the dictionary, or its copy with the owner added
+        :param parent: model that holds this reverse relation
+        :type parent: Model
+        :return: the dictionary, or its copy with the parent added
         :rtype: dict
         """
-        if not self.virtual or self.is_multi or self.is_through:
+        back_reference = self.required_back_reference
+        if back_reference is None or value.get(back_reference) is not None:
             return value
-        related_name = self.get_related_name()
-        if (
-            related_name in value
-            or self.to.ormar_config.model_fields[related_name].nullable
-        ):
-            return value
-        return {**value, related_name: owner}
+        return {**value, back_reference: parent}
+
+    @property
+    def required_back_reference(self) -> Optional[str]:
+        """
+        Name of the foreign key on the related model that points back to the
+        owner, when this is a reverse relation and that foreign key is not
+        nullable. Cached per owner and target, like ``link``.
+
+        :return: name of the required back-reference or None
+        :rtype: Optional[str]
+        """
+        cache_key = (self.owner, self.to)
+        cached = self.__dict__.get("required_back_reference_cache")
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        back_reference = None
+        if self.kind in (REVERSE_FOREIGN_KEY, REVERSE_ONE_TO_ONE):
+            related_name = self.get_related_name()
+            if not self.to.ormar_config.model_fields[related_name].nullable:
+                back_reference = related_name
+        self.__dict__["required_back_reference_cache"] = (cache_key, back_reference)
+        return back_reference
 
     def _construct_model_from_pk(
         self, value: Any, child: "Model", to_register: bool

@@ -1,3 +1,4 @@
+import gc
 import pickle
 from typing import Callable, ForwardRef, Optional
 from weakref import ProxyTypes
@@ -85,35 +86,48 @@ def dump_round_trip(student: Student) -> Student:
     return Student(**student.model_dump())
 
 
+def validate_round_trip(student: Student) -> Student:
+    return Student.model_validate(student.model_dump())
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "restore", [pickle_round_trip, dump_round_trip], ids=["pickle", "model_dump"]
+    "restore",
+    [pickle_round_trip, dump_round_trip, validate_round_trip],
+    ids=["pickle", "model_dump", "model_validate"],
 )
 async def test_composite_pk_through_relations_survive_round_trip(
     restore: Callable[[Student], Student],
 ):
     student = await Student.objects.create(name="Ann")
-    course = await Course.objects.create(title="Math")
-    await course.students.add(student)
+    math = await Course.objects.create(title="Math")
+    art = await Course.objects.create(title="Art")
+    await Enrollment.objects.create(pupil=student, klass=math, grade="A")
+    await Enrollment.objects.create(pupil=student, klass=art, grade="A")
     loaded = await Student.objects.select_related(["enrollments", "courses"]).get(
         id=student.id
     )
-
     restored = restore(loaded)
 
-    enrollment = restored.enrollments[0]
-    assert not isinstance(enrollment, ProxyTypes)
-    assert enrollment.pupil.id == student.id
-    assert enrollment.klass.id == course.id
-    assert enrollment.pk == (student.id, course.id)
-    assert [related.id for related in restored.courses] == [course.id]
+    expected_pks = [(student.id, math.id), (student.id, art.id)]
+    assert [enrollment.pk for enrollment in restored.enrollments] == expected_pks
+    assert [hash(enrollment) for enrollment in restored.enrollments] == [
+        hash((pk, Enrollment)) for pk in expected_pks
+    ]
+    assert not any(isinstance(item, ProxyTypes) for item in restored.enrollments)
+    assert {enrollment.pupil.id for enrollment in restored.enrollments} == {student.id}
+    assert [related.id for related in restored.courses] == [math.id, art.id]
     assert hash(restored) == hash(loaded)
 
 
 @pytest.mark.parametrize(
     "relation_name, child_data",
-    [("books", {"id": 2, "title": "Dune"}), ("notes", {"id": 3, "text": "dusty"})],
-    ids=["required_back_reference", "nullable_back_reference"],
+    [
+        ("books", {"id": 2, "title": "Dune"}),
+        ("books", {"id": 2, "title": "Dune", "shelf": None}),
+        ("notes", {"id": 3, "text": "dusty"}),
+    ],
+    ids=["required_back_reference", "explicit_none", "nullable_back_reference"],
 )
 def test_reverse_relation_built_from_dict(relation_name: str, child_data: dict):
     passed_data = dict(child_data)
@@ -123,20 +137,69 @@ def test_reverse_relation_built_from_dict(relation_name: str, child_data: dict):
     child = getattr(shelf, relation_name)[0]
     assert not isinstance(child, ProxyTypes)
     assert child.shelf.id == shelf.id
+    assert hash(child) == hash((child_data["id"], type(child)))
+    assert relation_name in shelf.model_fields_set
     assert passed_data == child_data
 
 
-@pytest.mark.parametrize("forward_first", [True, False], ids=["forward", "reverse"])
-def test_reverse_relation_keeps_strong_child(forward_first: bool):
+def add_forward_then_reverse() -> tuple[Shelf, list[Note]]:
     shelf = Shelf(id=1)
-    if forward_first:
-        note = Note(id=2, text="dusty", shelf=shelf)
-        assert isinstance(shelf.notes[0], ProxyTypes)
-        shelf.notes = [note]
-    else:
-        note = Note(id=2, text="dusty")
-        shelf.notes = [note]
-        note.shelf = shelf
+    note = Note(id=2, text="dusty", shelf=shelf)
+    assert isinstance(shelf.notes[0], ProxyTypes)
+    shelf.notes = [note]
+    return shelf, [note]
 
-    assert len(shelf.notes) == 1
+
+def add_reverse_then_forward() -> tuple[Shelf, list[Note]]:
+    shelf = Shelf(id=1)
+    note = Note(id=2, text="dusty")
+    shelf.notes = [note]
+    note.shelf = shelf
+    return shelf, [note]
+
+
+def add_other_model_with_same_pk() -> tuple[Shelf, list[Note]]:
+    shelf = Shelf(id=1)
+    listed = Note(id=2, text="listed", shelf=shelf)
+    shelf.notes = [Note(id=2, text="other")]
+    return shelf, [listed]
+
+
+def add_over_dead_proxy() -> tuple[Shelf, list[Note]]:
+    shelf = Shelf(id=1)
+    Note(id=2, text="gone", shelf=shelf)
+    gc.collect()
+    note = Note(id=2, text="new")
+    shelf.notes = [note]
+    return shelf, [note]
+
+
+def add_forward_over_dead_proxy() -> tuple[Shelf, list[Note]]:
+    shelf = Shelf(id=1)
+    Note(id=2, text="gone", shelf=shelf)
+    kept = Note(id=3, text="kept", shelf=shelf)
+    gc.collect()
+    note = Note(id=2, text="new", shelf=shelf)
+    return shelf, [note, kept]
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        add_forward_then_reverse,
+        add_reverse_then_forward,
+        add_other_model_with_same_pk,
+        add_over_dead_proxy,
+        add_forward_over_dead_proxy,
+    ],
+)
+def test_reverse_relation_add(build: Callable[[], tuple[Shelf, list[Note]]]):
+    shelf, expected = build()
+
+    assert [note.text for note in shelf.notes] == [note.text for note in expected]
+
+
+def test_reverse_relation_keeps_strong_reference_to_child():
+    shelf, (note,) = add_forward_then_reverse()
+
     assert shelf.notes[0] is note

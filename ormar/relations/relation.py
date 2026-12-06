@@ -12,7 +12,7 @@ from ormar.fields.relation_kind import (
     THROUGH,
 )
 from ormar.relations.relation_proxy import RelationProxy
-from ormar.relations.utils import is_dead_proxy, is_proxy
+from ormar.relations.utils import is_dead_proxy, is_replaceable_entry
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel, T
@@ -201,11 +201,13 @@ class Relation(Generic[T]):
         if existing_index is None:
             proxy.append(child)
             self._owner.__dict__[relation_name] = proxy
-        elif is_proxy(proxy[existing_index]) and not is_proxy(child):
-            # The child is listed as a weak proxy when its forward relation was
-            # registered first (it was built with the owner as its parent).
-            # Swap in the strong reference so the list keeps the child alive.
+        elif is_replaceable_entry(entry=proxy[existing_index], child=child):
+            # A weak proxy to the same child is listed when its forward relation
+            # was registered first (it was built with the owner as its parent):
+            # the strong reference keeps it alive. A dead proxy's slot goes to
+            # the new child instead of being cleaned up with it.
             proxy[existing_index] = child
+            self._to_remove.discard(existing_index)
 
     def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:
         """
