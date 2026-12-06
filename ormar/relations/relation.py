@@ -1,6 +1,7 @@
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, TypeVar, Union, cast
 from weakref import ProxyTypes
+from weakref import proxy as weak_proxy
 
 import ormar  # noqa I100
 from ormar.exceptions import RelationshipInstanceError  # noqa I100
@@ -68,7 +69,12 @@ class Relation(Generic[T]):
         some special behavior, as it exposes QuerySetProxy and allows querying the
         related models already pre filtered by parent model.
 
-        :param manager: reference to relation manager
+        The relation keeps only the (weak) owner of the ``manager``, not the
+        manager itself, and its proxies refer back to it weakly, so the manager,
+        the relation and its related models are freed by reference counting
+        when the owner is dropped.
+
+        :param manager: relations manager of the owner
         :type manager: RelationsManager
         :param type_: type of the relation
         :type type_: RelationType
@@ -79,8 +85,10 @@ class Relation(Generic[T]):
         :param through: model through which relation goes for m2m relations
         :type through: type[Model]
         """
-        self.manager = manager
         self._owner: "Model" = manager.owner
+        # weak handle to this relation shared by all its proxies, built with
+        # the first proxy (see ``_new_proxy``)
+        self._weak_self: Optional["Relation[T]"] = None
         self._type: RelationType = type_
         self._to_remove: set = set()
         self.to: type["T"] = to
@@ -102,12 +110,7 @@ class Relation(Generic[T]):
         """
         proxy = self.related_models
         if not isinstance(proxy, RelationProxy):
-            proxy = RelationProxy(
-                relation=self,
-                type_=self._type,
-                to=self.to,
-                field_name=self.field_name,
-            )
+            proxy = self._new_proxy(data=None)
             self.related_models = proxy
         return proxy
 
@@ -126,17 +129,24 @@ class Relation(Generic[T]):
             raise RelationshipInstanceError("Relation does not have through model!")
         return self._through
 
-    def _new_proxy(self, data: list["Model"]) -> RelationProxy:
+    def _new_proxy(self, data: Optional[list["Model"]]) -> RelationProxy:
         """
         Builds a ``RelationProxy`` of this relation.
 
-        :param data: models the proxy holds
-        :type data: list[Model]
+        The proxy refers to the relation through ``_weak_self``, a weak handle
+        shared by all proxies of this relation, so the relation is not kept
+        in a reference cycle with its own proxy.
+
+        :param data: models the proxy holds, None for an empty proxy
+        :type data: Optional[list[Model]]
         :return: a ``RelationProxy`` of this relation holding ``data``
         :rtype: RelationProxy
         """
+        weak_self = self._weak_self
+        if weak_self is None:
+            weak_self = self._weak_self = weak_proxy(self)
         return RelationProxy(
-            relation=self,
+            relation=weak_self,
             type_=self._type,
             to=self.to,
             field_name=self.field_name,

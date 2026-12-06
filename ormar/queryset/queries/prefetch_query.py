@@ -1,6 +1,7 @@
 import abc
 import copy
 import logging
+import weakref
 from abc import abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence, Union, cast
@@ -33,10 +34,11 @@ class Node(abc.ABC):
     """
 
     def __init__(self, relation_field: "ForeignKeyField", parent: "Node") -> None:
-        self.parent = parent
+        # weak, as the parent holds its children: the tree is freed by
+        # reference counting when the query is done
+        self.parent: "Node" = weakref.proxy(parent)
         self.children: list["Node"] = []
-        if self.parent:
-            self.parent.children.append(self)
+        parent.children.append(self)
         self.relation_field = relation_field
         self.table_prefix = ""
         self.rows: list = []
