@@ -53,6 +53,31 @@ class Book(ormar.Model):
     year: int = ormar.Integer(nullable=True)
 
 
+class Catalog(ormar.Model):
+    """Parent with two reverse relations, used only by the relation cache benchmarks."""
+
+    ormar_config = base_ormar_config.copy(tablename="catalogs")
+
+    id: int = ormar.Integer(primary_key=True)
+
+
+class CatalogItem(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="catalog_items")
+
+    id: int = ormar.Integer(primary_key=True)
+    catalog: Catalog = ormar.ForeignKey(Catalog, related_name="items")
+    name: str = ormar.String(max_length=100)
+
+
+class CatalogReview(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="catalog_reviews")
+
+    id: int = ormar.Integer(primary_key=True)
+    catalog: Catalog = ormar.ForeignKey(Catalog, related_name="reviews")
+    text: str = ormar.String(max_length=100)
+    stars: int = ormar.Integer(nullable=True)
+
+
 class Transfer(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="transfers")
 

@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import TYPE_CHECKING, Generic, Optional, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, TypeVar, Union, cast
 from weakref import ProxyTypes
 
 import ormar  # noqa I100
@@ -126,6 +126,23 @@ class Relation(Generic[T]):
             raise RelationshipInstanceError("Relation does not have through model!")
         return self._through
 
+    def _new_proxy(self, data: list["Model"]) -> RelationProxy:
+        """
+        Builds a ``RelationProxy`` of this relation.
+
+        :param data: models the proxy holds
+        :type data: list[Model]
+        :return: a ``RelationProxy`` of this relation holding ``data``
+        :rtype: RelationProxy
+        """
+        return RelationProxy(
+            relation=self,
+            type_=self._type,
+            to=self.to,
+            field_name=self.field_name,
+            data_=data,
+        )
+
     def _clean_related(self) -> None:
         """
         Removes dead weakrefs from RelationProxy.
@@ -135,13 +152,7 @@ class Relation(Generic[T]):
             for i, x in enumerate(self.related_models)  # type: ignore
             if i not in self._to_remove
         ]
-        proxy = RelationProxy(
-            relation=self,
-            type_=self._type,
-            to=self.to,
-            field_name=self.field_name,
-            data_=cleaned_data,
-        )
+        proxy = self._new_proxy(data=cleaned_data)
         self.related_models = proxy
         self._owner.__dict__[self.field_name] = proxy
         self._to_remove = set()
@@ -254,6 +265,45 @@ class Relation(Generic[T]):
         ):
             return self._ensure_proxy()
         return self.related_models
+
+    def copy_to(
+        self, manager: "RelationsManager", copy_value: Callable[[Any], Any]
+    ) -> "Relation":
+        """
+        Build this relation for a copy of its owner, held by the copy's
+        ``manager``, with each live related model replaced by
+        ``copy_value(model)``. Nothing is registered on the related models,
+        so they do not change::
+
+            # shallow copy: the copy holds the same related models
+            relation.copy_to(manager=copied._orm, copy_value=lambda model: model)
+
+        :param manager: relations manager of the copy
+        :type manager: RelationsManager
+        :param copy_value: returns the model the copy holds for a related model
+        :type copy_value: Callable[[Any], Any]
+        :return: relation of the copy
+        :rtype: Relation
+        """
+        copied = Relation(
+            manager=manager,
+            type_=self._type,
+            field_name=self.field_name,
+            to=self.to,
+            through=self._through,
+        )
+        related = self.related_models
+        if is_dead_proxy(related):
+            return copied
+        if isinstance(related, RelationProxy):
+            copied.related_models = copied._new_proxy(
+                data=[
+                    copy_value(model) for model in related if not is_dead_proxy(model)
+                ]
+            )
+        elif related is not None:
+            copied.related_models = copy_value(related)
+        return copied
 
     def __repr__(self) -> str:  # pragma no cover
         if self._to_remove:

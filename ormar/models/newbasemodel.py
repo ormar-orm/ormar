@@ -8,6 +8,7 @@ from typing import (
     TYPE_CHECKING,
     AbstractSet,
     Any,
+    Callable,
     Literal,
     Mapping,
     MutableSequence,
@@ -20,7 +21,7 @@ from typing import (
 
 import pydantic
 import typing_extensions
-from pydantic_core import CoreSchema, to_jsonable_python
+from pydantic_core import CoreSchema, PydanticUndefined, to_jsonable_python
 
 import ormar  # noqa I100
 from ormar.exceptions import (
@@ -201,9 +202,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         self._verify_model_can_be_initialized()
         self._initialize_internal_attributes()
 
-        object.__setattr__(self, "__pk_only__", False)
-        object.__setattr__(self, "__ormar_excludable__", None)
-
         new_kwargs, deferred_relations = self._process_kwargs(kwargs)
 
         decoded = (
@@ -245,7 +243,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         instance._verify_model_can_be_initialized()
         instance._initialize_internal_attributes()
         object.__setattr__(instance, "__pk_only__", _pk_only)
-        object.__setattr__(instance, "__ormar_excludable__", None)
 
         new_kwargs, deferred_relations = instance._process_kwargs(kwargs)
 
@@ -438,8 +435,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         """
         instance = cls.__new__(cls)
         instance._initialize_internal_attributes()
-        object.__setattr__(instance, "__pk_only__", False)
-        object.__setattr__(instance, "__ormar_excludable__", None)
         relation_fields = cls.ormar_config.model_fields
         through = {
             name: values.pop(name) for name in cls._row_through_names if name in values
@@ -580,10 +575,171 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         persisted, persisted_key = state.pop("__ormar_persisted__", (False, None))
         super().__setstate__(state)
         self._initialize_internal_attributes()
-        object.__setattr__(self, "_orm_persisted", persisted)
-        object.__setattr__(self, "_orm_persisted_key", persisted_key)
+        self._restore_persisted_state(persisted=persisted, persisted_key=persisted_key)
         for name, value in relations.items():
             setattr(self, name, value)
+
+    def _restore_persisted_state(self, persisted: bool, persisted_key: Any) -> None:
+        """
+        Restores whether a database row exists for the model and the key it is
+        stored under, after ``_initialize_internal_attributes`` reset them (in
+        an unpickled model or a copy).
+
+        :param persisted: whether the row exists
+        :type persisted: bool
+        :param persisted_key: key of the row if it differs from the current one
+        :type persisted_key: Any
+        """
+        object.__setattr__(self, "_orm_persisted", persisted)
+        object.__setattr__(self, "_orm_persisted_key", persisted_key)
+
+    def __copy__(self) -> typing_extensions.Self:
+        """
+        Returns a shallow copy of the model, used by ``copy.copy()`` and
+        ``model_copy()``.
+
+        The copy holds the same field values and the same related models as
+        the original, but it is not registered on them, so the related models
+        do not change: ``author.books`` does not gain a copy of a book.
+
+        :return: shallow copy of the model
+        :rtype: Self
+        """
+        copied = self.__class__.__new__(self.__class__)
+        self._fill_copy(copied=copied, copy_value=lambda value: value)
+        return copied
+
+    def __deepcopy__(
+        self, memo: Optional[builtins.dict[int, Any]] = None
+    ) -> typing_extensions.Self:
+        """
+        Returns a deep copy of the model, used by ``copy.deepcopy()`` and
+        ``model_copy(deep=True)``.
+
+        Related models are copied too, each one once, and the copies are
+        related to each other like the originals, so nothing in the copy
+        refers to the original models. The copies hold each other directly,
+        not through weak references, so the copied models stay related while
+        any one of them is referenced.
+
+        :param memo: objects already copied in this deep copy, by id
+        :type memo: Optional[dict[int, Any]]
+        :return: deep copy of the model
+        :rtype: Self
+        """
+        if memo is None:
+            memo = {}
+        # a model reached again through a weak proxy is not found by copy.deepcopy
+        copied = memo.get(id(self))
+        if copied is None:
+            copied = self.__class__.__new__(self.__class__)
+            memo[id(self)] = copied
+            self._fill_copy(
+                copied=copied, copy_value=lambda value: copy.deepcopy(value, memo)
+            )
+        return copied
+
+    def model_copy(
+        self,
+        *,
+        update: Optional[Mapping[str, Any]] = None,
+        deep: bool = False,
+    ) -> typing_extensions.Self:
+        """
+        Returns a copy of the model, shallow (see ``__copy__``) or deep (see
+        ``__deepcopy__``).
+
+        The values in ``update`` are assigned to the copy like attributes, so
+        they are validated and a related model given for a relation field is
+        registered on both sides, like after ``copy.author = author``.
+
+        :param update: values to assign to the copy, by field name
+        :type update: Optional[Mapping[str, Any]]
+        :param deep: whether to make a deep copy
+        :type deep: bool
+        :return: copy of the model
+        :rtype: Self
+        """
+        copied = self.__deepcopy__() if deep else self.__copy__()
+        if update:
+            for name, value in update.items():
+                setattr(copied, name, value)
+            copied.__pydantic_fields_set__.update(update)
+        return copied
+
+    def _fill_copy(
+        self, copied: "NewBaseModel", copy_value: Callable[[Any], Any]
+    ) -> None:
+        """
+        Gives an instance made with ``__new__`` the state of this model, with
+        every value and related model replaced by ``copy_value(value)``. The
+        copy keeps the save and persisted state of the original, so a copy of
+        a loaded model updates the same row.
+
+        :param copied: instance to fill
+        :type copied: NewBaseModel
+        :param copy_value: returns the value the copy holds for a value or a
+            related model of the original
+        :type copy_value: Callable[[Any], Any]
+        """
+        relation_fields = self.extract_related_field_map()
+
+        def copy_mapping(values: Optional[Mapping[str, Any]]) -> Optional[dict]:
+            """
+            Copies a mapping of the model (extra values, private attributes,
+            annotations) with each value replaced by ``copy_value(value)``.
+
+            :param values: mapping to copy, or None when the model has none
+            :type values: Optional[Mapping[str, Any]]
+            :return: the copied mapping, without unset (undefined) values
+            :rtype: Optional[dict]
+            """
+            if values is None:
+                return None
+            return {
+                name: copy_value(value)
+                for name, value in values.items()
+                if value is not PydanticUndefined
+            }
+
+        # relation values stay in place to keep the field order of the dump,
+        # ``RelationsManager.copy_to`` replaces them below
+        object.__setattr__(
+            copied,
+            "__dict__",
+            {
+                name: value if name in relation_fields else copy_value(value)
+                for name, value in self.__dict__.items()
+            },
+        )
+        object.__setattr__(
+            copied, "__pydantic_extra__", copy_mapping(values=self.__pydantic_extra__)
+        )
+        object.__setattr__(
+            copied, "__pydantic_fields_set__", set(self.__pydantic_fields_set__)
+        )
+        object.__setattr__(
+            copied,
+            "__pydantic_private__",
+            copy_mapping(values=getattr(self, "__pydantic_private__", None)),
+        )
+        object.__setattr__(
+            copied,
+            "__ormar_annotations__",
+            copy_mapping(values=getattr(self, "__ormar_annotations__", None)),
+        )
+        copied._initialize_internal_attributes()
+        copied._restore_persisted_state(
+            persisted=self._orm_persisted, persisted_key=self._orm_persisted_key
+        )
+        object.__setattr__(copied, "_orm_saved", self._orm_saved)
+        object.__setattr__(copied, "__setattr_fields__", set(self.__setattr_fields__))
+        object.__setattr__(
+            copied, "__json_snapshot__", copy_value(self.__json_snapshot__)
+        )
+        object.__setattr__(copied, "__pk_only__", self.__pk_only__)
+        object.__setattr__(copied, "__ormar_excludable__", self.__ormar_excludable__)
+        self._orm.copy_to(target=copied._orm, copy_value=copy_value)
 
     def _update_relation_cache(self, prev_hash: int, new_hash: int) -> None:
         """
@@ -605,7 +761,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 if is_dead_proxy(relation_proxy):
                     continue
                 if hasattr(relation_proxy, "update_cache"):
-                    relation_proxy.update_cache(prev_hash, new_hash)  # type: ignore
+                    relation_proxy.update_cache(  # type: ignore
+                        prev_hash=prev_hash, new_hash=new_hash, item=self
+                    )
                 elif recurse and hasattr(relation_proxy, "_orm"):
                     _update_cache(
                         relation_proxy._orm._relations.values(),  # type: ignore
@@ -809,7 +967,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
     def _initialize_internal_attributes(self) -> None:
         """
-        Initializes internal attributes during __init__()
+        Initializes the internal attributes every instance needs, in each way
+        an instance is built: ``__init__()``, ``model_construct()``, rows
+        loaded from the database, unpickling and copies.
+
         :rtype: None
         """
         # object.__setattr__(self, "_orm_id", uuid.uuid4().hex)
@@ -819,6 +980,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(self, "__cached_hash__", None)
         object.__setattr__(self, "__setattr_fields__", set())
         object.__setattr__(self, "__json_snapshot__", None)
+        object.__setattr__(self, "__pk_only__", False)
+        object.__setattr__(self, "__ormar_excludable__", None)
         object.__setattr__(
             self,
             "_orm",
