@@ -774,22 +774,26 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             # copy is a single C-level dict construction.
             return dict(kwargs), deferred_relations
 
-        deferred_names = cls._deferred_relation_names
-        if deferred_names is None:
-            deferred_names = cls.extract_deferred_relation_names()
-        if deferred_names:
-            # dicts of children that require this model but do not name it are
-            # built after validation, when this model has its own values (e.g.
-            # its pk); the field is validated empty, so it still counts as set
-            for field_name in deferred_names:
-                field = cast(ForeignKeyField, model_fields[field_name])
-                if field.lacks_back_reference(value=kwargs.get(field_name)):
-                    deferred_relations[field_name] = kwargs[field_name]
-                    kwargs[field_name] = None
-
         new_kwargs: dict[str, Any] = {}
         for k, v in kwargs.items():
             if k in relation_field_names:
+                # read only when a relation is passed: no cost for other inits
+                deferred_names = cls._deferred_relation_names
+                if deferred_names is None:
+                    deferred_names = cls.extract_deferred_relation_names()
+                if (
+                    k in deferred_names
+                    and v is not None
+                    and cast(ForeignKeyField, model_fields[k]).lacks_back_reference(
+                        value=v
+                    )
+                ):
+                    # dicts of children that require this model but do not name
+                    # it are built after validation, when this model has its own
+                    # values (e.g. its pk); the field is validated empty, so it
+                    # still counts as set
+                    deferred_relations[k] = v
+                    v = None
                 v = model_fields[k].expand_relationship(v, self, to_register=False)
             if has_json and k in json_fields:
                 v = encode_json(v)

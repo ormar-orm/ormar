@@ -167,6 +167,7 @@ class Relation(Generic[T]):
             # There's an assumption here that if some of the related models
             # went out of scope, then they all did, so we can just check the first one
             first = list.__getitem__(self.related_models, 0)
+            # ``is_dead_proxy`` inlined for this hot path
             if type(first) in ProxyTypes and referent(first) is None:
                 missing = self.related_models._get_list_of_missing_weakrefs()
                 self._to_remove.update(missing)

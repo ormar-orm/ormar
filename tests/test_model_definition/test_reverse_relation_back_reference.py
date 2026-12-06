@@ -244,7 +244,7 @@ def test_reverse_relation_built_from_dict(
         "key_only_dict_with_none",
     ],
 )
-def test_validators_see_children_built_without_the_parent(
+def test_validators_see_children_that_are_not_deferred(
     build_items: Callable[[], list],
 ):
     box = Box(id=1, items=build_items())
