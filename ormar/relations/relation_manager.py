@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Optional, Sequence, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union, cast
 from weakref import proxy
 
 from ormar.relations.relation import RELATION_TYPE_BY_KIND, Relation
@@ -138,6 +138,38 @@ class RelationsManager:
         relation_name = item.ormar_config.model_fields[name].get_related_name()
         item._orm.remove(name, parent)
         parent._orm.remove(relation_name, item)
+
+    def copy_to(
+        self,
+        target: "RelationsManager",
+        copy_value: Callable[[Any], Any],
+    ) -> None:
+        """
+        Fill ``target``, the empty manager of a copy of the owner, with the
+        owner's relations (see ``Relation.copy_to``) and set the relation
+        values in the copy's ``__dict__``: the copied related models where the
+        owner holds its related models, ``copy_value(value)`` for other values
+        (``None`` or ``[]`` of a relation without models).
+
+        :param target: relations manager of the copy
+        :type target: RelationsManager
+        :param copy_value: returns the value the copy holds for a related model
+            or another value of the owner
+        :type copy_value: Callable[[Any], Any]
+        """
+        owner_values = self.owner.__dict__
+        copy_values = target.owner.__dict__
+        for name, relation in self._relations.items():
+            target._relations[name] = relation.copy_to(
+                manager=target, copy_value=copy_value
+            )
+        for name in self._field_map.keys() & owner_values.keys():
+            value = owner_values[name]
+            source = self._relations.get(name)
+            if source is not None and value is source.related_models:
+                copy_values[name] = target._relations[name].related_models
+            else:
+                copy_values[name] = copy_value(value)
 
     def _get(self, name: str) -> Optional[Relation]:
         """

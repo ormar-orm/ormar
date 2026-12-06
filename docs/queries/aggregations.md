@@ -457,8 +457,9 @@ mapping. It is empty for a model loaded without `annotate()`.
 Annotations are not fields of the model:
 
 * `model_dump()` does not include them and `save()` / `update()` do not write them.
-* `copy()`, `model_copy()` and `pickle` drop them, and `load()` does not refresh
-  them. To get fresh values, query the model again.
+* `model_copy()`, `copy.copy()` and `copy.deepcopy()` keep them.
+* `pickle` drops them, and `load()` does not refresh them. To get fresh values,
+  query the model again.
 
 `values()` and `values_list()` return annotations as well:
 
