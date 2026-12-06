@@ -909,10 +909,53 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
                 self.to._internal_construct(_pk_only=True, _excluded=None, **value),
             )
         else:
-            model = self.to(**value)
+            model = self.to(
+                **self.with_required_back_reference(value=value, parent=child)
+            )
         if to_register:
             self.register_relation(model=model, child=child)
         return key_only_model if key_only_model is not None else model
+
+    def with_required_back_reference(self, value: dict, parent: "Model") -> dict:
+        """
+        Adds the parent under the back-reference of a reverse relation when the
+        related model requires it and the dictionary lacks it (or holds None),
+        e.g. a foreign key that is part of the related model's primary key.
+        Serialized reverse relations omit the back-reference, so the related
+        model could not be validated without it. The passed dictionary is not
+        modified.
+
+        :param value: dictionary of a related Model
+        :type value: dict
+        :param parent: model that holds this reverse relation
+        :type parent: Model
+        :return: the dictionary, or its copy with the parent added
+        :rtype: dict
+        """
+        if not self.lacks_back_reference(value=value):
+            return value
+        return {**value, cast(str, self.required_back_reference): parent}
+
+    def lacks_back_reference(self, value: Any) -> bool:
+        """
+        Checks if a value of this reverse relation holds a dict of a related
+        model that requires its parent but does not name it (the key is missing
+        or None). Such children can only be built once the parent is validated.
+
+        :param value: value passed for the relation: a dict, a model or a list
+        :type value: Any
+        :return: whether a dict in the value lacks the required back-reference
+        :rtype: bool
+        """
+        back_reference = self.required_back_reference
+        if back_reference is None:
+            return False
+        if isinstance(value, dict):
+            return value.get(back_reference) is None
+        return isinstance(value, list) and any(
+            isinstance(item, dict) and item.get(back_reference) is None
+            for item in value
+        )
 
     def _construct_model_from_pk(
         self, value: Any, child: "Model", to_register: bool

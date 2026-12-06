@@ -117,6 +117,19 @@
 
 ### 🐛 Fixes
 
+* **Models with a reverse relation whose children require them can be pickled and rebuilt from a dump** ([#2049](https://github.com/ormar-orm/ormar/issues/2049))
+
+    A child with a not nullable foreign key back to its parent (e.g. a through model whose primary key is made of its foreign keys) could not be built from a dict, as a dump leaves out that back-reference. `pickle`, `Student(**student.model_dump())` and `Student.model_validate(...)` raised `ValidationError`, and so did `Shelf(books=[{"title": "Dune"}])`. Such dict children now get the parent as their back-reference, also when the dict holds an explicit `None` for it. They are built after the parent is validated, so the parent's validators do not see them (the relation is still empty there); dicts that name the parent and model instances are validated as before.
+
+    ```python
+    shelf = Shelf(id=1, books=[{"id": 2, "title": "Dune"}])
+    shelf.books[0].shelf.id  # 1
+    ```
+
+* **The parent's list keeps a child added after the child named the parent**
+
+    After `note = Note(shelf=shelf)` the parent listed the child only by a weak reference, and `shelf.notes = [note]` did not change that, so once the last other reference to the child was gone, `shelf.notes` held a dead reference that raised `ReferenceError` when used. The list holds the child itself now. A child added with the same primary key as a listed one that no longer exists replaces it instead of being dropped.
+
 * **`~` on a filter group returns a negated copy**
 
     `~group` negated the group in place, so `group` itself excluded its rows afterwards. The original group is left unchanged now.
