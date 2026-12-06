@@ -474,9 +474,10 @@ class RecursiveSchemaBuilder:
         """
         Returns the annotation of a relation field: the pk type of a flattened
         relation or a forward reference to the variant of the target, left out
-        for the relation back to the parent and beyond ``max_depth``. Nested
-        relations are optional, as a dump stops where the target model is
-        already on the path.
+        for the relation back to the parent and beyond ``max_depth``. A list
+        for multi and reverse relations. Optional with a ``None`` default when
+        the relation is nullable or the model is nested, flattened or not, as
+        a dump leaves out a relation whose target model is already on the path.
 
         :return: annotation or None when the relation is left out
         :rtype: Any
@@ -489,7 +490,6 @@ class RecursiveSchemaBuilder:
         target: Any
         if flatten_map is not None and flatten_map.is_field_flattened(name):
             target = self.flattened_relation_type(field=field)
-            optional = field.nullable
         else:
             target = ForwardRef(
                 self.nested_variant_name(
@@ -500,10 +500,9 @@ class RecursiveSchemaBuilder:
                     flatten_map=flatten_map,
                 )
             )
-            optional = field.nullable or variant.nested
         if field.kind.many:
             target = list[target]  # type: ignore[valid-type]
-        if optional:
+        if field.nullable or variant.nested:
             defaults[name] = None
             target = Optional[target]
         return target

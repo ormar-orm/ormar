@@ -22,10 +22,11 @@
 
 * **The `map` relation traversal is removed**
 
-    As announced in 0.30.0, the deprecated `map` relation traversal is removed. The relation tree cached on each model class is gone too. So are the `ORMAR_RELATION_TRAVERSAL` environment variable and `ormar.models.traversal.set_relation_traversal()`. `model_dump()`, `save_related()`, `get_pydantic()` and `select_all(follow=True)` / `load_all(follow=True)` always use the path based traversal, the default since 0.30.0.
+    As announced in 0.30.0, the deprecated `map` relation traversal is removed. The relation tree cached on each model class is gone too. So are the `ORMAR_RELATION_TRAVERSAL` environment variable and `ormar.models.traversal.set_relation_traversal()`. `model_dump()`, `save_related()` and `select_all(follow=True)` / `load_all(follow=True)` always use the path based traversal, the default since 0.30.0. `get_pydantic()` always builds the named, recursive models of 0.30.0 and does not walk relation paths.
 
     If you still used `map`, see the [0.30.0 notes](#0300) for the full list of changes:
 
+    * `model_dump()` and `save_related()` follow a relation unless its target model is already on the path above (a direct self relation is followed once). Where 4 or more models relate to each other the nested output can differ from `map`: the dense benchmark graph has 3840 paths instead of 9240.
     * `get_pydantic()` returns named, recursive models. Pass `max_depth=1` or `omit_back_relations=True` for a shape closer to the old one.
     * `select_all(follow=True)` / `load_all(follow=True)` follow forward foreign keys only, 5 levels deep. Pass `follow_reverse=N` to also follow reverse and many to many relations in the first `N` levels.
     * Setting `ORMAR_RELATION_TRAVERSAL` to anything other than `instance`, even to an empty value, raises `ModelDefinitionError` when ormar is imported. Unset it.
@@ -126,6 +127,10 @@
     `order_by()` now checks a name without relations when it is called: one that is neither a field, a column nor an annotation raises `QueryDefinitionError` at `order_by()` instead of failing when the query runs.
 
 ### 🐛 Fixes
+
+* **Flattened required relations of nested models are optional in `get_pydantic()` schemas**
+
+    A required relation flattened in a nested model (`Author.get_pydantic(flatten_fields="books__author")`) was a required pk in the schema. The dump leaves it out, as its target model is already on the path, so validating the dump failed with `Field required`. It is now `Optional` with a `None` default, like the nested relations.
 
 * **`~` on a filter group returns a negated copy**
 
