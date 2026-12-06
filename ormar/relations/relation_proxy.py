@@ -1,5 +1,5 @@
 import copy
-from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar, Union
+from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
 
 from typing_extensions import SupportsIndex
 
@@ -118,7 +118,12 @@ class RelationProxy(Generic[T], list[T]):
         :type item: T
         """
         idx = self._relation_cache.get(prev_hash)
-        if idx is not None and is_same_model(stored=self[idx], model=item):
+        # the cache can be stale after plain list edits (``del proxy[0]``)
+        if (
+            idx is not None
+            and idx < len(self)
+            and is_same_model(stored=self[idx], model=item)
+        ):
             del self._relation_cache[prev_hash]
             self._relation_cache[new_hash] = idx
 
@@ -159,9 +164,6 @@ class RelationProxy(Generic[T], list[T]):
         :rtype: "T"
         """
         item = self[index]
-        index_int = int(index)
-        if index_int < 0:
-            index_int += len(self)
 
         # Try to delete it, but do it a long way
         # if weakly-referenced thing doesn't exist
@@ -169,32 +171,15 @@ class RelationProxy(Generic[T], list[T]):
             self._relation_cache.pop(item.__hash__())
         except ReferenceError:
             for hash_, idx in self._relation_cache.items():
-                if idx == index_int:
+                if idx == index:
                     self._relation_cache.pop(hash_)
                     break
 
-        if index_int < len(self) - 1:
-            # shift the cached positions without hashing the later models,
-            # which can be weak proxies to models that no longer exist
-            for hash_, idx in self._relation_cache.items():
-                if idx > index_int:
-                    self._relation_cache[hash_] = idx - 1
+        index_int = int(index)
+        for idx in range(index_int + 1, len(self)):
+            self._relation_cache[self[idx].__hash__()] -= 1
 
-        return super().pop(index_int)
-
-    def __delitem__(self, index: Union[SupportsIndex, slice]) -> None:
-        """
-        Deletes the item(s) at ``index`` through ``pop``, so the relation
-        cache stays in sync with the list.
-
-        :param index: index or slice of the items to delete
-        :type index: Union[SupportsIndex, slice]
-        """
-        if isinstance(index, slice):
-            for position in sorted(range(*index.indices(len(self))), reverse=True):
-                self.pop(position)
-        else:
-            self.pop(index)
+        return super().pop(index)
 
     def __contains__(self, item: object) -> bool:
         """
@@ -373,10 +358,6 @@ class RelationProxy(Generic[T], list[T]):
         Through models are automatically deleted for m2m relations, before the
         child is removed from the relation in memory.
 
-        The child is found by its key, so ``item`` can be another instance of
-        the row held in the relation: the held instance is unlinked on both
-        sides too (see ``RelationsManager.remove_parent``).
-
         For reverse FK relations keep_reversed flag marks if the reversed models
         should be kept or deleted from the database too (False means that models
         will be deleted, and not only removed from relation).
@@ -402,10 +383,18 @@ class RelationProxy(Generic[T], list[T]):
         if self.type_ == ormar.RelationType.MULTIPLE:
             await self.queryset_proxy.delete_through_instance(item)
 
+        index_to_remove = self._relation_cache[item.__hash__()]
+        self.pop(index_to_remove)
+
         relation_name = self.related_field_name
-        self.relation.manager.remove_parent(
-            item=item, parent=self._owner, name=relation_name
-        )
+        relation = item._orm._get(relation_name)
+        # if relation is None:  # pragma nocover
+        #     raise ValueError(
+        #         f"{self._owner.get_name()} does not have relation {relation_name}"
+        #     )
+        if relation:
+            relation.remove(self._owner)
+        self.relation.remove(item)
         if self.type_ != ormar.RelationType.MULTIPLE:
             if keep_reversed:
                 setattr(item, relation_name, None)

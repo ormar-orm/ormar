@@ -391,46 +391,13 @@ def test_key_change_on_copy_keeps_original_in_relation() -> None:
     assert tree.branches.index(branch) == 0
 
 
-def three_branches() -> tuple[Tree, list[Branch]]:
+def test_key_change_after_list_edit_keeps_cache() -> None:
     tree = Tree(id=1, name="oak", code="oak")
-    return tree, [Branch(id=index, name="b", tree=tree) for index in (1, 2, 3)]
-
-
-@pytest.mark.parametrize(
-    "position", [pytest.param(0, id="index"), pytest.param(slice(0, 1), id="slice")]
-)
-def test_del_keeps_cache_for_key_change(position: Any) -> None:
-    tree, branches = three_branches()
-    del tree.branches[position]
-    branches[2].id = 9
-    assert branches[1] in tree.branches
-    assert tree.branches.index(branches[2]) == 1
-
-
-@pytest.mark.parametrize("index", [-1, -2])
-def test_pop_with_negative_index_keeps_cache(index: int) -> None:
-    tree, branches = three_branches()
-    popped = tree.branches.pop(index)
-    remaining = [branch for branch in branches if branch is not real_model(popped)]
-    assert [tree.branches.index(branch) for branch in remaining] == [0, 1]
-
-
-def test_one_to_one_reassign_unlinks_every_instance_of_the_row() -> None:
-    owner = Owner(id=1, name="owner")
-    other = Owner(id=2, name="other")
-    first = Passport(id=1, name="p", owner=owner)
-    second = Passport(id=1, name="p", owner=owner)
-    first.owner = other
-    assert owner.passport is None
-    assert second.owner is None
-    assert real_model(other.passport) is first
-
-
-async def post_with_tag() -> tuple[Post, Tag]:
-    post = await Post.objects.create(name="post")
-    await post.tags.add(await Tag.objects.create(name="news"))
-    loaded = await Post.objects.select_related("tags").get(id=post.id)
-    return loaded, loaded.tags[0]
+    first = Branch(id=1, name="a", tree=tree)
+    second = Branch(id=2, name="b", tree=tree)
+    del tree.branches[1]
+    second.id = 9
+    assert [branch.id for branch in tree.branches] == [first.id]
 
 
 async def tree_with_branch() -> tuple[Tree, Branch]:
@@ -439,54 +406,6 @@ async def tree_with_branch() -> tuple[Tree, Branch]:
     await Branch.objects.create(name="second", tree=tree)
     loaded = await Tree.objects.select_related("branches").get(id=tree.id)
     return loaded, loaded.branches[0]
-
-
-@pytest.mark.asyncio
-async def test_many_to_many_remove_through_shallow_copy_unlinks_shared_models() -> None:
-    async with base_ormar_config.database:
-        post, tag = await post_with_tag()
-        copied = post.model_copy()
-        await copied.tags.remove(tag)
-        assert post.tags == []
-        assert tag.posts == []
-        assert await PostTag.objects.count() == 0
-
-
-@pytest.mark.asyncio
-async def test_reverse_remove_through_shallow_copy_unlinks_shared_models() -> None:
-    async with base_ormar_config.database:
-        tree, branch = await tree_with_branch()
-        copied = tree.model_copy()
-        await copied.branches.remove(branch, keep_reversed=True)
-        assert [item.name for item in tree.branches] == ["second"]
-        assert branch.tree is None
-        assert (await Branch.objects.get(id=branch.id)).tree is None
-
-
-@pytest.mark.parametrize(
-    "related", [pytest.param("", id="fetched"), pytest.param("tree", id="other_parent")]
-)
-@pytest.mark.asyncio
-async def test_remove_of_other_instance_unlinks_listed_child(related: str) -> None:
-    async with base_ormar_config.database:
-        tree, branch = await tree_with_branch()
-        queryset = Branch.objects.select_related(related) if related else Branch.objects
-        other = await queryset.get(id=branch.id)
-        await tree.branches.remove(other, keep_reversed=True)
-        assert branch.tree is None
-        assert other.tree is None
-        await branch.update()
-        assert (await Branch.objects.get(id=branch.id)).tree is None
-
-
-def test_one_to_one_update_on_shallow_copy_unlinks_original() -> None:
-    owner = Owner(id=1, name="owner")
-    other = Owner(id=2, name="other")
-    passport = Passport(id=1, name="p", owner=owner)
-    copied = passport.model_copy(update={"owner": other})
-    assert passport.owner is None
-    assert owner.passport is None
-    assert real_model(other.passport) is copied
 
 
 @pytest.mark.asyncio

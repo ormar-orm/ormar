@@ -158,28 +158,29 @@ class Relation(Generic[T]):
         self, child: Union["NewBaseModel", type["NewBaseModel"]]
     ) -> Optional[int]:
         """
-        Find child model in the RelationProxy of the relation, which must be
-        materialized already.
+        Find child model in RelationProxy if exists.
 
         :param child: child model to find
         :type child: Model
         :return: index of child in RelationProxy
         :rtype: Optional[ind]
         """
-        related_models = cast(RelationProxy, self.related_models)
-        if child not in related_models:
+        if not isinstance(self.related_models, RelationProxy):  # pragma nocover
+            raise ValueError("Cannot find existing models in parent relation type")
+
+        if child not in self.related_models:
             return None
         else:
             # We need to clear the weakrefs that don't point to anything anymore
             # There's an assumption here that if some of the related models
             # went out of scope, then they all did, so we can just check the first one
             try:
-                related_models[0].__repr__.__self__
-                return related_models.index(child)
+                self.related_models[0].__repr__.__self__
+                return self.related_models.index(child)
             except ReferenceError:
-                missing = related_models._get_list_of_missing_weakrefs()
+                missing = self.related_models._get_list_of_missing_weakrefs()
                 self._to_remove.update(missing)
-            return related_models.index(child)
+            return self.related_models.index(child)
 
     def add(self, child: "Model") -> None:
         """
@@ -209,37 +210,23 @@ class Relation(Generic[T]):
             proxy.append(child)
             self._owner.__dict__[relation_name] = proxy
 
-    def remove(
-        self, child: Union["NewBaseModel", type["NewBaseModel"]]
-    ) -> Optional["Model"]:
+    def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:
         """
         Removes child Model from relation, either sets None as related model or removes
         it from the list in RelationProxy depending on relation type.
 
-        The child is found by its key, so the removed model can be another
-        instance of the same row as ``child``.
-
         :param child: model to remove from relation
         :type child: Model
-        :return: the removed model (or a weak proxy to it), None if not found
-        :rtype: Optional[Model]
         """
         relation_name = self.field_name
         if self._type == RelationType.PRIMARY:
-            removed = self.related_models
-            if removed == child:
+            if self.related_models == child:
                 self.related_models = None
                 del self._owner.__dict__[relation_name]
-                return cast("Model", removed)
-            return None
-        if not isinstance(self.related_models, RelationProxy):
-            # a reverse or many to many relation that was never loaded holds
-            # nothing to remove
-            return None
-        position = self._find_existing(child)
-        if position is not None:
-            return self.related_models.pop(position)
-        return None
+        else:
+            position = self._find_existing(child)
+            if position is not None:
+                self.related_models.pop(position)  # type: ignore
 
     def get(self) -> Optional[Union[list["Model"], "Model"]]:
         """

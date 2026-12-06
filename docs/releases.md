@@ -174,19 +174,11 @@
 
     The copy lacked ormar's internal state, so reading a relation, `model_dump()`, `save()`, `update()`, `load()` and `delete()` raised `AttributeError`, and a deep copy of a model holding a related model raised `RecursionError`. A copy now works like the original and keeps its persisted state, so `update()` on a copy of a loaded model writes to the same row.
 
-    A shallow copy holds the same related models. Making it does not change them, as the copy is not added to their relations, but relation edits made through the copy (`copied.books.remove(book)`) act on the shared models like edits through any other instance of the same row. A deep copy copies the related models too, each one once, and relates the copies to each other only, so use it to edit relations without touching the original. The values in `model_copy(update=...)` are assigned like attributes, so they are validated and a related model is set on both sides. A new one-to-one partner given to a shallow copy unlinks the original from its partner too, as the row can have only one. A copy keeps the annotations added with `annotate()`. `copy.copy()` and `copy.deepcopy()` of a relation list (`author.books`) return a plain list. See [model_copy()](models/methods.md#model_copy).
+    A shallow copy holds the same related models, and making it does not change them, as the copy is not added to their relations. Relation edits through a shallow copy act on the shared related models; to edit relations independently use `model_copy(deep=True)`, which copies the related models too, each one once, and relates the copies to each other only. The values in `model_copy(update=...)` are assigned like attributes, so they are validated and a related model is set on both sides. A copy keeps the annotations added with `annotate()`. `copy.copy()` and `copy.deepcopy()` of a relation list (`author.books`) return a plain list. See [model_copy()](models/methods.md#model_copy).
 
-* **`clear()` of a relation unlinks the removed models**
+* **Changing the key of a copy no longer breaks the relation cache of the original**
 
-    `garden.plants.clear()` emptied the list and the rows, but each removed plant still had `plant.garden` set, so a later `plant.update()` wrote the link back. With `keep_reversed=False` the deleted plants kept it as well, and after clearing a many to many relation the removed models still listed the owner. Every removed model is unlinked from the owner now.
-
-* **`remove()` on a many to many relation works with a model loaded without the relation**
-
-    `await article.labels.remove(label)` with `label` from a plain `Label.objects.get()` raised `ValueError` after deleting the link row, so the model stayed in `article.labels` and `post_relation_remove` was not sent. It removes the model and sends both signals now.
-
-* **Removing a related model unlinks every instance of the row on both sides**
-
-    Relations find models by their key, so removing a model through one instance of a row (`other_author.books.remove(book)`, or assigning a new one-to-one partner) cleared only one side when the other side held a different instance of that row. `book.author` became `None` while `author.books` still held `book`, or the other way round with `author.books.remove(other_book)` where `other_book` was fetched separately, so a later `book.update()` wrote the link back. Both sides are unlinked now. Changing the key of one instance of a row no longer moves the relation cache entry of another instance with the same key, which made `book in author.books` false for the book still in the list. `del author.books[0]` keeps the relation cache in sync, and `pop()` with a negative index (`author.books.pop(-1)`) works instead of raising `KeyError`.
+    Changing the key of one instance of a row moved the relation cache entry of another instance with the same key, which made `book in author.books` false for the book still in the list. Only the entry of the instance in the list moves now.
 
 ### ⚡ Performance
 

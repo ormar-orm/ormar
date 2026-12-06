@@ -57,14 +57,11 @@ def test_json_serialization_skips_collected_reverse_children():
 
 def test_pop_of_collected_child_keeps_cache_of_the_others():
     band = Band(id=1, name="Band")
-    artist1 = Artist(id=1, name="Artist 1", band=band)
-    Artist(id=2, name="Artist 2", band=band)
-    artist3 = Artist(id=3, name="Artist 3", band=band)
+    Artist(id=1, name="Artist 1", band=band)
+    artist2 = Artist(id=2, name="Artist 2", band=band)
     gc.collect()
 
-    assert band.artists.pop(0) is not None  # the next one was collected
-    band.artists.pop(0)  # the collected one
+    band.artists.pop(0)
 
-    assert [artist.name for artist in band.artists] == ["Artist 3"]
-    assert band.artists.index(artist3) == 0
-    assert artist1 not in band.artists
+    assert [artist.name for artist in band.artists] == ["Artist 2"]
+    assert band.artists.index(artist2) == 0

@@ -16,7 +16,6 @@ from typing import (  # noqa: I100, I201
 
 import ormar  # noqa: I100, I202
 from ormar.exceptions import ModelPersistenceError, NoMatch, QueryDefinitionError
-from ormar.relations.utils import is_dead_proxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import (
@@ -120,22 +119,6 @@ class QuerysetProxy(Generic[T]):
         if isinstance(self.relation.related_models, MutableSequence):
             for item in self.relation.related_models[:]:
                 self.relation.remove(item)
-
-    def _unlink_items(self) -> None:
-        """
-        Unlinks the related models from the owner on both sides after their
-        rows were cleared, so no related model keeps pointing at the owner.
-        Goes from the end of the list, so no cached positions are shifted.
-        """
-        if isinstance(self.relation.related_models, MutableSequence):
-            for item in reversed(self.relation.related_models[:]):
-                if not is_dead_proxy(item):
-                    self.relation.manager.remove_parent(
-                        item=item,
-                        parent=cast("Model", self._owner),
-                        name=self.related_field_name,
-                    )
-            self._clean_items_on_load()
 
     def _get_through_columns(self) -> tuple[str, str]:
         """
@@ -327,7 +310,7 @@ class QuerysetProxy(Generic[T]):
             )
         else:
             result = await queryset.delete(**kwargs)  # type: ignore
-        self._unlink_items()
+        self._clean_items_on_load()
         return result
 
     async def values(

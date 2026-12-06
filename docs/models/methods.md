@@ -311,20 +311,8 @@ copied.author is book.author  # -> True
 len(book.author.books)  # -> 1, still only `book`
 ```
 
-Relation edits made through a shallow copy act on those shared related models.
-They behave like edits made through any other instance of the same row, so the original sees them too.
-
-```python
-author = await Author.objects.select_related("books").get(name="Frank Herbert")
-book = author.books[0]
-
-copied = author.model_copy()
-await copied.books.remove(book)
-book.author  # -> None
-book in author.books  # -> False, the original lost the book too
-```
-
-To edit relations without touching the original, use a deep copy.
+Relation edits through a shallow copy act on the shared related models.
+To edit relations independently, use `model_copy(deep=True)`.
 
 A deep copy (`model_copy(deep=True)`) copies the related models too, each one once.
 The copies are related to each other, and none of them refers to an original model.
@@ -342,16 +330,6 @@ They are validated, and a related model is set on both sides like after `copied.
 copied = book.model_copy(update={"author": other_author})
 copied in other_author.books  # -> True
 book.author.name  # -> "Frank Herbert", the original keeps its author
-```
-
-A one-to-one relation is the exception, as a row can be linked to only one model.
-Giving a shallow copy a new one-to-one partner, in `update` or by assignment, unlinks the original from its partner too.
-
-```python
-copied = passport.model_copy(update={"owner": other_owner})
-passport.owner  # -> None
-owner.passport  # -> None
-other_owner.passport  # -> copied
 ```
 
 A copy keeps the annotations added with `annotate()`.
