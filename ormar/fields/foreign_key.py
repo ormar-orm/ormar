@@ -909,10 +909,37 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
                 self.to._internal_construct(_pk_only=True, _excluded=None, **value),
             )
         else:
-            model = self.to(**value)
+            model = self.to(
+                **self.with_required_back_reference(value=value, owner=child)
+            )
         if to_register:
             self.register_relation(model=model, child=child)
         return key_only_model if key_only_model is not None else model
+
+    def with_required_back_reference(self, value: dict, owner: "Model") -> dict:
+        """
+        Adds the owner under the back-reference of a reverse foreign key when the
+        related model requires it and the dictionary lacks it, e.g. a foreign key
+        that is part of the related model's primary key. Serialized reverse
+        relations omit the back-reference, so the related model could not be
+        validated without it. The passed dictionary is not modified.
+
+        :param value: dictionary of a related Model
+        :type value: dict
+        :param owner: model that holds this reverse relation
+        :type owner: Model
+        :return: the dictionary, or its copy with the owner added
+        :rtype: dict
+        """
+        if not self.virtual or self.is_multi or self.is_through:
+            return value
+        related_name = self.get_related_name()
+        if (
+            related_name in value
+            or self.to.ormar_config.model_fields[related_name].nullable
+        ):
+            return value
+        return {**value, related_name: owner}
 
     def _construct_model_from_pk(
         self, value: Any, child: "Model", to_register: bool

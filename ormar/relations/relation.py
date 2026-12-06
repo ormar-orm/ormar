@@ -1,6 +1,5 @@
 from enum import Enum
 from typing import TYPE_CHECKING, Generic, Optional, TypeVar, Union, cast
-from weakref import ProxyTypes
 
 import ormar  # noqa I100
 from ormar.exceptions import RelationshipInstanceError  # noqa I100
@@ -13,7 +12,7 @@ from ormar.fields.relation_kind import (
     THROUGH,
 )
 from ormar.relations.relation_proxy import RelationProxy
-from ormar.relations.utils import is_dead_proxy
+from ormar.relations.utils import is_dead_proxy, is_proxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel, T
@@ -202,13 +201,10 @@ class Relation(Generic[T]):
         if existing_index is None:
             proxy.append(child)
             self._owner.__dict__[relation_name] = proxy
-        elif (
-            type(proxy[existing_index]) in ProxyTypes and type(child) not in ProxyTypes
-        ):
-            # Re-registering the reverse side can provide a strong reference
-            # after the forward side inserted a weak proxy. Keep the child
-            # alive from the collection that owns it; its back-reference stays
-            # weak and does not create a cycle.
+        elif is_proxy(proxy[existing_index]) and not is_proxy(child):
+            # The child is listed as a weak proxy when its forward relation was
+            # registered first (it was built with the owner as its parent).
+            # Swap in the strong reference so the list keeps the child alive.
             proxy[existing_index] = child
 
     def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:

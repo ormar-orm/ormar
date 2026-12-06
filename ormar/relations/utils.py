@@ -7,6 +7,16 @@ if TYPE_CHECKING:  # pragma no cover
     from ormar import Model
 
 
+def is_proxy(value: Any) -> bool:
+    """
+    :param value: a related model, or a weak proxy to one
+    :type value: Any
+    :return: whether the value is a weak proxy
+    :rtype: bool
+    """
+    return isinstance(value, ProxyTypes)
+
+
 def is_dead_proxy(value: Any) -> bool:
     """
     :param value: a related model, or a weak proxy to one
@@ -14,7 +24,7 @@ def is_dead_proxy(value: Any) -> bool:
     :return: whether the value is a weak proxy to a model that no longer exists
     :rtype: bool
     """
-    if not isinstance(value, ProxyTypes):
+    if not is_proxy(value):
         return False
     try:
         value.__class__

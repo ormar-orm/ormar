@@ -583,19 +583,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(self, "_orm_persisted", persisted)
         object.__setattr__(self, "_orm_persisted_key", persisted_key)
         for name, value in relations.items():
-            relation_field = self.ormar_config.model_fields[name]
-            if (
-                relation_field.virtual
-                and not relation_field.is_multi
-                and relation_field.related_name
-            ):
-                # Reverse-FK serialization omits its back-reference to avoid
-                # cycles, but that value is required when it is part of the
-                # related model's primary key.
-                related_values = value if isinstance(value, list) else [value]
-                for related_value in related_values:
-                    if isinstance(related_value, dict):
-                        related_value[relation_field.related_name] = self
             setattr(self, name, value)
 
     def _update_relation_cache(self, prev_hash: int, new_hash: int) -> None:
