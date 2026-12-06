@@ -169,13 +169,16 @@ class ExemptLink(NamedTuple):
         :rtype: Optional[Edge]
         """
         source, target = self.source(), self.target()
-        if source is None or target is None:
-            return None
-        return Edge(
-            source=row_key(model=source),
-            field_name=self.field_name,
-            back_name=self.back_name,
-            target=row_key(model=target),
+        alive = source is not None and target is not None
+        return (
+            Edge(
+                source=row_key(model=cast(ormar.Model, source)),
+                field_name=self.field_name,
+                back_name=self.back_name,
+                target=row_key(model=cast(ormar.Model, target)),
+            )
+            if alive
+            else None
         )
 
     def holds(self, back: bool) -> bool:
@@ -216,6 +219,7 @@ class World:
         self.exempt_links: list[ExemptLink] = []
         self.next_pk: dict[type[ormar.Model], int] = {}
         self.dropped: Callable[[], Optional[ormar.Model]] = lambda: None
+        self.listed_in_memory: set[int] = set()
 
     def hold(self, models: list[ormar.Model]) -> None:
         """
@@ -242,6 +246,7 @@ class World:
             held for held in self.held_by_class[type(model)] if held is not model
         ]
         self.held_ids.discard(id(model))
+        self.listed_in_memory.discard(id(model))
 
     def instances(self, model_cls: type[ormar.Model]) -> list[ormar.Model]:
         """
@@ -743,6 +748,11 @@ async def mutate_list(
         owner, list_name, getattr(owner, list_name), extra
     )
     after = listed_by_row(owner=owner, list_name=list_name)
+    world.listed_in_memory.update(
+        id(model)
+        for row in after.keys() - before.keys()
+        for model in (owner, after[row])
+    )
     world.exempt_links.extend(
         ExemptLink(
             source=weakref.ref(before[row]),
@@ -804,21 +814,21 @@ def own_pk_candidates(world: World) -> list[tuple]:
 def pk_change_candidates(world: World, kind: str) -> list[tuple]:
     """
     :param kind: ``"twin"`` for instances whose row has another held
-        instance, ``"listed_one_sided"`` for instances a list holds without a
-        link back (after an in-memory list change), ``"plain"`` for the rest
+        instance, ``"listed_in_memory"`` for instances a growing in-memory
+        list change linked (both sides, for many to many), ``"plain"`` for
+        the rest
     :type kind: str
     :return: ``(instance,)`` whose primary key to change
     :rtype: list[tuple]
     """
-    one_sided = {id(link.target()) for link in world.exempt_links}
     return [
         (model,)
         for (model,) in own_pk_candidates(world=world)
         if (
             "twin"
             if has_twin(world=world, model=model)
-            else "listed_one_sided"
-            if id(model) in one_sided
+            else "listed_in_memory"
+            if id(model) in world.listed_in_memory
             else "plain"
         )
         == kind
@@ -937,6 +947,9 @@ LIST_CHANGES = {
     ),
     "add_move": ListChange(apply=lambda items, item: items.add(item), pick="moving"),
     "remove": ListChange(apply=lambda items, item: items.remove(item), pick="listed"),
+    "remove_twin_linked": ListChange(
+        apply=lambda items, item: items.remove(item), pick="listed_twin"
+    ),
     "remove_other_instance": ListChange(
         apply=lambda items, item: items.remove(item), pick="listed", reload_item=True
     ),
@@ -981,7 +994,10 @@ def item_states(world: World, owner: ormar.Model, list_name: str) -> list[ItemSt
             free=field.is_multi or links[row] <= owner_row,
             fresh=index.is_fresh(model=owner, related=item),
             links_back=listed.get(row) is item
-            and owner_row <= set(listed_by_row(owner=item, list_name=back_name)),
+            and any(
+                model is owner
+                for model in held_models(model=item, relation_name=back_name)
+            ),
         )
         for item in world.instances(model_cls=field.to)
         for row in [row_key(model=item)]
@@ -996,7 +1012,9 @@ def item_picks(world: World, owner: ormar.Model, list_name: str) -> dict[str, li
     - ``addable_twin``: free items whose row is linked to the owner row through
       other instances of the item or of the owner
     - ``moving``: items whose row has another parent
-    - ``listed``: listed instances that link back to the owner
+    - ``listed``: listed instances that link back to the owner instance, no
+      other instance pair linking the two rows
+    - ``listed_twin``: the same, with another instance pair linking the rows
     - ``none``: no item
 
     :return: items by pick
@@ -1009,7 +1027,10 @@ def item_picks(world: World, owner: ormar.Model, list_name: str) -> dict[str, li
             state.item for state in states if state.free and not state.fresh
         ],
         "moving": [state.item for state in states if not state.free],
-        "listed": [state.item for state in states if state.links_back],
+        "listed": [state.item for state in states if state.links_back and state.fresh],
+        "listed_twin": [
+            state.item for state in states if state.links_back and not state.fresh
+        ],
         "none": [None],
     }
 
@@ -1137,7 +1158,6 @@ OPS = (
         name="attach_twin",
         candidates=twin_attach_candidates,
         run=set_foreign_key,
-        disabled=TWIN_LINKS,
     ),
     Op(
         name="reassign",
@@ -1197,8 +1217,9 @@ OPS = (
                 "a twin taking a new pk leaves the other twin's row unlisted",
             ),
             (
-                "listed_one_sided",
-                "a new pk of an item listed in memory only leaves the cache stale",
+                "listed_in_memory",
+                "a new pk of an instance an in-memory list change linked leaves"
+                " the index cache of the list stale",
             ),
         )
     ),
@@ -1241,6 +1262,7 @@ OPS = (
             ("add", ""),
             ("remove", ""),
             ("add_twin", TWIN_LINKS),
+            ("remove_twin_linked", TWIN_LINKS),
             ("add_move", "#2057: the previous parent keeps listing the child"),
             (
                 "remove_other_instance",
