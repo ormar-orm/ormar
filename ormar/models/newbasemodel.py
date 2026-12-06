@@ -165,6 +165,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         _extra_is_ignore: Optional[bool]
         _allowed_kwarg_names: Optional[frozenset[str]]
         _relation_field_names: Optional[frozenset[str]]
+        _deferred_relation_names: Optional[frozenset[str]]
         _required_row_fields: frozenset[str]
         _row_relation_names: tuple[str, ...]
         _row_through_names: tuple[str, ...]
@@ -203,7 +204,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(self, "__pk_only__", False)
         object.__setattr__(self, "__ormar_excludable__", None)
 
-        new_kwargs, through_tmp_dict = self._process_kwargs(kwargs)
+        new_kwargs, deferred_relations = self._process_kwargs(kwargs)
 
         decoded = (
             self.serialize_nested_models_json_fields(kwargs=new_kwargs)
@@ -217,7 +218,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             )
         finally:
             self.restore_nested_models_json_fields(decoded=decoded)
-        self._register_related_models(new_kwargs, through_tmp_dict)
+        self._register_related_models(new_kwargs, deferred_relations)
 
     @classmethod
     def _internal_construct(
@@ -246,7 +247,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(instance, "__pk_only__", _pk_only)
         object.__setattr__(instance, "__ormar_excludable__", None)
 
-        new_kwargs, through_tmp_dict = instance._process_kwargs(kwargs)
+        new_kwargs, deferred_relations = instance._process_kwargs(kwargs)
 
         if _excluded:
             for field_to_nullify in _excluded:
@@ -276,21 +277,23 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             object.__setattr__(instance, "__dict__", new_kwargs)
             object.__setattr__(instance, "__pydantic_fields_set__", fields_set)
 
-        instance._register_related_models(new_kwargs, through_tmp_dict)
+        instance._register_related_models(new_kwargs, deferred_relations)
         return instance
 
     def _register_related_models(
-        self, new_kwargs: dict[str, Any], through_tmp_dict: dict[str, Any]
+        self, new_kwargs: dict[str, Any], deferred_relations: dict[str, Any]
     ) -> None:
         """
-        Adds back through fields and registers related models after initialization.
+        Adds back deferred relations (through fields and reverse relations whose
+        children require this model) and registers related models after
+        initialization.
 
         :param new_kwargs: processed keyword arguments with field values
         :type new_kwargs: dict[str, Any]
-        :param through_tmp_dict: through model fields extracted during processing
-        :type through_tmp_dict: dict[str, Any]
+        :param deferred_relations: relations extracted during processing
+        :type deferred_relations: dict[str, Any]
         """
-        new_kwargs.update(through_tmp_dict)
+        new_kwargs.update(deferred_relations)
         for field in self.extract_related_fields():
             field.expand_relationship(
                 value=new_kwargs.get(field.name), child=self, to_register=True
@@ -692,7 +695,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         Checks if field is in the model fields or pydantic fields.
 
-        Extracts through models from kwargs into temporary dict.
+        Extracts through models and deferred reverse relations from kwargs into
+        temporary dict.
 
         :param kwargs: passed to init keyword arguments
         :type kwargs: dict
@@ -716,7 +720,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             kwargs = config.pk.expand_pk_kwarg(kwargs=kwargs)
 
         # extract through fields
-        through_tmp_dict = {
+        deferred_relations = {
             field_name: kwargs.pop(field_name, None)
             for field_name in self.extract_through_names()
         }
@@ -739,12 +743,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         # ``relation_field_names`` is the disjoint set of fields that need
         # ``expand_relationship``; everything else can skip that call. Cached
         # on the class on first access — same pattern as ``_pydantic_field_names``.
-        relation_field_names = getattr(cls, "_relation_field_names", None)
+        relation_field_names = cls._relation_field_names
         if relation_field_names is None:
             relation_field_names = frozenset(
                 name for name, f in model_fields.items() if f.is_relation
             )
-            cls._relation_field_names = relation_field_names  # type: ignore[attr-defined]
+            cls._relation_field_names = relation_field_names
 
         has_json = bool(json_fields)
         has_bytes = bool(bytes_fields)
@@ -768,11 +772,28 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             # Fast path — plain model with no relations/json/bytes. The
             # validation pass above is the only per-key cost; the value
             # copy is a single C-level dict construction.
-            return dict(kwargs), through_tmp_dict
+            return dict(kwargs), deferred_relations
 
         new_kwargs: dict[str, Any] = {}
         for k, v in kwargs.items():
             if k in relation_field_names:
+                # read only when a relation is passed: no cost for other inits
+                deferred_names = cls._deferred_relation_names
+                if deferred_names is None:
+                    deferred_names = cls.extract_deferred_relation_names()
+                if (
+                    k in deferred_names
+                    and v is not None
+                    and cast(ForeignKeyField, model_fields[k]).lacks_back_reference(
+                        value=v
+                    )
+                ):
+                    # dicts of children that require this model but do not name
+                    # it are built after validation, when this model has its own
+                    # values (e.g. its pk); the field is validated empty, so it
+                    # still counts as set
+                    deferred_relations[k] = v
+                    v = None
                 v = model_fields[k].expand_relationship(v, self, to_register=False)
             if has_json and k in json_fields:
                 v = encode_json(v)
@@ -784,7 +805,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             new_kwargs[k] = v
         if has_relations:
             cls.fill_shared_plain_fields(kwargs=new_kwargs)
-        return new_kwargs, through_tmp_dict
+        return new_kwargs, deferred_relations
 
     def _initialize_internal_attributes(self) -> None:
         """
