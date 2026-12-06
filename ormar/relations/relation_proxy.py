@@ -6,7 +6,7 @@ from typing_extensions import SupportsIndex
 import ormar
 from ormar.exceptions import NoMatch, RelationshipInstanceError
 from ormar.relations.querysetproxy import QuerysetProxy
-from ormar.relations.utils import is_dead_proxy, is_same_model
+from ormar.relations.utils import is_dead_proxy, is_same_model, referent
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model, RelationType
@@ -145,9 +145,7 @@ class RelationProxy(Generic[T], list[T]):
         """
         to_remove = set()
         for ind, relation_child in enumerate(self[:]):
-            try:
-                relation_child.__repr__.__self__  # type: ignore
-            except ReferenceError:  # pragma no cover
+            if referent(relation_child) is None:
                 to_remove.add(ind)
 
         return to_remove
