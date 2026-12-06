@@ -1,0 +1,531 @@
+import gc
+import weakref
+from typing import ForwardRef, Optional
+
+import pytest
+import pytest_asyncio
+
+import ormar
+from ormar.exceptions import ModelPersistenceError
+from tests.lifespan import init_tests
+from tests.settings import create_config
+
+base_ormar_config = create_config()
+
+
+class Album(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="reassign_albums")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50, default="album")
+
+
+class Track(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="reassign_tracks")
+
+    id: int = ormar.Integer(primary_key=True)
+    album: Optional[Album] = ormar.ForeignKey(Album, related_name="tracks")
+
+
+class Song(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="reassign_songs")
+
+    id: int = ormar.Integer(primary_key=True)
+    album: Album = ormar.ForeignKey(Album, related_name="songs", nullable=False)
+
+
+class User(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="reassign_users")
+
+    id: int = ormar.Integer(primary_key=True)
+
+
+class Profile(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="reassign_profiles")
+
+    id: int = ormar.Integer(primary_key=True)
+    user: Optional[User] = ormar.OneToOne(User, nullable=True, related_name="profile")
+
+
+class Node(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="reassign_nodes")
+
+    id: int = ormar.Integer(primary_key=True)
+    parent = ormar.ForeignKey(
+        ForwardRef("Node"), related_name="children", nullable=True
+    )
+
+
+Node.update_forward_refs()
+
+
+class Country(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="reassign_countries")
+
+    id: int = ormar.Integer(primary_key=True)
+    iso: str = ormar.String(max_length=2, unique=True)
+
+
+class Address(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="reassign_addresses")
+
+    id: int = ormar.Integer(primary_key=True)
+    country: Optional[Country] = ormar.ForeignKey(
+        Country, to_field="iso", name="country_iso", related_name="addresses"
+    )
+
+
+class Order(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="reassign_orders")
+
+    tenant_id: int = ormar.Integer(primary_key=True)
+    number: int = ormar.Integer(primary_key=True, name="order_no")
+
+
+class Line(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="reassign_lines")
+
+    id: int = ormar.Integer(primary_key=True)
+    order: Optional[Order] = ormar.ForeignKey(
+        Order,
+        columns={"tenant_id": "ord_tenant", "order_no": "ord_no"},
+        related_name="lines",
+    )
+
+
+create_test_database = init_tests(base_ormar_config)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def rollback():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            yield
+
+
+def pks(models):
+    return [model.pk for model in models]
+
+
+def related_pk(model, name):
+    related = getattr(model, name)
+    return None if related is None else related.pk
+
+
+async def album_with_track():
+    album = await Album(id=1).save()
+    track = await Track(id=1, album=album).save()
+    return album, track
+
+
+async def linked_by_constructor():
+    return await album_with_track()
+
+
+async def linked_by_assigning():
+    album = await Album(id=1).save()
+    track = await Track(id=1).save()
+    track.album = album
+    return album, track
+
+
+async def linked_by_reverse_assignment():
+    album = await Album(id=1).save()
+    track = await Track(id=1).save()
+    album.tracks = [track]
+    return album, track
+
+
+async def linked_by_reverse_add():
+    album = await Album(id=1).save()
+    track = await Track(id=1).save()
+    await album.tracks.add(track)
+    return album, track
+
+
+async def loaded_with_album_tracks():
+    await album_with_track()
+    album = await Album.objects.select_related("tracks").get(id=1)
+    return album, album.tracks[0]
+
+
+async def loaded_with_track_album():
+    await album_with_track()
+    track = await Track.objects.select_related("album").get(id=1)
+    return track.album, track
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "link",
+    [
+        pytest.param(linked_by_constructor, id="constructor"),
+        pytest.param(linked_by_assigning, id="assigning"),
+        pytest.param(linked_by_reverse_assignment, id="reverse_assignment"),
+        pytest.param(linked_by_reverse_add, id="reverse_add"),
+        pytest.param(loaded_with_album_tracks, id="select_related_from_album"),
+        pytest.param(loaded_with_track_album, id="select_related_from_track"),
+    ],
+)
+async def test_adding_listed_track_again_keeps_it(link):
+    album, track = await link()
+
+    await album.tracks.add(track)
+
+    assert pks(album.tracks) == [1]
+    assert related_pk(track, "album") == 1
+    assert related_pk(await Track.objects.get(id=1), "album") == 1
+
+
+async def assign_proxy_of_same_album(album, track):
+    track.album = weakref.proxy(album)
+    return dict(album=pks(album.tracks), track=related_pk(track, "album"))
+
+
+async def assign_proxy_of_other_album(album, track):
+    other_album = await Album(id=2).save()
+    track.album = weakref.proxy(other_album)
+    return dict(
+        album=pks(album.tracks),
+        other_album=pks(other_album.tracks),
+        track=related_pk(track, "album"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "assign, expected",
+    [
+        pytest.param(
+            assign_proxy_of_same_album, dict(album=[1], track=1), id="same_album"
+        ),
+        pytest.param(
+            assign_proxy_of_other_album,
+            dict(album=[], other_album=[1], track=2),
+            id="other_album",
+        ),
+    ],
+)
+async def test_assigning_proxy_of_album(assign, expected):
+    album, track = await album_with_track()
+
+    assert await assign(album=album, track=track) == expected
+
+
+async def clear_by_assigning(song):
+    song.album = None
+    await song.update()
+
+
+async def clear_by_update_from_dict(song):
+    song.update_from_dict({"album": None})
+    await song.update()
+
+
+async def clear_by_update_kwargs(song):
+    await song.update(album=None)
+
+
+async def clear_and_save(song):
+    song.album = None
+    await song.save()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "clear",
+    [
+        pytest.param(clear_by_assigning, id="assigning"),
+        pytest.param(clear_by_update_from_dict, id="update_from_dict"),
+        pytest.param(clear_by_update_kwargs, id="update_kwargs"),
+        pytest.param(clear_and_save, id="save"),
+    ],
+)
+async def test_required_fk_set_to_none_clears_relation_and_cannot_be_saved(clear):
+    album = await Album(id=1).save()
+    song = await Song(id=1, album=album).save()
+
+    with pytest.raises(ModelPersistenceError):
+        await clear(song=song)
+
+    assert song.album is None
+    assert pks(album.songs) == []
+    assert related_pk(await Song.objects.get(id=1), "album") == 1
+
+
+async def one_to_one_forward_steal():
+    first_user = await User(id=1).save()
+    second_user = await User(id=2).save()
+    first_profile = await Profile(id=1, user=first_user).save()
+    second_profile = await Profile(id=2, user=second_user).save()
+    first_profile.user = second_user
+    return dict(
+        first_user=related_pk(first_user, "profile"),
+        second_user=related_pk(second_user, "profile"),
+        second_profile=related_pk(second_profile, "user"),
+    )
+
+
+async def one_to_one_reverse_reassign():
+    user = await User(id=1).save()
+    first_profile = await Profile(id=1, user=user).save()
+    second_profile = await Profile(id=2).save()
+    user.profile = second_profile
+    return dict(
+        user=related_pk(user, "profile"),
+        first_profile=related_pk(first_profile, "user"),
+        second_profile=related_pk(second_profile, "user"),
+    )
+
+
+async def one_to_one_set_to_same_pk():
+    user = await User(id=1).save()
+    profile = await Profile(id=1, user=user).save()
+    profile.user = user.pk
+    return dict(user=related_pk(user, "profile"), profile=related_pk(profile, "user"))
+
+
+async def one_to_one_set_to_other_pk():
+    user = await User(id=1).save()
+    await User(id=2).save()
+    profile = await Profile(id=1, user=user).save()
+    profile.user = 2
+    return dict(user=related_pk(user, "profile"), profile=related_pk(profile, "user"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario, expected",
+    [
+        pytest.param(
+            one_to_one_forward_steal,
+            dict(first_user=None, second_user=1, second_profile=None),
+            id="forward_steal",
+        ),
+        pytest.param(
+            one_to_one_reverse_reassign,
+            dict(user=2, first_profile=None, second_profile=1),
+            id="reverse_reassign",
+        ),
+        pytest.param(one_to_one_set_to_same_pk, dict(user=1, profile=1), id="same_pk"),
+        pytest.param(
+            one_to_one_set_to_other_pk, dict(user=None, profile=2), id="other_pk"
+        ),
+    ],
+)
+async def test_one_to_one_reassignment_unlinks_previous_model(scenario, expected):
+    assert await scenario() == expected
+
+
+async def self_reference_reassign():
+    first = await Node(id=1).save()
+    second = await Node(id=2).save()
+    child = await Node(id=3, parent=first).save()
+    child.parent = second
+    return dict(first=pks(first.children), second=pks(second.children))
+
+
+async def self_reference_none():
+    first = await Node(id=1).save()
+    child = await Node(id=3, parent=first).save()
+    child.parent = None
+    return dict(first=pks(first.children), child=related_pk(child, "parent"))
+
+
+async def self_reference_to_self():
+    first = await Node(id=1).save()
+    child = await Node(id=2, parent=first).save()
+    child.parent = child
+    return dict(first=pks(first.children), child=pks(child.children))
+
+
+async def self_reference_swap():
+    first = await Node(id=1).save()
+    second = await Node(id=2, parent=first).save()
+    first.parent = second
+    second.parent = None
+    return dict(
+        first=pks(first.children),
+        second=pks(second.children),
+        first_parent=related_pk(first, "parent"),
+        second_parent=related_pk(second, "parent"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario, expected",
+    [
+        pytest.param(
+            self_reference_reassign, dict(first=[], second=[3]), id="reassign"
+        ),
+        pytest.param(self_reference_none, dict(first=[], child=None), id="none"),
+        pytest.param(self_reference_to_self, dict(first=[], child=[2]), id="to_self"),
+        pytest.param(
+            self_reference_swap,
+            dict(first=[], second=[1], first_parent=2, second_parent=None),
+            id="swap",
+        ),
+    ],
+)
+async def test_self_reference_reassignment_unlinks_previous_parent(scenario, expected):
+    assert await scenario() == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "new_country, expected_iso",
+    [
+        pytest.param("model", "de", id="model"),
+        pytest.param("de", "de", id="value"),
+        pytest.param(None, None, id="none"),
+    ],
+)
+async def test_to_field_reassignment_unlinks_previous_country(
+    new_country, expected_iso
+):
+    country = await Country(id=1, iso="pl").save()
+    other_country = await Country(id=2, iso="de").save()
+    address = await Address(id=1, country=country).save()
+
+    address.country = other_country if new_country == "model" else new_country
+    await address.update()
+
+    assert pks(country.addresses) == []
+    reloaded = await Address.objects.select_related("country").get(id=1)
+    assert (reloaded.country and reloaded.country.iso) == expected_iso
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "new_order, expected_pk",
+    [
+        pytest.param("model", (1, 2), id="model"),
+        pytest.param({"tenant_id": 1, "number": 2}, (1, 2), id="dict"),
+        pytest.param(None, None, id="none"),
+    ],
+)
+async def test_composite_reassignment_unlinks_previous_order(new_order, expected_pk):
+    order = await Order(tenant_id=1, number=1).save()
+    other_order = await Order(tenant_id=1, number=2).save()
+    line = await Line(id=1, order=order).save()
+
+    line.order = other_order if new_order == "model" else new_order
+    await line.update()
+
+    assert pks(order.lines) == []
+    reloaded = await Line.objects.select_related("order").get(id=1)
+    assert related_pk(reloaded, "order") == expected_pk
+
+
+async def select_related_from_album_then_other():
+    await album_with_track()
+    other_album = await Album(id=2).save()
+    album = await Album.objects.select_related("tracks").get(id=1)
+    track = album.tracks[0]
+    track.album = other_album
+    return dict(album=pks(album.tracks), other_album=pks(other_album.tracks))
+
+
+async def select_related_from_album_then_none():
+    await album_with_track()
+    album = await Album.objects.select_related("tracks").get(id=1)
+    track = album.tracks[0]
+    track.album = None
+    return dict(album=pks(album.tracks), track=related_pk(track, "album"))
+
+
+async def select_related_from_tracks_then_other():
+    album, _ = await album_with_track()
+    await Track(id=2, album=album).save()
+    other_album = await Album(id=2).save()
+    first, second = await Track.objects.select_related("album").order_by("id").all()
+    loaded_album = first.album
+    first.album = other_album
+    return dict(
+        album=pks(loaded_album.tracks),
+        other_album=pks(other_album.tracks),
+        second=related_pk(second, "album"),
+    )
+
+
+async def select_related_from_tracks_then_none():
+    album, _ = await album_with_track()
+    await Track(id=2, album=album).save()
+    first, second = await Track.objects.select_related("album").order_by("id").all()
+    loaded_album = first.album
+    first.album = None
+    return dict(album=pks(loaded_album.tracks), second=related_pk(second, "album"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario, expected",
+    [
+        pytest.param(
+            select_related_from_album_then_other,
+            dict(album=[], other_album=[1]),
+            id="from_album_then_other",
+        ),
+        pytest.param(
+            select_related_from_album_then_none,
+            dict(album=[], track=None),
+            id="from_album_then_none",
+        ),
+        pytest.param(
+            select_related_from_tracks_then_other,
+            dict(album=[2], other_album=[1], second=1),
+            id="from_tracks_then_other",
+        ),
+        pytest.param(
+            select_related_from_tracks_then_none,
+            dict(album=[2], second=1),
+            id="from_tracks_then_none",
+        ),
+    ],
+)
+async def test_select_related_parent_unlinks_reassigned_track(scenario, expected):
+    assert await scenario() == expected
+
+
+async def track_holding_dead_album():
+    album = await Album(id=1).save()
+    track = await Track(id=1).save()
+    await album.tracks.add(track)
+    del album
+    gc.collect()
+    return track
+
+
+async def assign_other_album(track):
+    other_album = await Album(id=2).save()
+    track.album = other_album
+    return other_album
+
+
+async def assign_by_reverse_assignment(track):
+    other_album = await Album(id=2).save()
+    other_album.tracks = [track]
+    return other_album
+
+
+async def assign_none(track):
+    track.album = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "assign, expected",
+    [
+        pytest.param(assign_other_album, 2, id="other_album"),
+        pytest.param(assign_by_reverse_assignment, 2, id="reverse_assignment"),
+        pytest.param(assign_none, None, id="none"),
+    ],
+)
+async def test_replacing_album_that_no_longer_exists(assign, expected):
+    track = await track_holding_dead_album()
+
+    new_album = await assign(track=track)
+
+    assert related_pk(track, "album") == expected
+    assert new_album is None or pks(new_album.tracks) == [1]
