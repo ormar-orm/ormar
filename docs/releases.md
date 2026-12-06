@@ -187,6 +187,16 @@
 
     A relation whose name starts with the name of another one (`team` and `teams`) no longer hides it: with `select_related("teams")`, `max("team__score")` did not join `team` and failed with an SQL error.
 
+* **`model_copy()`, `copy.copy()` and `copy.deepcopy()` of a model with relations work** ([#2064](https://github.com/ormar-orm/ormar/issues/2064))
+
+    The copy lacked ormar's internal state, so reading a relation, `model_dump()`, `save()`, `update()`, `load()` and `delete()` raised `AttributeError`, and a deep copy of a model holding a related model raised `RecursionError`. A copy now works like the original and keeps its persisted state, so `update()` on a copy of a loaded model writes to the same row.
+
+    A shallow copy holds the same related models, and making it does not change them, as the copy is not added to their relations. Relation edits through a shallow copy act on the shared related models; to edit relations independently use `model_copy(deep=True)`, which copies the related models too, each one once, and relates the copies to each other only. The values in `model_copy(update=...)` are assigned like attributes, so they are validated and a related model is set on both sides. A copy keeps the annotations added with `annotate()`. `copy.copy()` and `copy.deepcopy()` of a relation list (`author.books`) return a plain list. See [model_copy()](models/methods.md#model_copy).
+
+* **Changing the key of a copy no longer breaks the relation cache of the original**
+
+    Changing the key of one instance of a row moved the relation cache entry of another instance with the same key, which made `book in author.books` false for the book still in the list. Only the entry of the instance in the list moves now.
+
 ### ⚡ Performance
 
 * **Rows of models without relations are built in one tight loop**

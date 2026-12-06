@@ -1,3 +1,4 @@
+import copy
 from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
 
 from typing_extensions import SupportsIndex
@@ -5,7 +6,7 @@ from typing_extensions import SupportsIndex
 import ormar
 from ormar.exceptions import NoMatch, RelationshipInstanceError
 from ormar.relations.querysetproxy import QuerysetProxy
-from ormar.relations.utils import referent
+from ormar.relations.utils import is_dead_proxy, is_same_model, referent
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model, RelationType
@@ -100,22 +101,52 @@ class RelationProxy(Generic[T], list[T]):
         self._relation_cache[item.__hash__()] = idx
         super().append(item)
 
-    def update_cache(self, prev_hash: int, new_hash: int) -> None:
+    def update_cache(self, prev_hash: int, new_hash: int, item: "T") -> None:
         """
-        Updates the cache from the old hash to the new one.
+        Moves the cache entry of ``item`` from its old hash to the new one.
         This maintains the index cache, which allows O(1) indexing and
-        existence checks
+        existence checks.
+
+        Only ``item`` itself is re-keyed: another model with the same key
+        (e.g. a copy) is not in this relation. A relation without an entry for
+        the old key does not list ``item`` and is skipped in O(1). When the
+        entry does not hold ``item`` (stale after a plain list edit like
+        ``del proxy[0]``), the item is looked up in the list by identity, in
+        O(n), and the stale entry is dropped.
 
         :param prev_hash: The hash to update
         :type prev_hash: int
         :param new_hash: The new hash to update to
         :type new_hash: int
+        :param item: model whose hash changed
+        :type item: T
         """
-        try:
-            idx = self._relation_cache.pop(prev_hash)
-            self._relation_cache[new_hash] = idx
-        except KeyError:
-            pass
+        idx = self._relation_cache.get(prev_hash)
+        if idx is None:
+            # nothing with this key is listed, as in most relations of a parent
+            return
+        if idx >= len(self) or not is_same_model(stored=self[idx], model=item):
+            idx = self._find_by_identity(item=item)
+            if idx is None:
+                return
+        del self._relation_cache[prev_hash]
+        self._relation_cache[new_hash] = idx
+
+    def _find_by_identity(self, item: "T") -> Optional[int]:
+        """
+        Finds the position of ``item`` itself in the list, in O(n), for when
+        the index cache does not hold it.
+
+        :param item: model to look for
+        :type item: T
+        :return: index of ``item``, or None when only other instances of its
+            row (or no instance) are listed
+        :rtype: Optional[int]
+        """
+        for idx, stored in enumerate(list.__iter__(self)):
+            if is_same_model(stored=stored, model=item):
+                return idx
+        return None
 
     def index(self, item: T, *args: Any) -> int:
         """
@@ -220,13 +251,47 @@ class RelationProxy(Generic[T], list[T]):
         """
         Delegates calls for non existing attributes to QuerySetProxy.
 
+        Private and dunder names are never delegated: a missing one raises
+        ``AttributeError``, so probes like ``hasattr(proxy, "__setstate__")``
+        and reads of internal attributes that are not set yet (on an instance
+        built without ``__init__``) do not recurse into this method.
+
+        :raises AttributeError: for a private or dunder name
         :param item: name of attribute/method
         :type item: str
         :return: method from QuerySetProxy if exists
         :rtype: method
         """
+        if item.startswith("_"):
+            raise AttributeError(item)
         self._initialize_queryset()
         return getattr(self.queryset_proxy, item)
+
+    def __copy__(self) -> list["T"]:
+        """
+        A relation proxy belongs to the relation of its owner, so a copy of it
+        is a plain list of the same related models::
+
+            copy.copy(author.books)  # -> [Book(...), Book(...)]
+
+        :return: list of the related models
+        :rtype: list[T]
+        """
+        return [model for model in self if not is_dead_proxy(model)]
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> list["T"]:
+        """
+        A relation proxy belongs to the relation of its owner, so a deep copy
+        of it is a plain list of deep copies of the related models.
+
+        :param memo: models already copied in this deep copy, by id
+        :type memo: dict[int, Any]
+        :return: list of copies of the related models
+        :rtype: list[T]
+        """
+        return [
+            copy.deepcopy(model, memo) for model in self if not is_dead_proxy(model)
+        ]
 
     def _clear(self) -> None:
         self._relation_cache.clear()

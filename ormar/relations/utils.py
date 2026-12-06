@@ -58,6 +58,21 @@ def is_replaceable_entry(entry: Any, child: Any) -> bool:
     return listed_model is None or (not is_proxy(child) and listed_model is child)
 
 
+def is_same_model(stored: Any, model: Any) -> bool:
+    """
+    Checks identity of a model held by a relation, seeing through weak proxies.
+
+    :param stored: a related model, or a weak proxy to one, held by a relation
+    :type stored: Any
+    :param model: model to look for
+    :type model: Any
+    :return: whether ``stored`` is ``model`` itself, not only a model with
+        the same key
+    :rtype: bool
+    """
+    return referent(stored) is model
+
+
 def get_relations_sides_and_names(
     to_field: ForeignKeyField, parent: "Model", child: "Model"
 ) -> tuple["Model", "Model", str, str]:
