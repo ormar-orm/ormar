@@ -264,6 +264,11 @@ class RecursiveSchemaBuilder:
         ):
             return name
         self.in_progress.add(variant)
+        # a forward reference to a variant that is being rebuilt has to stay
+        # unresolved until its new class is set: pydantic would resolve it to
+        # the previous class right away, and every rebuild would nest the
+        # schemas of all earlier ones
+        SCHEMA_MODULE.__dict__.pop(name, None)
         created_model = self.create_model(
             variant=variant,
             name=name,
