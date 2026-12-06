@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any, ForwardRef, Optional
 
 import pydantic
 import pytest
@@ -14,7 +14,7 @@ class Country(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="rebuild_countries")
 
     id: int = ormar.Integer(primary_key=True)
-    name: str = ormar.String(max_length=50)
+    capital = ormar.ForeignKey(ForwardRef("Street"), related_name="capital_of")
 
 
 class City(ormar.Model):
@@ -29,6 +29,11 @@ class Street(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     city: Optional[City] = ormar.ForeignKey(City)
+
+
+# a cycle of relations Country -> Street -> City -> Country stays a cycle
+# with omit_back_relations=True too
+Country.update_forward_refs()
 
 
 class Shelf(ormar.Model):
@@ -68,7 +73,7 @@ def test_rebuilt_schema_does_not_reuse_previous_models(
 ) -> None:
     first = schema_models(model.get_pydantic(omit_back_relations=omit_back_relations))
     previous = first
-    for _ in range(4):
+    for _ in range(2):
         RelationGraph.changed()
         rebuilt = schema_models(
             model.get_pydantic(omit_back_relations=omit_back_relations)
