@@ -58,6 +58,11 @@ class BaseField(FieldInfo):  # type: ignore[misc]
             "is_relation", None
         )  # ForeignKeyField + subclasses
         self.is_through: bool = kwargs.pop("is_through", False)  # ThroughFields
+        # reverse relations: name of the not nullable foreign key on the related
+        # model that leads back here, set when the reverse field is registered
+        self.required_back_reference: Optional[str] = kwargs.pop(
+            "required_back_reference", None
+        )
 
         self.through_relation_name = kwargs.pop("through_relation_name", None)
         self.through_reverse_relation_name = kwargs.pop(

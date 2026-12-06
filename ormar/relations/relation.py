@@ -1,5 +1,6 @@
 from enum import Enum
 from typing import TYPE_CHECKING, Generic, Optional, TypeVar, Union, cast
+from weakref import ProxyTypes
 
 import ormar  # noqa I100
 from ormar.exceptions import RelationshipInstanceError  # noqa I100
@@ -12,7 +13,7 @@ from ormar.fields.relation_kind import (
     THROUGH,
 )
 from ormar.relations.relation_proxy import RelationProxy
-from ormar.relations.utils import is_dead_proxy
+from ormar.relations.utils import is_dead_proxy, is_replaceable_entry, referent
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel, T
@@ -165,10 +166,9 @@ class Relation(Generic[T]):
             # We need to clear the weakrefs that don't point to anything anymore
             # There's an assumption here that if some of the related models
             # went out of scope, then they all did, so we can just check the first one
-            try:
-                self.related_models[0].__repr__.__self__
-                return self.related_models.index(child)
-            except ReferenceError:
+            first = list.__getitem__(self.related_models, 0)
+            # ``is_dead_proxy`` inlined for this hot path
+            if type(first) in ProxyTypes and referent(first) is None:
                 missing = self.related_models._get_list_of_missing_weakrefs()
                 self._to_remove.update(missing)
             return self.related_models.index(child)
@@ -215,9 +215,22 @@ class Relation(Generic[T]):
         # probe — when a hash collision lands on a stale entry we need that
         # probe to populate ``_to_remove`` so the next ``get()`` triggers
         # ``_clean_related``.
-        if self._find_existing(child) is None:
+        existing_index = self._find_existing(child)
+        if existing_index is None:
             proxy.append(child)
             self._owner.__dict__[relation_name] = proxy
+            return
+        entry = list.__getitem__(proxy, existing_index)
+        if entry is child:
+            return
+        # ``type(...) in ProxyTypes`` is ``is_proxy`` inlined for this hot path
+        if type(entry) in ProxyTypes and is_replaceable_entry(entry=entry, child=child):
+            # A weak proxy to the same child is listed when its forward relation
+            # was registered first (it was built with the owner as its parent):
+            # the strong reference keeps it alive. A dead proxy's slot goes to
+            # the new child instead of being cleaned up with it.
+            proxy[existing_index] = child
+            self._to_remove.discard(existing_index)
 
     def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:
         """

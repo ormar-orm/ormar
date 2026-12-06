@@ -50,6 +50,33 @@ class Order(ormar.Model):
     position: Optional[Position] = ormar.ForeignKey(Position, skip_reverse=True)
 
 
+class Shelf(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="flatten_pyd_shelves")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=100)
+
+
+class RequiredShelfBook(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="flatten_pyd_required_books")
+
+    id: int = ormar.Integer(primary_key=True)
+    title: str = ormar.String(max_length=100)
+    shelf: Shelf = ormar.ForeignKey(
+        Shelf, nullable=False, related_name="required_books"
+    )
+
+
+class NullableShelfBook(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="flatten_pyd_nullable_books")
+
+    id: int = ormar.Integer(primary_key=True)
+    title: str = ormar.String(max_length=100)
+    shelf: Optional[Shelf] = ormar.ForeignKey(
+        Shelf, nullable=True, related_name="nullable_books"
+    )
+
+
 def build_item() -> Item:
     return Item(
         id=1,
@@ -144,3 +171,17 @@ def test_flatten_fields_are_part_of_cache_key():
     FlattenedAll = Item.get_pydantic(exclude={"tags"}, flatten_all=True)
     assert len({Full, Flattened, FlattenedAll}) == 3
     assert Flattened is Item.get_pydantic(exclude={"tags"}, flatten_fields="category")
+
+
+@pytest.mark.parametrize("relation", ["required_books", "nullable_books"])
+@pytest.mark.parametrize("flattened", [True, False])
+def test_schema_validates_the_dump_of_a_relation_back_to_the_root(relation, flattened):
+    shelf = Shelf(id=1, name="shelf")
+    book_model = Shelf.ormar_config.model_fields[relation].to
+    book = book_model(id=1, title="t", shelf=shelf)
+    options = {"flatten_fields": f"{relation}__shelf"} if flattened else {}
+    dump = shelf.model_dump(**options)
+    assert dump[relation] == [{"id": 1, "title": "t"}]
+    validated = Shelf.get_pydantic(**options).model_validate(dump)
+    assert getattr(validated, relation)[0].shelf is None
+    assert book.shelf is shelf

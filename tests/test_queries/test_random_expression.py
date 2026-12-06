@@ -44,18 +44,20 @@ async def scores() -> list[float]:
     return await Player.objects.values_list("score", flatten=True)
 
 
+# MySQL returns FLOAT with 6 significant digits, so a value just below the
+# bound reads back as the bound.
 @pytest.mark.asyncio
 async def test_update_with_random(players):
     await Player.objects.update(each=True, score=Random())
     drawn = await scores()
-    assert all(0 <= score < 1 for score in drawn)
+    assert all(0 <= score <= 1 for score in drawn)
     assert len(set(drawn)) > 1
 
     await Player.objects.update(each=True, score=Random() * 10 + F("bonus"))
-    assert all(2 <= score < 12 for score in await scores())
+    assert all(2 <= score <= 12 for score in await scores())
 
     await Player.objects.filter(name="p00").update(score=Greatest(Random(), 0.5))
-    assert 0.5 <= (await Player.objects.get(name="p00")).score < 1
+    assert 0.5 <= (await Player.objects.get(name="p00")).score <= 1
 
 
 @pytest.mark.asyncio
