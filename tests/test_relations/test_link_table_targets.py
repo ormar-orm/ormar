@@ -8,8 +8,8 @@ import ormar
 from ormar.exceptions import ModelDefinitionError
 from ormar.models.helpers.validation import generate_model_example
 from ormar.models.mixins.relation_mixin import RelationMixin
-from ormar.queryset.utils import translate_list_to_dict
 from tests.lifespan import init_tests
+from tests.relation_maps import default_map, expanded_tree
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -410,10 +410,6 @@ async def test_foreign_key_to_a_model_keyed_by_one_foreign_key_of_several_column
     assert len(back.mentions) == 1
 
 
-def fresh_tree(cls: type[ormar.Model]) -> dict:
-    return translate_list_to_dict(list_to_trans=cls._iterate_related_models())
-
-
 async def dump_bulk_create_and_select_related() -> tuple[list, list]:
     membership = await Membership.objects.get(pk=(1, "alice", "core"))
     await Shift.objects.bulk_create(
@@ -443,29 +439,31 @@ async def dump_bulk_create_and_select_related() -> tuple[list, list]:
     return created, dumps
 
 
-def test_relation_tree_holds_relations_to_and_from_link_tables():
-    for model in (Shift, Review, Seniority, Project, Membership, Member, Mention):
-        assert model._relation_tree() == fresh_tree(cls=model)
-    membership_tree = Shift._relation_tree()["membership"]
+@pytest.mark.parametrize(
+    "model", [Shift, Review, Seniority, Project, Membership, Member, Mention]
+)
+def test_default_map_matches_the_expanded_tree(model):
+    assert default_map(model) == expanded_tree(model=model)
+
+
+def test_default_map_holds_relations_to_and_from_link_tables():
+    membership_tree = Shift._default_relation_map()["membership"]
     assert {"member", "team", "tags", "projects", "reviews", "seniority"} <= set(
         membership_tree
     )
     assert {"shifts", "reviews", "seniority", "projects", "tags"} <= set(
-        Membership._relation_tree()
+        Membership._default_relation_map()
     )
-    assert "membership" in Seniority._relation_tree()
-    assert "profile" in Mention._relation_tree()
+    assert "membership" in Seniority._default_relation_map()
+    assert "profile" in Mention._default_relation_map()
 
 
 @pytest.mark.asyncio
-async def test_link_table_relations_match_with_and_without_the_tree_cache(
-    data, monkeypatch
-):
+async def test_link_table_relations_match_with_the_expanded_tree(data, monkeypatch):
     cached = await dump_bulk_create_and_select_related()
     monkeypatch.setattr(
-        RelationMixin, "_relation_tree", classmethod(fresh_tree), raising=True
+        RelationMixin, "_default_relation_map", classmethod(expanded_tree)
     )
-    assert Shift._relation_tree() is not Shift._relation_tree()
     fresh = await dump_bulk_create_and_select_related()
     assert cached == fresh
     created, dumps = cached
