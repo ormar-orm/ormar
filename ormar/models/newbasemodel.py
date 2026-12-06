@@ -202,9 +202,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         self._verify_model_can_be_initialized()
         self._initialize_internal_attributes()
 
-        object.__setattr__(self, "__pk_only__", False)
-        object.__setattr__(self, "__ormar_excludable__", None)
-
         new_kwargs, deferred_relations = self._process_kwargs(kwargs)
 
         decoded = (
@@ -246,7 +243,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         instance._verify_model_can_be_initialized()
         instance._initialize_internal_attributes()
         object.__setattr__(instance, "__pk_only__", _pk_only)
-        object.__setattr__(instance, "__ormar_excludable__", None)
 
         new_kwargs, deferred_relations = instance._process_kwargs(kwargs)
 
@@ -439,8 +435,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         """
         instance = cls.__new__(cls)
         instance._initialize_internal_attributes()
-        object.__setattr__(instance, "__pk_only__", False)
-        object.__setattr__(instance, "__ormar_excludable__", None)
         relation_fields = cls.ormar_config.model_fields
         through = {
             name: values.pop(name) for name in cls._row_through_names if name in values
@@ -691,6 +685,15 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         relation_fields = self.extract_related_field_map()
 
         def copy_mapping(values: Optional[Mapping[str, Any]]) -> Optional[dict]:
+            """
+            Copies a mapping of the model (extra values, private attributes,
+            annotations) with each value replaced by ``copy_value(value)``.
+
+            :param values: mapping to copy, or None when the model has none
+            :type values: Optional[Mapping[str, Any]]
+            :return: the copied mapping, without unset (undefined) values
+            :rtype: Optional[dict]
+            """
             if values is None:
                 return None
             return {
@@ -710,7 +713,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             },
         )
         object.__setattr__(
-            copied, "__pydantic_extra__", copy_mapping(self.__pydantic_extra__)
+            copied, "__pydantic_extra__", copy_mapping(values=self.__pydantic_extra__)
         )
         object.__setattr__(
             copied, "__pydantic_fields_set__", set(self.__pydantic_fields_set__)
@@ -718,12 +721,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(
             copied,
             "__pydantic_private__",
-            copy_mapping(getattr(self, "__pydantic_private__", None)),
+            copy_mapping(values=getattr(self, "__pydantic_private__", None)),
         )
         object.__setattr__(
             copied,
             "__ormar_annotations__",
-            copy_mapping(getattr(self, "__ormar_annotations__", None)),
+            copy_mapping(values=getattr(self, "__ormar_annotations__", None)),
         )
         copied._initialize_internal_attributes()
         copied._restore_persisted_state(
@@ -964,7 +967,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
     def _initialize_internal_attributes(self) -> None:
         """
-        Initializes internal attributes during __init__()
+        Initializes the internal attributes every instance needs, in each way
+        an instance is built: ``__init__()``, ``model_construct()``, rows
+        loaded from the database, unpickling and copies.
+
         :rtype: None
         """
         # object.__setattr__(self, "_orm_id", uuid.uuid4().hex)
@@ -974,6 +980,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(self, "__cached_hash__", None)
         object.__setattr__(self, "__setattr_fields__", set())
         object.__setattr__(self, "__json_snapshot__", None)
+        object.__setattr__(self, "__pk_only__", False)
+        object.__setattr__(self, "__ormar_excludable__", None)
         object.__setattr__(
             self,
             "_orm",

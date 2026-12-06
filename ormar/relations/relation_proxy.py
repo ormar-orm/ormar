@@ -103,12 +103,15 @@ class RelationProxy(Generic[T], list[T]):
 
     def update_cache(self, prev_hash: int, new_hash: int, item: "T") -> None:
         """
-        Updates the cache of ``item`` from the old hash to the new one.
+        Moves the cache entry of ``item`` from its old hash to the new one.
         This maintains the index cache, which allows O(1) indexing and
         existence checks.
 
-        The entry is moved only when it holds ``item`` itself: another model
-        with the same key (e.g. a copy) is not in this relation.
+        Only ``item`` itself is re-keyed: another model with the same key
+        (e.g. a copy) is not in this relation. When the cached index does not
+        hold ``item`` (stale after a plain list edit like ``del proxy[0]``),
+        the item is looked up in the list by identity and the stale entry is
+        dropped.
 
         :param prev_hash: The hash to update
         :type prev_hash: int
@@ -118,14 +121,32 @@ class RelationProxy(Generic[T], list[T]):
         :type item: T
         """
         idx = self._relation_cache.get(prev_hash)
-        # the cache can be stale after plain list edits (``del proxy[0]``)
         if (
-            idx is not None
-            and idx < len(self)
-            and is_same_model(stored=self[idx], model=item)
+            idx is None
+            or idx >= len(self)
+            or not is_same_model(stored=self[idx], model=item)
         ):
-            del self._relation_cache[prev_hash]
-            self._relation_cache[new_hash] = idx
+            idx = self._find_by_identity(item=item)
+            if idx is None:
+                return
+        self._relation_cache.pop(prev_hash, None)
+        self._relation_cache[new_hash] = idx
+
+    def _find_by_identity(self, item: "T") -> Optional[int]:
+        """
+        Finds the position of ``item`` itself in the list, in O(n), for when
+        the index cache does not hold it.
+
+        :param item: model to look for
+        :type item: T
+        :return: index of ``item``, or None when only other instances of its
+            row (or no instance) are listed
+        :rtype: Optional[int]
+        """
+        for idx, stored in enumerate(list.__iter__(self)):
+            if is_same_model(stored=stored, model=item):
+                return idx
+        return None
 
     def index(self, item: T, *args: Any) -> int:
         """

@@ -128,6 +128,8 @@ class Relation(Generic[T]):
 
     def _new_proxy(self, data: list["Model"]) -> RelationProxy:
         """
+        Builds a ``RelationProxy`` of this relation.
+
         :param data: models the proxy holds
         :type data: list[Model]
         :return: a ``RelationProxy`` of this relation holding ``data``

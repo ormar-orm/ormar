@@ -284,7 +284,7 @@ Of course the end result is a string with json representation and not a dictiona
 
 ## model_copy()
 
-`model_copy(update: Optional[Mapping[str, Any]] = None, deep: bool = False)`
+`model_copy(*, update: Optional[Mapping[str, Any]] = None, deep: bool = False)`
 
 `model_copy()` returns a copy of the model that you can change, save, update, load or delete like the original.
 `copy.copy(model)` gives the same shallow copy and `copy.deepcopy(model)` the same deep copy.
