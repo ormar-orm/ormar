@@ -145,9 +145,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
     if TYPE_CHECKING:  # pragma no cover
         pk: Any
-        __relation_map__: Optional[list[str]]
-        __relation_tree__: Optional[builtins.dict]
-        __relation_graph_version__: int
         __cached_hash__: Optional[int]
         __setattr_fields__: set[str]
         __json_snapshot__: Optional[builtins.dict[str, Any]]
@@ -1497,9 +1494,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         }
 
         relation_map = (
-            relation_map
-            if relation_map is not None
-            else cast(builtins.dict, self._default_relation_map())
+            relation_map if relation_map is not None else self._default_relation_map()
         )
         if relation_map and getattr(self, "__pk_only__", False):
             # a key-only model holds no relations besides the ones in its key

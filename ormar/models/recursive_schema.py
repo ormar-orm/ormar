@@ -21,13 +21,16 @@ order of ``get_pydantic()`` calls::
     Author_without_books  # omit_back_relations=True, below Book.author
 """
 
+import copy
 import hashlib
 import sys
 import types
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ForwardRef, Optional, Union
+from functools import partial
+from typing import TYPE_CHECKING, Annotated, Any, ForwardRef, Optional, Union
 
 import pydantic
+from pydantic import BeforeValidator
 
 from ormar.models.excludable import (
     FlattenMap,
@@ -35,6 +38,7 @@ from ormar.models.excludable import (
     normalize_to_dict,
     skip_ellipsis,
 )
+from ormar.models.helpers.pydantic import extract_pk_value
 from ormar.models.mixins.relation_mixin import RelationMixin
 from ormar.models.relation_graph import RelationGraph
 
@@ -324,13 +328,8 @@ class RecursiveSchemaBuilder:
             if field.is_through or field.skip_field:
                 continue
             if not field.is_relation:
-                fields_dict[field_name] = model._determine_pydantic_field_type(
-                    name=field_name,
-                    defaults=defaults,
-                    include=include,
-                    exclude=exclude,
-                    flatten_map=None,
-                    relation_map={},
+                fields_dict[field_name] = self.non_relation_field_type(
+                    model=model, name=field_name, defaults=defaults
                 )
                 continue
             target = self.relation_type(
@@ -356,9 +355,112 @@ class RecursiveSchemaBuilder:
                 **defaults,
             },
         )
-        model._copy_computed_fields(model=created, include=include, exclude=exclude)
-        model._copy_field_validators(model=created, rebuild=False)
+        self.copy_computed_fields(
+            model=model, schema=created, include=include, exclude=exclude
+        )
+        self.copy_field_validators(model=model, schema=created)
         return created
+
+    @staticmethod
+    def non_relation_field_type(
+        model: type["PydanticMixin"], name: str, defaults: dict
+    ) -> Any:
+        """
+        Returns the pydantic annotation of a non relation field and registers
+        its default value in the defaults of the generated pydantic model.
+
+        :param model: ormar model of the field
+        :type model: type[PydanticMixin]
+        :param name: name of the field
+        :type name: str
+        :param defaults: default values of the generated pydantic model
+        :type defaults: dict
+        :return: pydantic annotation of the field
+        :rtype: Any
+        """
+        field = model.ormar_config.model_fields[name]
+        defaults[name] = model.model_fields[name].default  # type: ignore
+        target = field.__type__
+        return Optional[target] if field.nullable else target
+
+    @staticmethod
+    def flattened_relation_type(field: "ForeignKeyField") -> Any:
+        """
+        Returns the pydantic type of one related item of a flattened relation:
+        the related model's pk type with a before-validator that reduces nested
+        dicts and model instances to their pk value.
+
+        :param field: ormar relation field
+        :type field: ForeignKeyField
+        :return: annotated pk type
+        :rtype: Any
+        """
+        return Annotated[
+            field.flat_value_type(),  # type: ignore
+            BeforeValidator(partial(extract_pk_value, fields=field.flat_fields())),
+        ]
+
+    @staticmethod
+    def copy_computed_fields(
+        model: type["PydanticMixin"],
+        schema: type[pydantic.BaseModel],
+        include: Optional[dict],
+        exclude: Optional[dict],
+    ) -> None:
+        """
+        Copy ``@pydantic.computed_field`` decorated methods from the ormar model
+        onto the generated pydantic model so they are exposed in the schema and
+        serialization output. Computed fields are filtered with the same
+        include/exclude rules as regular fields.
+
+        :param model: ormar model the schema is generated from
+        :type model: type[PydanticMixin]
+        :param schema: pydantic model generated from the ormar model
+        :type schema: type[pydantic.BaseModel]
+        :param include: fields of own and nested models to include
+        :type include: Optional[dict]
+        :param exclude: fields of own and nested models to exclude
+        :type exclude: Optional[dict]
+        """
+        computed_fields = model.__pydantic_decorators__.computed_fields
+        if not computed_fields:
+            return
+        names_to_copy = filter_not_excluded_fields(
+            fields=set(computed_fields.keys()),
+            include=include,
+            exclude=exclude,
+        )
+        for name in names_to_copy:
+            decorator = computed_fields[name]
+            setattr(schema, name, decorator.info.wrapped_property)
+            schema.__pydantic_decorators__.computed_fields[name] = copy.copy(decorator)
+
+    @staticmethod
+    def copy_field_validators(
+        model: type["PydanticMixin"], schema: type[pydantic.BaseModel]
+    ) -> None:
+        """
+        Copy field validators from ormar model to generated pydantic model.
+        The model is rebuilt later, when its forward references are resolved.
+
+        :param model: ormar model the schema is generated from
+        :type model: type[PydanticMixin]
+        :param schema: pydantic model generated from the ormar model
+        :type schema: type[pydantic.BaseModel]
+        """
+        field_names = list(schema.model_fields.keys())
+        model.copy_selected_validators_type(
+            model=schema, fields=field_names, validator_type="field_validators"
+        )
+        model.copy_selected_validators_type(
+            model=schema, fields=field_names, validator_type="validators"
+        )
+        schema.__pydantic_decorators__.root_validators.update(
+            copy.deepcopy(model.__pydantic_decorators__.root_validators)
+        )
+        schema.__pydantic_decorators__.model_validators.update(
+            copy.deepcopy(model.__pydantic_decorators__.model_validators)
+        )
 
     def relation_type(  # noqa: CFQ002
         self,
@@ -372,28 +474,59 @@ class RecursiveSchemaBuilder:
         """
         Returns the annotation of a relation field: the pk type of a flattened
         relation or a forward reference to the variant of the target, left out
-        for the relation back to the parent and beyond ``max_depth``. Nested
-        relations are optional, as a dump stops where the target model is
-        already on the path.
+        for the relation back to the parent and beyond ``max_depth``. A list
+        for multi and reverse relations. Optional with a ``None`` default when
+        the relation is nullable or the model is nested, flattened or not, as
+        a dump leaves out a relation whose target model is already on the path.
 
         :return: annotation or None when the relation is left out
         :rtype: Any
         """
         name = field.name
-        model = variant.model
         if name == variant.omitted_relation or variant.remaining_depth == 0:
             return None
         if field.has_unresolved_forward_refs():
             return None
+        target: Any
         if flatten_map is not None and flatten_map.is_field_flattened(name):
-            flat_target = model._determine_flattened_relation_field_type(
-                name=name, field=field, defaults=defaults
+            target = self.flattened_relation_type(field=field)
+        else:
+            target = ForwardRef(
+                self.nested_variant_name(
+                    variant=variant,
+                    field=field,
+                    include=include,
+                    exclude=exclude,
+                    flatten_map=flatten_map,
+                )
             )
-            return Optional[flat_target] if field.nullable else flat_target
+        if field.kind.many:
+            target = list[target]  # type: ignore[valid-type]
+        if field.nullable or variant.nested:
+            defaults[name] = None
+            target = Optional[target]
+        return target
+
+    def nested_variant_name(
+        self,
+        variant: SchemaVariant,
+        field: "ForeignKeyField",
+        include: Optional[dict],
+        exclude: Optional[dict],
+        flatten_map: Optional[FlattenMap],
+    ) -> str:
+        """
+        Returns the class name of the variant of a relation's target below the
+        given variant, building it on first use.
+
+        :return: class name of the nested variant
+        :rtype: str
+        """
+        name = field.name
         nested_include = skip_ellipsis(include, name)
         nested_exclude = skip_ellipsis(exclude, name)
         nested_flatten = flatten_map.descend(name) if flatten_map else None
-        child_name = self.variant_name(
+        return self.variant_name(
             variant=self.variant(
                 model=field.to,
                 include=nested_include,
@@ -413,10 +546,3 @@ class RecursiveSchemaBuilder:
             exclude=nested_exclude,
             flatten_map=nested_flatten,
         )
-        target: Any = ForwardRef(child_name)
-        if field.kind.many:
-            target = list[target]  # type: ignore[valid-type]
-        if field.nullable or variant.nested:
-            defaults[name] = None
-            target = Optional[target]
-        return target

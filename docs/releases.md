@@ -20,6 +20,17 @@
 
     A reverse foreign key or many to many join (from `select_related()`, a filter or a related column) returns one row per related model, and `sum()` / `avg()` counted the repeated rows: `Writer.objects.select_related("articles").sum("rating")` added the rating of a writer with 2 articles twice. Each column repeated by such a join is now aggregated over its distinct rows: own fields count once per queried row, related fields once per row of the relation path (for a many to many relation, once per link, e.g. `Article.objects.sum("topics__priority")`), and fields reached through foreign keys only once per queried row (`Article.objects.sum("writer__rating")`). With `limit()` / `offset()` each limited row counts once. Results of such queries were inflated before and change now. `max()` and `min()` are not affected.
 
+* **The `map` relation traversal is removed**
+
+    As announced in 0.30.0, the deprecated `map` relation traversal is removed. The relation tree cached on each model class is gone too. So are the `ORMAR_RELATION_TRAVERSAL` environment variable and `ormar.models.traversal.set_relation_traversal()`. `model_dump()`, `save_related()` and `select_all(follow=True)` / `load_all(follow=True)` always use the path based traversal, the default since 0.30.0. `get_pydantic()` always builds the named, recursive models of 0.30.0 and does not walk relation paths.
+
+    If you still used `map`, see the [0.30.0 notes](#0300) for the full list of changes:
+
+    * `model_dump()` and `save_related()` follow a relation unless its target model is already on the path above (a direct self relation is followed once). Where 4 or more models relate to each other the nested output can differ from `map`: the dense benchmark graph has 3840 paths instead of 9240.
+    * `get_pydantic()` returns named, recursive models. Pass `max_depth=1` or `omit_back_relations=True` for a shape closer to the old one.
+    * `select_all(follow=True)` / `load_all(follow=True)` follow forward foreign keys only, 5 levels deep. Pass `follow_reverse=N` to also follow reverse and many to many relations in the first `N` levels.
+    * Setting `ORMAR_RELATION_TRAVERSAL` to anything other than `instance`, even to an empty value, raises `ModelDefinitionError` when ormar is imported. Unset it.
+
 ### ⚠️ Deprecations
 
 * **Fields with a literal default become NOT NULL in 0.32**
@@ -129,6 +140,10 @@
 * **The parent's list keeps a child added after the child named the parent**
 
     After `note = Note(shelf=shelf)` the parent listed the child only by a weak reference, and `shelf.notes = [note]` did not change that, so once the last other reference to the child was gone, `shelf.notes` held a dead reference that raised `ReferenceError` when used. The list holds the child itself now. A child added with the same primary key as a listed one that no longer exists replaces it instead of being dropped.
+
+* **Flattened required relations of nested models are optional in `get_pydantic()` schemas**
+
+    A required relation flattened in a nested model (`Author.get_pydantic(flatten_fields="books__author")`) was a required pk in the schema. The dump leaves it out, as its target model is already on the path, so validating the dump failed with `Field required`. It is now `Optional` with a `None` default, like the nested relations.
 
 * **`~` on a filter group returns a negated copy**
 

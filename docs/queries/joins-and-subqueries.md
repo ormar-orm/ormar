@@ -179,9 +179,7 @@ await Chapter.objects.select_all(follow=True, max_depth=1).all()
     by default.
 
     Until 0.30.0 `follow=True` followed every relation (also reverse and many to many)
-    without a depth limit. That behaviour is kept for one release with the deprecated
-    `ORMAR_RELATION_TRAVERSAL=map` switch (only when neither `max_depth` nor `follow_reverse`
-    is passed) and removed in 0.31.0.
+    without a depth limit.
 
 With sample date like follow:
 
