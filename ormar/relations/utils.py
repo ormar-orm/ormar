@@ -17,6 +17,20 @@ def is_proxy(value: Any) -> bool:
     return isinstance(value, ProxyTypes)
 
 
+def referent(value: Any) -> Any:
+    """
+    :param value: a related model, or a weak proxy to one
+    :type value: Any
+    :return: the model itself, the model a live proxy points to, or None for a
+        proxy to a model that no longer exists
+    :rtype: Any
+    """
+    try:
+        return value.__repr__.__self__
+    except ReferenceError:
+        return None
+
+
 def is_dead_proxy(value: Any) -> bool:
     """
     :param value: a related model, or a weak proxy to one
@@ -24,13 +38,7 @@ def is_dead_proxy(value: Any) -> bool:
     :return: whether the value is a weak proxy to a model that no longer exists
     :rtype: bool
     """
-    if not is_proxy(value):
-        return False
-    try:
-        value.__class__
-    except ReferenceError:
-        return True
-    return False
+    return is_proxy(value) and referent(value) is None
 
 
 def is_replaceable_entry(entry: Any, child: Any) -> bool:
@@ -48,11 +56,8 @@ def is_replaceable_entry(entry: Any, child: Any) -> bool:
     """
     if not is_proxy(entry):
         return False
-    try:
-        listed_model = entry.__repr__.__self__
-    except ReferenceError:
-        return True
-    return not is_proxy(child) and listed_model is child
+    listed_model = referent(entry)
+    return listed_model is None or (not is_proxy(child) and listed_model is child)
 
 
 def get_relations_sides_and_names(

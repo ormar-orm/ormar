@@ -12,7 +12,7 @@ from ormar.fields.relation_kind import (
     THROUGH,
 )
 from ormar.relations.relation_proxy import RelationProxy
-from ormar.relations.utils import is_dead_proxy, is_replaceable_entry
+from ormar.relations.utils import is_dead_proxy, is_replaceable_entry, referent
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel, T
@@ -165,10 +165,7 @@ class Relation(Generic[T]):
             # We need to clear the weakrefs that don't point to anything anymore
             # There's an assumption here that if some of the related models
             # went out of scope, then they all did, so we can just check the first one
-            try:
-                self.related_models[0].__repr__.__self__
-                return self.related_models.index(child)
-            except ReferenceError:
+            if referent(self.related_models[0]) is None:
                 missing = self.related_models._get_list_of_missing_weakrefs()
                 self._to_remove.update(missing)
             return self.related_models.index(child)

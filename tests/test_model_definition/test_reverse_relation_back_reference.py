@@ -1,8 +1,10 @@
+import copy
 import gc
 import pickle
-from typing import Callable, ForwardRef, Optional
+from typing import Any, Callable, ForwardRef, Optional, Union
 from weakref import ProxyTypes
 
+import pydantic
 import pytest
 import pytest_asyncio
 
@@ -67,6 +69,59 @@ class Note(ormar.Model):
     shelf: Optional[Shelf] = ormar.ForeignKey(Shelf, related_name="notes")
 
 
+class User(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="backref_users")
+
+    id: int = ormar.Integer(primary_key=True)
+
+
+class Profile(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="backref_profiles")
+
+    id: int = ormar.Integer(primary_key=True)
+    bio: str = ormar.String(max_length=50)
+    user: User = ormar.OneToOne(User, nullable=False, related_name="profile")
+
+
+class Library(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        tablename="backref_libraries", extra=ormar.Extra.ignore
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+
+
+# initialised before its reverse relation exists, caching its relation names
+Library(id=0)
+
+
+class Card(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="backref_cards")
+
+    library: Library = ormar.ForeignKey(Library, primary_key=True, related_name="cards")
+    code: str = ormar.String(max_length=10, primary_key=True)
+
+
+class Box(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="backref_boxes")
+
+    id: int = ormar.Integer(primary_key=True)
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def require_items(cls, data: Any) -> Any:
+        if isinstance(data, dict) and not data.get("items"):
+            raise ValueError("a box needs items")
+        return data
+
+
+class Item(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="backref_items")
+
+    id: int = ormar.Integer(primary_key=True)
+    box: Box = ormar.ForeignKey(Box, nullable=False, related_name="items")
+
+
 create_test_database = init_tests(base_ormar_config)
 
 
@@ -112,7 +167,7 @@ async def test_composite_pk_through_relations_survive_round_trip(
     expected_pks = [(student.id, math.id), (student.id, art.id)]
     assert [enrollment.pk for enrollment in restored.enrollments] == expected_pks
     assert [hash(enrollment) for enrollment in restored.enrollments] == [
-        hash((pk, Enrollment)) for pk in expected_pks
+        hash(enrollment) for enrollment in loaded.enrollments
     ]
     assert not any(isinstance(item, ProxyTypes) for item in restored.enrollments)
     assert {enrollment.pupil.id for enrollment in restored.enrollments} == {student.id}
@@ -121,25 +176,53 @@ async def test_composite_pk_through_relations_survive_round_trip(
 
 
 @pytest.mark.parametrize(
-    "relation_name, child_data",
+    "parent_model, relation_name, child_data",
     [
-        ("books", {"id": 2, "title": "Dune"}),
-        ("books", {"id": 2, "title": "Dune", "shelf": None}),
-        ("notes", {"id": 3, "text": "dusty"}),
+        (Shelf, "books", [{"id": 2, "title": "Dune"}]),
+        (Shelf, "books", [{"id": 2, "title": "Dune", "shelf": None}]),
+        (Shelf, "notes", [{"id": 3, "text": "dusty"}]),
+        (User, "profile", {"id": 4, "bio": "reader"}),
+        (Library, "cards", [{"code": "A1"}]),
     ],
-    ids=["required_back_reference", "explicit_none", "nullable_back_reference"],
+    ids=[
+        "required_back_reference",
+        "explicit_none",
+        "nullable_back_reference",
+        "required_one_to_one",
+        "parent_used_before_child_defined",
+    ],
 )
-def test_reverse_relation_built_from_dict(relation_name: str, child_data: dict):
-    passed_data = dict(child_data)
+def test_reverse_relation_built_from_dict(
+    parent_model: type[ormar.Model],
+    relation_name: str,
+    child_data: Union[dict, list[dict]],
+):
+    passed_data = copy.deepcopy(child_data)
 
-    shelf = Shelf(id=1, **{relation_name: [passed_data]})
+    parent = parent_model(id=1, **{relation_name: passed_data})
 
-    child = getattr(shelf, relation_name)[0]
+    value = getattr(parent, relation_name)
+    child = value[0] if isinstance(value, list) else value
+    back_reference = parent_model.ormar_config.model_fields[
+        relation_name
+    ].get_related_name()
+    data = child_data[0] if isinstance(child_data, list) else child_data
     assert not isinstance(child, ProxyTypes)
-    assert child.shelf.id == shelf.id
-    assert hash(child) == hash((child_data["id"], type(child)))
-    assert relation_name in shelf.model_fields_set
+    assert getattr(child, back_reference).id == parent.id
+    assert hash(child) == hash(type(child)(**{**data, back_reference: parent}))
+    assert relation_name in parent.model_fields_set
     assert passed_data == child_data
+
+
+def test_validator_sees_model_children():
+    item = Item(id=2, box={"id": 9})
+
+    box = Box(id=1, items=[item])
+
+    assert box.items == [item]
+    assert item.box.id == box.id
+    with pytest.raises(pydantic.ValidationError, match="a box needs items"):
+        Box(id=3)
 
 
 def add_forward_then_reverse() -> tuple[Shelf, list[Note]]:

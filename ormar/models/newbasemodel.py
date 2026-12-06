@@ -57,7 +57,7 @@ from ormar.models.helpers.sqlalchemy import (
 )
 from ormar.models.metaclass import ModelMetaclass
 from ormar.models.modelproxy import ModelTableProxy
-from ormar.models.utils import Extra
+from ormar.models.utils import Extra, holds_dict
 from ormar.queryset.field_accessor import FieldAccessor
 from ormar.relations.relation import Relation
 from ormar.relations.relation_manager import RelationsManager
@@ -690,27 +690,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 f"need to call update_forward_refs()."
             )
 
-    @classmethod
-    def _extract_deferred_relation_names(cls) -> frozenset[str]:
-        """
-        Names of reverse relations whose related models require this model as
-        their parent (a not nullable foreign key back to it). Such children
-        can only be built once this model is validated. Cached on the class.
-
-        :return: names of relations to build after validation
-        :rtype: frozenset[str]
-        """
-        names = cls._deferred_relation_names
-        if names is None:
-            names = frozenset(
-                name
-                for name, field in cls.ormar_config.model_fields.items()
-                if field.is_relation
-                and cast("ForeignKeyField", field).required_back_reference
-            )
-            cls._deferred_relation_names = names
-        return names
-
     def _process_kwargs(self, kwargs: dict) -> tuple[dict, dict]:  # noqa: CCR001
         """
         Initializes nested models.
@@ -748,13 +727,17 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             field_name: kwargs.pop(field_name, None)
             for field_name in self.extract_through_names()
         }
-        # reverse relations whose children require this model are built after
-        # validation, when this model has its own values (e.g. its pk); the
-        # field is validated empty, so it still counts as set
-        for field_name in self._extract_deferred_relation_names():
-            if field_name in kwargs:
-                deferred_relations[field_name] = kwargs[field_name]
-                kwargs[field_name] = None
+        deferred_names = cls._deferred_relation_names
+        if deferred_names is None:
+            deferred_names = cls.extract_deferred_relation_names()
+        if deferred_names:
+            # dicts of children that require this model are built after
+            # validation, when this model has its own values (e.g. its pk); the
+            # field is validated empty, so it still counts as set
+            for field_name in deferred_names:
+                if holds_dict(kwargs.get(field_name)):
+                    deferred_relations[field_name] = kwargs[field_name]
+                    kwargs[field_name] = None
 
         extra_is_ignore = cls._extra_is_ignore
         if extra_is_ignore is None:
@@ -774,12 +757,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         # ``relation_field_names`` is the disjoint set of fields that need
         # ``expand_relationship``; everything else can skip that call. Cached
         # on the class on first access — same pattern as ``_pydantic_field_names``.
-        relation_field_names = getattr(cls, "_relation_field_names", None)
+        relation_field_names = cls._relation_field_names
         if relation_field_names is None:
             relation_field_names = frozenset(
                 name for name, f in model_fields.items() if f.is_relation
             )
-            cls._relation_field_names = relation_field_names  # type: ignore[attr-defined]
+            cls._relation_field_names = relation_field_names
 
         has_json = bool(json_fields)
         has_bytes = bool(bytes_fields)

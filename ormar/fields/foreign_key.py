@@ -31,12 +31,7 @@ from ormar.fields.link import (
     qualified_fk_reference,
 )
 from ormar.fields.referential_actions import ReferentialAction
-from ormar.fields.relation_kind import (
-    FOREIGN_KEY_KINDS,
-    REVERSE_FOREIGN_KEY,
-    REVERSE_ONE_TO_ONE,
-    RelationKind,
-)
+from ormar.fields.relation_kind import FOREIGN_KEY_KINDS, RelationKind
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel, T
@@ -941,28 +936,6 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         if back_reference is None or value.get(back_reference) is not None:
             return value
         return {**value, back_reference: parent}
-
-    @property
-    def required_back_reference(self) -> Optional[str]:
-        """
-        Name of the foreign key on the related model that points back to the
-        owner, when this is a reverse relation and that foreign key is not
-        nullable. Cached per owner and target, like ``link``.
-
-        :return: name of the required back-reference or None
-        :rtype: Optional[str]
-        """
-        cache_key = (self.owner, self.to)
-        cached = self.__dict__.get("required_back_reference_cache")
-        if cached is not None and cached[0] == cache_key:
-            return cached[1]
-        back_reference = None
-        if self.kind in (REVERSE_FOREIGN_KEY, REVERSE_ONE_TO_ONE):
-            related_name = self.get_related_name()
-            if not self.to.ormar_config.model_fields[related_name].nullable:
-                back_reference = related_name
-        self.__dict__["required_back_reference_cache"] = (cache_key, back_reference)
-        return back_reference
 
     def _construct_model_from_pk(
         self, value: Any, child: "Model", to_register: bool
