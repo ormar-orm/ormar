@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import TYPE_CHECKING, Generic, Optional, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, TypeVar, Union, cast
 
 import ormar  # noqa I100
 from ormar.exceptions import RelationshipInstanceError  # noqa I100
@@ -241,6 +241,49 @@ class Relation(Generic[T]):
         ):
             return self._ensure_proxy()
         return self.related_models
+
+    def copy_to(
+        self, manager: "RelationsManager", copy_value: Callable[[Any], Any]
+    ) -> "Relation":
+        """
+        Build this relation for a copy of its owner, held by the copy's
+        ``manager``, with each live related model replaced by
+        ``copy_value(model)``. Nothing is registered on the related models,
+        so they do not change::
+
+            # shallow copy: the copy holds the same related models
+            relation.copy_to(manager=copied._orm, copy_value=lambda model: model)
+
+        :param manager: relations manager of the copy
+        :type manager: RelationsManager
+        :param copy_value: returns the model the copy holds for a related model
+        :type copy_value: Callable[[Any], Any]
+        :return: relation of the copy
+        :rtype: Relation
+        """
+        copied = Relation(
+            manager=manager,
+            type_=self._type,
+            field_name=self.field_name,
+            to=self.to,
+            through=self._through,
+        )
+        related = self.related_models
+        if is_dead_proxy(related):
+            return copied
+        if isinstance(related, RelationProxy):
+            copied.related_models = RelationProxy(
+                relation=copied,
+                type_=self._type,
+                to=self.to,
+                field_name=self.field_name,
+                data_=[
+                    copy_value(model) for model in related if not is_dead_proxy(model)
+                ],
+            )
+        elif related is not None:
+            copied.related_models = copy_value(related)
+        return copied
 
     def __repr__(self) -> str:  # pragma no cover
         if self._to_remove:
