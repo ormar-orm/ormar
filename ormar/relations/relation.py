@@ -173,23 +173,31 @@ class Relation(Generic[T]):
                 self._to_remove.update(missing)
             return self.related_models.index(child)
 
-    def replaced_model(self, new: "Model") -> Optional["Model"]:
+    def _remove_owner_from(self, previous: "Model") -> None:
         """
-        :param new: model about to be added to the relation
-        :type new: Model
-        :return: the live model a relation holding one model keeps, when ``new``
-            is a different model that replaces it
-        :rtype: Optional[Model]
+        Removes the owner from the other side of the model this relation held, so
+        a track moved to another album or set to ``None`` is no longer listed in
+        the previous ``album.tracks``.
+
+        :param previous: model, or weak proxy to one, the relation held
+        :type previous: Model
+        """
+        back_name = self.manager._field_map[self.field_name].get_related_name()
+        previous._orm.remove(name=back_name, child=referent(self._owner))
+
+    def detach(self) -> None:
+        """
+        Sets a relation holding one model to ``None`` and removes the owner from
+        the other side of the model it held, so ``album.tracks`` no longer lists
+        ``track`` after ``track.album = None``. Relations holding many models are
+        left unchanged.
         """
         previous = self.related_models
-        if (
-            self._type != RelationType.PRIMARY
-            or previous is None
-            or is_dead_proxy(previous)
-            or previous == new
-        ):
-            return None
-        return cast("Model", previous)
+        if previous is None or self._type != RelationType.PRIMARY:
+            return
+        self._remove_owner_from(previous=previous)  # type: ignore[arg-type]
+        self.related_models = None
+        self._owner.__dict__.pop(self.field_name, None)
 
     def add(self, child: "Model") -> None:
         """
@@ -207,6 +215,20 @@ class Relation(Generic[T]):
         """
         relation_name = self.field_name
         if self._type in (RelationType.PRIMARY, RelationType.THROUGH):
+            previous: "Model" = self.related_models  # type: ignore[assignment]
+            if previous is not None and previous is not child:
+                # Models compare by hash, as in the lists of reverse relations,
+                # so a weak proxy matches its model. The cached hash is read
+                # directly on this hot path; a dead proxy has no owner to unlink.
+                try:
+                    replaced = (
+                        getattr(previous, "__cached_hash__", None)
+                        or previous.__hash__()
+                    ) != (getattr(child, "__cached_hash__", None) or child.__hash__())
+                except ReferenceError:
+                    replaced = False
+                if replaced and self._type == RelationType.PRIMARY:
+                    self._remove_owner_from(previous=previous)
             self.related_models = child
             self._owner.__dict__[relation_name] = child
             return

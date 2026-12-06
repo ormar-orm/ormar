@@ -477,7 +477,7 @@ async def test_moving_track_to_other_album_removes_it_from_previous_one(move):
             other_album = await Album(name="Malibu").save()
             track = await Track(album=album, title="The Birdman", position=1).save()
 
-            new_album = await move(track, other_album)
+            new_album = await move(track=track, album=other_album)
 
             assert track not in album.tracks
             assert track.album.pk == new_album.pk

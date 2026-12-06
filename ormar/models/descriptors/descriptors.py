@@ -1,12 +1,10 @@
 import base64
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import TYPE_CHECKING, Any
 
 from ormar.fields.parsers import decode_bytes, encode_json
-from ormar.relations.relation import RELATION_TYPE_BY_KIND, RelationType
-from ormar.relations.relation_manager import RelationsManager
 
 if TYPE_CHECKING:  # pragma: no cover
-    from ormar import BaseField, Model
+    from ormar import Model
     from ormar.models.primary_key import PrimaryKey
 
 
@@ -122,31 +120,6 @@ class PkDescriptor:
         instance.set_save_status(False)
 
 
-def unlink_cleared_relation(instance: "Model", field: "BaseField") -> None:
-    """
-    Before a relation holding one model is set to ``None``, unlinks the model it
-    held on both sides, so ``album.tracks`` no longer lists ``track`` after
-    ``track.album = None``. Replacing the model with another one is handled
-    when the new one is registered (see ``RelationsManager.add``).
-
-    :param instance: model the value is assigned on
-    :type instance: Model
-    :param field: assigned relation field
-    :type field: BaseField
-    """
-    if RELATION_TYPE_BY_KIND.get(field.kind) != RelationType.PRIMARY:
-        return
-    previous = cast(Optional["Model"], instance._orm.get(field.name))
-    if previous is None:
-        return
-    if field.virtual:
-        RelationsManager.remove_parent(
-            item=previous, parent=instance, name=field.get_related_name()
-        )
-    else:
-        RelationsManager.remove_parent(item=instance, parent=previous, name=field.name)
-
-
 class RelationDescriptor:
     """
     Relation descriptor expands the relation to initialize the related model
@@ -165,7 +138,7 @@ class RelationDescriptor:
     def __set__(self, instance: "Model", value: Any) -> None:
         field = instance.ormar_config.model_fields[self.name]
         if value is None:
-            unlink_cleared_relation(instance=instance, field=field)
+            instance._orm.detach(name=self.name)
         field.expand_relationship(value=value, child=instance)
 
         if not isinstance(instance.__dict__.get(self.name), list):
