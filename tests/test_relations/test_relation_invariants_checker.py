@@ -1,10 +1,20 @@
 import gc
 import weakref
+from typing import cast
 
 import pytest
 
 from tests.lifespan import init_tests
-from tests.model_zoo import Album, Course, Label, Sticker, Student, Track, zoo_config
+from tests.model_zoo import (
+    Album,
+    Course,
+    Label,
+    Node,
+    Sticker,
+    Student,
+    Track,
+    zoo_config,
+)
 from tests.relation_invariants import (
     Edge,
     RelationReport,
@@ -12,6 +22,7 @@ from tests.relation_invariants import (
     Slot,
     check_relations,
     reachable_models,
+    row_key,
     stored_key_mismatches,
 )
 
@@ -57,6 +68,36 @@ def test_exempt_link_is_not_reported() -> None:
         check_relations(models=[album, *tracks], exempt_edges=frozenset({exempt}))
         == RelationReport()
     )
+
+
+def test_vanished_exempt_link_is_reported() -> None:
+    album, tracks = linked_album()
+    exempt = Edge(
+        source=RowKey(model_name="Track", pk=3),
+        field_name="album",
+        back_name="tracks",
+        target=ALBUM,
+    )
+    assert check_relations(
+        models=[album], exempt_edges=frozenset({exempt})
+    ) == RelationReport(vanished_exemptions={exempt})
+
+
+def test_lost_foreign_key_is_reported() -> None:
+    parent = Node(id=1)
+    child = Node(id=2)
+    parent.children = [child]
+    del parent
+    gc.collect()
+    assert check_relations(models=[child]) == RelationReport(
+        lost_keys={Slot(owner=RowKey(model_name="Node", pk=2), field_name="parent")}
+    )
+
+
+def test_instances_without_pk_are_distinct_rows() -> None:
+    stickers = [Sticker(id=pk, label="L1") for pk in (1, 2)]
+    stubs = [cast(Label, sticker.label) for sticker in stickers]
+    assert row_key(model=stubs[0]) != row_key(model=stubs[1])
 
 
 def test_link_is_symmetric_per_row() -> None:

@@ -16,6 +16,10 @@ The checks:
 - the foreign key slot in ``__dict__`` holds the related model of the relation,
   and a relation list slot holds that list or an empty placeholder (the list
   is built lazily)
+- a child keeps its parent: a foreign key never holds a dead weak reference,
+  which reads as None and makes ``update()`` write NULL; reading any relation
+  never raises ``ReferenceError``
+- an exempt one-sided link (see ``check_relations``) still exists
 
 ``stored_key_mismatches`` compares the foreign keys of saved instances with
 their database rows.
@@ -34,7 +38,11 @@ from ormar.relations.utils import is_dead_proxy, referent
 
 
 class RowKey(NamedTuple):
-    """Database row of an instance: its model name and primary key."""
+    """
+    Database row of an instance: its model name and primary key. An instance
+    without a primary key (a key-only stub of a ``to_field`` relation) is a
+    row of its own, named by its id.
+    """
 
     model_name: str
     pk: Any
@@ -83,12 +91,18 @@ class RelationReport:
     :param dead_entries: relation lists showing a dead weak reference
     :param unsynced_slots: relations whose ``__dict__`` slot holds something
         else than the relation
+    :param lost_keys: foreign keys holding a dead weak reference: the parent
+        went out of scope and the child reads its key as None
+    :param vanished_exemptions: exempt one-sided links that no longer exist,
+        e.g. a ``pop()`` that also cleared the foreign key of the child
     """
 
     one_sided_edges: set[Edge] = field(default_factory=set)
     stale_caches: dict[Slot, tuple[dict, dict]] = field(default_factory=dict)
     dead_entries: set[Slot] = field(default_factory=set)
     unsynced_slots: set[Slot] = field(default_factory=set)
+    lost_keys: set[Slot] = field(default_factory=set)
+    vanished_exemptions: set[Edge] = field(default_factory=set)
 
 
 def row_key(model: ormar.Model) -> RowKey:
@@ -98,7 +112,24 @@ def row_key(model: ormar.Model) -> RowKey:
     :return: the row of the instance
     :rtype: RowKey
     """
-    return RowKey(model_name=type(model).__name__, pk=model.pk)
+    pk = model.pk
+    return RowKey(
+        model_name=type(model).__name__,
+        pk=pk if pk is not None else f"no pk, id {id(model):#x}",
+    )
+
+
+def stored_value(model: ormar.Model, relation_name: str) -> Any:
+    """
+    :param model: model instance
+    :type model: ormar.Model
+    :param relation_name: name of the relation
+    :type relation_name: str
+    :return: what the relation stores: a model, a weak proxy, a list or None
+    :rtype: Any
+    """
+    relation = model._orm._relations.get(relation_name)
+    return None if relation is None else relation.related_models
 
 
 def held_models(model: ormar.Model, relation_name: str) -> list[ormar.Model]:
@@ -113,14 +144,10 @@ def held_models(model: ormar.Model, relation_name: str) -> list[ormar.Model]:
     :return: live related models, weak proxies resolved
     :rtype: list[ormar.Model]
     """
-    relation = model._orm._relations.get(relation_name)
-    stored = None if relation is None else relation.related_models
+    stored = referent(value=stored_value(model=model, relation_name=relation_name))
     entries = list(list.__iter__(stored)) if isinstance(stored, list) else [stored]
-    return [
-        referent(value=entry)
-        for entry in entries
-        if entry is not None and referent(value=entry) is not None
-    ]
+    live = (referent(value=entry) for entry in entries)
+    return [related for related in live if related is not None]
 
 
 def reachable_models(roots: Iterable[ormar.Model]) -> list[ormar.Model]:
@@ -147,6 +174,20 @@ def reachable_models(roots: Iterable[ormar.Model]) -> list[ormar.Model]:
             for related in held_models(model=model, relation_name=relation_name)[::-1]
         )
     return list(found.values())
+
+
+def graph_edges(roots: Iterable[ormar.Model]) -> frozenset[Edge]:
+    """
+    :param roots: instances to start from
+    :type roots: Iterable[ormar.Model]
+    :return: links of every instance reachable from the roots
+    :rtype: frozenset[Edge]
+    """
+    return frozenset(
+        edge
+        for model in reachable_models(roots=roots)
+        for edge in model_edges(model=model)
+    )
 
 
 def model_edges(model: ormar.Model) -> set[Edge]:
@@ -197,7 +238,7 @@ def relation_lists(model: ormar.Model) -> dict[str, RelationProxy]:
     return {
         relation_name: relation.related_models
         for relation_name, relation in model._orm._relations.items()
-        if isinstance(relation.related_models, RelationProxy)
+        if type(relation.related_models) is RelationProxy
     }
 
 
@@ -225,15 +266,17 @@ def stale_caches(model: ormar.Model) -> dict[Slot, tuple[dict, dict]]:
     :return: stale caches with the expected cache
     :rtype: dict[Slot, tuple[dict, dict]]
     """
-    return {
-        Slot(owner=row_key(model=model), field_name=relation_name): (
-            dict(proxy._relation_cache),
-            expected_cache(entries=list(list.__iter__(proxy))),
-        )
-        for relation_name, proxy in relation_lists(model=model).items()
-        if not any(is_dead_proxy(value=entry) for entry in list.__iter__(proxy))
-        and proxy._relation_cache != expected_cache(entries=list(list.__iter__(proxy)))
-    }
+    stale = {}
+    for relation_name, proxy in relation_lists(model=model).items():
+        entries = list(list.__iter__(proxy))
+        expected = expected_cache(entries=entries)
+        has_dead = any(is_dead_proxy(value=entry) for entry in entries)
+        if not has_dead and proxy._relation_cache != expected:
+            stale[Slot(owner=row_key(model=model), field_name=relation_name)] = (
+                dict(proxy._relation_cache),
+                expected,
+            )
+    return stale
 
 
 def dead_entries(model: ormar.Model) -> set[Slot]:
@@ -282,6 +325,31 @@ def unsynced_slots(model: ormar.Model) -> set[Slot]:
     }
 
 
+def lost_keys(model: ormar.Model) -> set[Slot]:
+    """
+    Foreign keys of the instance whose parent went out of scope: the relation
+    holds a dead weak reference, so the key reads as None. Every key is then
+    read through the attribute, which must not raise ``ReferenceError``
+    (reading may drop the dead reference, so it comes after).
+
+    :param model: model instance
+    :type model: ormar.Model
+    :return: lost keys
+    :rtype: set[Slot]
+    """
+    dead = {
+        relation_name
+        for relation_name in forward_keys(model=model)
+        if is_dead_proxy(value=stored_value(model=model, relation_name=relation_name))
+    }
+    for relation_name in forward_keys(model=model):
+        getattr(model, relation_name)
+    return {
+        Slot(owner=row_key(model=model), field_name=relation_name)
+        for relation_name in dead
+    }
+
+
 def check_relations(
     models: Iterable[ormar.Model], exempt_edges: frozenset[Edge] = frozenset()
 ) -> RelationReport:
@@ -292,13 +360,14 @@ def check_relations(
         checked against what is reachable from them
     :type models: Iterable[ormar.Model]
     :param exempt_edges: one-sided links that are expected, e.g. a child taken
-        out of a reverse list with ``pop()`` keeps its foreign key
+        out of a reverse list with ``pop()`` keeps its foreign key; each must
+        still exist
     :type exempt_edges: frozenset[Edge]
     :return: findings, equal to ``RelationReport()`` when all invariants hold
     :rtype: RelationReport
     """
     checked = reachable_models(roots=models)
-    edges = {edge for model in checked for edge in model_edges(model=model)}
+    edges = graph_edges(roots=checked)
     return RelationReport(
         one_sided_edges={
             edge for edge in edges - exempt_edges if edge.reversed() not in edges
@@ -312,6 +381,8 @@ def check_relations(
         unsynced_slots={
             slot for model in checked for slot in unsynced_slots(model=model)
         },
+        lost_keys={slot for model in checked for slot in lost_keys(model=model)},
+        vanished_exemptions=set(exempt_edges - edges),
     )
 
 

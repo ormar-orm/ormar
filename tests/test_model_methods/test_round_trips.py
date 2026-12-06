@@ -22,6 +22,8 @@ from tests.model_zoo import (
     Course,
     Label,
     Node,
+    Order,
+    OrderLine,
     Passport,
     Person,
     Post,
@@ -29,6 +31,7 @@ from tests.model_zoo import (
     Student,
     Tag,
     Track,
+    load_query,
     zoo_config,
 )
 from tests.relation_invariants import RelationReport, check_relations
@@ -94,40 +97,30 @@ async def no_relation_set() -> ormar.Model:
 
 
 def loaded(
-    model_cls: type[ormar.Model], related: list[str], order: list[str]
+    model_cls: type[ormar.Model], pk: Any = 1
 ) -> Callable[[], Awaitable[ormar.Model]]:
     """
-    :return: loads row 1 of the model with its relations
+    :return: loads a row of the model with the relations of ``LOADS``
     :rtype: Callable[[], Awaitable[ormar.Model]]
     """
-    return lambda: model_cls.objects.select_related(related).order_by(order).get(pk=1)
+    return lambda: load_query(model_cls=model_cls).get(pk=pk)
 
 
 GRAPHS: dict[str, Callable[[], Awaitable[ormar.Model]]] = {
     "fk_init_with_dict": init_with_parent_dict,
     "no_relation_set": no_relation_set,
-    "fk_child_loaded": loaded(model_cls=Track, related=["album"], order=["id"]),
-    "reverse_fk_loaded": loaded(
-        model_cls=Album, related=["tracks"], order=["id", "tracks__id"]
-    ),
-    "m2m_loaded": loaded(model_cls=Post, related=["tags"], order=["id", "tags__id"]),
-    "m2m_reverse_loaded": loaded(
-        model_cls=Tag, related=["posts"], order=["id", "posts__id"]
-    ),
-    "o2o_loaded": loaded(model_cls=Passport, related=["holder"], order=["id"]),
-    "o2o_reverse_loaded": loaded(model_cls=Person, related=["passport"], order=["id"]),
-    "self_reference_loaded": loaded(
-        model_cls=Node, related=["children", "parent"], order=["id", "children__id"]
-    ),
-    "composite_through_loaded": loaded(
-        model_cls=Student,
-        related=["enrollments", "courses"],
-        order=["id", "courses__id"],
-    ),
-    "to_field_loaded": loaded(model_cls=Sticker, related=["label"], order=["id"]),
-    "to_field_reverse_loaded": loaded(
-        model_cls=Label, related=["stickers"], order=["id", "stickers__id"]
-    ),
+    "fk_child_loaded": loaded(model_cls=Track),
+    "reverse_fk_loaded": loaded(model_cls=Album),
+    "m2m_loaded": loaded(model_cls=Post),
+    "m2m_reverse_loaded": loaded(model_cls=Tag),
+    "o2o_loaded": loaded(model_cls=Passport),
+    "o2o_reverse_loaded": loaded(model_cls=Person),
+    "self_reference_loaded": loaded(model_cls=Node),
+    "composite_through_loaded": loaded(model_cls=Student),
+    "to_field_loaded": loaded(model_cls=Sticker),
+    "to_field_reverse_loaded": loaded(model_cls=Label),
+    "composite_fk_loaded": loaded(model_cls=OrderLine),
+    "composite_fk_reverse_loaded": loaded(model_cls=Order, pk=(1, 1)),
 }
 """Relation graphs to rebuild, by name."""
 
@@ -167,6 +160,9 @@ async def rows(create_test_database: Any) -> None:
         label = await Label.objects.create(id=1, code="L1")
         for pk in (1, 2):
             await Sticker.objects.create(id=pk, label=label)
+        order = await Order.objects.create(tenant_id=1, number=1)
+        for pk in (1, 2):
+            await OrderLine.objects.create(id=pk, order=order)
 
 
 @pytest.mark.asyncio
