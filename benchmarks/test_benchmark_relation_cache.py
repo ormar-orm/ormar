@@ -2,7 +2,15 @@ import itertools
 
 import pytest
 
-from benchmarks.conftest import Author, Book, Publisher, Review, Transfer
+from benchmarks.conftest import (
+    Author,
+    Book,
+    Catalog,
+    CatalogItem,
+    CatalogReview,
+    Publisher,
+    Transfer,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -48,22 +56,25 @@ async def test_key_change_of_listed_child_next_to_large_relation(
     assert transfers[0] in hub.outgoing_transfers
 
 
-@pytest.mark.parametrize("num_books", [250, 1000])
+@pytest.mark.parametrize("num_items", [250, 1000])
 async def test_editing_unsaved_children_next_to_large_relation(
-    aio_benchmark, num_books: int
+    aio_benchmark, num_items: int
 ):
-    author = Author(id=1, name="a", score=1)
-    books = [Book(id=index + 1, title="b", author=author) for index in range(num_books)]
+    catalog = Catalog(id=1)
+    items = [
+        CatalogItem(id=index + 1, name="i", catalog=catalog)
+        for index in range(num_items)
+    ]
     texts = itertools.count()
 
     @aio_benchmark
-    async def edit_reviews(author: Author):
-        reviews = [Review(text="r", author=author) for _ in range(100)]
+    async def edit_reviews(catalog: Catalog):
+        reviews = [CatalogReview(text="r", catalog=catalog) for _ in range(100)]
         for review in reviews:
             review.text = f"review {next(texts)}"
             review.stars = 5
         return reviews
 
-    reviews = edit_reviews(author=author)
-    assert reviews[0] in author.reviews
-    assert len(author.books) == len(books)
+    reviews = edit_reviews(catalog=catalog)
+    assert reviews[0] in catalog.reviews
+    assert len(catalog.items) == len(items)
