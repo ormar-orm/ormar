@@ -145,6 +145,10 @@
 
     A required relation flattened in a nested model (`Author.get_pydantic(flatten_fields="books__author")`) was a required pk in the schema. The dump leaves it out, as its target model is already on the path, so validating the dump failed with `Field required`. It is now `Optional` with a `None` default, like the nested relations.
 
+* **`get_pydantic()` no longer grows with every relation defined after it was called**
+
+    Registering a relation (defining a related model, `update_forward_refs()`) makes `get_pydantic()` rebuild its models, and the rebuilt models of related models nested the previous ones, which nested the ones before. Each rebuild took about 3 times the time and memory of the previous one, and nested models could miss the newly registered relation. Rebuilt models now refer only to each other.
+
 * **`~` on a filter group returns a negated copy**
 
     `~group` negated the group in place, so `group` itself excluded its rows afterwards. The original group is left unchanged now.
