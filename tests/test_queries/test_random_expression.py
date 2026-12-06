@@ -44,8 +44,8 @@ async def scores() -> list[float]:
     return await Player.objects.values_list("score", flatten=True)
 
 
-# A FLOAT column is single precision on MySQL, so a drawn value just below the
-# upper bound can be stored (and read back) rounded up to the bound itself.
+# MySQL returns FLOAT with 6 significant digits, so a value just below the
+# bound reads back as the bound.
 @pytest.mark.asyncio
 async def test_update_with_random(players):
     await Player.objects.update(each=True, score=Random())

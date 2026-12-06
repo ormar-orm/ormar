@@ -22,7 +22,13 @@
 
 * **The `map` relation traversal is removed**
 
-    As announced in 0.30.0, the deprecated `map` relation traversal and the relation tree cached on each model class are removed, together with the `ORMAR_RELATION_TRAVERSAL` environment variable and `ormar.models.traversal.set_relation_traversal()`. `model_dump()`, `save_related()`, `get_pydantic()` and `select_all(follow=True)` / `load_all(follow=True)` always use the path based traversal that is the default since 0.30.0. `ORMAR_RELATION_TRAVERSAL` set to anything other than `instance` now raises `ModelDefinitionError` when ormar is imported; unset it.
+    As announced in 0.30.0, the deprecated `map` relation traversal is removed. The relation tree cached on each model class is gone too. So are the `ORMAR_RELATION_TRAVERSAL` environment variable and `ormar.models.traversal.set_relation_traversal()`. `model_dump()`, `save_related()`, `get_pydantic()` and `select_all(follow=True)` / `load_all(follow=True)` always use the path based traversal, the default since 0.30.0.
+
+    If you still used `map`, see the [0.30.0 notes](#0300) for the full list of changes:
+
+    * `get_pydantic()` returns named, recursive models. Pass `max_depth=1` or `omit_back_relations=True` for a shape closer to the old one.
+    * `select_all(follow=True)` / `load_all(follow=True)` follow forward foreign keys only, 5 levels deep. Pass `follow_reverse=N` to also follow reverse and many to many relations in the first `N` levels.
+    * Setting `ORMAR_RELATION_TRAVERSAL` to anything other than `instance`, even to an empty value, raises `ModelDefinitionError` when ormar is imported. Unset it.
 
 ### ⚠️ Deprecations
 
