@@ -7,15 +7,14 @@ the unchanged-original check) yet, the text says why; a fix enables it by
 deleting that line.
 """
 
-import copy
 import gc
-import pickle
 from typing import Any, Awaitable, Callable, NamedTuple
 
 import pytest
 import pytest_asyncio
 
 import ormar
+from tests.allocation_counters import frozen_heap
 from tests.lifespan import init_tests
 from tests.model_zoo import (
     Album,
@@ -34,6 +33,7 @@ from tests.model_zoo import (
     load_query,
     zoo_config,
 )
+from tests.rebuild_paths import REBUILDS
 from tests.relation_invariants import RelationReport, check_relations
 
 create_test_database = init_tests(zoo_config)
@@ -41,43 +41,42 @@ create_test_database = init_tests(zoo_config)
 
 class RoundTrip(NamedTuple):
     """
-    A way of rebuilding a model.
+    A way of rebuilding a model, from ``REBUILDS``.
 
-    :param rebuild: returns the rebuilt model
     :param disabled: why the path does not run yet, empty when it runs
     :param changes_original: why the path changes the original model, empty
         when it does not; the check that the original stays unchanged skips
         the path until it is fixed
+    :param dies_with_original: why the rebuilt graph breaks once the original
+        is collected, empty when it does not; the check skips the path
     """
 
-    rebuild: Callable[[ormar.Model], ormar.Model]
     disabled: str = ""
     changes_original: str = ""
+    dies_with_original: str = ""
 
 
-COPIES = "#2065: copies share the relations of the original"
+SHARED_CHILDREN = (
+    "a shallow copy shares the related models of the original, which hold the"
+    " original weakly: once it is collected they lose their foreign key or"
+    " show a dead entry (see drop_linked in the op sequences)"
+)
+
 
 PATHS = {
     "pickle": RoundTrip(
-        rebuild=lambda model: pickle.loads(pickle.dumps(model)),
         changes_original="__getstate__() writes the dump into the relation slots"
         " of the original's __dict__",
     ),
-    "dump_init": RoundTrip(rebuild=lambda model: type(model)(**model.model_dump())),
-    "model_validate": RoundTrip(
-        rebuild=lambda model: type(model).model_validate(model.model_dump())
-    ),
-    "model_validate_json": RoundTrip(
-        rebuild=lambda model: type(model).model_validate_json(model.model_dump_json())
-    ),
-    "copy": RoundTrip(rebuild=copy.copy, disabled=COPIES),
-    "deepcopy": RoundTrip(rebuild=copy.deepcopy, disabled=COPIES),
-    "model_copy": RoundTrip(rebuild=lambda model: model.model_copy(), disabled=COPIES),
-    "model_copy_deep": RoundTrip(
-        rebuild=lambda model: model.model_copy(deep=True), disabled=COPIES
-    ),
+    "dump_init": RoundTrip(),
+    "model_validate": RoundTrip(),
+    "model_validate_json": RoundTrip(),
+    "copy": RoundTrip(dies_with_original=SHARED_CHILDREN),
+    "deepcopy": RoundTrip(),
+    "model_copy": RoundTrip(dies_with_original=SHARED_CHILDREN),
+    "model_copy_deep": RoundTrip(),
 }
-"""Ways of rebuilding a model, by name."""
+"""Ways of rebuilding a model, by name in ``REBUILDS``."""
 
 
 async def init_with_parent_dict() -> ormar.Model:
@@ -170,17 +169,33 @@ async def rows(create_test_database: Any) -> None:
 async def test_rebuilt_model_matches_original(graph_name: str, path_name: str) -> None:
     async with zoo_config.database:
         original = await GRAPHS[graph_name]()
-    result = PATHS[path_name].rebuild(original)
-    expected = original.model_dump()
-    assert result.model_dump() == expected
+    result = REBUILDS[path_name](original)
+    assert result.model_dump() == original.model_dump()
     assert hash(result) == hash(original)
     related = {name: getattr(result, name) for name in result.extract_related_names()}
     assert related.keys() == original.extract_related_names()
     assert check_relations(models=[result]) == RelationReport()
-    del original
-    gc.collect()
-    assert result.model_dump() == expected
-    assert check_relations(models=[result]) == RelationReport()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "graph_name, path_name",
+    as_params(
+        cases=[case for case in ENABLED_CASES if not PATHS[case[1]].dies_with_original]
+    ),
+)
+async def test_rebuilt_model_survives_the_original(
+    graph_name: str, path_name: str
+) -> None:
+    with frozen_heap():
+        async with zoo_config.database:
+            original = await GRAPHS[graph_name]()
+        result = REBUILDS[path_name](original)
+        expected = original.model_dump()
+        del original
+        gc.collect()
+        assert result.model_dump() == expected
+        assert check_relations(models=[result]) == RelationReport()
 
 
 @pytest.mark.asyncio
@@ -196,6 +211,6 @@ async def test_rebuilding_leaves_original_unchanged(
     async with zoo_config.database:
         original = await GRAPHS[graph_name]()
     before = original.model_dump()
-    PATHS[path_name].rebuild(original)
+    REBUILDS[path_name](original)
     assert original.model_dump() == before
     assert check_relations(models=[original]) == RelationReport()

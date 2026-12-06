@@ -57,6 +57,10 @@ mkdocs build
 # ... commit, push, and create your pull request
 ```
 
+!!!tip
+    For more information on how and why ormar works the way it works 
+    please see the [API documentation][API documentation]
+
 ### Changing relations
 
 Relation changes run the relation invariant op sequences with every operation enabled.
@@ -69,11 +73,8 @@ Each seed is one test case, and a failing one prints its trail of steps.
 Rerun a single seed with `pytest "tests/test_relations/test_relation_op_sequences.py::test_memory_ops[seed_17]"`.
 `ORMAR_INVARIANT_SEEDS=500` runs more seeds.
 
-Operations that fail on master are listed in `OPS` with a `disabled` reason.
-A fix enables its operation by deleting that line, and the round-trip paths in `tests/test_model_methods/test_round_trips.py` work the same way.
-
-!!!tip
-    For more information on how and why ormar works the way it works 
-    please see the [API documentation][API documentation]
+Operations that fail on master carry a `disabled` reason in `OPS`.
+A fix enables its operation by deleting the `disabled=` line, or by blanking the reason for operations listed as `(name, reason)` pairs.
+Disabled rows of the round-trip matrix, the dump key order test and the memory gates are enabled the same way.
 
 [API documentation]: ./api/index.md

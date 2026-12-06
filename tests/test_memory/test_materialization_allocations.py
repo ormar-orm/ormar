@@ -1,7 +1,9 @@
 """
 Ormar objects built per query shape, counted exactly: a fixed part plus a part
 per related row, so the cost grows linearly with the rows, and nothing stays
-alive once the result is dropped.
+alive once the result is dropped: after a full collection, and for the shapes
+of ``FREED_WITHOUT_GC`` with an empty reason by reference counting alone. A
+fix enables a shape there by blanking its reason.
 """
 
 from collections import Counter
@@ -11,7 +13,7 @@ import pytest
 import pytest_asyncio
 
 from tests import cross_check
-from tests.allocation_counters import AllocationCounter
+from tests.allocation_counters import AllocationCounter, gc_disabled
 from tests.lifespan import init_tests
 from tests.model_zoo import Album, Post, Tag, Track, zoo_config
 
@@ -21,6 +23,7 @@ SIZES = (5, 10, 20)
 """Album ``N`` has ``N`` tracks, post ``N`` has ``N`` tags."""
 
 SHAPES: dict[str, Callable[[int], Awaitable[list]]] = {
+    "no_relation_loaded": lambda size: Album.objects.filter(id=size).all(),
     "plain": lambda size: Track.objects.filter(album__id=size).all(),
     "select_related_fk": lambda size: (
         Track.objects.select_related("album").filter(album__id=size).all()
@@ -38,6 +41,7 @@ SHAPES: dict[str, Callable[[int], Awaitable[list]]] = {
 """Queries by shape, given the number of related rows."""
 
 ALLOCATIONS: dict[str, dict[str, tuple[int, int]]] = {
+    "no_relation_loaded": {"Album": (1, 0)},
     "plain": {
         "Track": (0, 1),
         "Album": (1, 0),
@@ -71,6 +75,18 @@ ALLOCATIONS: dict[str, dict[str, tuple[int, int]]] = {
     },
 }
 """Objects built per shape, as ``(fixed, per related row)``."""
+
+CYCLES = "#2068: the relations of a model and its manager form a reference cycle"
+
+FREED_WITHOUT_GC = {
+    "no_relation_loaded": "",
+    "plain": CYCLES,
+    "select_related_fk": CYCLES,
+    "select_related_reverse": CYCLES,
+    "select_related_m2m": CYCLES,
+    "prefetch_related_reverse": CYCLES,
+}
+"""Shapes whose dropped result reference counting frees, or why not yet."""
 
 
 @pytest_asyncio.fixture(autouse=True, scope="module")
@@ -132,3 +148,18 @@ async def test_nothing_lives_after_dropping_the_result(
     assert counter.live().total() > 0
     del result
     assert counter.live() == Counter()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shape", [shape for shape, disabled in FREED_WITHOUT_GC.items() if not disabled]
+)
+async def test_dropping_the_result_frees_it_without_gc(
+    shape: str, counter: AllocationCounter
+) -> None:
+    async with zoo_config.database:
+        with gc_disabled():
+            result = await SHAPES[shape](max(SIZES))
+            assert counter.live(collect=False).total() > 0
+            del result
+            assert counter.live(collect=False) == Counter()

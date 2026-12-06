@@ -4,7 +4,8 @@ import pytest
 
 import ormar
 from ormar.models.relation_graph import RelationGraph
-from tests.schema_helpers import core_schema_models
+from tests.model_zoo import Album, Course, Label, Node, OrderLine, Post
+from tests.schema_helpers import core_schema_models, core_schema_nodes
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -66,6 +67,41 @@ def test_rebuilt_schema_does_not_reuse_previous_models(
         assert len(rebuilt) == len(first)
         assert previous.isdisjoint(rebuilt)
         previous = previous | rebuilt
+
+
+def rebuilt_schema_size(model: type[ormar.Model], omit_back_relations: bool) -> int:
+    """
+    :return: number of core schema nodes of the model rebuilt after a change of
+        the relation graph
+    :rtype: int
+    """
+    RelationGraph.changed()
+    return len(
+        core_schema_nodes(
+            schema=model.get_pydantic(omit_back_relations=omit_back_relations)
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "model",
+    [Country, Album, Post, Course, Node, Label, OrderLine],
+    ids=lambda model: model.__name__,
+)
+@pytest.mark.parametrize("omit_back_relations", [False, True])
+def test_rebuilt_schema_keeps_its_size(
+    model: type[ormar.Model], omit_back_relations: bool
+) -> None:
+    """
+    One model per relation kind of the zoo and the cycle, each size checked
+    right after its rebuild: models nesting their previous versions (#2062)
+    grow with every rebuild, so the first growth fails before memory does.
+    """
+    first = rebuilt_schema_size(model=model, omit_back_relations=omit_back_relations)
+    assert (
+        rebuilt_schema_size(model=model, omit_back_relations=omit_back_relations)
+        == first
+    )
 
 
 def test_rebuilt_nested_models_have_relation_registered_later() -> None:

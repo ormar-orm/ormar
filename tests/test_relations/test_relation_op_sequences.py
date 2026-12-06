@@ -38,6 +38,7 @@ import pytest
 
 import ormar
 from ormar.fields.relation_kind import FORWARD_ONE_TO_ONE
+from tests.allocation_counters import frozen_heap
 from tests.lifespan import init_tests
 from tests.model_zoo import (
     LOADS,
@@ -1108,6 +1109,12 @@ TWIN_LINKS = (
 )
 """Reason of the operations linking a second instance of an already linked row."""
 
+CLEAR_KEEPS_LINKS = (
+    "clear() leaves the cleared items holding the owner in memory: reverse"
+    " children their foreign key, many to many items their list back"
+)
+"""Reason of the ``clear()`` operations."""
+
 OPS = (
     Op(
         name="init_child",
@@ -1167,8 +1174,8 @@ OPS = (
             ("pop_last", ""),
             ("pop_middle", ""),
             ("append", ""),
-            ("pop_negative", "pop(-1) raises KeyError (#2065)"),
-            ("del_first", "del leaves the index cache stale (#2065)"),
+            ("pop_negative", "pop(-1) raises KeyError"),
+            ("del_first", "del leaves the index cache stale"),
             ("insert_first", "insert() leaves the index cache stale"),
             ("extend", "extend() leaves the index cache stale"),
             ("setitem_first", "item assignment leaves the index cache stale"),
@@ -1237,17 +1244,16 @@ OPS = (
             ("add_move", "#2057: the previous parent keeps listing the child"),
             (
                 "remove_other_instance",
-                "#2065: the held instance keeps its link (ValueError for m2m)",
+                "remove() of another instance of the row leaves the held instance"
+                " linked (ValueError for many to many)",
             ),
             (
                 "clear",
-                "#2065: clear() of a many to many list leaves the other side"
-                " listing the owner, reverse children keep their key in memory",
+                CLEAR_KEEPS_LINKS,
             ),
             (
                 "clear_delete",
-                "#2065: clear() of a many to many list leaves the other side"
-                " listing the owner, reverse children keep their key in memory",
+                CLEAR_KEEPS_LINKS,
             ),
         )
     ),
@@ -1326,15 +1332,14 @@ create_test_database = init_tests(zoo_config)
 
 
 @pytest.fixture(autouse=True)
-def frozen_heap() -> Iterator[None]:
+def sequence_heap() -> Iterator[None]:
     """
     Move the objects alive before the test out of the garbage collector's
     reach while it runs, so the full collection after a ``drop`` step scans
     only the objects of the sequence.
     """
-    gc.freeze()
-    yield
-    gc.unfreeze()
+    with frozen_heap():
+        yield
 
 
 async def clear_tables() -> None:
