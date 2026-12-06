@@ -8,7 +8,7 @@ deleting that line.
 """
 
 import gc
-from typing import Any, Awaitable, Callable, NamedTuple
+from typing import Any, AsyncIterator, Awaitable, Callable, NamedTuple
 
 import pytest
 import pytest_asyncio
@@ -141,8 +141,11 @@ def as_params(cases: list[tuple[str, str]]) -> list[Any]:
 
 
 @pytest_asyncio.fixture(autouse=True, scope="module")
-async def rows(create_test_database: Any) -> None:
-    """Save one row of each graph, with two related rows where a list is loaded."""
+async def rows(create_test_database: Any) -> AsyncIterator[None]:
+    """
+    Save one row of each graph, with two related rows where a list is loaded,
+    and keep the database connected for the whole module.
+    """
     async with zoo_config.database:
         album = await Album.objects.create(id=1)
         for pk in (1, 2):
@@ -162,13 +165,13 @@ async def rows(create_test_database: Any) -> None:
         order = await Order.objects.create(tenant_id=1, number=1)
         for pk in (1, 2):
             await OrderLine.objects.create(id=pk, order=order)
+        yield
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("graph_name, path_name", as_params(cases=ENABLED_CASES))
 async def test_rebuilt_model_matches_original(graph_name: str, path_name: str) -> None:
-    async with zoo_config.database:
-        original = await GRAPHS[graph_name]()
+    original = await GRAPHS[graph_name]()
     result = REBUILDS[path_name](original)
     assert result.model_dump() == original.model_dump()
     assert hash(result) == hash(original)
@@ -188,8 +191,7 @@ async def test_rebuilt_model_survives_the_original(
     graph_name: str, path_name: str
 ) -> None:
     with frozen_heap():
-        async with zoo_config.database:
-            original = await GRAPHS[graph_name]()
+        original = await GRAPHS[graph_name]()
         result = REBUILDS[path_name](original)
         expected = original.model_dump()
         del original
@@ -208,8 +210,7 @@ async def test_rebuilt_model_survives_the_original(
 async def test_rebuilding_leaves_original_unchanged(
     graph_name: str, path_name: str
 ) -> None:
-    async with zoo_config.database:
-        original = await GRAPHS[graph_name]()
+    original = await GRAPHS[graph_name]()
     before = original.model_dump()
     REBUILDS[path_name](original)
     assert original.model_dump() == before
