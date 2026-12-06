@@ -3,7 +3,7 @@ from typing import Any, ForwardRef, Optional
 import pytest
 
 import ormar
-from tests.relation_maps import default_map, expanded_tree
+from tests.relation_maps import default_map, expanded_tree, path_count
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -130,6 +130,27 @@ CycleC.update_forward_refs()
 RELATED_TO_SELF = [Person, Mentorship, Document, Badge, CycleA, CycleB, CycleC]
 
 
+def all_models() -> list[type[ormar.Model]]:
+    """
+    Every concrete ormar model defined so far in the test session, leaving out
+    the classes whose definition raised.
+
+    :return: model classes
+    :rtype: list[type[ormar.Model]]
+    """
+    found: list[type[ormar.Model]] = []
+    pending = list(ormar.Model.__subclasses__())
+    while pending:
+        model = pending.pop()
+        pending.extend(model.__subclasses__())
+        if (
+            "__ormar_fields_validators__" in vars(model)
+            and not model.ormar_config.abstract
+        ):
+            found.append(model)
+    return found
+
+
 def build_people() -> dict[str, ormar.Model]:
     """
     Instances of the self related models linked through every relation.
@@ -195,6 +216,19 @@ def test_relations_to_the_same_model_get_their_own_subtrees():
     }
 
 
+def test_default_map_equals_the_expanded_paths_for_every_model():
+    models = all_models()
+    assert Leaf in models
+    for model in models:
+        assert default_map(model=model) == expanded_tree(model=model), model
+
+
+def test_dense_graph_default_map_equals_the_expanded_paths():
+    assert path_count(tree=expanded_tree(model=Leaf)) == 3840
+    for model in GRAPH:
+        assert default_map(model=model) == expanded_tree(model=model)
+
+
 @pytest.mark.parametrize(
     "options",
     [
@@ -220,7 +254,7 @@ def test_dumps_do_not_modify_the_default_map():
     middle = GRAPH[1](id=1, fk_shared_tree_0=root, m2m_shared_tree_0=[root])
     leaf = Leaf(id=1, fk_shared_tree_0=root, fk_shared_tree_1=middle)
     node = Leaf._default_relation_map()
-    snapshot = set(node["fk_shared_tree_1"]["fk_shared_tree_0"])
+    snapshot = default_map(model=Leaf)
     for options in (
         {},
         {"exclude": {"fk_shared_tree_0"}},
@@ -232,8 +266,7 @@ def test_dumps_do_not_modify_the_default_map():
         middle.model_dump(**options)
     Leaf.get_pydantic(exclude={"fk_shared_tree_1__fk_shared_tree_0"})
     assert Leaf._default_relation_map() is node
-    assert set(node["fk_shared_tree_1"]["fk_shared_tree_0"]) == snapshot
-    assert "fk_from_1" not in snapshot
+    assert default_map(model=Leaf) == snapshot
 
 
 def test_default_map_is_rebuilt_when_a_relation_is_registered():
@@ -250,3 +283,10 @@ def test_default_map_is_rebuilt_when_a_relation_is_registered():
     assert rebuilt is not node
     assert rebuilt["fk_shared_tree_0"]["extras"] is Ellipsis
     assert default_map(model=Extra) == expanded_tree(model=Extra)
+
+
+def test_path_relation_map_repr():
+    assert (
+        repr(CycleA._default_relation_map()["next_b"])
+        == "PathRelationMap(cycleb below {cyclea})"
+    )

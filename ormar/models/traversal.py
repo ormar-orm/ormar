@@ -213,7 +213,7 @@ class PathRelationMap(dict):
 
     __hash__ = None  # type: ignore[assignment]
 
-    def __repr__(self) -> str:  # pragma: no cover
+    def __repr__(self) -> str:
         above = ",".join(sorted(model.get_name() for model in self.ancestors))
         return f"PathRelationMap({self.model.get_name()} below {{{above}}})"
 

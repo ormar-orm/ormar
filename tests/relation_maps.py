@@ -59,3 +59,20 @@ def default_map(model: type[ormar.Model]) -> dict:
     :rtype: dict
     """
     return relation_map_to_dict(relation_map=model._default_relation_map())
+
+
+def path_count(tree: dict) -> int:
+    """
+    Number of relation paths of a nested relation dict, counting only the
+    deepest paths (the leaves)::
+
+        path_count(tree={"author": {"country": ...}, "tags": ...})  # -> 2
+
+    :param tree: nested dict of relation names, ``...`` at the leaves
+    :type tree: dict
+    :return: number of leaf paths
+    :rtype: int
+    """
+    return sum(
+        1 if child is Ellipsis else path_count(tree=child) for child in tree.values()
+    )
