@@ -1,0 +1,446 @@
+import copy
+import gc
+from typing import Any, Callable, Optional
+from weakref import ProxyTypes
+
+import pydantic
+import pytest
+import pytest_asyncio
+
+import ormar
+from tests.lifespan import init_tests
+from tests.settings import create_config
+
+base_ormar_config = create_config()
+
+
+class Note(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="copy_notes")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50)
+
+
+class Tree(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="copy_trees")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50)
+    code: str = ormar.String(max_length=10, unique=True)
+
+
+class Branch(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="copy_branches")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50)
+    tree: Optional[Tree] = ormar.ForeignKey(
+        Tree, related_name="branches", ondelete="CASCADE"
+    )
+
+
+class Leaf(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="copy_leaves")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50)
+    tree: Optional[Tree] = ormar.ForeignKey(
+        Tree, to_field="code", related_name="leaves"
+    )
+
+
+class Tag(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="copy_tags")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50)
+
+
+class PostTag(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="copy_posts_tags")
+
+    id: int = ormar.Integer(primary_key=True)
+    sort_order: Optional[int] = ormar.Integer(nullable=True)
+
+
+class Post(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="copy_posts")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50)
+    tags = ormar.ManyToMany(Tag, through=PostTag)
+
+
+class Owner(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="copy_owners")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50)
+
+
+class Passport(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="copy_passports")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50)
+    owner: Optional[Owner] = ormar.OneToOne(Owner, related_name="passport")
+
+
+class Cached(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="copy_cached")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50)
+    _cache: dict = pydantic.PrivateAttr(default_factory=dict)
+
+
+create_test_database = init_tests(base_ormar_config)
+
+MODELS = (Branch, Leaf, PostTag, Post, Tag, Passport, Owner, Tree, Note, Cached)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def clean():
+    async with base_ormar_config.database:
+        for model in MODELS:
+            await model.objects.delete(each=True)
+        yield
+
+
+def copy_with_update(model: ormar.Model) -> ormar.Model:
+    return model.model_copy(update={"name": "copied"})
+
+
+COPIES: dict[str, Callable[[ormar.Model], ormar.Model]] = {
+    "copy.copy": copy.copy,
+    "copy.deepcopy": copy.deepcopy,
+    "model_copy": lambda model: model.model_copy(),
+    "model_copy_deep": lambda model: model.model_copy(deep=True),
+    "model_copy_update": copy_with_update,
+}
+DEEP_COPIES = ("copy.deepcopy", "model_copy_deep")
+SHALLOW_COPIES = ("copy.copy", "model_copy", "model_copy_update")
+
+
+async def no_relations() -> tuple[ormar.Model, str]:
+    note = await Note.objects.create(name="note")
+    return await Note.objects.get(id=note.id), ""
+
+
+async def fk_set() -> tuple[ormar.Model, str]:
+    tree = await Tree.objects.create(name="oak", code="oak")
+    branch = await Branch.objects.create(name="branch", tree=tree)
+    return await Branch.objects.get(id=branch.id), "tree"
+
+
+async def fk_unset() -> tuple[ormar.Model, str]:
+    branch = await Branch.objects.create(name="branch")
+    return await Branch.objects.get(id=branch.id), "tree"
+
+
+async def reverse_relation() -> tuple[ormar.Model, str]:
+    tree = await Tree.objects.create(name="oak", code="oak")
+    await Branch.objects.create(name="first", tree=tree)
+    await Branch.objects.create(name="second", tree=tree)
+    return await Tree.objects.select_related("branches").get(id=tree.id), "branches"
+
+
+async def many_to_many() -> tuple[ormar.Model, str]:
+    post = await Post.objects.create(name="post")
+    for name in ("news", "tech"):
+        await post.tags.add(await Tag.objects.create(name=name), sort_order=1)
+    return await Post.objects.select_related("tags").get(id=post.id), "tags"
+
+
+async def select_related() -> tuple[ormar.Model, str]:
+    tree = await Tree.objects.create(name="oak", code="oak")
+    branch = await Branch.objects.create(name="branch", tree=tree)
+    return await Branch.objects.select_related("tree").get(id=branch.id), "tree"
+
+
+async def to_field() -> tuple[ormar.Model, str]:
+    tree = await Tree.objects.create(name="oak", code="oak")
+    leaf = await Leaf.objects.create(name="leaf", tree=tree)
+    return await Leaf.objects.select_related("tree").get(id=leaf.id), "tree"
+
+
+SHAPES: dict[str, Callable[[], Any]] = {
+    "no_relations": no_relations,
+    "fk_set": fk_set,
+    "fk_unset": fk_unset,
+    "reverse_relation": reverse_relation,
+    "many_to_many": many_to_many,
+    "select_related": select_related,
+    "to_field": to_field,
+}
+
+
+def real_model(value: Any) -> Any:
+    """Returns the model behind a weak proxy held by a relation."""
+    return value.__repr__.__self__ if isinstance(value, ProxyTypes) else value
+
+
+def related_models(model: ormar.Model) -> list[ormar.Model]:
+    """Returns the models held by the relations of a model, without proxies."""
+    held: list[ormar.Model] = []
+    for name in model.extract_related_names() | model.extract_through_names():
+        value = getattr(model, name)
+        values = value if isinstance(value, list) else [value]
+        held.extend(real_model(item) for item in values if item is not None)
+    return held
+
+
+def reachable_models(model: ormar.Model) -> dict[int, ormar.Model]:
+    """Returns every model reachable through relations, by id."""
+    found = {id(model): model}
+    pending = [model]
+    while pending:
+        for related in related_models(pending.pop()):
+            if id(related) not in found:
+                found[id(related)] = related
+                pending.append(related)
+    return found
+
+
+def relation_state(model: ormar.Model) -> dict[int, tuple[Any, list[int]]]:
+    """
+    Returns the dump and the ids of the held related models of every model
+    reachable from a model.
+    """
+    return {
+        model_id: (
+            reached.model_dump(),
+            [id(related) for related in related_models(reached)],
+        )
+        for model_id, reached in reachable_models(model).items()
+    }
+
+
+def expected_dump(original: ormar.Model, copy_name: str) -> dict[str, Any]:
+    dump = original.model_dump()
+    if copy_name == "model_copy_update":
+        dump["name"] = "copied"
+    return dump
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("copy_name", COPIES)
+async def test_copy_dumps_like_original(copy_name: str, shape: str) -> None:
+    async with base_ormar_config.database:
+        original, relation = await SHAPES[shape]()
+        copied = COPIES[copy_name](original)
+        assert copied.model_dump() == expected_dump(original, copy_name)
+        if relation:
+            copied_related = getattr(copied, relation)
+            original_related = getattr(original, relation)
+            assert copied_related == original_related
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("copy_name", COPIES)
+async def test_copy_leaves_original_unchanged(copy_name: str, shape: str) -> None:
+    async with base_ormar_config.database:
+        original, _ = await SHAPES[shape]()
+        before = relation_state(original)
+        copied = COPIES[copy_name](original)
+        copied.model_dump()
+        assert relation_state(original) == before
+        assert id(copied) not in reachable_models(original)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("copy_name", COPIES)
+async def test_copy_hashes_like_original(copy_name: str, shape: str) -> None:
+    async with base_ormar_config.database:
+        original, _ = await SHAPES[shape]()
+        copied = COPIES[copy_name](original)
+        assert hash(copied) == hash(original)
+        assert copied == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("copy_name", DEEP_COPIES)
+async def test_deep_copy_shares_no_models(copy_name: str, shape: str) -> None:
+    async with base_ormar_config.database:
+        original, _ = await SHAPES[shape]()
+        copied = COPIES[copy_name](original)
+        copied_models = reachable_models(copied)
+        original_models = reachable_models(original)
+        assert not copied_models.keys() & original_models.keys()
+        assert len(copied_models) == len(original_models)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("copy_name", SHALLOW_COPIES)
+async def test_shallow_copy_shares_related_models(copy_name: str, shape: str) -> None:
+    async with base_ormar_config.database:
+        original, _ = await SHAPES[shape]()
+        copied = COPIES[copy_name](original)
+        assert [id(model) for model in related_models(copied)] == [
+            id(model) for model in related_models(original)
+        ]
+
+
+async def save_copy(copied: ormar.Model) -> None:
+    copied.id = None
+    if isinstance(copied, Tree):
+        copied.code = "new"
+    await copied.save()
+    assert await type(copied).objects.count() == 2
+
+
+async def update_copy(copied: ormar.Model) -> None:
+    copied.name = "updated"
+    await copied.update()
+    assert (await type(copied).objects.get()).name == "updated"
+
+
+async def load_copy(copied: ormar.Model) -> None:
+    await type(copied).objects.update(each=True, name="changed")
+    await copied.load()
+    assert copied.name == "changed"
+
+
+async def delete_copy(copied: ormar.Model) -> None:
+    await copied.delete()
+    assert await type(copied).objects.count() == 0
+
+
+OPERATIONS = {
+    "save": save_copy,
+    "update": update_copy,
+    "load": load_copy,
+    "delete": delete_copy,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("copy_name", COPIES)
+async def test_copy_writes_to_database(
+    copy_name: str, shape: str, operation: str
+) -> None:
+    async with base_ormar_config.database:
+        original, _ = await SHAPES[shape]()
+        before = relation_state(original)
+        copied = COPIES[copy_name](original)
+        assert copied.persisted
+        await OPERATIONS[operation](copied)
+        assert relation_state(original) == before
+
+
+@pytest.mark.parametrize("copy_name", DEEP_COPIES)
+def test_deep_copy_relates_copies_to_each_other(copy_name: str) -> None:
+    tree = Tree(id=1, name="oak", code="oak", branches=[{"id": 1, "name": "a"}])
+    copied = COPIES[copy_name](tree)
+    assert copied.branches[0].tree is copied
+    assert copied.branches[0] is not tree.branches[0]
+
+
+@pytest.mark.parametrize("copy_name", DEEP_COPIES)
+def test_deep_copy_keeps_models_held_weakly_by_original(copy_name: str) -> None:
+    tree = Tree(id=1, name="oak", code="oak")
+    branches = [Branch(id=index, name="b", tree=tree) for index in (1, 2)]
+    copied = COPIES[copy_name](branches[0])
+    gc.collect()
+    assert copied.tree is not None
+    assert [branch.id for branch in copied.tree.branches] == [1, 2]
+    assert copied.tree.branches[0] is copied
+
+
+@pytest.mark.parametrize("copy_name", COPIES)
+def test_copy_skips_related_models_that_no_longer_exist(copy_name: str) -> None:
+    tree = Tree(id=1, name="oak", code="oak")
+    owner = Owner(id=1, name="owner")
+    Branch(id=1, name="b", tree=tree)
+    Passport(id=1, name="p", owner=owner)
+    gc.collect()
+    assert COPIES[copy_name](tree).branches == []
+    assert COPIES[copy_name](owner).passport is None
+
+
+def test_copy_update_assigns_relation() -> None:
+    tree = Tree(id=1, name="oak", code="oak")
+    other = Tree(id=2, name="elm", code="elm")
+    branch = Branch(id=1, name="b", tree=tree)
+    copied = branch.model_copy(update={"tree": other})
+    assert copied.tree is other
+    assert [real_model(item) for item in other.branches] == [copied]
+    assert branch.tree is tree
+    assert real_model(tree.branches[0]) is branch
+
+
+def test_copy_update_validates_values() -> None:
+    with pytest.raises(pydantic.ValidationError):
+        Note(id=1, name="note").model_copy(update={"name": 1})
+
+
+def test_deep_copy_update_assigns_to_copy() -> None:
+    tree = Tree(id=1, name="oak", code="oak")
+    branch = Branch(id=1, name="b", tree=tree)
+    copied = branch.model_copy(update={"id": 5}, deep=True)
+    assert copied.id == 5
+    assert copied.tree is not None
+    assert copied.tree is not tree
+    assert copied.tree.branches[0] is copied
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(
+            lambda copied: copied.model_copy(update={"id": None}), id="update"
+        ),
+        pytest.param(lambda copied: setattr(copied, "id", 7), id="setattr"),
+    ],
+)
+def test_key_change_on_copy_keeps_original_in_relation(change: Callable) -> None:
+    tree = Tree(id=1, name="oak", code="oak")
+    branch = Branch(id=1, name="b", tree=tree)
+    change(branch.model_copy())
+    assert branch in tree.branches
+    assert tree.branches.index(branch) == 0
+
+
+def test_one_to_one_reassign_on_copy_keeps_original_linked() -> None:
+    owner = Owner(id=1, name="owner")
+    passport = Passport(id=1, name="p", owner=owner)
+    copied = passport.model_copy()
+    copied.owner = Owner(id=2, name="other")
+    assert real_model(owner.passport) is passport
+    assert passport.owner is owner
+
+
+def test_copy_keeps_private_attributes() -> None:
+    cached = Cached(id=1, name="cached")
+    cached._cache["key"] = [1]
+    shallow = cached.model_copy()
+    deep = cached.model_copy(deep=True)
+    assert shallow._cache["key"] is cached._cache["key"]
+    assert deep._cache == {"key": [1]}
+    assert deep._cache["key"] is not cached._cache["key"]
+
+
+@pytest.mark.parametrize(
+    "copier",
+    [pytest.param(copy.copy, id="copy"), pytest.param(copy.deepcopy, id="deepcopy")],
+)
+def test_relation_proxy_copies_to_list(copier: Callable) -> None:
+    tree = Tree(id=1, name="oak", code="oak", branches=[{"id": 1, "name": "a"}])
+    Branch(id=2, name="gone", tree=tree)
+    gc.collect()
+    copied = copier(tree.branches)
+    assert type(copied) is list
+    assert [branch.id for branch in copied] == [1]
+
+
+def test_relation_proxy_does_not_delegate_private_names() -> None:
+    tree = Tree(id=1, name="oak", code="oak")
+    assert not hasattr(tree.branches, "_missing")
+    assert not hasattr(tree.branches, "__setstate__")

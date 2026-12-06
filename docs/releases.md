@@ -170,6 +170,12 @@
 
     A relation whose name starts with the name of another one (`team` and `teams`) no longer hides it: with `select_related("teams")`, `max("team__score")` did not join `team` and failed with an SQL error.
 
+* **`model_copy()`, `copy.copy()` and `copy.deepcopy()` of a model with relations work** ([#2064](https://github.com/ormar-orm/ormar/issues/2064))
+
+    The copy lacked ormar's internal state, so reading a relation, `model_dump()`, `save()`, `update()`, `load()` and `delete()` raised `AttributeError`, and a deep copy of a model holding a related model raised `RecursionError`. A copy now works like the original and keeps its persisted state, so `update()` on a copy of a loaded model writes to the same row.
+
+    A shallow copy holds the same related models, and they do not change: the copy is not added to their relations. A deep copy copies the related models too, each one once, and relates the copies to each other only. The values in `model_copy(update=...)` are assigned like attributes, so they are validated and a related model is set on both sides. `copy.copy()` and `copy.deepcopy()` of a relation list (`author.books`) return a plain list. See [model_copy()](models/methods.md#model_copy).
+
 ### ⚡ Performance
 
 * **Rows of models without relations are built in one tight loop**

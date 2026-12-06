@@ -282,6 +282,55 @@ assert item.model_dump(exclude_through_models=True) == {
 
 Of course the end result is a string with json representation and not a dictionary.
 
+## model_copy()
+
+`model_copy(update: Optional[Mapping[str, Any]] = None, deep: bool = False)`
+
+`model_copy()` returns a copy of the model that you can change, save, update, load or delete like the original.
+`copy.copy(model)` gives the same shallow copy and `copy.deepcopy(model)` the same deep copy.
+
+A copy of a loaded model refers to the same row, so `update()` on the copy writes to that row.
+To insert the copy as a new row, clear its primary key and call `save()`.
+
+```python
+book = await Book.objects.select_related("author").get(title="Dune")
+
+draft = book.model_copy(update={"title": "Dune Messiah"})
+await draft.update()  # updates the row of `book`
+
+second = book.model_copy(update={"id": None, "title": "Children of Dune"})
+await second.save()  # inserts a new row
+```
+
+A shallow copy holds the same related models as the original.
+The related models do not change: the copy is not added to their relations.
+
+```python
+copied = book.model_copy()
+copied.author is book.author  # -> True
+len(book.author.books)  # -> 1, still only `book`
+```
+
+A deep copy (`model_copy(deep=True)`) copies the related models too, each one once.
+The copies are related to each other, and none of them refers to an original model.
+
+```python
+copied = book.model_copy(deep=True)
+copied.author is book.author  # -> False
+copied.author.books[0] is copied  # -> True
+```
+
+The values in `update` are assigned to the copy like attributes.
+They are validated, and a related model is set on both sides like after `copied.author = author`.
+
+```python
+copied = book.model_copy(update={"author": other_author})
+copied in other_author.books  # -> True
+book.author.name  # -> "Frank Herbert", the original keeps its author
+```
+
+Annotations added with `annotate()` are not copied.
+
 ## get_pydantic()
 
 `get_pydantic(include: Union[set, dict] = None, exclude: Union[set, dict] = None, flatten_fields: Union[set, list, str, tuple, dict, FieldAccessor] = None, flatten_all: bool = False, max_depth: Optional[int] = None, omit_back_relations: Optional[bool] = None)`
