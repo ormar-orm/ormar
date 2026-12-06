@@ -374,6 +374,7 @@ async def test_annotations_of(users):
         annotations["active"] = 5  # type: ignore[index]
     assert "active" not in alice.model_dump()
     assert ormar.annotations_of(alice.model_copy()) == {"active": 2}
+    assert ormar.annotations_of(copy.copy(alice)) == {"active": 2}
     assert ormar.annotations_of(copy.deepcopy(alice)) == {"active": 2}
     alice.score = 4
     await alice.update()

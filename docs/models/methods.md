@@ -344,6 +344,16 @@ copied in other_author.books  # -> True
 book.author.name  # -> "Frank Herbert", the original keeps its author
 ```
 
+A one-to-one relation is the exception, as a row can be linked to only one model.
+Giving a shallow copy a new one-to-one partner, in `update` or by assignment, unlinks the original from its partner too.
+
+```python
+copied = passport.model_copy(update={"owner": other_owner})
+passport.owner  # -> None
+owner.passport  # -> None
+other_owner.passport  # -> copied
+```
+
 A copy keeps the annotations added with `annotate()`.
 
 ## get_pydantic()

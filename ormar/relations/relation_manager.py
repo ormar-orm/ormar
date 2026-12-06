@@ -126,7 +126,7 @@ class RelationsManager:
         of relation from which you want to remove the parent.
 
         Relations find models by their key, so a side can hold another instance
-        of the same row than the one given (e.g. the original of a shallow
+        of the same row as the one given (e.g. the original of a shallow
         copy). The removed instance is unlinked from the other side too, so no
         model is left pointing at a model that no longer points back::
 
