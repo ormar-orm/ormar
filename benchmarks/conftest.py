@@ -53,6 +53,17 @@ class Book(ormar.Model):
     year: int = ormar.Integer(nullable=True)
 
 
+class Review(ormar.Model):
+    """Review of an author, a second reverse relation next to ``Author.books``."""
+
+    ormar_config = base_ormar_config.copy(tablename="reviews")
+
+    id: int = ormar.Integer(primary_key=True)
+    author: Author = ormar.ForeignKey(Author, related_name="reviews")
+    text: str = ormar.String(max_length=100)
+    stars: int = ormar.Integer(nullable=True)
+
+
 class Transfer(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="transfers")
 

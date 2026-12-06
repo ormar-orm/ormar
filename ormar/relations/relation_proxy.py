@@ -108,10 +108,11 @@ class RelationProxy(Generic[T], list[T]):
         existence checks.
 
         Only ``item`` itself is re-keyed: another model with the same key
-        (e.g. a copy) is not in this relation. When the cached index does not
-        hold ``item`` (stale after a plain list edit like ``del proxy[0]``),
-        the item is looked up in the list by identity and the stale entry is
-        dropped.
+        (e.g. a copy) is not in this relation. A relation without an entry for
+        the old key does not list ``item`` and is skipped in O(1). When the
+        entry does not hold ``item`` (stale after a plain list edit like
+        ``del proxy[0]``), the item is looked up in the list by identity, in
+        O(n), and the stale entry is dropped.
 
         :param prev_hash: The hash to update
         :type prev_hash: int
@@ -121,15 +122,14 @@ class RelationProxy(Generic[T], list[T]):
         :type item: T
         """
         idx = self._relation_cache.get(prev_hash)
-        if (
-            idx is None
-            or idx >= len(self)
-            or not is_same_model(stored=self[idx], model=item)
-        ):
+        if idx is None:
+            # nothing with this key is listed, as in most relations of a parent
+            return
+        if idx >= len(self) or not is_same_model(stored=self[idx], model=item):
             idx = self._find_by_identity(item=item)
             if idx is None:
                 return
-        self._relation_cache.pop(prev_hash, None)
+        del self._relation_cache[prev_hash]
         self._relation_cache[new_hash] = idx
 
     def _find_by_identity(self, item: "T") -> Optional[int]:

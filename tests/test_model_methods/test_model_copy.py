@@ -455,6 +455,34 @@ async def test_key_change_after_del_keeps_model_in_relation(
         assert not any(Branch(id=key, name="b") in tree.branches for key in old_keys)
 
 
+def test_key_change_skips_relations_not_listing_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scans: list[RelationProxy] = []
+    find_by_identity = RelationProxy._find_by_identity
+
+    def counting_find(self: RelationProxy, item: Any) -> Optional[int]:
+        scans.append(self)
+        return find_by_identity(self, item=item)
+
+    monkeypatch.setattr(RelationProxy, "_find_by_identity", counting_find)
+    tree = Tree(id=1, name="oak", code="oak")
+    leaves = [Leaf(id=index, name="l", tree=tree) for index in range(1, 51)]
+    branch = Branch(id=1, name="b", tree=tree)
+    unsaved = Branch(name="new", tree=tree)
+    branch.id = 2
+    unsaved.name = "renamed"
+    assert scans == []
+    assert branch in tree.branches
+    assert unsaved in tree.branches
+    assert len(tree.leaves) == len(leaves)
+    del tree.branches[0]
+    unsaved.name = "again"
+    assert len(scans) == 1
+    assert scans[0] is tree.branches
+    assert tree.branches.index(unsaved) == 0
+
+
 async def tree_with_branch() -> tuple[Tree, Branch]:
     """Returns a tree loaded with its two branches, and its first branch."""
     tree = await Tree.objects.create(name="oak", code="oak")
