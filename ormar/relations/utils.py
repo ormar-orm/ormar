@@ -43,19 +43,17 @@ def is_dead_proxy(value: Any) -> bool:
 
 def is_replaceable_entry(entry: Any, child: Any) -> bool:
     """
-    Checks if a listed entry of a relation can be replaced with the child
-    that matched it: a dead weak proxy (its model no longer exists), or a weak
-    proxy to this very child when the child itself is a strong reference.
+    Checks if a weak proxy listed in a relation can be replaced with the child
+    that matched it: a dead proxy (its model no longer exists), or a proxy to
+    this very child when the child itself is a strong reference.
 
-    :param entry: model or weak proxy listed in the relation
+    :param entry: weak proxy listed in the relation
     :type entry: Any
     :param child: model, or weak proxy to one, being added to the relation
     :type child: Any
     :return: whether the entry should be replaced with the child
     :rtype: bool
     """
-    if not is_proxy(entry):
-        return False
     listed_model = referent(entry)
     return listed_model is None or (not is_proxy(child) and listed_model is child)
 

@@ -110,9 +110,22 @@ class Box(ormar.Model):
     @pydantic.model_validator(mode="before")
     @classmethod
     def require_items(cls, data: Any) -> Any:
-        if isinstance(data, dict) and not data.get("items"):
+        if isinstance(data, dict) and "items" not in data:
             raise ValueError("a box needs items")
         return data
+
+    @pydantic.field_validator("items", check_fields=False)
+    @classmethod
+    def require_item_values(cls, items: Any) -> Any:
+        if not items:
+            raise ValueError("items field is empty")
+        return items
+
+    @pydantic.model_validator(mode="after")
+    def require_validated_items(self) -> "Box":
+        if not self.__dict__.get("items"):
+            raise ValueError("validated box has no items")
+        return self
 
 
 class Item(ormar.Model):
@@ -214,15 +227,32 @@ def test_reverse_relation_built_from_dict(
     assert passed_data == child_data
 
 
-def test_validator_sees_model_children():
-    item = Item(id=2, box={"id": 9})
+@pytest.mark.parametrize(
+    "build_items",
+    [
+        lambda: [Item(id=2, box={"id": 9})],
+        lambda: [{"id": 2, "box": 9}],
+        lambda: [{"id": 2, "box": {"id": 9}}],
+    ],
+    ids=["model", "dict_with_back_reference_pk", "dict_with_back_reference_dict"],
+)
+def test_validators_see_children_that_name_their_parent(
+    build_items: Callable[[], list],
+):
+    box = Box(id=1, items=build_items())
 
-    box = Box(id=1, items=[item])
+    assert [item.id for item in box.items] == [2]
+    assert box.items[0].box.id == box.id
 
-    assert box.items == [item]
-    assert item.box.id == box.id
-    with pytest.raises(pydantic.ValidationError, match="a box needs items"):
-        Box(id=3)
+
+@pytest.mark.parametrize(
+    "box_data, message",
+    [({}, "a box needs items"), ({"items": []}, "items field is empty")],
+    ids=["missing", "empty"],
+)
+def test_validators_reject_box_without_items(box_data: dict, message: str):
+    with pytest.raises(pydantic.ValidationError, match=message):
+        Box(id=3, **box_data)
 
 
 def add_forward_then_reverse() -> tuple[Shelf, list[Note]]:

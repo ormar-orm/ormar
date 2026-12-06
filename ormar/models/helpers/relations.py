@@ -262,11 +262,8 @@ def register_reverse_model_fields(model_field: "ForeignKeyField") -> None:
             orders_by=model_field.related_orders_by,
             skip_field=model_field.skip_reverse,
             one_to_one=model_field.one_to_one,
+            required_back_reference=None if model_field.nullable else model_field.name,
         )
-        if not model_field.nullable:
-            related_model_fields[
-                related_name
-            ].required_back_reference = model_field.name
     if not model_field.skip_reverse:
         reverse_field = related_model_fields[related_name]
         field_type = reverse_field_annotation(

@@ -932,10 +932,30 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :return: the dictionary, or its copy with the parent added
         :rtype: dict
         """
-        back_reference = self.required_back_reference
-        if back_reference is None or value.get(back_reference) is not None:
+        if not self.lacks_back_reference(value=value):
             return value
-        return {**value, back_reference: parent}
+        return {**value, cast(str, self.required_back_reference): parent}
+
+    def lacks_back_reference(self, value: Any) -> bool:
+        """
+        Checks if a value of this reverse relation holds a dict of a related
+        model that requires its parent but does not name it (the key is missing
+        or None). Such children can only be built once the parent is validated.
+
+        :param value: value passed for the relation: a dict, a model or a list
+        :type value: Any
+        :return: whether a dict in the value lacks the required back-reference
+        :rtype: bool
+        """
+        back_reference = self.required_back_reference
+        if back_reference is None:
+            return False
+        if isinstance(value, dict):
+            return value.get(back_reference) is None
+        return isinstance(value, list) and any(
+            isinstance(item, dict) and item.get(back_reference) is None
+            for item in value
+        )
 
     def _construct_model_from_pk(
         self, value: Any, child: "Model", to_register: bool

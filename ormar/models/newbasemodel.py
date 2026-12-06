@@ -57,7 +57,7 @@ from ormar.models.helpers.sqlalchemy import (
 )
 from ormar.models.metaclass import ModelMetaclass
 from ormar.models.modelproxy import ModelTableProxy
-from ormar.models.utils import Extra, holds_dict
+from ormar.models.utils import Extra
 from ormar.queryset.field_accessor import FieldAccessor
 from ormar.relations.relation import Relation
 from ormar.relations.relation_manager import RelationsManager
@@ -727,17 +727,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             field_name: kwargs.pop(field_name, None)
             for field_name in self.extract_through_names()
         }
-        deferred_names = cls._deferred_relation_names
-        if deferred_names is None:
-            deferred_names = cls.extract_deferred_relation_names()
-        if deferred_names:
-            # dicts of children that require this model are built after
-            # validation, when this model has its own values (e.g. its pk); the
-            # field is validated empty, so it still counts as set
-            for field_name in deferred_names:
-                if holds_dict(kwargs.get(field_name)):
-                    deferred_relations[field_name] = kwargs[field_name]
-                    kwargs[field_name] = None
 
         extra_is_ignore = cls._extra_is_ignore
         if extra_is_ignore is None:
@@ -787,6 +776,19 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             # validation pass above is the only per-key cost; the value
             # copy is a single C-level dict construction.
             return dict(kwargs), deferred_relations
+
+        deferred_names = cls._deferred_relation_names
+        if deferred_names is None:
+            deferred_names = cls.extract_deferred_relation_names()
+        if deferred_names:
+            # dicts of children that require this model but do not name it are
+            # built after validation, when this model has its own values (e.g.
+            # its pk); the field is validated empty, so it still counts as set
+            for field_name in deferred_names:
+                field = cast(ForeignKeyField, model_fields[field_name])
+                if field.lacks_back_reference(value=kwargs.get(field_name)):
+                    deferred_relations[field_name] = kwargs[field_name]
+                    kwargs[field_name] = None
 
         new_kwargs: dict[str, Any] = {}
         for k, v in kwargs.items():

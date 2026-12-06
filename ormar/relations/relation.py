@@ -1,5 +1,6 @@
 from enum import Enum
 from typing import TYPE_CHECKING, Generic, Optional, TypeVar, Union, cast
+from weakref import ProxyTypes
 
 import ormar  # noqa I100
 from ormar.exceptions import RelationshipInstanceError  # noqa I100
@@ -198,7 +199,9 @@ class Relation(Generic[T]):
         if existing_index is None:
             proxy.append(child)
             self._owner.__dict__[relation_name] = proxy
-        elif is_replaceable_entry(entry=proxy[existing_index], child=child):
+            return
+        entry = list.__getitem__(proxy, existing_index)
+        if type(entry) in ProxyTypes and is_replaceable_entry(entry=entry, child=child):
             # A weak proxy to the same child is listed when its forward relation
             # was registered first (it was built with the owner as its parent):
             # the strong reference keeps it alive. A dead proxy's slot goes to
