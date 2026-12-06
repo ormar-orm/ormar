@@ -1250,8 +1250,13 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: current model dict with child models converted to dictionaries
         :rtype: dict
         """
+        related_names = self.extract_related_names()
         fields = filter_not_excluded_fields(
-            fields=self.extract_related_names(), include=include, exclude=exclude
+            fields=[
+                name for name in self.ormar_config.model_fields if name in related_names
+            ],
+            include=include,
+            exclude=exclude,
         )
 
         for field in fields:
