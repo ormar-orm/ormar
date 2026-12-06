@@ -45,27 +45,43 @@ def key_only_model_type(
     )
 
 
-def key_only_instance(*, target: type["Model"], values: dict[str, Any]) -> "Model":
+def key_only_instance(
+    *,
+    target: type["Model"],
+    values: dict[str, Any],
+    _building: frozenset[type["Model"]] = frozenset(),
+) -> "Model":
     """
     Create an instance of the target with only the given key fields set,
     skipping validation of the other fields. Required relations of the target
-    get placeholder instances keyed with ``-1`` (see ``placeholder_key``).
+    get placeholder instances keyed with ``-1`` (see ``placeholder_key``),
+    except relations back to a model whose placeholder is already being built
+    (a required self-reference or a cycle of required relations), which are
+    left unset so the placeholders do not recurse without end.
 
     :param target: model to instantiate
     :type target: type[Model]
     :param values: key field values by field name
     :type values: dict[str, Any]
+    :param _building: models already being built higher up in this chain
+    :type _building: frozenset[type[Model]]
     :return: key-only instance of the target
     :rtype: Model
     """
+    building = _building | {target}
     init_dict = {
         **{
-            name: key_only_instance(target=field.to, values=placeholder_key(field.to))
+            name: key_only_instance(
+                target=field.to,
+                values=placeholder_key(field.to),
+                _building=building,
+            )
             for name, field in target.ormar_config.model_fields.items()
             if field.is_relation
             and not field.nullable
             and not field.virtual
             and name not in values
+            and field.to not in building
         },
         **values,
     }
