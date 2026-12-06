@@ -76,3 +76,32 @@ def path_count(tree: dict) -> int:
     return sum(
         1 if child is Ellipsis else path_count(tree=child) for child in tree.values()
     )
+
+
+def ormar_models(concrete_only: bool = False) -> list[type[ormar.Model]]:
+    """
+    Every ``ormar.Model`` subclass declared so far in the test session::
+
+        ormar_models(concrete_only=True)  # -> [Book, Author, ...]
+
+    :param concrete_only: leave out abstract models and the classes whose
+        definition raised before their ormar options were set
+    :type concrete_only: bool
+    :return: model classes, each once
+    :rtype: list[type[ormar.Model]]
+    """
+    found: dict[type[ormar.Model], None] = {}
+    pending = list(ormar.Model.__subclasses__())
+    while pending:
+        model = pending.pop()
+        if model not in found:
+            found[model] = None
+            pending.extend(model.__subclasses__())
+    if not concrete_only:
+        return list(found)
+    return [
+        model
+        for model in found
+        if "__ormar_fields_validators__" in vars(model)
+        and not model.ormar_config.abstract
+    ]

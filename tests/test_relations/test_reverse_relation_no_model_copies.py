@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 import ormar
 from tests.lifespan import init_tests, lifespan
+from tests.relation_maps import ormar_models
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -83,26 +84,9 @@ async def get_node(node_id: int) -> Node:
     return await Node.objects.select_related(["children", "parent"]).get(id=node_id)
 
 
-def all_ormar_models() -> set[type]:
-    """
-    Collect every ``ormar.Model`` subclass declared so far.
-
-    :return: set of all ormar model classes
-    :rtype: set[type]
-    """
-    found: set[type] = set()
-    pending = list(ormar.Model.__subclasses__())
-    while pending:
-        model = pending.pop()
-        if model not in found:
-            found.add(model)
-            pending.extend(model.__subclasses__())
-    return found
-
-
 def test_reverse_relations_do_not_create_model_copies():
     config = create_config()
-    before = all_ormar_models()
+    before = set(ormar_models())
 
     class Owner(ormar.Model):
         ormar_config = config.copy(tablename="nocopy_owners")
@@ -122,7 +106,7 @@ def test_reverse_relations_do_not_create_model_copies():
         owner: Optional[Owner] = ormar.ForeignKey(Owner, related_name="toys")
         pet: Optional[Pet] = ormar.ForeignKey(Pet, related_name="toys")
 
-    assert all_ormar_models() - before == {Owner, Pet, Toy}
+    assert set(ormar_models()) - before == {Owner, Pet, Toy}
     assert Pet in Owner.model_fields["pets"].annotation.__args__
     assert Toy in Owner.model_fields["toys"].annotation.__args__
     assert Toy in Pet.model_fields["toys"].annotation.__args__

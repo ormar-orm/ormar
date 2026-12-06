@@ -92,6 +92,14 @@ class PydanticMixin(RelationMixin):
     ) -> None:
         """
         Copy field validators from ormar model to generated pydantic model.
+        Used by ``RecursiveSchemaBuilder``, kept public for compatibility.
+
+        :param model: pydantic model generated from the ormar model
+        :type model: type[pydantic.BaseModel]
+        :param fields: names of the fields of the generated model
+        :type fields: list[str]
+        :param validator_type: name of the validator group to copy
+        :type validator_type: str
         """
         validators = getattr(cls.__pydantic_decorators__, validator_type)
         for name, decorator in validators.items():

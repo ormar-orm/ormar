@@ -3,7 +3,7 @@ from typing import Any, ForwardRef, Optional
 import pytest
 
 import ormar
-from tests.relation_maps import default_map, expanded_tree, path_count
+from tests.relation_maps import default_map, expanded_tree, ormar_models, path_count
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -130,27 +130,6 @@ CycleC.update_forward_refs()
 RELATED_TO_SELF = [Person, Mentorship, Document, Badge, CycleA, CycleB, CycleC]
 
 
-def all_models() -> list[type[ormar.Model]]:
-    """
-    Every concrete ormar model defined so far in the test session, leaving out
-    the classes whose definition raised.
-
-    :return: model classes
-    :rtype: list[type[ormar.Model]]
-    """
-    found: list[type[ormar.Model]] = []
-    pending = list(ormar.Model.__subclasses__())
-    while pending:
-        model = pending.pop()
-        pending.extend(model.__subclasses__())
-        if (
-            "__ormar_fields_validators__" in vars(model)
-            and not model.ormar_config.abstract
-        ):
-            found.append(model)
-    return found
-
-
 def build_people() -> dict[str, ormar.Model]:
     """
     Instances of the self related models linked through every relation.
@@ -217,16 +196,19 @@ def test_relations_to_the_same_model_get_their_own_subtrees():
 
 
 def test_default_map_equals_the_expanded_paths_for_every_model():
-    models = all_models()
+    models = ormar_models(concrete_only=True)
     assert Leaf in models
     for model in models:
         assert default_map(model=model) == expanded_tree(model=model), model
 
 
-def test_dense_graph_default_map_equals_the_expanded_paths():
+def test_dense_graph_has_many_relation_paths():
     assert path_count(tree=expanded_tree(model=Leaf)) == 3840
-    for model in GRAPH:
-        assert default_map(model=model) == expanded_tree(model=model)
+
+
+@pytest.mark.parametrize("model", GRAPH)
+def test_dense_graph_default_map_equals_the_expanded_paths(model):
+    assert default_map(model=model) == expanded_tree(model=model)
 
 
 @pytest.mark.parametrize(
