@@ -128,6 +128,18 @@
 
 ### 🐛 Fixes
 
+* **A required foreign key to the model itself no longer recurses without end** ([#2061](https://github.com/ormar-orm/ormar/issues/2061))
+
+    `Node(parent=1)` with a `nullable=False` foreign key to `Node`, and loading such rows from the database, raised `RecursionError`, as the key-only parent got a placeholder parent of its own, which got another one. The same happened for a cycle of required relations (`Chicken.egg` and `Egg.chicken`). The key-only parent now leaves its required relation back to a model already in the chain as `None`.
+
+    ```python
+    node = Node(name="leaf", parent=1)
+    node.parent.pk  # 1
+    node.parent.parent  # None
+    ```
+
+    A key-only dict (`Node(parent={"id": 1})`) still fails validation with `Field required`.
+
 * **Models with a reverse relation whose children require them can be pickled and rebuilt from a dump** ([#2049](https://github.com/ormar-orm/ormar/issues/2049))
 
     A child with a not nullable foreign key back to its parent (e.g. a through model whose primary key is made of its foreign keys) could not be built from a dict, as a dump leaves out that back-reference. `pickle`, `Student(**student.model_dump())` and `Student.model_validate(...)` raised `ValidationError`, and so did `Shelf(books=[{"title": "Dune"}])`. Such dict children now get the parent as their back-reference, also when the dict holds an explicit `None` for it. Such a dict is built after the parent is validated, and so is the whole value of its relation (a list mixing it with models included): the parent's validators see that relation empty. Values without such a dict (models, dicts that name the parent, dicts with only the child's primary key) are validated as before.

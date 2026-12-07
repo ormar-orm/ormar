@@ -45,12 +45,7 @@ def key_only_model_type(
     )
 
 
-def key_only_instance(
-    *,
-    target: type["Model"],
-    values: dict[str, Any],
-    _building: frozenset[type["Model"]] = frozenset(),
-) -> "Model":
+def key_only_instance(*, target: type["Model"], values: dict[str, Any]) -> "Model":
     """
     Create an instance of the target with only the given key fields set,
     skipping validation of the other fields. Required relations of the target
@@ -63,25 +58,46 @@ def key_only_instance(
     :type target: type[Model]
     :param values: key field values by field name
     :type values: dict[str, Any]
-    :param _building: models already being built higher up in this chain
-    :type _building: frozenset[type[Model]]
     :return: key-only instance of the target
     :rtype: Model
     """
-    building = _building | {target}
+    return build_key_only(target=target, values=values, models_in_chain=frozenset())
+
+
+def build_key_only(
+    *,
+    target: type["Model"],
+    values: dict[str, Any],
+    models_in_chain: frozenset[type["Model"]],
+) -> "Model":
+    """
+    Build the key-only instance of ``key_only_instance``, with placeholders
+    for its required relations to models not yet in the chain.
+
+    :param target: model to instantiate
+    :type target: type[Model]
+    :param values: key field values by field name
+    :type values: dict[str, Any]
+    :param models_in_chain: models whose instances are built higher up in
+        this chain of placeholders
+    :type models_in_chain: frozenset[type[Model]]
+    :return: key-only instance of the target
+    :rtype: Model
+    """
+    chain = models_in_chain | {target}
     init_dict = {
         **{
-            name: key_only_instance(
+            name: build_key_only(
                 target=field.to,
-                values=placeholder_key(field.to),
-                _building=building,
+                values=placeholder_key(target=field.to),
+                models_in_chain=chain,
             )
             for name, field in target.ormar_config.model_fields.items()
             if field.is_relation
             and not field.nullable
             and not field.virtual
             and name not in values
-            and field.to not in building
+            and field.to not in chain
         },
         **values,
     }
