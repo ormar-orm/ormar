@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import pytest
+import sqlalchemy as sa
 
 from ormar.databases.connection import PENDING_RELEASES, DatabaseConnection
 from ormar.databases.native.adapters.base import execute_mutex, statements_waiting
@@ -90,6 +91,7 @@ class FakeConnection:
         self.closed = False
         # runs while the pool resets the connection on close
         self.on_close: Optional[Callable[[], Awaitable[None]]] = None
+        self.close_error: Optional[Exception] = None
 
     @property
     def lock(self) -> asyncio.Lock:
@@ -112,6 +114,8 @@ class FakeConnection:
     async def close(self) -> None:
         if self.on_close is not None:
             await self.on_close()
+        if self.close_error is not None:
+            raise self.close_error
         self.sent.append("close, locked" if self.lock.locked() else "close")
         self.closed = True
 
@@ -381,7 +385,8 @@ def test_lock_without_waiters_attribute_counts_as_waited_for():
     lock = asyncio.Lock()
     assert not statements_waiting(mutex=lock)
     del lock._waiters
-    assert statements_waiting(mutex=lock)
+    with pytest.warns(RuntimeWarning, match="_waiters"):
+        assert statements_waiting(mutex=lock)
 
 
 class DriverWithoutWeakReferences:
@@ -397,3 +402,41 @@ def test_driver_without_weak_references_gets_a_lock_of_its_own():
     lock = execute_mutex(raw=raw)
     assert isinstance(lock, asyncio.Lock)
     assert execute_mutex(raw=raw) is not lock
+
+
+def test_lock_of_connection_back_in_the_pool_is_not_handed_out():
+    # a statement that waited while its transaction's connection went back
+    # to the pool must not get a lock of its own and run on it
+    raw = SimpleNamespace(dbapi_connection=None, driver_connection=None)
+    with pytest.raises(sa.exc.ResourceClosedError):
+        execute_mutex(raw=raw)
+
+
+async def finish_cancelled_while_waiting(connection, cancels):
+    """Cancel ``finish_transaction`` while a statement holds the lock."""
+    finish = asyncio.create_task(
+        DatabaseConnection(url=POSTGRES).finish_transaction(
+            connection=connection,
+            transaction=FakeTransaction(connection=connection),
+            commit=True,
+            raise_errors=True,
+        )
+    )
+    async with connection.lock:
+        await asyncio.sleep(0)
+        for _ in range(cancels):
+            finish.cancel()
+            await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await finish
+    await asyncio.gather(*PENDING_RELEASES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_failed_release_after_cancel_is_logged_not_raised(cancels, caplog):
+    connection = FakeConnection()
+    connection.close_error = RuntimeError("close failed")
+    await finish_cancelled_while_waiting(connection=connection, cancels=cancels)
+    assert "close failed" in caplog.text
+    assert not PENDING_RELEASES

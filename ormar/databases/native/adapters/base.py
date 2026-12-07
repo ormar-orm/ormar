@@ -10,6 +10,7 @@ driver hides those differences behind ``fetch_all``, ``execute``,
 
 import abc
 import asyncio
+import warnings
 import weakref
 from typing import (
     Any,
@@ -21,6 +22,7 @@ from typing import (
     Type,
 )
 
+from sqlalchemy import exc
 from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -289,7 +291,12 @@ def execute_mutex(raw: Any) -> asyncio.Lock:
     :return: lock of the connection
     :rtype: asyncio.Lock
     """
-    mutex = getattr(raw.dbapi_connection, "_execute_mutex", None)
+    adapted = raw.dbapi_connection
+    if adapted is None:
+        # back in the pool: a statement that waited for the connection of a
+        # transaction that ended must not run on it
+        raise exc.ResourceClosedError("This Connection is closed")
+    mutex = getattr(adapted, "_execute_mutex", None)
     if mutex is not None:
         return mutex
     driver = raw.driver_connection
@@ -320,8 +327,15 @@ def statements_waiting(mutex: asyncio.Lock) -> bool:
     """
     # asyncio.Lock has no public way to tell this; it keeps a future of each
     # waiting task in ``_waiters`` (None before the first wait) on Python
-    # 3.11 to 3.15. Without the attribute, assume waiting statements.
+    # 3.11 to 3.15. Without the attribute, assume waiting statements, which
+    # drops every connection a transaction ran on instead of pooling it.
     if not hasattr(mutex, "_waiters"):
+        warnings.warn(
+            "asyncio.Lock has no _waiters, transaction connections are not "
+            "returned to the pool",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return True
     return bool(mutex._waiters)
 

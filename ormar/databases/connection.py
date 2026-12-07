@@ -3,6 +3,7 @@ DatabaseConnection module - provides async database connection management.
 """
 
 import asyncio
+import logging
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any, AsyncContextManager, AsyncIterator, Optional, Set, Type
@@ -35,6 +36,8 @@ from ormar.fields.parsers import deserialize_json_column, serialize_json_column
 _transaction_connection: ContextVar[Optional[AsyncConnection]] = ContextVar(
     "_transaction_connection", default=None
 )
+
+logger = logging.getLogger(__name__)
 
 # releases of transactions cancelled while waiting for their connection's
 # lock (see ``DatabaseConnection.finish_transaction``), referenced until done
@@ -392,17 +395,23 @@ class DatabaseConnection:
     ) -> None:
         """
         Release the connection of a transaction that did not end, once the
-        statement holding the connection's lock is done.
+        statement holding the connection's lock is done. An error of the
+        release is logged, not raised.
 
         :param connection: connection the transaction ran on
         :type connection: AsyncConnection
         :param lock: execution lock of the connection
         :type lock: AsyncContextManager[Any]
         """
-        async with lock:
-            await self.release_transaction_connection(
-                connection=connection, ended=False, raise_errors=False
-            )
+        try:
+            async with lock:
+                await self.release_transaction_connection(
+                    connection=connection, ended=False, raise_errors=False
+                )
+        except Exception:
+            # the task's cancellation is raised, an error here would replace
+            # it or, after a second cancel, never be retrieved
+            logger.exception("Releasing the connection of a cancelled transaction")
 
     async def release_transaction_connection(
         self, connection: AsyncConnection, *, ended: bool, raise_errors: bool
@@ -464,6 +473,9 @@ class DatabaseConnection:
         record = raw._connection_record
         await connection.close()
         if statements_waiting(mutex=mutex):
+            # the connection is back in the pool already: a checkout in the
+            # moment the record closes it gets an error, accepted for this
+            # rare case
             await greenlet_spawn(record.invalidate)
 
     async def _restore_autocommit(
