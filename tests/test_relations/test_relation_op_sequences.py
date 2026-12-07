@@ -1,0 +1,1933 @@
+"""
+Seeded random sequences of relation operations, with the relation invariants
+of ``tests/relation_invariants.py`` checked after every step.
+
+Each seed is one test case. A failing case prints its trail of steps; rerun it
+with ``pytest "...::test_memory_ops[seed_17]"``. Minimal trails found while
+debugging go into ``REGRESSION_TRAILS``.
+
+``OPS`` is the registry of operations. An operation with a ``disabled`` reason
+does not run yet; a fix enables it by deleting its ``disabled=`` line, or for
+the operations listed as ``(name, reason)`` pairs by blanking the reason.
+``ORMAR_INVARIANT_OPS=reassign_twin_linked,unlink_twin_linked`` runs those
+disabled operations too, ``ORMAR_INVARIANT_OPS=all`` runs every operation,
+and ``ORMAR_INVARIANT_SEEDS=500`` runs more seeds.
+
+Semantics the invariants encode:
+
+- links are symmetric per database row, not per Python instance
+- ``pop()``, ``del`` and the growing list methods (``append``, ``insert``,
+  ``extend``, ``__setitem__``, ``+=``) change only the list in memory: a child
+  taken out keeps its foreign key, a child put in does not get one, so those
+  links are exempt from the symmetry check until they are two-sided again or
+  an operation changes the instance holding them; while exempt they must last
+- the graph held by the world stays alive and unchanged through a full
+  garbage collection, so a child keeps its parent and a parent its children
+"""
+
+import gc
+import operator
+import os
+import random
+import weakref
+from dataclasses import dataclass
+from functools import partial
+from typing import Any, Awaitable, Callable, Iterator, NamedTuple, Optional, cast
+
+import pytest
+
+import ormar
+from ormar.fields.relation_kind import FORWARD_ONE_TO_ONE
+from tests.allocation_counters import frozen_heap
+from tests.lifespan import init_tests
+from tests.model_zoo import (
+    LOADS,
+    ZOO_MODELS,
+    Album,
+    Course,
+    Label,
+    Node,
+    Order,
+    OrderLine,
+    Passport,
+    Person,
+    Post,
+    Sticker,
+    Student,
+    Tag,
+    Track,
+    load_query,
+    zoo_config,
+)
+from tests.relation_invariants import (
+    Edge,
+    RelationReport,
+    check_relations,
+    graph_edges,
+    held_models,
+    reachable_models,
+    row_key,
+    stored_key_mismatches,
+)
+
+MEMORY = "memory"
+DATABASE = "database"
+
+STEP_COUNT = 40
+MEMORY_SEEDS = int(os.getenv("ORMAR_INVARIANT_SEEDS", "100"))
+DATABASE_SEEDS = int(os.getenv("ORMAR_INVARIANT_SEEDS", "30"))
+REQUESTED_OPS = set(os.getenv("ORMAR_INVARIANT_OPS", "").split(","))
+
+POST_TAG = Post.ormar_config.model_fields["tags"].through
+MODELS_BY_NAME = {model.__name__: model for model in (*ZOO_MODELS, POST_TAG)}
+
+FOREIGN_KEYS = (
+    (Track, "album"),
+    (Passport, "holder"),
+    (Node, "parent"),
+    (Sticker, "label"),
+    (OrderLine, "order"),
+)
+"""Foreign keys set by the operations, as ``(child model, field name)``."""
+
+REVERSE_LISTS = (
+    (Album, "tracks"),
+    (Node, "children"),
+    (Label, "stickers"),
+    (Order, "lines"),
+)
+"""Reverse foreign key lists, as ``(owner model, field name)``."""
+
+RELATION_LISTS = (
+    *REVERSE_LISTS,
+    (Post, "tags"),
+    (Tag, "posts"),
+    (Course, "students"),
+    (Student, "courses"),
+)
+"""Every relation list changed by the operations: reverse and many to many."""
+
+INITIAL_ROWS = {
+    Album: 3,
+    Track: 4,
+    Person: 2,
+    Passport: 2,
+    Node: 4,
+    Label: 2,
+    Sticker: 3,
+    Post: 2,
+    Tag: 3,
+    Student: 2,
+    Course: 2,
+    Order: 2,
+    OrderLine: 3,
+}
+"""Number of rows of each model a world starts with, none of them linked."""
+
+ROW_VALUES: dict[type[ormar.Model], Callable[[int], dict]] = {
+    Label: lambda number: {"id": number, "code": f"L{number}"},
+    Order: lambda number: {"tenant_id": 1, "number": number},
+}
+"""Values of initial row ``number`` where more than ``{"id": number}``."""
+
+
+class Ref(NamedTuple):
+    """
+    An instance named by its row and its position among the held instances of
+    that row (``twin``), so a trail can be replayed.
+    """
+
+    model_name: str
+    pk: Any
+    twin: int
+
+
+class Step(NamedTuple):
+    """One operation of a trail with its arguments; instances given as ``Ref``."""
+
+    op_name: str
+    args: tuple
+
+
+class ExemptLink(NamedTuple):
+    """
+    A link a list change made one-sided on purpose: ``source`` holds
+    ``target`` through ``field_name``, ``target`` does not hold it back. The
+    instances are weak references, so the exemption follows primary key
+    changes and keeps no instance alive.
+    """
+
+    source: weakref.ref
+    field_name: str
+    back_name: str
+    target: weakref.ref
+
+    def edge(self) -> Optional[Edge]:
+        """
+        :return: the link as rows, with the current primary keys, or None when
+            an instance went out of scope
+        :rtype: Optional[Edge]
+        """
+        source, target = self.source(), self.target()
+        alive = source is not None and target is not None
+        return (
+            Edge(
+                source=row_key(model=cast(ormar.Model, source)),
+                field_name=self.field_name,
+                back_name=self.back_name,
+                target=row_key(model=cast(ormar.Model, target)),
+            )
+            if alive
+            else None
+        )
+
+    def holds(self, back: bool) -> bool:
+        """
+        Called while both instances live.
+
+        :param back: whether to look at the link back, from the target
+        :type back: bool
+        :return: whether the source instance holds the target instance, or
+            with ``back`` the target the source (other instances of the rows
+            do not count)
+        :rtype: bool
+        """
+        holder, held = (
+            (self.target(), self.source()) if back else (self.source(), self.target())
+        )
+        relation_name = self.back_name if back else self.field_name
+        return any(
+            model is held
+            for model in held_models(
+                model=cast(ormar.Model, holder), relation_name=relation_name
+            )
+        )
+
+
+class World:
+    """
+    The instances an op sequence works on. Every instance an operation builds
+    or loads is held, so nothing goes out of scope during a sequence.
+    """
+
+    def __init__(self, kind: str, rng: random.Random) -> None:
+        """
+        :param kind: ``MEMORY`` or ``DATABASE``
+        :type kind: str
+        :param rng: random generator of the sequence
+        :type rng: random.Random
+        """
+        self.kind = kind
+        self.rng = rng
+        self.held: list[ormar.Model] = []
+        self.held_ids: set[int] = set()
+        self.held_by_class: dict[type[ormar.Model], list[ormar.Model]] = {}
+        self.exempt_links: list[ExemptLink] = []
+        self.next_pk: dict[type[ormar.Model], int] = {}
+        self.dropped: Callable[[], Optional[ormar.Model]] = lambda: None
+        self.listed_in_memory: set[int] = set()
+
+    def hold(self, models: list[ormar.Model]) -> None:
+        """
+        Hold the instances and everything reachable from them.
+
+        :param models: instances to hold
+        :type models: list[ormar.Model]
+        """
+        for model in reachable_models(roots=models):
+            if id(model) not in self.held_ids:
+                self.held.append(model)
+                self.held_ids.add(id(model))
+                self.held_by_class.setdefault(type(model), []).append(model)
+
+    def release(self, model: ormar.Model) -> None:
+        """
+        Stop holding an instance.
+
+        :param model: held instance
+        :type model: ormar.Model
+        """
+        self.held = [held for held in self.held if held is not model]
+        self.held_by_class[type(model)] = [
+            held for held in self.held_by_class[type(model)] if held is not model
+        ]
+        self.held_ids.discard(id(model))
+        self.listed_in_memory.discard(id(model))
+
+    def instances(self, model_cls: type[ormar.Model]) -> list[ormar.Model]:
+        """
+        :param model_cls: model class
+        :type model_cls: type[ormar.Model]
+        :return: held instances of the model with a primary key, in the order
+            they were held (key-only stubs of a ``to_field`` relation have none)
+        :rtype: list[ormar.Model]
+        """
+        return [
+            model
+            for model in self.held_by_class.get(model_cls, [])
+            if model.pk is not None
+        ]
+
+    def fresh_pk(self, model_cls: type[ormar.Model]) -> int:
+        """
+        :param model_cls: model class
+        :type model_cls: type[ormar.Model]
+        :return: a primary key no row of the model uses yet
+        :rtype: int
+        """
+        self.next_pk[model_cls] = self.next_pk.get(model_cls, 100) + 1
+        return self.next_pk[model_cls]
+
+    def exempt_edges(self) -> frozenset[Edge]:
+        """
+        :return: the exempt links as rows, with the current primary keys
+        :rtype: frozenset[Edge]
+        """
+        edges = (link.edge() for link in self.exempt_links)
+        return frozenset(edge for edge in edges if edge is not None)
+
+    def expire_exemptions(self, touched: set[int]) -> None:
+        """
+        Drop the exemptions that ended: an instance of the link went out of
+        scope, the target instance links back again, or the step touched the
+        instance holding the link and the link is gone. The others must still
+        exist.
+
+        :param touched: ids of the instances the step was given
+        :type touched: set[int]
+        """
+        self.exempt_links = [
+            link
+            for link in self.exempt_links
+            if link.edge() is not None
+            and not link.holds(back=True)
+            and (link.holds(back=False) or id(link.source()) not in touched)
+        ]
+
+    def touched_ids(self, args: tuple) -> set[int]:
+        """
+        :param args: step arguments, instances given as ``Ref``
+        :type args: tuple
+        :return: ids of the instances in the arguments
+        :rtype: set[int]
+        """
+        return {
+            id(item)
+            for value in self.resolve(value=args)
+            for item in (value if isinstance(value, tuple) else (value,))
+            if isinstance(item, ormar.Model)
+        }
+
+    def ref(self, value: Any) -> Any:
+        """
+        :param value: step argument
+        :type value: Any
+        :return: a ``Ref`` for a held instance, a tuple of them for a tuple,
+            other values unchanged
+        :rtype: Any
+        """
+        if isinstance(value, tuple):
+            return tuple(self.ref(value=item) for item in value)
+        if not isinstance(value, ormar.Model):
+            return value
+        twins = [
+            model
+            for model in self.instances(model_cls=type(value))
+            if model.pk == value.pk
+        ]
+        twin = next(index for index, model in enumerate(twins) if model is value)
+        return Ref(model_name=type(value).__name__, pk=value.pk, twin=twin)
+
+    def resolve(self, value: Any) -> Any:
+        """
+        :param value: step argument
+        :type value: Any
+        :return: the held instance for a ``Ref``, a tuple of them for a tuple,
+            other values unchanged
+        :rtype: Any
+        """
+        if isinstance(value, tuple) and not isinstance(value, Ref):
+            return tuple(self.resolve(value=item) for item in value)
+        if not isinstance(value, Ref):
+            return value
+        twins = [
+            model
+            for model in self.instances(model_cls=MODELS_BY_NAME[value.model_name])
+            if model.pk == value.pk
+        ]
+        return twins[value.twin]
+
+
+def listed_by_row(owner: ormar.Model, list_name: str) -> dict:
+    """
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
+    :return: instances listed by a relation list of the owner, by row
+    :rtype: dict
+    """
+    return {
+        row_key(model=item): item
+        for item in held_models(model=owner, relation_name=list_name)
+    }
+
+
+def linked_rows(world: World, model_cls: type[ormar.Model], field_name: str) -> dict:
+    """
+    Rows each held row of a model links to through one relation, joined over
+    all held instances of the row: links count per row, not per instance.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model_cls: model holding the relation
+    :type model_cls: type[ormar.Model]
+    :param field_name: name of the relation
+    :type field_name: str
+    :return: linked rows by row
+    :rtype: dict
+    """
+    links: dict = {}
+    for model in world.instances(model_cls=model_cls):
+        links.setdefault(row_key(model=model), set()).update(
+            listed_by_row(owner=model, list_name=field_name)
+        )
+    return links
+
+
+class LinkIndex:
+    """
+    Instance pairs linked through one relation, by the rows of the pair,
+    collected from both sides of the relation, and the rows linked to a
+    key-only stub: a related instance without a primary key, e.g. the parent
+    of a ``to_field`` foreign key loaded without it, whose row the harness
+    cannot tell apart from the held instances of that row.
+    """
+
+    def __init__(
+        self, world: World, model_cls: type[ormar.Model], field_name: str
+    ) -> None:
+        """
+        :param world: world of the sequence
+        :type world: World
+        :param model_cls: model holding the relation
+        :type model_cls: type[ormar.Model]
+        :param field_name: name of the relation
+        :type field_name: str
+        """
+        field = model_cls.ormar_config.model_fields[field_name]
+        self.pairs: dict[tuple, set[tuple[int, int]]] = {}
+        self.stub_linked: set = set()
+        for model in world.instances(model_cls=model_cls):
+            for related in held_models(model=model, relation_name=field_name):
+                self.add(model=model, related=related)
+        for related in world.instances(model_cls=field.to):
+            for model in held_models(
+                model=related, relation_name=field.get_related_name()
+            ):
+                self.add(model=model, related=related)
+
+    def add(self, model: ormar.Model, related: ormar.Model) -> None:
+        """
+        Record a linked pair.
+
+        :param model: instance holding the relation
+        :type model: ormar.Model
+        :param related: related instance
+        :type related: ormar.Model
+        """
+        self.pairs.setdefault(
+            (row_key(model=model), row_key(model=related)), set()
+        ).add((id(model), id(related)))
+        if related.pk is None:
+            self.stub_linked.add(row_key(model=model))
+
+    def is_fresh(self, model: ormar.Model, related: ormar.Model) -> bool:
+        """
+        :param model: instance holding the relation
+        :type model: ormar.Model
+        :param related: related instance
+        :type related: ormar.Model
+        :return: whether no other instance pair links the rows of the pair
+        :rtype: bool
+        """
+        linked = self.pairs.get((row_key(model=model), row_key(model=related)), set())
+        return linked <= {(id(model), id(related))}
+
+    def moves_alone(self, model: ormar.Model) -> bool:
+        """
+        :param model: instance holding the relation
+        :type model: ormar.Model
+        :return: whether the row of the instance is linked to each of its
+            related rows through one instance pair only, holding this
+            instance, and to no key-only stub (it may stand for a row held
+            through another instance), so moving the instance leaves no other
+            instance of either row linked
+        :rtype: bool
+        """
+        row = row_key(model=model)
+        return row not in self.stub_linked and all(
+            len(linked) == 1 and next(iter(linked))[0] == id(model)
+            for (model_row, related_row), linked in self.pairs.items()
+            if model_row == row
+        )
+
+
+def free_parents(
+    world: World, child_cls: type[ormar.Model], field_name: str
+) -> list[ormar.Model]:
+    """
+    Parents a child can be linked to: every held parent, or for a one to one
+    relation the parents whose row no held child points to.
+
+    :param world: world of the sequence
+    :type world: World
+    :param child_cls: model holding the foreign key
+    :type child_cls: type[ormar.Model]
+    :param field_name: name of the foreign key
+    :type field_name: str
+    :return: candidate parents
+    :rtype: list[ormar.Model]
+    """
+    field = child_cls.ormar_config.model_fields[field_name]
+    unique = field.kind == FORWARD_ONE_TO_ONE
+    taken = {
+        row_key(model=parent)
+        for child in world.instances(model_cls=child_cls)
+        for parent in held_models(model=child, relation_name=field_name)
+    }
+    return [
+        parent
+        for parent in world.instances(model_cls=field.to)
+        if not unique or row_key(model=parent) not in taken
+    ]
+
+
+def new_child_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(child model name, field name, parent or None)`` for a new child
+    :rtype: list[tuple]
+    """
+    return [
+        (child_cls.__name__, field_name, parent)
+        for child_cls, field_name in FOREIGN_KEYS
+        for parent in [
+            None,
+            *free_parents(world=world, child_cls=child_cls, field_name=field_name),
+        ]
+    ]
+
+
+async def init_child(
+    world: World, model_name: str, field_name: str, parent: Optional[ormar.Model]
+) -> list[ormar.Model]:
+    """
+    Build a new child in memory with its foreign key set at init.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model_name: name of the model of the new child
+    :type model_name: str
+    :param field_name: name of the foreign key
+    :type field_name: str
+    :param parent: parent to link, or None
+    :type parent: Optional[ormar.Model]
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    model_cls = MODELS_BY_NAME[model_name]
+    world.hold(
+        models=[
+            model_cls(**{"id": world.fresh_pk(model_cls=model_cls), field_name: parent})
+        ]
+    )
+    return []
+
+
+async def create_child(
+    world: World, model_name: str, field_name: str, parent: Optional[ormar.Model]
+) -> list[ormar.Model]:
+    """
+    Create a new child in the database with its foreign key set.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model_name: name of the model of the new child
+    :type model_name: str
+    :param field_name: name of the foreign key
+    :type field_name: str
+    :param parent: parent to link, or None
+    :type parent: Optional[ormar.Model]
+    :return: the created child
+    :rtype: list[ormar.Model]
+    """
+    model_cls = MODELS_BY_NAME[model_name]
+    child = await model_cls.objects.create(
+        **{"id": world.fresh_pk(model_cls=model_cls), field_name: parent}
+    )
+    world.hold(models=[child])
+    return [child]
+
+
+def foreign_key_candidates(
+    world: World, linked: bool, to_none: bool, twin_linked: bool = False
+) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param linked: pick children whose row already has a parent
+    :type linked: bool
+    :param to_none: set the key to None instead of another parent
+    :type to_none: bool
+    :param twin_linked: pick the linked children that do not move alone (see
+        ``LinkIndex.moves_alone``): another instance pair links the child row
+        to a parent row, or the child row is linked to a key-only stub
+    :type twin_linked: bool
+    :return: ``(child, field name, parent or None)`` to set a foreign key to
+        another row than the current one, a parent no other instance pair
+        links to the child row
+    :rtype: list[tuple]
+    """
+    candidates: list[tuple] = []
+    for child_cls, field_name in FOREIGN_KEYS:
+        links = linked_rows(world=world, model_cls=child_cls, field_name=field_name)
+        index = LinkIndex(world=world, model_cls=child_cls, field_name=field_name)
+        parents = (
+            [None]
+            if to_none
+            else free_parents(world=world, child_cls=child_cls, field_name=field_name)
+        )
+        for child in world.instances(model_cls=child_cls):
+            child_links = links[row_key(model=child)]
+            if bool(child_links) is not linked or (
+                linked and index.moves_alone(model=child) is twin_linked
+            ):
+                continue
+            candidates.extend(
+                (child, field_name, parent)
+                for parent in parents
+                if parent is None
+                or (
+                    row_key(model=parent) not in child_links
+                    and index.is_fresh(model=child, related=parent)
+                )
+            )
+    return candidates
+
+
+def twin_attach_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(child, field name, parent)`` where the child holds no parent
+        and another instance of its row is linked to the row of the parent
+    :rtype: list[tuple]
+    """
+    candidates: list[tuple] = []
+    for child_cls, field_name in FOREIGN_KEYS:
+        links = linked_rows(world=world, model_cls=child_cls, field_name=field_name)
+        parents = world.instances(
+            model_cls=child_cls.ormar_config.model_fields[field_name].to
+        )
+        for child in world.instances(model_cls=child_cls):
+            if held_models(model=child, relation_name=field_name):
+                continue
+            candidates.extend(
+                (child, field_name, parent)
+                for parent in parents
+                if row_key(model=parent) in links[row_key(model=child)]
+            )
+    return candidates
+
+
+async def set_foreign_key(
+    world: World, child: ormar.Model, field_name: str, parent: Optional[ormar.Model]
+) -> list[ormar.Model]:
+    """
+    Set a foreign key, and in the database world save the child, so the
+    rows keep the links the instances hold (a one to one key the database
+    still holds would block linking its parent again).
+
+    :param world: world of the sequence
+    :type world: World
+    :param child: instance holding the foreign key
+    :type child: ormar.Model
+    :param field_name: name of the foreign key
+    :type field_name: str
+    :param parent: parent to link, or None
+    :type parent: Optional[ormar.Model]
+    :return: the child in the database world, no model in memory
+    :rtype: list[ormar.Model]
+    """
+    setattr(child, field_name, parent)
+    if world.kind == MEMORY:
+        return []
+    await child.update()
+    return [child]
+
+
+def reverse_assign_candidates(
+    world: World, linked: bool, twin_linked: bool = False
+) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param linked: assign children whose row has a parent already
+    :type linked: bool
+    :param twin_linked: with ``linked``, assign the children that do not move
+        alone (see ``LinkIndex.moves_alone``): another instance pair links the
+        child row to a parent row, or the child row is linked to a key-only
+        stub
+    :type twin_linked: bool
+    :return: ``(owner, list name, children)`` to assign a reverse list, the
+        children of distinct rows and not linked to the owner row through other
+        instances
+    :rtype: list[tuple]
+    """
+    candidates: list[tuple] = []
+    for owner_cls, list_name in REVERSE_LISTS:
+        field = owner_cls.ormar_config.model_fields[list_name]
+        back_name = field.get_related_name()
+        links = linked_rows(world=world, model_cls=field.to, field_name=back_name)
+        index = LinkIndex(world=world, model_cls=field.to, field_name=back_name)
+        first_of_each_row: dict = {}
+        for child in world.instances(model_cls=field.to):
+            first_of_each_row.setdefault(row_key(model=child), child)
+        for owner in world.instances(model_cls=owner_cls):
+            children = [
+                child
+                for row, child in first_of_each_row.items()
+                if bool(links[row]) is linked
+                and (not linked or index.moves_alone(model=child) is not twin_linked)
+                and index.is_fresh(model=child, related=owner)
+            ]
+            if children:
+                sample = world.rng.sample(children, k=min(2, len(children)))
+                candidates.append((owner, list_name, tuple(sample)))
+    return candidates
+
+
+async def assign_list(
+    world: World, owner: ormar.Model, list_name: str, children: tuple
+) -> list[ormar.Model]:
+    """
+    Assign a reverse relation list in memory.
+
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
+    :param children: children to put in the list
+    :type children: tuple
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    setattr(owner, list_name, list(children))
+    return []
+
+
+class ListMutation(NamedTuple):
+    """
+    An in-memory change of a relation list.
+
+    :param apply: makes the change, given the owner, the list name, the list
+        and the extra item a growing change puts in
+    :param min_length: shortest list the change applies to
+    :param grows: whether the change puts the extra item in
+    """
+
+    apply: Callable[[ormar.Model, str, Any, Optional[ormar.Model]], Any]
+    min_length: int
+    grows: bool
+
+
+LIST_MUTATIONS = {
+    "pop_first": ListMutation(
+        apply=lambda owner, name, items, extra: items.pop(0), min_length=1, grows=False
+    ),
+    "pop_last": ListMutation(
+        apply=lambda owner, name, items, extra: items.pop(len(items) - 1),
+        min_length=1,
+        grows=False,
+    ),
+    "pop_negative": ListMutation(
+        apply=lambda owner, name, items, extra: items.pop(-1), min_length=1, grows=False
+    ),
+    "del_first": ListMutation(
+        apply=lambda owner, name, items, extra: items.__delitem__(0),
+        min_length=1,
+        grows=False,
+    ),
+    "append": ListMutation(
+        apply=lambda owner, name, items, extra: items.append(extra),
+        min_length=0,
+        grows=True,
+    ),
+    "insert_first": ListMutation(
+        apply=lambda owner, name, items, extra: items.insert(0, extra),
+        min_length=0,
+        grows=True,
+    ),
+    "extend": ListMutation(
+        apply=lambda owner, name, items, extra: items.extend([extra]),
+        min_length=0,
+        grows=True,
+    ),
+    "setitem_first": ListMutation(
+        apply=lambda owner, name, items, extra: items.__setitem__(0, extra),
+        min_length=1,
+        grows=True,
+    ),
+    "iadd": ListMutation(
+        apply=lambda owner, name, items, extra: setattr(
+            owner, name, operator.iadd(items, [extra])
+        ),
+        min_length=0,
+        grows=True,
+    ),
+}
+"""In-memory list changes by name."""
+
+
+def list_mutation_candidates(world: World, mutation_name: str) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param mutation_name: name of the change in ``LIST_MUTATIONS``
+    :type mutation_name: str
+    :return: ``(owner, list name, mutation name, extra item or None)``
+    :rtype: list[tuple]
+    """
+    mutation = LIST_MUTATIONS[mutation_name]
+    return [
+        (owner, list_name, mutation_name, extra)
+        for owner_cls, list_name in RELATION_LISTS
+        for owner in world.instances(model_cls=owner_cls)
+        for listed in [listed_by_row(owner=owner, list_name=list_name)]
+        if len(listed) >= mutation.min_length
+        for extra in (
+            [
+                item
+                for item in world.instances(
+                    model_cls=owner_cls.ormar_config.model_fields[list_name].to
+                )
+                if row_key(model=item) not in listed
+            ]
+            if mutation.grows
+            else [None]
+        )
+    ]
+
+
+async def mutate_list(
+    world: World,
+    owner: ormar.Model,
+    list_name: str,
+    mutation_name: str,
+    extra: Optional[ormar.Model],
+) -> list[ormar.Model]:
+    """
+    Change a relation list in memory only. The links it takes out or puts in
+    become one-sided and are exempt from the symmetry check: every held
+    instance of a row taken out keeps its link to the owner row, and must:
+    the links are collected before the change, and each must still be held
+    by the same instance after it, which the row-level checks cannot see when
+    a twin keeps the link or the owner itself is taken out.
+
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
+    :param mutation_name: name of the change in ``LIST_MUTATIONS``
+    :type mutation_name: str
+    :param extra: item a growing change puts in, None for the others
+    :type extra: Optional[ormar.Model]
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    field = owner.ormar_config.model_fields[list_name]
+    back_name = field.get_related_name()
+    before = listed_by_row(owner=owner, list_name=list_name)
+    linking_back = [
+        (item, target)
+        for item in world.instances(model_cls=field.to)
+        for target in held_models(model=item, relation_name=back_name)
+        if row_key(model=target) == row_key(model=owner)
+    ]
+    LIST_MUTATIONS[mutation_name].apply(
+        owner, list_name, getattr(owner, list_name), extra
+    )
+    after = listed_by_row(owner=owner, list_name=list_name)
+    world.listed_in_memory.update(
+        id(model)
+        for row in after.keys() - before.keys()
+        for model in (owner, after[row])
+    )
+    removed = before.keys() - after.keys()
+    dropped = [
+        (row_key(model=item), row_key(model=target))
+        for item, target in linking_back
+        if row_key(model=item) in removed
+        and not any(
+            model is target
+            for model in held_models(model=item, relation_name=back_name)
+        )
+    ]
+    assert dropped == [], f"{mutation_name} dropped the link back of {dropped}"
+    world.exempt_links.extend(
+        ExemptLink(
+            source=weakref.ref(item),
+            field_name=back_name,
+            back_name=list_name,
+            target=weakref.ref(target),
+        )
+        for item, target in linking_back
+        if row_key(model=item) in removed
+    )
+    world.exempt_links.extend(
+        ExemptLink(
+            source=weakref.ref(owner),
+            field_name=list_name,
+            back_name=back_name,
+            target=weakref.ref(after[row]),
+        )
+        for row in after.keys() - before.keys()
+    )
+    return []
+
+
+def has_twin(world: World, model: ormar.Model) -> bool:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
+    :return: whether another held instance has the same row
+    :rtype: bool
+    """
+    return any(
+        other is not model and other.pk == model.pk
+        for other in world.instances(model_cls=type(model))
+    )
+
+
+def row_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(instance,)`` for every held instance of a model of
+        ``INITIAL_ROWS``
+    :rtype: list[tuple]
+    """
+    return [
+        (model,)
+        for model_cls in INITIAL_ROWS
+        for model in world.instances(model_cls=model_cls)
+    ]
+
+
+def own_pk_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(instance,)`` for every held instance of a model of
+        ``INITIAL_ROWS`` with an ``id`` primary key
+    :rtype: list[tuple]
+    """
+    return [
+        (model,)
+        for (model,) in row_candidates(world=world)
+        if model.ormar_config.pk.fields == ("id",)
+    ]
+
+
+def pk_change_candidates(world: World, kind: str) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param kind: ``"listed_in_memory"`` for instances a growing in-memory
+        list change linked (both sides, for many to many), ``"twin"`` for
+        other instances whose row has another held instance, ``"plain"`` for
+        the rest
+    :type kind: str
+    :return: ``(instance,)`` whose primary key to change
+    :rtype: list[tuple]
+    """
+    return [
+        (model,)
+        for (model,) in own_pk_candidates(world=world)
+        if (
+            "listed_in_memory"
+            if id(model) in world.listed_in_memory
+            else "twin"
+            if has_twin(world=world, model=model)
+            else "plain"
+        )
+        == kind
+    ]
+
+
+async def change_pk(world: World, model: ormar.Model) -> list[ormar.Model]:
+    """
+    Give an instance a new primary key in memory.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    model.id = world.fresh_pk(model_cls=type(model))
+    return []
+
+
+async def make_twin(world: World, model: ormar.Model) -> list[ormar.Model]:
+    """
+    Build another, unlinked instance of the same row in memory.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    world.hold(
+        models=[
+            type(model)(**model.model_dump(exclude=set(model.extract_related_names())))
+        ]
+    )
+    return []
+
+
+async def reloaded(model: Any) -> ormar.Model:
+    """
+    :param model: saved instance
+    :type model: Any
+    :return: another instance of its row, loaded from the database
+    :rtype: ormar.Model
+    """
+    return await type(model).objects.get(pk=model.pk)
+
+
+async def load_twin(world: World, model: ormar.Model) -> list[ormar.Model]:
+    """
+    Load another instance of the same row from the database.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    world.hold(models=[await reloaded(model=model)])
+    return []
+
+
+def related_ids(model: ormar.Model) -> set[int]:
+    """
+    :param model: held instance
+    :type model: ormar.Model
+    :return: ids of the instances the relations of the model hold
+    :rtype: set[int]
+    """
+    return {
+        id(related)
+        for relation_name in model._orm._relations
+        for related in held_models(model=model, relation_name=relation_name)
+    }
+
+
+def drop_candidates(world: World, linked: bool) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param linked: pick instances that hold or are held by a relation
+    :type linked: bool
+    :return: ``(instance,)`` to stop holding
+    :rtype: list[tuple]
+    """
+    referenced = {
+        related_id for model in world.held for related_id in related_ids(model=model)
+    }
+    return [
+        (model,)
+        for (model,) in row_candidates(world=world)
+        if (id(model) in referenced or bool(related_ids(model=model))) is linked
+    ]
+
+
+async def drop(world: World, model: ormar.Model) -> list[ormar.Model]:
+    """
+    Stop holding an instance; ``run_step`` then collects the garbage and
+    checks that the instance lives exactly when the held graph reaches it.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    world.release(model=model)
+    world.dropped = weakref.ref(model)
+    return []
+
+
+class ListChange(NamedTuple):
+    """
+    A database change of a relation list.
+
+    :param apply: awaitable change, given the list and the item
+    :param pick: which items of ``item_picks`` the change takes
+    :param reload_item: load the item again from the database before the change
+    :param writes: whether the item rows are written (and compared after)
+    :param links_row: whether the item holds an instance of the owner row after
+    """
+
+    apply: Callable[[Any, Optional[ormar.Model]], Awaitable[Any]]
+    pick: str
+    reload_item: bool = False
+    writes: bool = True
+    links_row: bool = False
+
+
+LIST_CHANGES = {
+    "add": ListChange(
+        apply=lambda items, item: items.add(item), pick="addable", links_row=True
+    ),
+    "add_twin": ListChange(
+        apply=lambda items, item: items.add(item),
+        pick="addable_twin",
+        links_row=True,
+    ),
+    "add_move": ListChange(apply=lambda items, item: items.add(item), pick="moving"),
+    "add_move_twin_linked": ListChange(
+        apply=lambda items, item: items.add(item), pick="moving_twin"
+    ),
+    "remove": ListChange(apply=lambda items, item: items.remove(item), pick="listed"),
+    "remove_twin_linked": ListChange(
+        apply=lambda items, item: items.remove(item), pick="listed_twin"
+    ),
+    "remove_other_instance": ListChange(
+        apply=lambda items, item: items.remove(item), pick="listed", reload_item=True
+    ),
+    "clear": ListChange(
+        apply=lambda items, item: items.clear(keep_reversed=True), pick="none"
+    ),
+    "clear_delete": ListChange(
+        apply=lambda items, item: items.clear(keep_reversed=False),
+        pick="none",
+        writes=False,
+    ),
+}
+"""Database list changes by name."""
+
+
+class ItemState(NamedTuple):
+    """How an item stands to the owner of a relation list."""
+
+    item: ormar.Model
+    free: bool
+    """the item row has no parent or this one (always, for many to many)"""
+    fresh: bool
+    """no other instance pair links the owner row and the item row"""
+    links_back: bool
+    """the owner lists this very instance and the instance lists the owner"""
+    moves_alone: bool
+    """the item moves alone, see ``LinkIndex.moves_alone``"""
+
+
+def item_states(world: World, owner: ormar.Model, list_name: str) -> list[ItemState]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
+    :return: how each held item of a relation list stands to its owner
+    :rtype: list[ItemState]
+    """
+    field = owner.ormar_config.model_fields[list_name]
+    back_name = field.get_related_name()
+    owner_row = {row_key(model=owner)}
+    links = linked_rows(world=world, model_cls=field.to, field_name=back_name)
+    index = LinkIndex(world=world, model_cls=type(owner), field_name=list_name)
+    back_index = LinkIndex(world=world, model_cls=field.to, field_name=back_name)
+    listed = listed_by_row(owner=owner, list_name=list_name)
+    return [
+        ItemState(
+            item=item,
+            free=field.is_multi or links[row] <= owner_row,
+            fresh=index.is_fresh(model=owner, related=item),
+            links_back=listed.get(row) is item
+            and any(
+                model is owner
+                for model in held_models(model=item, relation_name=back_name)
+            ),
+            moves_alone=back_index.moves_alone(model=item),
+        )
+        for item in world.instances(model_cls=field.to)
+        for row in [row_key(model=item)]
+    ]
+
+
+def item_picks(world: World, owner: ormar.Model, list_name: str) -> dict[str, list]:
+    """
+    Items of each ``ListChange.pick`` for a relation list of the owner:
+
+    - ``addable``: free and fresh items (see ``ItemState``)
+    - ``addable_twin``: free items whose row is linked to the owner row through
+      other instances of the item or of the owner
+    - ``moving``: items whose row has another parent, that move alone (see
+      ``LinkIndex.moves_alone``)
+    - ``moving_twin``: items whose row has another parent, that do not move
+      alone
+    - ``listed``: listed instances that link back to the owner instance, no
+      other instance pair linking the two rows
+    - ``listed_twin``: the same, with another instance pair linking the rows
+    - ``none``: no item
+
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
+    :return: items by pick
+    :rtype: dict[str, list]
+    """
+    states = item_states(world=world, owner=owner, list_name=list_name)
+    return {
+        "addable": [state.item for state in states if state.free and state.fresh],
+        "addable_twin": [
+            state.item for state in states if state.free and not state.fresh
+        ],
+        "moving": [
+            state.item for state in states if not state.free and state.moves_alone
+        ],
+        "moving_twin": [
+            state.item for state in states if not state.free and not state.moves_alone
+        ],
+        "listed": [state.item for state in states if state.links_back and state.fresh],
+        "listed_twin": [
+            state.item for state in states if state.links_back and not state.fresh
+        ],
+        "none": [None],
+    }
+
+
+def list_change_candidates(world: World, change_name: str) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param change_name: name of the change in ``LIST_CHANGES``
+    :type change_name: str
+    :return: ``(owner, list name, change name, item or None)``
+    :rtype: list[tuple]
+    """
+    pick = LIST_CHANGES[change_name].pick
+    return [
+        (owner, list_name, change_name, item)
+        for owner_cls, list_name in RELATION_LISTS
+        for owner in world.instances(model_cls=owner_cls)
+        for item in item_picks(world=world, owner=owner, list_name=list_name)[pick]
+    ]
+
+
+async def change_list(
+    world: World,
+    owner: ormar.Model,
+    list_name: str,
+    change_name: str,
+    item: Optional[ormar.Model],
+) -> list[ormar.Model]:
+    """
+    Change a relation list in the database. A change linking the item checks
+    it holds an instance of the owner row after.
+
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
+    :param change_name: name of the change in ``LIST_CHANGES``
+    :type change_name: str
+    :param item: item the change takes, None for a change of the whole list
+    :type item: Optional[ormar.Model]
+    :return: the items whose rows the change wrote
+    :rtype: list[ormar.Model]
+    """
+    change = LIST_CHANGES[change_name]
+    items = getattr(owner, list_name)
+    target = await reloaded(model=item) if change.reload_item else item
+    touched = (
+        [target]
+        if target is not None
+        else held_models(model=owner, relation_name=list_name)
+    )
+    world.hold(models=touched)
+    await change.apply(items, target)
+    back_name = owner.ormar_config.model_fields[list_name].get_related_name()
+    assert not change.links_row or row_key(model=owner) in {
+        row_key(model=model)
+        for model in held_models(
+            model=cast(ormar.Model, target), relation_name=back_name
+        )
+    }, f"{change_name} left the item without the owner row"
+    return touched if change.writes else []
+
+
+def load_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(model name, pk)`` of every held row of a model in ``LOADS``
+    :rtype: list[tuple]
+    """
+    return [
+        (model_cls.__name__, pk)
+        for model_cls in LOADS
+        for pk in dict.fromkeys(model.pk for model in world.instances(model_cls))
+    ]
+
+
+async def load(world: World, model_name: str, pk: Any) -> list[ormar.Model]:
+    """
+    Load a row with its relations from the database.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model_name: name of the model to load
+    :type model_name: str
+    :param pk: primary key of the row
+    :type pk: Any
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    world.hold(
+        models=[await load_query(model_cls=MODELS_BY_NAME[model_name]).get(pk=pk)]
+    )
+    return []
+
+
+@dataclass(frozen=True)
+class Op:
+    """
+    One operation of the registry.
+
+    :param name: name used in trails
+    :param candidates: arguments the operation can take in a world
+    :param run: runs the operation, returns the models it wrote
+    :param worlds: worlds the operation runs in
+    :param disabled: why the operation does not run yet, empty when it runs
+    :param collects: collect the garbage after the operation and check that
+        the graph held by the world stayed alive and unchanged
+    """
+
+    name: str
+    candidates: Callable[[World], list[tuple]]
+    run: Callable[..., Awaitable[list[ormar.Model]]]
+    worlds: tuple[str, ...] = (MEMORY, DATABASE)
+    disabled: str = ""
+    collects: bool = False
+
+
+TWIN_LINKS = (
+    "remove() unlinks only the instances it is given, another instance of the"
+    " child or parent row linked to the same rows keeps the link"
+)
+"""Reason of ``remove()`` of a row that other instance pairs link too."""
+
+TWIN_MOVES = (
+    "moving a child to another parent or to None removes only that instance"
+    " from the parent instance it holds (the #2057 release note says only the"
+    " listed instance is removed): another instance of the child row keeps"
+    " its link to the old parent row, and another instance of the old parent"
+    " row, a key-only stub included, keeps listing the child (the docs do not"
+    " mention this)"
+)
+"""Reason of the moves of a child row that other instance pairs link too."""
+
+CLEAR_KEEPS_LINKS = (
+    "clear() leaves the cleared items holding the owner in memory: reverse"
+    " children their foreign key, which no longer matches their row, many to"
+    " many items their list back; with keep_reversed=False the deleted"
+    " children stay held as saved"
+)
+"""Reason of the ``clear()`` operations."""
+
+OPS = (
+    Op(
+        name="init_child",
+        candidates=new_child_candidates,
+        run=init_child,
+        worlds=(MEMORY,),
+    ),
+    Op(
+        name="create_child",
+        candidates=new_child_candidates,
+        run=create_child,
+        worlds=(DATABASE,),
+    ),
+    Op(
+        name="attach",
+        candidates=partial(foreign_key_candidates, linked=False, to_none=False),
+        run=set_foreign_key,
+    ),
+    Op(
+        name="attach_twin",
+        candidates=twin_attach_candidates,
+        run=set_foreign_key,
+    ),
+    Op(
+        name="reassign",
+        candidates=partial(foreign_key_candidates, linked=True, to_none=False),
+        run=set_foreign_key,
+    ),
+    Op(
+        name="reassign_twin_linked",
+        candidates=partial(
+            foreign_key_candidates, linked=True, to_none=False, twin_linked=True
+        ),
+        run=set_foreign_key,
+        disabled=TWIN_MOVES,
+    ),
+    Op(
+        name="unlink",
+        candidates=partial(foreign_key_candidates, linked=True, to_none=True),
+        run=set_foreign_key,
+    ),
+    Op(
+        name="unlink_twin_linked",
+        candidates=partial(
+            foreign_key_candidates, linked=True, to_none=True, twin_linked=True
+        ),
+        run=set_foreign_key,
+        disabled=TWIN_MOVES,
+    ),
+    Op(
+        name="assign_list",
+        candidates=partial(reverse_assign_candidates, linked=False),
+        run=assign_list,
+    ),
+    Op(
+        name="assign_list_move",
+        candidates=partial(reverse_assign_candidates, linked=True),
+        run=assign_list,
+    ),
+    Op(
+        name="assign_list_move_twin_linked",
+        candidates=partial(reverse_assign_candidates, linked=True, twin_linked=True),
+        run=assign_list,
+        disabled=TWIN_MOVES,
+    ),
+    *(
+        Op(
+            name=mutation_name,
+            candidates=partial(list_mutation_candidates, mutation_name=mutation_name),
+            run=mutate_list,
+            disabled=disabled,
+        )
+        for mutation_name, disabled in (
+            ("pop_first", ""),
+            ("pop_last", ""),
+            ("append", ""),
+            ("pop_negative", ""),
+            ("del_first", "del leaves the index cache stale"),
+            ("insert_first", "insert() leaves the index cache stale"),
+            ("extend", "extend() leaves the index cache stale"),
+            ("setitem_first", "item assignment leaves the index cache stale"),
+            ("iadd", "+= raises RelationshipInstanceError"),
+        )
+    ),
+    *(
+        Op(
+            name=f"change_pk_{kind}",
+            candidates=partial(pk_change_candidates, kind=kind),
+            run=change_pk,
+            worlds=(MEMORY,),
+            disabled=disabled,
+        )
+        for kind, disabled in (
+            ("plain", ""),
+            (
+                "twin",
+                "a twin taking a new pk leaves the other twin's row unlisted",
+            ),
+            (
+                "listed_in_memory",
+                "a new pk of an instance an in-memory list change linked leaves"
+                " the index cache of the list stale",
+            ),
+        )
+    ),
+    Op(
+        name="make_twin",
+        candidates=row_candidates,
+        run=make_twin,
+        worlds=(MEMORY,),
+    ),
+    Op(
+        name="load_twin",
+        candidates=row_candidates,
+        run=load_twin,
+        worlds=(DATABASE,),
+    ),
+    Op(
+        name="drop_unlinked",
+        candidates=partial(drop_candidates, linked=False),
+        run=drop,
+        collects=True,
+    ),
+    Op(
+        name="drop_linked",
+        candidates=partial(drop_candidates, linked=True),
+        run=drop,
+        disabled="a model held only through weak references dies: its parent"
+        " shows a dead entry, or its child loses the foreign key (reads None,"
+        " update() writes NULL)",
+        collects=True,
+    ),
+    *(
+        Op(
+            name=change_name,
+            candidates=partial(list_change_candidates, change_name=change_name),
+            run=change_list,
+            worlds=(DATABASE,),
+            disabled=disabled,
+        )
+        for change_name, disabled in (
+            ("add", ""),
+            ("remove", ""),
+            ("add_twin", ""),
+            ("remove_twin_linked", TWIN_LINKS),
+            ("add_move", ""),
+            ("add_move_twin_linked", TWIN_MOVES),
+            (
+                "remove_other_instance",
+                "remove() of another instance of the row leaves the held instance"
+                " linked (ValueError for many to many)",
+            ),
+            (
+                "clear",
+                CLEAR_KEEPS_LINKS,
+            ),
+            (
+                "clear_delete",
+                CLEAR_KEEPS_LINKS,
+            ),
+        )
+    ),
+    Op(name="load", candidates=load_candidates, run=load, worlds=(DATABASE,)),
+)
+"""Every operation; ``disabled`` ones run when named in ``ORMAR_INVARIANT_OPS``."""
+
+OPS_BY_NAME = {op.name: op for op in OPS}
+ENABLED_OPS = tuple(
+    op
+    for op in OPS
+    if not op.disabled or op.name in REQUESTED_OPS or "all" in REQUESTED_OPS
+)
+
+REGRESSION_TRAILS = {
+    # a harness regression trail: it runs the disabled change_pk_twin, and
+    # guards the per-row symmetry check against a false report found while
+    # writing the harness, not a fix of ormar
+    "harness_twin_changes_pk_while_listed": (
+        MEMORY,
+        [
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+            Step(op_name="make_twin", args=(Ref(model_name="Track", pk=1, twin=0),)),
+            Step(
+                op_name="change_pk_twin", args=(Ref(model_name="Track", pk=1, twin=1),)
+            ),
+            Step(
+                op_name="pop_first",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "pop_first",
+                    None,
+                ),
+            ),
+        ],
+    ),
+    "add_then_remove_through_model": (
+        DATABASE,
+        [
+            Step(
+                op_name="add",
+                args=(
+                    Ref(model_name="Course", pk=1, twin=0),
+                    "students",
+                    "add",
+                    Ref(model_name="Student", pk=2, twin=0),
+                ),
+            ),
+            Step(op_name="load", args=("Student", 2)),
+            Step(
+                op_name="remove",
+                args=(
+                    Ref(model_name="Course", pk=1, twin=0),
+                    "students",
+                    "remove",
+                    Ref(model_name="Student", pk=2, twin=0),
+                ),
+            ),
+        ],
+    ),
+}
+"""
+Minimal trails, replayed step by step with all their operations, disabled ones
+included. Trails named ``harness_`` guard the harness itself.
+"""
+
+create_test_database = init_tests(zoo_config)
+
+
+@pytest.fixture(autouse=True)
+def sequence_heap() -> Iterator[None]:
+    """
+    Move the objects alive before the test out of the garbage collector's
+    reach while it runs, so the full collection after a ``drop`` step scans
+    only the objects of the sequence.
+    """
+    with frozen_heap():
+        yield
+
+
+async def clear_tables() -> None:
+    """Delete every zoo row, children first."""
+    await Node.objects.update(each=True, parent=None)
+    await POST_TAG.objects.delete(each=True)
+    for model_cls in reversed(ZOO_MODELS):
+        await model_cls.objects.delete(each=True)
+
+
+async def new_world(kind: str, seed: int) -> World:
+    """
+    Build a world with the initial rows, in memory or saved.
+
+    :param kind: ``MEMORY`` or ``DATABASE``
+    :type kind: str
+    :param seed: seed of the random generator
+    :type seed: int
+    :return: the world
+    :rtype: World
+    """
+    world = World(kind=kind, rng=random.Random(seed))
+    build = {
+        MEMORY: lambda model_cls, values: model_cls(**values),
+        DATABASE: lambda model_cls, values: model_cls.objects.create(**values),
+    }[kind]
+    for model_cls, count in INITIAL_ROWS.items():
+        values_of = ROW_VALUES.get(model_cls, lambda number: {"id": number})
+        for number in range(1, count + 1):
+            built = build(model_cls, values_of(number))
+            world.hold(models=[await built if kind == DATABASE else built])
+    return world
+
+
+async def run_step(world: World, step: Step) -> None:
+    """
+    Run one step and check the invariants after it.
+
+    :param world: world of the sequence
+    :type world: World
+    :param step: step to run
+    :type step: Step
+    """
+    op = OPS_BY_NAME[step.op_name]
+    touched = world.touched_ids(args=step.args)
+    kept = (
+        graph_edges(roots=[model for model in world.held if id(model) not in touched])
+        if op.collects
+        else frozenset()
+    )
+    written = await op.run(world, *world.resolve(value=step.args))
+    if op.collects:
+        gc.collect()
+        assert graph_edges(roots=world.held) == kept
+        dropped = world.dropped()
+        reached = reachable_models(roots=world.held)
+        assert dropped is None or any(model is dropped for model in reached)
+    world.expire_exemptions(touched=touched)
+    assert (
+        check_relations(models=world.held, exempt_edges=world.exempt_edges())
+        == RelationReport()
+    )
+    assert await stored_key_mismatches(models=written) == {}
+
+
+def next_step(world: World, ops: list[Op]) -> Step:
+    """
+    Pick a random operation among those with candidates, and its arguments.
+    The step names instances by ``Ref`` only, so no candidate stays held.
+
+    :param world: world of the sequence
+    :type world: World
+    :param ops: operations to pick from
+    :type ops: list[Op]
+    :return: the step
+    :rtype: Step
+    """
+    candidates = {op.name: op.candidates(world) for op in ops}
+    op_name = world.rng.choice([name for name, args in candidates.items() if args])
+    return Step(
+        op_name=op_name, args=world.ref(value=world.rng.choice(candidates[op_name]))
+    )
+
+
+async def run_sequence(world: World) -> None:
+    """
+    Run ``STEP_COUNT`` random steps, printing each before it runs, so a
+    failure shows its trail.
+
+    :param world: world of the sequence
+    :type world: World
+    """
+    ops = [op for op in ENABLED_OPS if world.kind in op.worlds]
+    for step_number in range(STEP_COUNT):
+        step = next_step(world=world, ops=ops)
+        print(f"step {step_number}: {step!r}")
+        await run_step(world=world, step=step)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [f"seed_{seed}" for seed in range(MEMORY_SEEDS)])
+async def test_memory_ops(seed: str) -> None:
+    world = await new_world(kind=MEMORY, seed=int(seed.removeprefix("seed_")))
+    await run_sequence(world=world)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [f"seed_{seed}" for seed in range(DATABASE_SEEDS)])
+async def test_database_ops(seed: str) -> None:
+    async with zoo_config.database:
+        await clear_tables()
+        world = await new_world(kind=DATABASE, seed=int(seed.removeprefix("seed_")))
+        await run_sequence(world=world)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trail_name", REGRESSION_TRAILS)
+async def test_regression_trail(trail_name: str) -> None:
+    kind, steps = REGRESSION_TRAILS[trail_name]
+    async with zoo_config.database:
+        await clear_tables()
+        world = await new_world(kind=kind, seed=0)
+        for step in steps:
+            await run_step(world=world, step=step)
+
+
+STUB_MOVE_START = [
+    Step(
+        op_name="create_child",
+        args=("Sticker", "label", Ref(model_name="Label", pk=1, twin=0)),
+    ),
+    Step(op_name="load_twin", args=(Ref(model_name="Sticker", pk=101, twin=0),)),
+]
+"""Steps leaving a second instance of a sticker holding a key-only label stub."""
+
+STUB_MOVES = {
+    "reassign": (
+        Step(
+            op_name="unlink",
+            args=(
+                Ref(model_name="Sticker", pk=101, twin=0),
+                "label",
+                None,
+            ),
+        ),
+        (
+            Ref(model_name="Sticker", pk=101, twin=1),
+            "label",
+            Ref(model_name="Label", pk=1, twin=0),
+        ),
+        ("reassign", "reassign_twin_linked"),
+    ),
+    "add_move": (
+        Step(
+            op_name="remove",
+            args=(
+                Ref(model_name="Label", pk=1, twin=0),
+                "stickers",
+                "remove",
+                Ref(model_name="Sticker", pk=101, twin=0),
+            ),
+        ),
+        (
+            Ref(model_name="Label", pk=1, twin=0),
+            "stickers",
+            Ref(model_name="Sticker", pk=101, twin=1),
+        ),
+        ("add_move", "add_move_twin_linked"),
+    ),
+}
+"""
+Moves of the sticker instance holding a key-only label stub to the full
+instance of the stub's label row: the step unlinking the other sticker
+instance, the instances of the move, and the operation that moves alone and
+the one for twin-linked moves. The stub keeps listing the sticker, like
+another instance of a parent row does, so only the twin-linked operation may
+pick the move.
+"""
+
+
+def move_instances(args: tuple) -> tuple:
+    """
+    :param args: candidate of a foreign key change or of a list change
+    :type args: tuple
+    :return: the arguments without the name of a list change
+    :rtype: tuple
+    """
+    return tuple(value for value in args if value not in LIST_CHANGES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("move_name", STUB_MOVES)
+async def test_moving_off_a_key_only_stub_is_twin_linked(move_name: str) -> None:
+    before, instances, op_names = STUB_MOVES[move_name]
+    async with zoo_config.database:
+        await clear_tables()
+        world = await new_world(kind=DATABASE, seed=0)
+        for step in [*STUB_MOVE_START, before]:
+            await run_step(world=world, step=step)
+        picked_by = [
+            op_name
+            for op_name in op_names
+            if instances
+            in [
+                move_instances(args=world.ref(value=args))
+                for args in OPS_BY_NAME[op_name].candidates(world)
+            ]
+        ]
+    assert picked_by == [op_names[1]]
+
+
+@pytest.mark.asyncio
+async def test_exemption_lasts_until_the_target_links_back() -> None:
+    world = World(kind=MEMORY, rng=random.Random(0))
+    album = Album(id=1)
+    track = Track(id=1, album=album)
+    world.hold(models=[album, track])
+    await mutate_list(
+        world=world,
+        owner=album,
+        list_name="tracks",
+        mutation_name="pop_first",
+        extra=None,
+    )
+    world.expire_exemptions(touched=set())
+    kept = list(world.exempt_edges())
+    album.tracks.append(track)
+    world.expire_exemptions(touched=set())
+    assert (kept, world.exempt_links) == (
+        [
+            Edge(
+                source=row_key(model=track),
+                field_name="album",
+                back_name="tracks",
+                target=row_key(model=album),
+            )
+        ],
+        [],
+    )
+
+
+def pop_and_unlink(
+    owner: ormar.Model, name: str, items: Any, extra: Optional[ormar.Model]
+) -> None:
+    """
+    Pop the first item and drop its link back to the owner, as a broken
+    ``pop()`` would.
+
+    :param owner: instance owning the list
+    :type owner: ormar.Model
+    :param name: name of the list
+    :type name: str
+    :param items: the list
+    :type items: Any
+    :param extra: unused, no item is put in
+    :type extra: Optional[ormar.Model]
+    """
+    back_name = owner.ormar_config.model_fields[name].get_related_name()
+    setattr(items.pop(0), back_name, None)
+
+
+def single_track() -> tuple[ormar.Model, list[ormar.Model]]:
+    """
+    :return: album 1 and its track 1
+    :rtype: tuple[ormar.Model, list[ormar.Model]]
+    """
+    album = Album(id=1)
+    return album, [album, Track(id=1, album=album)]
+
+
+def twin_tracks() -> tuple[ormar.Model, list[ormar.Model]]:
+    """
+    :return: album 1 and two instances of track 1 linked to it, one listed
+    :rtype: tuple[ormar.Model, list[ormar.Model]]
+    """
+    album = Album(id=1)
+    return album, [album, Track(id=1, album=album), Track(id=1, album=album)]
+
+
+def self_parented_node() -> tuple[ormar.Model, list[ormar.Model]]:
+    """
+    :return: node 1 parenting itself
+    :rtype: tuple[ormar.Model, list[ormar.Model]]
+    """
+    node = Node(id=1)
+    node.parent = node
+    return node, [node]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("build", "list_name"),
+    [
+        pytest.param(single_track, "tracks", id="single"),
+        pytest.param(twin_tracks, "tracks", id="twin_keeps_the_row_linked"),
+        pytest.param(self_parented_node, "children", id="owner_taken_out"),
+    ],
+)
+async def test_pop_dropping_the_kept_link_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[[], tuple[ormar.Model, list[ormar.Model]]],
+    list_name: str,
+) -> None:
+    monkeypatch.setitem(
+        LIST_MUTATIONS,
+        "pop_unlinking",
+        ListMutation(apply=pop_and_unlink, min_length=1, grows=False),
+    )
+    world = World(kind=MEMORY, rng=random.Random(0))
+    owner, models = build()
+    world.hold(models=models)
+    with pytest.raises(AssertionError, match="pop_unlinking dropped the link back"):
+        await mutate_list(
+            world=world,
+            owner=owner,
+            list_name=list_name,
+            mutation_name="pop_unlinking",
+            extra=None,
+        )
