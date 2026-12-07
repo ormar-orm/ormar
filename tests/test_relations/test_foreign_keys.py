@@ -418,9 +418,92 @@ async def test_fk_update_to_none():
 
             track.album = None
             assert track.album is None
+            assert track not in album.tracks
+
+            track.album = None
+            assert track.album is None
 
             updated_track = await track.update(_columns=["album"])
             assert updated_track.album is None
 
             reloaded = await Track.objects.get(id=track.id)
             assert reloaded.album is None
+
+
+async def move_by_assigning(track, album):
+    track.album = album
+    return album
+
+
+async def move_by_assigning_pk(track, album):
+    track.album = album.pk
+    return album
+
+
+async def move_by_reverse_assignment(track, album):
+    album.tracks = [track]
+    return album
+
+
+async def move_by_reverse_add(track, album):
+    await album.tracks.add(track)
+    return album
+
+
+async def move_by_constructor(track, album):
+    return Album(name="Built", tracks=[track])
+
+
+async def move_by_construct(track, album):
+    return Album.construct(name="Built", tracks=[track])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "move",
+    [
+        pytest.param(move_by_assigning, id="assigning"),
+        pytest.param(move_by_assigning_pk, id="assigning_pk"),
+        pytest.param(move_by_reverse_assignment, id="reverse_assignment"),
+        pytest.param(move_by_reverse_add, id="reverse_add"),
+        pytest.param(move_by_constructor, id="constructor"),
+        pytest.param(move_by_construct, id="construct"),
+    ],
+)
+async def test_moving_track_to_other_album_removes_it_from_previous_one(move):
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            album = await Album(name="Chichi").save()
+            other_album = await Album(name="Malibu").save()
+            track = await Track(album=album, title="The Birdman", position=1).save()
+
+            new_album = await move(track=track, album=other_album)
+
+            assert track not in album.tracks
+            assert track.album.pk == new_album.pk
+            assert track in track.album.tracks
+
+
+@pytest.mark.asyncio
+async def test_assigning_same_album_by_pk_keeps_track_in_it():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            album = await Album(name="Chichi").save()
+            track = await Track(album=album, title="The Birdman", position=1).save()
+
+            track.album = album.pk
+
+            assert track in album.tracks
+
+
+@pytest.mark.asyncio
+async def test_setting_reverse_relation_to_none_keeps_its_models():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            album = await Album(name="Chichi").save()
+            track = await Track(album=album, title="The Birdman", position=1).save()
+
+            album.tracks = None
+
+            assert track in album.tracks
+            assert track.album == album
