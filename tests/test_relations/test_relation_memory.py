@@ -449,6 +449,16 @@ async def model_copy() -> tuple:
     return (author, author.model_copy())
 
 
+async def copy_copy_of_child() -> tuple:
+    author = await Author.objects.select_related("books").get()
+    return (author, copy.copy(author.books[0]))
+
+
+async def model_copy_of_child() -> tuple:
+    author = await Author.objects.select_related("books").get()
+    return (author, author.books[0].model_copy())
+
+
 async def copy_deepcopy() -> tuple:
     author = await Author.objects.select_related("books").get()
     return (author, copy.deepcopy(author))
@@ -516,6 +526,8 @@ async def model_copy_deep() -> tuple:
         pytest.param(model_dump_json, id="model-dump-json"),
         pytest.param(copy_copy, id="copy-copy"),
         pytest.param(model_copy, id="model-copy"),
+        pytest.param(copy_copy_of_child, id="copy-copy-of-child"),
+        pytest.param(model_copy_of_child, id="model-copy-of-child"),
     ],
 )
 async def test_dropped_graph_is_freed_without_the_cyclic_gc(
@@ -619,7 +631,8 @@ async def test_restored_parent_is_freed_without_the_cyclic_gc(
 
 
 # a many-to-many list keeps the weak entry of a dropped model, which the
-# serializer used by pydantic-core and FastAPI cannot read, so it gives None
+# serializer used by pydantic-core and FastAPI cannot read, so it gives None;
+# this changes with the fix that drops dead entries when the list is read
 def test_many_to_many_list_of_a_dropped_model_serializes_as_none() -> None:
     post = Post(id=1)
     Tag(id=1, posts=[post])

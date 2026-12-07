@@ -629,6 +629,43 @@ async def test_reverse_one_to_one_side_reads_none_after_the_child_is_dropped() -
     assert owner.passport is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "copy_child",
+    [
+        pytest.param(shallow_copy, id="copy"),
+        pytest.param(model_copy, id="model-copy"),
+    ],
+)
+async def test_copy_made_before_a_key_change_holds_the_parent(
+    copy_child: Callable[[Any], Any],
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await seed_rows()
+            await Author.objects.create(id=5)
+            author = await Author.objects.select_related("books").get(id=1)
+            copied = copy_child(author.books[0])
+            author.id = 5
+            del author
+            gc.collect()
+
+            await copied.update()
+            row = await Book.objects.get(id=1)
+
+    assert copied.author.id == 5
+    assert key_values(model=row, field_name="author") == {"author": 5}
+
+
+def test_parent_key_of_the_wrong_type_reads_none_after_the_drop() -> None:
+    author = Author.model_construct(id="1", books=[Book(id=1)])
+    book = author.books[0]
+    del author
+    gc.collect()
+
+    assert book.author is None
+
+
 def test_required_self_reference_restores_a_key_only_parent() -> None:
     root = Node.model_construct(id=1, children=[Node.model_construct(id=3)])
     child = root.children[0]

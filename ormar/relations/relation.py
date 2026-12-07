@@ -531,9 +531,7 @@ class Relation(Generic[T]):
         if self._type == RelationType.PRIMARY and is_dead_proxy(
             value=self.related_models
         ):
-            if self._parent_key is not None:
-                self._restore_parent()
-            else:
+            if self._parent_key is None or not self._restore_parent():
                 self.related_models = None
                 self._owner.__dict__.pop(self.field_name, None)
         if self.related_models is None and self._type in (
@@ -592,9 +590,10 @@ class Relation(Generic[T]):
                 ]
             )
         elif related is not None:
-            copied.related_models = copy_value(related)
-            if type(copied.related_models) in ProxyTypes:
-                copied._parent_key = self._parent_key
+            # the copy holds a parent the owner refers to weakly itself: the
+            # parent does not list the copy, so this is no reference cycle,
+            # and the copy keeps the parent's later key changes
+            copied.related_models = copy_value(referent(value=related))
         return copied
 
     def _remember_parent_key(self, parent: "Model") -> None:
@@ -612,7 +611,7 @@ class Relation(Generic[T]):
         if not field.virtual:
             self._parent_key = field.parent_key(parent=parent)
 
-    def _restore_parent(self) -> None:
+    def _restore_parent(self) -> bool:
         """
         Replaces the weak proxy to a dropped parent with a key-only parent of
         the remembered key, registered as for a row loaded from the database:
@@ -622,10 +621,20 @@ class Relation(Generic[T]):
             book = author.books[0]
             del author
             book.author  # -> Author(id=1), key-only
+
+        :return: whether the parent was restored
+        :rtype: bool
         """
         field = self._relation_field()
-        parent = field.construct_key_only_model(value=self._parent_key)
+        try:
+            parent = field.construct_key_only_model(value=self._parent_key)
+        except RelationshipInstanceError:
+            # a key of another type, set with ``model_construct()``: read as
+            # None, as the dropped parent was before
+            self._parent_key = None
+            return False
         field.register_relation(model=parent, child=referent(value=self._owner))
+        return True
 
     def refresh_parent_key(self, parent: "Model") -> None:
         """
