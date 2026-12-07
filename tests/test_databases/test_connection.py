@@ -1,6 +1,7 @@
 import asyncio
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncTransaction
 
@@ -437,3 +438,93 @@ async def test_transaction_that_fails_to_commit_returns_its_connection(monkeypat
                     await Team.objects.create(name="not committed")
         await assert_no_transaction_left(database)
         assert not await Team.objects.filter(name="not committed").exists()
+
+
+class Rollback(Exception):
+    pass
+
+
+def slow_statement(dialect_name: str) -> sa.Select:
+    """A select that runs for a while, natively where the driver allows."""
+    numbers = sa.select(sa.literal(1).label("x")).cte("numbers", recursive=True)
+    numbers = numbers.union_all(
+        sa.select(numbers.c.x + 1).where(numbers.c.x < 1_000_000)
+    )
+    return {
+        "mysql": sa.select(sa.func.sleep(0.3)),
+        "postgresql": sa.select(sa.func.pg_sleep(0.3)),
+        "sqlite": sa.select(sa.func.count()).select_from(numbers),
+    }[dialect_name]
+
+
+async def run_slow_statement(database: DatabaseConnection, started: asyncio.Event):
+    """Run a slow statement, on the transaction's connection inside one."""
+    async with database.get_query_executor() as executor:
+        started.set()
+        await executor.fetch_val(slow_statement(database.dialect.name))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit", [True, False], ids=["commit", "rollback"])
+async def test_transaction_ends_after_statement_of_task_sharing_it(commit):
+    database = base_ormar_config.database
+    started = asyncio.Event()
+    async with database:
+        async with database.transaction(force_rollback=not commit):
+            await Team.objects.create(name="shared")
+            sibling = asyncio.create_task(run_slow_statement(database, started))
+            # the sibling's statement runs on the connection when this resumes
+            await started.wait()
+        await sibling
+        assert await Team.objects.filter(name="shared").count() == int(commit)
+        await Team.objects.delete(name="shared")
+        await assert_no_transaction_left(database)
+
+
+@pytest.mark.asyncio
+async def test_rollback_keeps_no_rows_of_tasks_sharing_the_transaction():
+    database = base_ormar_config.database
+
+    async def write(number: int) -> None:
+        await Team.objects.create(name=f"writer {number}")
+        await asyncio.sleep(0)
+        await Team.objects.filter(name=f"writer {number}").count()
+        if number == 10:
+            raise Rollback()
+        await Team.objects.create(name=f"writer {number} again")
+
+    async with database:
+        with pytest.raises(Rollback):
+            async with database.transaction():
+                writers = [asyncio.create_task(write(number)) for number in range(40)]
+                await asyncio.gather(*writers)
+        # the other writers go on after the first error
+        await asyncio.gather(*writers, return_exceptions=True)
+        assert not await Team.objects.filter(name__startswith="writer").exists()
+        await assert_no_transaction_left(database)
+
+
+@pytest.mark.asyncio
+async def test_timeout_in_transaction_raises_timeout_error():
+    database = base_ormar_config.database
+    async with database:
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                async with database.transaction():
+                    await Team.objects.create(name="timed out")
+                    await run_slow_statement(database, asyncio.Event())
+        assert not await Team.objects.filter(name="timed out").exists()
+        await assert_no_transaction_left(database)
+
+
+@pytest.mark.asyncio
+async def test_error_in_transaction_with_invalidated_connection_is_raised():
+    database = base_ormar_config.database
+    async with database:
+        with pytest.raises(Rollback):
+            async with database.transaction():
+                await Team.objects.create(name="invalidated")
+                await database.get_transaction_connection().invalidate()
+                raise Rollback()
+        assert not await Team.objects.filter(name="invalidated").exists()
+        await assert_no_transaction_left(database)

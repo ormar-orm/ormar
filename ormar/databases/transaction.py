@@ -52,7 +52,7 @@ class Transaction:
                 # connection, a cancelled task): give the connection back
                 # before the task's queries could pick it up
                 await self._database.release_transaction_connection(
-                    connection, ended=False, raise_errors=False
+                    connection=connection, ended=False, raise_errors=False
                 )
                 raise
             self._connection = connection
@@ -75,34 +75,21 @@ class Transaction:
         traceback: Optional[TracebackType] = None,
     ) -> None:
         """Exit transaction context."""
-        failed = exc_type is not None
-        ended = False
+        assert self._connection is not None and self._transaction is not None
+        _transaction_depth.set(self._depth)
+        commit = exc_type is None and not self._force_rollback
+        if self._depth > 0:
+            if commit:
+                await self._transaction.commit()
+            else:
+                await self._transaction.rollback()
+            return
         try:
-            _transaction_depth.set(self._depth)
-
-            # Handle transaction completion
-            if self._transaction is not None:
-                assert self._connection is not None
-                commit = not (failed or self._force_rollback)
-                if self._depth == 0:
-                    await self._database._finish_transaction(
-                        connection=self._connection,
-                        transaction=self._transaction,
-                        commit=commit,
-                    )
-                elif commit:
-                    await self._transaction.commit()
-                else:
-                    await self._transaction.rollback()
-            ended = True
-        except BaseException:
-            failed = True
-            raise
+            await self._database.finish_transaction(
+                connection=self._connection,
+                transaction=self._transaction,
+                commit=commit,
+                raise_errors=exc_type is None,
+            )
         finally:
-            if self._depth == 0:
-                self._database.set_transaction_connection(None)
-                if self._connection is not None:
-                    # an error of the release does not replace the one raised
-                    await self._database.release_transaction_connection(
-                        self._connection, ended=ended, raise_errors=not failed
-                    )
+            self._database.set_transaction_connection(None)

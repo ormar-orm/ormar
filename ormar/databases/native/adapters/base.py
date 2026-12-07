@@ -9,10 +9,10 @@ driver hides those differences behind ``fetch_all``, ``execute``,
 """
 
 import abc
-import contextlib
+import asyncio
+import weakref
 from typing import (
     Any,
-    AsyncContextManager,
     AsyncGenerator,
     Dict,
     List,
@@ -33,6 +33,12 @@ from ormar.databases.native.compiler import (
 
 # rows fetched per round trip by ``QuerySet.iterate()``
 ITERATE_BATCH_SIZE = 100
+
+# locks of driver connections SQLAlchemy keeps no lock for (see
+# ``execute_mutex``)
+DRIVER_LOCKS: "weakref.WeakKeyDictionary[Any, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class DriverAdapter(abc.ABC):
@@ -260,10 +266,10 @@ def first_value(bound: BoundStatement, row: Any) -> Any:
     return next(iter(row_to_dict(plan=bound.plan, values=row).values()))
 
 
-def execute_mutex(raw: Any) -> AsyncContextManager[Any]:
+def execute_mutex(raw: Any) -> asyncio.Lock:
     """
     Return the lock SQLAlchemy's driver wrapper uses to run one statement at a
-    time on a connection, or a no-op when the wrapper has none.
+    time on a connection.
 
     asyncpg and asyncmy fail when two statements run on one connection at
     once (e.g. two tasks sharing a transaction with ``asyncio.gather``).
@@ -273,12 +279,55 @@ def execute_mutex(raw: Any) -> AsyncContextManager[Any]:
         async with execute_mutex(raw):
             rows = await raw.driver_connection.fetch(sql, *args)
 
-    aiosqlite has no lock; it runs calls one by one on its own thread.
+    SQLAlchemy before 2.1 gives aiosqlite no lock, as aiosqlite runs calls one
+    by one on its own thread. Native statements then take a lock of the
+    driver connection kept here, so the end of a transaction still waits for
+    them (see ``DatabaseConnection.finish_transaction``).
 
     :param raw: pooled raw connection
     :type raw: Any
-    :return: async lock or a no-op context manager
-    :rtype: AsyncContextManager[Any]
+    :return: lock of the connection
+    :rtype: asyncio.Lock
     """
     mutex = getattr(raw.dbapi_connection, "_execute_mutex", None)
-    return mutex if mutex is not None else contextlib.nullcontext()
+    if mutex is None:
+        mutex = DRIVER_LOCKS.get(raw.driver_connection)
+        if mutex is None:
+            mutex = DRIVER_LOCKS[raw.driver_connection] = asyncio.Lock()
+    return mutex
+
+
+def statements_waiting(raw: Any) -> bool:
+    """
+    Tell if statements of other tasks wait for the execution lock of a
+    connection (see ``execute_mutex``), e.g. tasks of an ``asyncio.gather``
+    still running when the transaction they share ends::
+
+        async with execute_mutex(raw):
+            statements_waiting(raw)  # True while a sibling waits for the lock
+
+    :param raw: pooled raw connection
+    :type raw: Any
+    :return: tasks wait for the lock
+    :rtype: bool
+    """
+    # an asyncio.Lock keeps a future of each waiting task in ``_waiters``
+    return bool(execute_mutex(raw=raw)._waiters)
+
+
+def established_raw_connection(connection: AsyncConnection) -> Optional[Any]:
+    """
+    Return the pooled raw connection an established SQLAlchemy connection
+    holds, without the greenlet of ``get_raw_connection()``::
+
+        established_raw_connection(connection=conn)  # pooled connection
+        established_raw_connection(connection=invalidated)  # None
+
+    :param connection: SQLAlchemy connection
+    :type connection: AsyncConnection
+    :return: pooled raw connection, or None when the connection is not
+        connected yet, invalidated or closed
+    :rtype: Optional[Any]
+    """
+    sync_connection = connection.sync_connection
+    return None if sync_connection is None else sync_connection._dbapi_connection

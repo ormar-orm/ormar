@@ -134,6 +134,17 @@ async def test_cancelled_native_call_invalidates_connection(database, call):
 
 
 @pytest.mark.asyncio
+async def test_native_call_on_closed_connection_raises_resource_closed(database):
+    # a statement that waited for the connection of a transaction that ended
+    # meanwhile finds the connection closed
+    async with database._autocommit_engine.connect() as conn:
+        executor = QueryExecutor(connection=conn, native=database.native_backend)
+        await executor.fetch_all(rows.select())
+    with pytest.raises(sa.exc.ResourceClosedError):
+        await executor.fetch_all(rows.select())
+
+
+@pytest.mark.asyncio
 async def test_plain_text_statements_match_sqlalchemy(database):
     async with database.get_query_executor() as executor:
         rows_out = await executor.fetch_all(sa.text("SELECT 1 AS x"))

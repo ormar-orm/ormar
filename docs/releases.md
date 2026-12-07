@@ -175,7 +175,7 @@
 
 * **Transaction completion waits for native statements** ([#2054](https://github.com/ormar-orm/ormar/issues/2054))
 
-    On asyncmy and aiomysql, a transaction's `commit()` or `rollback()` could overlap a native query from another task using the same connection. Transaction completion now takes the same execution mutex as native statements.
+    Tasks sharing a transaction (`asyncio.gather()` inside `database.transaction()`) run their statements on its connection one at a time. The final `COMMIT` or `ROLLBACK` did not wait for them, so it could overlap a statement still running: asyncmy failed with `Command Out of Sync`, aiomysql with `readexactly()` errors and asyncpg with `InterfaceError`. On every driver the transaction now ends and gives its connection back only after the running statement. A statement of another task that waits for the connection after that fails instead of running outside of the transaction, where PostgreSQL and SQLite kept its writes.
 
 * **`values_list(flatten=True)` counts the returned fields**
 

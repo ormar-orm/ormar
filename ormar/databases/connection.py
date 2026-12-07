@@ -3,7 +3,7 @@ DatabaseConnection module - provides async database connection management.
 """
 
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any, AsyncIterator, Optional, Type
 
@@ -20,7 +20,11 @@ from sqlalchemy.pool import PoolResetState
 
 from ormar.databases.dialects import DialectRules, rules_for
 from ormar.databases.native.adapters import ADAPTERS, DriverAdapter, select_adapter
-from ormar.databases.native.adapters.base import execute_mutex
+from ormar.databases.native.adapters.base import (
+    established_raw_connection,
+    execute_mutex,
+    statements_waiting,
+)
 from ormar.databases.native.backend import NativeBackend
 from ormar.databases.native.compiler import NativeCompiler
 from ormar.databases.query_executor import QueryExecutor
@@ -302,27 +306,74 @@ class DatabaseConnection:
         await self.start_driver_transaction(connection=connection)
         return transaction
 
-    async def _finish_transaction(
+    async def finish_transaction(
         self,
         connection: AsyncConnection,
         transaction: AsyncTransaction,
         *,
         commit: bool,
+        raise_errors: bool,
     ) -> None:
-        """Serialize transaction completion with native statements.
-
-        Native driver adapters use SQLAlchemy's execution mutex to ensure that
-        only one operation runs on a connection at a time. SQLAlchemy's
-        ``AsyncTransaction`` completion methods do not acquire that mutex, so
-        a sibling task executing on the same transaction connection could
-        overlap a commit or rollback.
         """
-        raw = await connection.get_raw_connection()
-        async with execute_mutex(raw=raw):
-            if commit:
-                await transaction.commit()
-            else:
-                await transaction.rollback()
+        Commit or roll back the transaction of an outermost ``Transaction``
+        and give its connection back to the pool (see
+        ``release_transaction_connection``).
+
+        Tasks sharing the transaction (``asyncio.gather`` in it) run their
+        statements on the same connection, one at a time under the
+        connection's execution lock. The ``COMMIT`` or ``ROLLBACK`` and the
+        release take that lock too, so they never overlap a running
+        statement, and no statement runs between the end of the transaction
+        and the release, where it would not belong to any transaction.
+        Statements still waiting for the lock fail on the dropped connection::
+
+            async with database.transaction():
+                await asyncio.gather(failing(), writer())
+            # failing() raised: ROLLBACK, writer()'s next statement fails
+
+        A connection invalidated in the transaction (e.g. a cancelled
+        statement) runs no statement any more, so it is ended without the
+        lock. A ``"commit"`` or ``"rollback"`` event listener of the engine
+        must not run SQL on the connection, it would wait for the lock held
+        here forever.
+
+        :param connection: connection the transaction runs on
+        :type connection: AsyncConnection
+        :param transaction: the outermost transaction
+        :type transaction: AsyncTransaction
+        :param commit: commit the transaction, otherwise roll it back
+        :type commit: bool
+        :param raise_errors: raise an error of the release; False while
+            another error is raised, which it would replace
+        :type raise_errors: bool
+        """
+        raw = established_raw_connection(connection=connection)
+        lock = nullcontext() if raw is None else execute_mutex(raw=raw)
+        released = False
+        try:
+            async with lock:
+                ended = False
+                try:
+                    if commit:
+                        await transaction.commit()
+                    else:
+                        await transaction.rollback()
+                    ended = True
+                finally:
+                    released = True
+                    await self.release_transaction_connection(
+                        connection=connection,
+                        ended=ended,
+                        raise_errors=raise_errors and ended,
+                    )
+        finally:
+            if not released:
+                # cancelled while a statement of a task sharing the
+                # transaction held the lock
+                async with lock:
+                    await self.release_transaction_connection(
+                        connection=connection, ended=False, raise_errors=False
+                    )
 
     async def release_transaction_connection(
         self, connection: AsyncConnection, *, ended: bool, raise_errors: bool
@@ -331,7 +382,9 @@ class DatabaseConnection:
         Give the connection of an outermost ``Transaction`` back to the pool,
         on MySQL back in autocommit first. A connection whose autocommit could
         not be switched back is invalidated, so the pool never hands it out
-        with autocommit off.
+        with autocommit off. So is a connection that statements of other
+        tasks wait for (see ``finish_transaction``), so they fail instead of
+        running on a pooled connection.
 
         :param connection: connection the transaction ran on
         :type connection: AsyncConnection
@@ -345,11 +398,16 @@ class DatabaseConnection:
         """
         try:
             if self.autocommit_switch and not connection.invalidated:
-                await self._restore_autocommit(connection, rollback=not ended)
+                await self._restore_autocommit(
+                    connection=connection, rollback=not ended
+                )
         except Exception:
             if raise_errors:
                 raise
         finally:
+            raw = established_raw_connection(connection=connection)
+            if raw is not None and statements_waiting(raw=raw):
+                await connection.invalidate()
             await connection.close()
 
     async def _restore_autocommit(
@@ -362,25 +420,19 @@ class DatabaseConnection:
         the pool reset sees the connection idle (see
         ``_reset_returned_connection``).
 
-        :param connection: connection the transaction ran on
+        :param connection: valid connection the transaction ran on
         :type connection: AsyncConnection
         :param rollback: send ``ROLLBACK`` first, for a transaction that may
             still be open
         :type rollback: bool
         """
         try:
-            raw = await connection.get_raw_connection()
-            driver: Any = raw.driver_connection
-            async with execute_mutex(raw):
-                # a task sharing the transaction's connection (``gather`` in
-                # the transaction) may have written after its COMMIT or
-                # ROLLBACK, which opened a new transaction that
-                # ``SET autocommit=1`` would commit
-                rollback = rollback or driver.get_transaction_status()
-                async with driver.cursor() as cursor:
-                    if rollback:
-                        await cursor.execute("ROLLBACK")
-                    await cursor.execute("SET autocommit=1")
+            raw = established_raw_connection(connection=connection)
+            assert raw is not None
+            async with raw.driver_connection.cursor() as cursor:
+                if rollback:
+                    await cursor.execute(query="ROLLBACK")
+                await cursor.execute(query="SET autocommit=1")
         except BaseException:
             await connection.invalidate()
             raise

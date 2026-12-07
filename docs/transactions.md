@@ -297,6 +297,37 @@ async with database.transaction():
 
 See [SQLAlchemy core statements](queries/sqlalchemy-core.md).
 
+## Tasks sharing a transaction
+
+Tasks started inside `database.transaction()`, e.g. with `asyncio.gather()`, share its connection.
+Their statements run on it one at a time.
+The transaction ends only after the statement that runs when the block exits.
+
+```python
+async with database.transaction():
+    await asyncio.gather(
+        Author.objects.create(name="Stephen King"),
+        Author.objects.create(name="J.K. Rowling"),
+    )
+# both authors are committed together
+```
+
+`asyncio.gather()` raises the first error at once and leaves the other tasks running.
+The transaction is rolled back, and their next statements fail with an error instead of writing outside of it.
+An `asyncio.TaskGroup` cancels the other tasks and waits for them before the block exits.
+
+```python
+async with database.transaction():
+    await asyncio.gather(fails(), writes_more())
+# fails() raised: the transaction is rolled back,
+# the next statement of writes_more() raises an error (ResourceClosedError)
+```
+
+!!!warning
+    A `"commit"` or `"rollback"` event listener of the engine must not run SQL on the
+    transaction's connection: the commit holds the connection, so the listener's statement
+    would wait for it forever.
+
 ## Transaction Context Management
 
 Ormar manages transactions using context variables, which means:
