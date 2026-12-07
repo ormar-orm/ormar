@@ -44,12 +44,9 @@ class RelationProxy(Generic[T], list[T]):
         if data_ is not None:
             idx = 0
             for d in data_:
-                try:
-                    self._relation_cache[d.__hash__()] = idx
-                    validated_data.append(d)
-                    idx += 1
-                except ReferenceError:
-                    pass
+                self._relation_cache[d.__hash__()] = idx
+                validated_data.append(d)
+                idx += 1
         super().__init__(validated_data or ())
 
     @property
@@ -148,6 +145,48 @@ class RelationProxy(Generic[T], list[T]):
                 return idx
         return None
 
+    def forget(self, item: "T") -> Optional[int]:
+        """
+        Drops ``item`` from the index cache, so it no longer counts as listed,
+        and returns its position; the owning relation removes the entry from
+        the list later (see ``Relation._clean_related``). Only ``item`` itself
+        is forgotten, not another instance of its row.
+
+        :param item: model to forget
+        :type item: T
+        :return: position of ``item``, or None when it is not listed
+        :rtype: Optional[int]
+        """
+        key = item.__hash__()
+        position = self._relation_cache.get(key)
+        if position is None or not is_same_model(
+            stored=list.__getitem__(self, position), model=item
+        ):
+            return None
+        del self._relation_cache[key]
+        return position
+
+    def _drop_positions(self, positions: set[int]) -> None:
+        """
+        Removes the entries at ``positions`` and the dead weak references in
+        place, in one pass, and rebuilds the index cache.
+
+        :param positions: positions of the entries to remove
+        :type positions: set[int]
+        """
+        kept: list["T"] = []
+        cache: dict[int, int] = {}
+        for position, entry in enumerate(list.__iter__(self)):
+            if position in positions:
+                continue
+            try:
+                cache[entry.__hash__()] = len(kept)
+            except ReferenceError:
+                continue
+            kept.append(entry)
+        list.__setitem__(self, slice(None), kept)
+        self._relation_cache = cache
+
     def index(self, item: T, *args: Any) -> int:
         """
         Gets the index of the item in the list
@@ -182,6 +221,9 @@ class RelationProxy(Generic[T], list[T]):
         :return: The item at the provided index
         :rtype: "T"
         """
+        pending = self.relation._to_remove
+        if pending:
+            return self._pop_with_pending(index=index, pending=pending)
         item = self[index]
 
         # Try to delete it, but do it a long way
@@ -199,6 +241,30 @@ class RelationProxy(Generic[T], list[T]):
             self._relation_cache[self[idx].__hash__()] -= 1
 
         return super().pop(index)
+
+    def _pop_with_pending(self, index: SupportsIndex, pending: set[int]) -> T:
+        """
+        ``pop()`` while entries of moved children wait to leave the list (see
+        ``Relation._clean_related``): those are not in the index cache, and
+        their positions after ``index`` shift down by one.
+
+        :param index: The index to pop
+        :type index: SupportsIndex
+        :param pending: positions of the entries waiting to leave the list
+        :type pending: set[int]
+        :return: The item at the provided index
+        :rtype: "T"
+        """
+        position = range(len(self))[index]
+        if position not in pending:
+            del self._relation_cache[self[position].__hash__()]
+        for later in range(position + 1, len(self)):
+            if later not in pending:
+                self._relation_cache[self[later].__hash__()] -= 1
+        self.relation._to_remove = {
+            waiting - (waiting > position) for waiting in pending if waiting != position
+        }
+        return super().pop(position)
 
     def __contains__(self, item: object) -> bool:
         """

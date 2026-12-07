@@ -13,9 +13,15 @@ from ormar.fields.relation_kind import (
     THROUGH,
 )
 from ormar.relations.relation_proxy import RelationProxy
-from ormar.relations.utils import is_dead_proxy, is_replaceable_entry, referent
+from ormar.relations.utils import (
+    is_dead_proxy,
+    is_replaceable_entry,
+    is_same_model,
+    referent,
+)
 
 if TYPE_CHECKING:  # pragma no cover
+    from ormar.fields import ForeignKeyField
     from ormar.models import Model, NewBaseModel, T
     from ormar.relations import RelationsManager
 else:
@@ -58,9 +64,7 @@ class Relation(Generic[T]):
         self,
         manager: "RelationsManager",
         type_: RelationType,
-        field_name: str,
-        to: type["T"],
-        through: Optional[type["Model"]] = None,
+        field: "ForeignKeyField",
     ) -> None:
         """
         Initialize the Relation and keep the related models either as instances of
@@ -72,20 +76,17 @@ class Relation(Generic[T]):
         :type manager: RelationsManager
         :param type_: type of the relation
         :type type_: RelationType
-        :param field_name: name of the relation field
-        :type field_name: str
-        :param to: model to which relation leads to
-        :type to: type[Model]
-        :param through: model through which relation goes for m2m relations
-        :type through: type[Model]
+        :param field: relation field of the owner this relation keeps
+        :type field: ForeignKeyField
         """
         self.manager = manager
         self._owner: "Model" = manager.owner
         self._type: RelationType = type_
+        self._field = field
         self._to_remove: set = set()
-        self.to: type["T"] = to
-        self._through = through
-        self.field_name: str = field_name
+        self.to: type["T"] = cast(type["T"], field.to)
+        self._through: Optional[type["Model"]] = getattr(field, "through", None)
+        self.field_name: str = field.name
         # ``RelationProxy`` is built lazily on the first reverse/m2m use
         # (``add`` / ``get`` / ``_clean_related``) to avoid the per-model
         # allocation when the relation is never read.
@@ -118,6 +119,7 @@ class Relation(Generic[T]):
         elif self.related_models is not None:
             related_models = cast("RelationProxy", self.related_models)
             related_models._clear()
+            self._to_remove = set()
             self._owner.__dict__[self.field_name] = None
 
     @property
@@ -145,16 +147,14 @@ class Relation(Generic[T]):
 
     def _clean_related(self) -> None:
         """
-        Removes dead weakrefs from RelationProxy.
+        Drops the entries marked in ``_to_remove`` from the ``RelationProxy``
+        in place: dead weak references, and children that moved to another
+        parent. Marking them and dropping them here at once, on the next read,
+        keeps moving many children out of one parent linear.
         """
-        cleaned_data = [
-            x
-            for i, x in enumerate(self.related_models)  # type: ignore
-            if i not in self._to_remove
-        ]
-        proxy = self._new_proxy(data=cleaned_data)
-        self.related_models = proxy
-        self._owner.__dict__[self.field_name] = proxy
+        cast("RelationProxy", self.related_models)._drop_positions(
+            positions=self._to_remove
+        )
         self._to_remove = set()
 
     def _find_existing(
@@ -184,17 +184,66 @@ class Relation(Generic[T]):
                 self._to_remove.update(missing)
             return self.related_models.index(child)
 
-    def _remove_owner_from(self, previous: "Model") -> None:
+    def _unlink_replaced(self, previous: "Model", new: "Model") -> None:
         """
-        Removes the owner from the other side of the model this relation held, so
-        a track moved to another album or set to ``None`` is no longer listed in
-        the previous ``album.tracks``.
+        Unlinks the owner from ``previous``, the model this relation held, when
+        ``new``, a model of another row, replaces it. A foreign key to other
+        columns than the primary key (``to_field``) set by value to the same
+        row builds a model without the primary key, so the target values of
+        both models are compared too::
+
+            address.country = "pl"  # same row as the held Country(iso="pl")
+
+        :param previous: model, or weak proxy to one, the relation held
+        :type previous: Model
+        :param new: model, or weak proxy to one, that replaces it
+        :type new: Model
+        """
+        field = self._field
+        if field.to_field is not None and not field.virtual:
+            link = field.link
+            if link.values_for(related=previous) == link.values_for(related=new):
+                return
+        self._unlink_owner_from(previous=previous)
+
+    def _unlink_owner_from(self, previous: "Model") -> None:
+        """
+        Removes the owner from the other side of ``previous``, the model this
+        relation held, so a track moved to another album or set to ``None`` is
+        no longer listed in the previous ``album.tracks``.
 
         :param previous: model, or weak proxy to one, the relation held
         :type previous: Model
         """
-        back_name = self.manager._field_map[self.field_name].get_related_name()
-        previous._orm.remove(name=back_name, child=referent(self._owner))
+        previous._orm.unlink(
+            name=self._field.get_related_name(), child=referent(self._owner)
+        )
+
+    def unlink(self, child: "Model") -> None:
+        """
+        Removes ``child``, a model that moved to another parent or to ``None``,
+        from this relation, when it is the very instance this relation lists or
+        holds. Another instance of the row (a copy, or a model loaded
+        separately) does not unlink the listed one.
+
+        A listed child is marked and leaves the list on its next read (see
+        ``_clean_related``), so moving many children out of one parent does
+        not shift the list once per child.
+
+        :param child: model that no longer points at the owner
+        :type child: Model
+        """
+        related = self.related_models
+        if related is None:
+            return
+        if self._type == RelationType.PRIMARY:
+            if is_same_model(stored=related, model=child):
+                self.related_models = None
+                self._owner.__dict__.pop(self.field_name, None)
+            return
+        position = cast("RelationProxy", related).forget(item=child)
+        if position is not None:
+            self._to_remove.add(position)
 
     def detach(self) -> None:
         """
@@ -206,7 +255,7 @@ class Relation(Generic[T]):
         previous = self.related_models
         if previous is None or self._type != RelationType.PRIMARY:
             return
-        self._remove_owner_from(previous=previous)  # type: ignore[arg-type]
+        self._unlink_owner_from(previous=previous)  # type: ignore[arg-type]
         self.related_models = None
         self._owner.__dict__.pop(self.field_name, None)
 
@@ -227,7 +276,11 @@ class Relation(Generic[T]):
         relation_name = self.field_name
         if self._type in (RelationType.PRIMARY, RelationType.THROUGH):
             previous: "Model" = self.related_models  # type: ignore[assignment]
-            if previous is not None and previous is not child:
+            if (
+                previous is not None
+                and previous is not child
+                and self._type == RelationType.PRIMARY
+            ):
                 # Models compare by hash, as in the lists of reverse relations,
                 # so a weak proxy matches its model. The cached hash is read
                 # directly on this hot path; a dead proxy has no owner to unlink.
@@ -238,8 +291,8 @@ class Relation(Generic[T]):
                     ) != (getattr(child, "__cached_hash__", None) or child.__hash__())
                 except ReferenceError:
                     replaced = False
-                if replaced and self._type == RelationType.PRIMARY:
-                    self._remove_owner_from(previous=previous)
+                if replaced:
+                    self._unlink_replaced(previous=previous, new=child)
             self.related_models = child
             self._owner.__dict__[relation_name] = child
             return
@@ -325,12 +378,10 @@ class Relation(Generic[T]):
         :return: relation of the copy
         :rtype: Relation
         """
-        copied = Relation(
-            manager=manager,
-            type_=self._type,
-            field_name=self.field_name,
-            to=self.to,
-            through=self._through,
+        if self._to_remove:
+            self._clean_related()
+        copied: Relation = Relation(
+            manager=manager, type_=self._type, field=self._field
         )
         related = self.related_models
         if is_dead_proxy(related):

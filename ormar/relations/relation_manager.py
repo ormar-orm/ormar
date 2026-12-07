@@ -102,6 +102,20 @@ class RelationsManager:
         """
         cast(Relation, self._get(name)).detach()
 
+    def unlink(self, name: str, child: "Model") -> None:
+        """
+        Removes ``child``, a model that moved to another parent or to ``None``,
+        from the relation with given name (see ``Relation.unlink``).
+
+        :param name: name of the relation
+        :type name: str
+        :param child: model that no longer points at the owner
+        :type child: Model
+        """
+        relation = self._get(name)
+        if relation is not None:
+            relation.unlink(child=child)
+
     def remove(
         self, name: str, child: Union["NewBaseModel", type["NewBaseModel"]]
     ) -> None:
@@ -193,11 +207,7 @@ class RelationsManager:
         if field is None:
             return None
         relation = Relation(
-            manager=self,
-            type_=RELATION_TYPE_BY_KIND[field.kind],
-            field_name=field.name,
-            to=field.to,
-            through=getattr(field, "through", None),
+            manager=self, type_=RELATION_TYPE_BY_KIND[field.kind], field=field
         )
         self._relations[name] = relation
         return relation

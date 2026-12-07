@@ -1,3 +1,4 @@
+import copy
 import gc
 import weakref
 from typing import ForwardRef, Optional
@@ -529,3 +530,149 @@ async def test_replacing_album_that_no_longer_exists(assign, expected):
 
     assert related_pk(track, "album") == expected
     assert new_album is None or pks(new_album.tracks) == [1]
+
+
+def album_with_tracks(count):
+    album = Album(id=1)
+    tracks = [Track(id=track_id, album=album) for track_id in range(1, count + 1)]
+    return album, tracks
+
+
+def move_by_reverse_assignment(tracks, target):
+    target.tracks = tracks
+
+
+def move_while_iterating_listed_tracks(tracks, target):
+    for track in tracks[0].album.tracks:
+        track.album = target
+
+
+def clear_while_iterating_listed_tracks(tracks, target):
+    for track in tracks[0].album.tracks:
+        track.album = None
+
+
+@pytest.mark.parametrize(
+    "move, expected_target",
+    [
+        pytest.param(move_by_reverse_assignment, [1, 2, 3, 4], id="reverse_assignment"),
+        pytest.param(
+            move_while_iterating_listed_tracks, [1, 2, 3, 4], id="iterating_listed"
+        ),
+        pytest.param(clear_while_iterating_listed_tracks, [], id="clearing_listed"),
+    ],
+)
+def test_moving_every_track_out_of_one_album(move, expected_target):
+    album, tracks = album_with_tracks(count=4)
+    target = Album(id=2)
+
+    move(tracks=tracks, target=target)
+
+    assert pks(album.tracks) == []
+    assert pks(target.tracks) == expected_target
+
+
+@pytest.mark.parametrize(
+    "index, expected_popped, expected_left",
+    [
+        pytest.param(0, 1, [3], id="before_moved"),
+        pytest.param(1, 2, [1, 3], id="moved"),
+        pytest.param(2, 3, [1], id="after_moved"),
+    ],
+)
+def test_popping_from_held_list_after_a_track_moved(
+    index, expected_popped, expected_left
+):
+    album, tracks = album_with_tracks(count=3)
+    listed = album.tracks
+    tracks[1].album = Album(id=2)
+
+    popped = listed.pop(index)
+
+    assert popped.pk == expected_popped
+    assert pks(album.tracks) == expected_left
+
+
+@pytest.mark.parametrize(
+    "copier",
+    [
+        pytest.param(lambda model: model.model_copy(), id="model_copy"),
+        pytest.param(copy.deepcopy, id="deepcopy"),
+    ],
+)
+def test_copying_album_after_a_track_moved(copier):
+    album, tracks = album_with_tracks(count=2)
+    tracks[0].album = Album(id=2)
+
+    copied = copier(album)
+
+    assert pks(copied.tracks) == [2]
+
+
+@pytest.mark.asyncio
+async def test_unlinking_track_of_album_reloaded_without_it():
+    album = await Album(id=1).save()
+    track = Track(id=1, album=album)
+    await album.load_all()
+
+    track.album = None
+
+    assert pks(album.tracks) == []
+
+
+@pytest.mark.asyncio
+async def test_unlinking_profile_of_user_reloaded_without_it():
+    user = await User(id=1).save()
+    profile = Profile(id=1, user=user)
+    await user.load_all()
+
+    profile.user = None
+
+    assert user.profile is None
+
+
+@pytest.mark.asyncio
+async def test_to_field_set_by_value_of_same_country_keeps_address_listed():
+    country = await Country(id=1, iso="pl").save()
+    address = await Address(id=1, country=country).save()
+
+    address.country = "pl"
+
+    assert pks(country.addresses) == [1]
+    assert address.country.iso == "pl"
+
+
+COPIERS = [
+    pytest.param(lambda model: model.model_copy(), id="model_copy"),
+    pytest.param(copy.copy, id="copy"),
+    pytest.param(copy.deepcopy, id="deepcopy"),
+]
+
+
+@pytest.mark.parametrize("copier", COPIERS)
+@pytest.mark.parametrize(
+    "new_album", [pytest.param(2, id="other_album"), pytest.param(None, id="none")]
+)
+def test_reassigning_copy_of_track_keeps_original_listed(copier, new_album):
+    album, tracks = album_with_tracks(count=2)
+    copied = copier(tracks[0])
+
+    copied.album = None if new_album is None else Album(id=new_album)
+
+    assert pks(album.tracks) == [1, 2]
+    assert tracks[0].album is album
+
+
+@pytest.mark.parametrize("copier", COPIERS)
+@pytest.mark.parametrize(
+    "new_user", [pytest.param(2, id="other_user"), pytest.param(None, id="none")]
+)
+def test_reassigning_copy_of_profile_keeps_original_linked(copier, new_user):
+    user = User(id=1)
+    profile = Profile(id=1, user=user)
+    copied = copier(profile)
+
+    copied.user = None if new_user is None else User(id=new_user)
+
+    assert related_pk(user, "profile") == 1
+    assert profile.user is user

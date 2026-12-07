@@ -314,6 +314,14 @@ len(book.author.books)  # -> 1, still only `book`
 Relation edits through a shallow copy act on the shared related models.
 To edit relations independently, use `model_copy(deep=True)`.
 
+Setting a relation of the copy to another model or to `None` leaves the original listed.
+
+```python
+copied = book.model_copy()
+copied.author = other_author
+book in book.author.books  # -> True
+```
+
 A deep copy (`model_copy(deep=True)`) copies the related models too, each one once.
 The copies are related to each other, and none of them refers to an original model.
 
