@@ -64,7 +64,9 @@ class Relation(Generic[T]):
         self,
         manager: "RelationsManager",
         type_: RelationType,
-        field: "ForeignKeyField",
+        field_name: str,
+        to: type["T"],
+        through: Optional[type["Model"]] = None,
     ) -> None:
         """
         Initialize the Relation and keep the related models either as instances of
@@ -76,17 +78,20 @@ class Relation(Generic[T]):
         :type manager: RelationsManager
         :param type_: type of the relation
         :type type_: RelationType
-        :param field: relation field of the owner this relation keeps
-        :type field: ForeignKeyField
+        :param field_name: name of the relation field
+        :type field_name: str
+        :param to: model to which relation leads to
+        :type to: type[Model]
+        :param through: model through which relation goes for m2m relations
+        :type through: type[Model]
         """
         self.manager = manager
         self._owner: "Model" = manager.owner
         self._type: RelationType = type_
-        self._field = field
         self._to_remove: set = set()
-        self.to: type["T"] = cast(type["T"], field.to)
-        self._through: Optional[type["Model"]] = getattr(field, "through", None)
-        self.field_name: str = field.name
+        self.to: type["T"] = to
+        self._through = through
+        self.field_name: str = field_name
         # ``RelationProxy`` is built lazily on the first reverse/m2m use
         # (``add`` / ``get`` / ``_clean_related``) to avoid the per-model
         # allocation when the relation is never read.
@@ -184,6 +189,16 @@ class Relation(Generic[T]):
                 self._to_remove.update(missing)
             return self.related_models.index(child)
 
+    def _relation_field(self) -> "ForeignKeyField":
+        """
+        :return: the owner's field of this relation, looked up on demand so
+            relations do not keep a reference to it
+        :rtype: ForeignKeyField
+        """
+        return cast(
+            "ForeignKeyField", self._owner.ormar_config.model_fields[self.field_name]
+        )
+
     def _unlink_replaced(self, previous: "Model", new: "Model") -> None:
         """
         Unlinks the owner from ``previous``, the model this relation held, when
@@ -199,7 +214,7 @@ class Relation(Generic[T]):
         :param new: model, or weak proxy to one, that replaces it
         :type new: Model
         """
-        field = self._field
+        field = self._relation_field()
         if field.to_field is not None and not field.virtual:
             link = field.link
             if link.values_for(related=previous) == link.values_for(related=new):
@@ -216,7 +231,8 @@ class Relation(Generic[T]):
         :type previous: Model
         """
         previous._orm.unlink(
-            name=self._field.get_related_name(), child=referent(self._owner)
+            name=self._relation_field().get_related_name(),
+            child=referent(self._owner),
         )
 
     def unlink(self, child: "Model") -> None:
@@ -381,7 +397,11 @@ class Relation(Generic[T]):
         if self._to_remove:
             self._clean_related()
         copied: Relation = Relation(
-            manager=manager, type_=self._type, field=self._field
+            manager=manager,
+            type_=self._type,
+            field_name=self.field_name,
+            to=self.to,
+            through=self._through,
         )
         related = self.related_models
         if is_dead_proxy(related):

@@ -207,7 +207,11 @@ class RelationsManager:
         if field is None:
             return None
         relation = Relation(
-            manager=self, type_=RELATION_TYPE_BY_KIND[field.kind], field=field
+            manager=self,
+            type_=RELATION_TYPE_BY_KIND[field.kind],
+            field_name=field.name,
+            to=field.to,
+            through=getattr(field, "through", None),
         )
         self._relations[name] = relation
         return relation
