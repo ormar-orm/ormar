@@ -1613,8 +1613,8 @@ REGRESSION_TRAILS = {
             ),
         ],
     ),
-    # a hand ``insert()`` left the index cache stale: unlinking a child dropped
-    # another one
+    # a hand ``insert()`` left the index cache stale, pointing the keys at the
+    # entries before the insert
     "insert_first_then_unlink": (
         MEMORY,
         [
@@ -1728,8 +1728,9 @@ REGRESSION_TRAILS = {
             ),
         ],
     ),
-    # the key of a row listed twice went with its first entry, leaving the
-    # twin unlisted
+    # guards the first-wins index cache: when the first entry of a row listed
+    # twice moves out, its key goes to the twin (``_pass_key_on``), so the
+    # twin stays listed
     "twin_listed_by_hand_keeps_its_row_when_first_unlinked": (
         MEMORY,
         [
