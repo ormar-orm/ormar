@@ -57,6 +57,10 @@ RELATION_TYPE_BY_KIND = {
 """Type of the relation registered for a relation field, by the field's kind."""
 
 
+_UNSET = object()
+"""Marks a key not read yet, as None is a key too."""
+
+
 class Relation(Generic[T]):
     """
     Keeps related Models and handles adding/removing of the children.
@@ -653,8 +657,7 @@ class Relation(Generic[T]):
             return
         owner = referent(value=self._owner)
         back_name = field.get_related_name()
-        forward = cast("ForeignKeyField", field.to.ormar_config.model_fields[back_name])
-        key = forward.parent_key(parent=owner)
+        key: Any = _UNSET
         entries = (
             list.__iter__(related) if isinstance(related, RelationProxy) else (related,)
         )
@@ -668,6 +671,9 @@ class Relation(Generic[T]):
                 and type(relation.related_models) in ProxyTypes
                 and referent(value=relation.related_models) is owner
             ):
+                if key is _UNSET:
+                    # read once, and only when a child refers to the owner
+                    key = relation._relation_field().parent_key(parent=owner)
                 relation._parent_key = key
 
     def __repr__(self) -> str:  # pragma no cover
