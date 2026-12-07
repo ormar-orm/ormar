@@ -1,5 +1,5 @@
 import copy
-from typing import TYPE_CHECKING, Any, Generic, Iterable, Iterator, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Iterable, Optional, TypeVar
 
 from typing_extensions import SupportsIndex
 
@@ -84,51 +84,23 @@ class RelationProxy(Generic[T], list[T]):
 
         return self._related_field_name
 
-    def _drop_pending(self) -> None:
-        """
-        Removes the entries of children that moved to another parent and still
-        wait to leave the list (see ``Relation._clean_related``), so a proxy
-        held across such moves reads and edits the list as the relation lists
-        it::
-
-            tracks = album.tracks
-            track.album = other_album
-            tracks.insert(0, new_track)  # positions count without ``track``
-        """
-        if self.relation._to_remove:
-            self.relation._clean_related()
-
-    # the reads below check for pending removals inline, as they are hot paths
     def __getitem__(self, item: Any) -> "T":  # type: ignore
-        if self.relation._to_remove:
-            self.relation._clean_related()
-        return list.__getitem__(self, item)
+        return super().__getitem__(item)
 
-    def __len__(self) -> int:
-        if self.relation._to_remove:
-            self.relation._clean_related()
-        return list.__len__(self)
-
-    def __iter__(self) -> Iterator["T"]:
-        if self.relation._to_remove:
-            self.relation._clean_related()
-        return list.__iter__(self)
-
-    def __reversed__(self) -> Iterator["T"]:
-        self._drop_pending()
-        return super().__reversed__()
+    # The edits below are plain list edits by position. Positions count the
+    # entries of children that moved out and wait to leave the list, as reads
+    # of a proxy held across the move show them (see ``Relation._edit``).
 
     def __setitem__(self, index: Any, value: Any) -> None:
-        self._drop_pending()
-        super().__setitem__(index, value)
+        self.relation._edit(
+            edited=self, edit=lambda: list.__setitem__(self, index, value)
+        )
 
     def __delitem__(self, index: Any) -> None:
-        self._drop_pending()
-        super().__delitem__(index)
+        self.relation._edit(edited=self, edit=lambda: list.__delitem__(self, index))
 
     def __iadd__(self, other: Iterable["T"]) -> "RelationProxy[T]":  # type: ignore[override,misc]
-        self._drop_pending()
-        return super().__iadd__(other)
+        return self.relation._edit(edited=self, edit=lambda: list.__iadd__(self, other))
 
     def insert(self, index: SupportsIndex, item: "T") -> None:
         """
@@ -139,8 +111,7 @@ class RelationProxy(Generic[T], list[T]):
         :param item: The generic item of the list
         :type item: T
         """
-        self._drop_pending()
-        super().insert(index, item)
+        self.relation._edit(edited=self, edit=lambda: list.insert(self, index, item))
 
     def extend(self, items: Iterable["T"]) -> None:
         """
@@ -149,22 +120,19 @@ class RelationProxy(Generic[T], list[T]):
         :param items: items to add at the end
         :type items: Iterable[T]
         """
-        self._drop_pending()
-        super().extend(items)
+        self.relation._edit(edited=self, edit=lambda: list.extend(self, items))
 
     def sort(self, *args: Any, **kwargs: Any) -> None:
         """
         Sorts the list in place, like ``list.sort``.
         """
-        self._drop_pending()
-        super().sort(*args, **kwargs)
+        self.relation._edit(edited=self, edit=lambda: list.sort(self, *args, **kwargs))
 
     def reverse(self) -> None:
         """
         Reverses the list in place, like ``list.reverse``.
         """
-        self._drop_pending()
-        super().reverse()
+        self.relation._edit(edited=self, edit=lambda: list.reverse(self))
 
     def append(self, item: "T") -> None:
         """
@@ -230,7 +198,7 @@ class RelationProxy(Generic[T], list[T]):
         """
         Drops ``item`` from the index cache, so it no longer counts as listed,
         and returns its position; the owning relation removes the entry from
-        the list later (see ``Relation._clean_related``). Only ``item`` itself
+        the list later (see ``Relation._drop_pending``). Only ``item`` itself
         is forgotten, not another instance of its row.
 
         The cached position is checked first, in O(1). When it is out of date
@@ -255,30 +223,24 @@ class RelationProxy(Generic[T], list[T]):
         ):
             del self._relation_cache[key]
             return position
-        if not is_same_row(stored=cached, key=key):
+        position = self._find_by_identity(item=item)
+        if position is not None and not is_same_row(stored=cached, key=key):
+            # the key pointed at a stale position, not at another instance
             del self._relation_cache[key]
-        return self._find_by_identity(item=item)
+        return position
 
-    def _drop_positions(self, positions: set[int]) -> None:
+    def _kept_entries(self, positions: set[int]) -> list["T"]:
         """
-        Removes the entries at ``positions`` and the dead weak references in
-        place, in one pass, and rebuilds the index cache.
-
-        :param positions: positions of the entries to remove
+        :param positions: positions of the entries to leave out
         :type positions: set[int]
+        :return: the entries not at ``positions``, without dead weak references
+        :rtype: list[T]
         """
-        kept: list["T"] = []
-        cache: dict[int, int] = {}
-        for position, entry in enumerate(list.__iter__(self)):
-            if position in positions:
-                continue
-            try:
-                cache[entry.__hash__()] = len(kept)
-            except ReferenceError:
-                continue
-            kept.append(entry)
-        list.__setitem__(self, slice(None), kept)
-        self._relation_cache = cache
+        return [
+            entry
+            for position, entry in enumerate(list.__iter__(self))
+            if position not in positions and referent(entry) is not None
+        ]
 
     def index(self, item: T, *args: Any) -> int:
         """
@@ -287,7 +249,6 @@ class RelationProxy(Generic[T], list[T]):
         :param item: The item to get the index of
         :type item: "T"
         """
-        self._drop_pending()
         return self._relation_cache[item.__hash__()]
 
     def _get_list_of_missing_weakrefs(self) -> set[int]:
@@ -315,28 +276,39 @@ class RelationProxy(Generic[T], list[T]):
         :return: The item at the provided index
         :rtype: "T"
         """
-        self._drop_pending()
+        return self.relation._edit(edited=self, edit=lambda: self._pop_at(index=index))
+
+    def _pop_at(self, index: SupportsIndex) -> T:
+        """
+        Pops the entry at ``index`` and shifts the index cache of the later
+        entries.
+
+        :param index: The index to pop
+        :type index: SupportsIndex
+        :return: The item at the provided index
+        :rtype: "T"
+        """
         position = range(list.__len__(self))[index]
-        item = list.__getitem__(self, position)
-
-        # Try to delete it, but do it a long way
-        # if weakly-referenced thing doesn't exist
+        cache = self._relation_cache
         try:
-            self._relation_cache.pop(item.__hash__())
+            key = list.__getitem__(self, position).__hash__()
+            if cache.get(key) == position:
+                del cache[key]
         except ReferenceError:
-            for hash_, idx in self._relation_cache.items():
+            for hash_, idx in cache.items():
                 if idx == position:
-                    self._relation_cache.pop(hash_)
+                    del cache[hash_]
                     break
-
         for idx in range(position + 1, list.__len__(self)):
             try:
-                self._relation_cache[list.__getitem__(self, idx).__hash__()] -= 1
+                key = list.__getitem__(self, idx).__hash__()
             except ReferenceError:
                 # a dead weak reference has no key to shift
                 continue
+            if cache.get(key) == idx:
+                cache[key] = idx - 1
 
-        return super().pop(position)
+        return list.pop(self, position)
 
     def __contains__(self, item: object) -> bool:
         """
@@ -540,7 +512,6 @@ class RelationProxy(Generic[T], list[T]):
         if self.type_ == ormar.RelationType.MULTIPLE:
             await self.queryset_proxy.delete_through_instance(item)
 
-        self._drop_pending()
         self.pop(self._relation_cache[item.__hash__()])
 
         relation_name = self.related_field_name
