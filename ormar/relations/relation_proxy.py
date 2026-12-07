@@ -98,17 +98,21 @@ class RelationProxy(Generic[T], list[T]):
         if self.relation._to_remove:
             self.relation._clean_related()
 
+    # the reads below check for pending removals inline, as they are hot paths
     def __getitem__(self, item: Any) -> "T":  # type: ignore
-        self._drop_pending()
-        return super().__getitem__(item)
+        if self.relation._to_remove:
+            self.relation._clean_related()
+        return list.__getitem__(self, item)
 
     def __len__(self) -> int:
-        self._drop_pending()
-        return super().__len__()
+        if self.relation._to_remove:
+            self.relation._clean_related()
+        return list.__len__(self)
 
     def __iter__(self) -> Iterator["T"]:
-        self._drop_pending()
-        return super().__iter__()
+        if self.relation._to_remove:
+            self.relation._clean_related()
+        return list.__iter__(self)
 
     def __reversed__(self) -> Iterator["T"]:
         self._drop_pending()
