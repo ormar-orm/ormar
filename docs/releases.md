@@ -223,7 +223,7 @@
 
     The relation bookkeeping of each model held itself in a reference cycle, so a dropped model kept its related models alive until Python's cyclic garbage collector ran: `del author` after `select_related("books")` left all the books in memory until then. The back-references are weak now, and a dropped model, its relations and its related models are freed by reference counting as soon as the last reference to them is gone. Deep copies (`copy.deepcopy()`, `model_copy(deep=True)`) still hold each other strongly and wait for the collector. Pickling a relation list (`author.books`) gives a plain list of its models, like `copy.copy()`. The internal `relation` attribute of a relation list or its queryset proxy (`author.books.relation`) raises `ReferenceError` once the model that owns the relation is gone; the public methods behave as before.
 
-    A child the dropped parent held, e.g. `book = author.books[0]; del author`, keeps its foreign key: `book.author` reads a pk-only `Author` with the key the author had last, like a book loaded without `select_related()`, and `update()`, `upsert()`, `bulk_update()`, `model_dump()` and a FastAPI `response_model` keep it instead of writing or showing `None`.
+    A child the dropped parent held, e.g. `book = author.books[0]; del author`, keeps its foreign key: `book.author` reads a pk-only `Author` with the key the author had last, like a book loaded without `select_related()`, and `update()`, `upsert()`, `bulk_update()`, `model_dump()` and a FastAPI `response_model` keep it instead of writing or showing `None`. Holding a shallow copy of the book (`copy.copy()`, `model_copy()`) keeps its author alive.
 
 * **Rows of models without relations are built in one tight loop**
 

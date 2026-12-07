@@ -706,6 +706,62 @@ def test_hash_follows_the_key_set_through_pk(
     assert hash(model) == hash(same_row)
 
 
+def held_author() -> tuple:
+    author = Author(id=1, books=[Book(id=1)])
+    return author, author.books[0], "id", 1, "author"
+
+
+def held_author_through_pk() -> tuple:
+    author, book, _, key, field_name = held_author()
+    return author, book, "pk", key, field_name
+
+
+def held_country() -> tuple:
+    country = Country(id=1, iso="PL", cities=[City(id=1)])
+    return country, country.cities[0], "iso", "PL", "country"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(held_author, id="key-field"),
+        pytest.param(held_author_through_pk, id="pk"),
+        pytest.param(held_country, id="to-field-target"),
+    ],
+)
+def test_setting_the_same_key_leaves_the_hash_and_the_children(
+    build: Callable[[], tuple], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent, child, name, value, field_name = build()
+    expected = key_values(model=child, field_name=field_name)
+    before = hash(parent)
+    pushed: list = []
+    monkeypatch.setattr(
+        parent._orm, "refresh_children_keys", lambda: pushed.append(name)
+    )
+
+    setattr(parent, name, value)
+    after = hash(parent)
+    del parent
+    gc.collect()
+
+    assert pushed == []
+    assert after == before
+    assert key_values(model=child, field_name=field_name) == expected
+
+
+def test_setting_the_key_target_of_a_model_without_pk_updates_its_hash() -> None:
+    country = Country(iso="PL", cities=[City(id=1)])
+    city = country.cities[0]
+    hash(country)
+
+    country.iso = "DE"
+
+    assert hash(country) == hash(Country(iso="DE"))
+    assert city in country.cities
+    assert key_values(model=city, field_name="country") == {"country": "DE"}
+
+
 def test_relation_list_finds_a_child_whose_key_was_set_through_pk() -> None:
     author = Author(id=1, books=[Book(id=1)])
     book = author.books[0]
