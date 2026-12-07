@@ -20,6 +20,7 @@ class RelationMixin:
         ormar_config: OrmarConfig
         _related_names: Optional[set]
         _through_names: Optional[set]
+        _deferred_relation_names: Optional[frozenset[str]]
         _related_fields: Optional[list]
         _related_field_map: Optional[dict[str, ForeignKeyField]]
         get_name: Callable
@@ -102,6 +103,25 @@ class RelationMixin:
 
         cls._through_names = related_names
         return related_names
+
+    @classmethod
+    def extract_deferred_relation_names(cls) -> frozenset[str]:
+        """
+        Extracts names of reverse relations whose related models require this
+        model as their parent (a not nullable foreign key back to it), so their
+        dict values can only be built once this model is validated.
+        Stores them in cls._deferred_relation_names, which callers read first.
+
+        :return: names of relations built after validation
+        :rtype: frozenset[str]
+        """
+        deferred_names = frozenset(
+            name
+            for name, field in cls.ormar_config.model_fields.items()
+            if field.required_back_reference
+        )
+        cls._deferred_relation_names = deferred_names
+        return deferred_names
 
     @classmethod
     def extract_related_names(cls) -> set[str]:

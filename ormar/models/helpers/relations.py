@@ -101,6 +101,9 @@ def reset_relation_caches(model: type["Model"]) -> None:
     model._related_fields = None
     model._related_field_map = None
     model._through_names = None
+    model._relation_field_names = None
+    model._allowed_kwarg_names = None
+    model._deferred_relation_names = None
     model._trusted_rows = None
     model._renames_columns = None
     model._save_layout = None
@@ -259,6 +262,7 @@ def register_reverse_model_fields(model_field: "ForeignKeyField") -> None:
             orders_by=model_field.related_orders_by,
             skip_field=model_field.skip_reverse,
             one_to_one=model_field.one_to_one,
+            required_back_reference=None if model_field.nullable else model_field.name,
         )
     if not model_field.skip_reverse:
         reverse_field = related_model_fields[related_name]
