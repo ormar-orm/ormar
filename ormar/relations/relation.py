@@ -400,7 +400,7 @@ class Relation(Generic[T]):
                 # otherwise grow the list without bound
                 self._drop_pending()
                 proxy = cast("RelationProxy", self.related_models)
-            proxy.add_entry(item=child)
+            proxy._append_entry(item=child)
             self._owner.__dict__[relation_name] = proxy
             return
         entry = list.__getitem__(proxy, existing_index)
@@ -484,7 +484,7 @@ class Relation(Generic[T]):
             entry, position = record
             previous = proxy.find_entry(entry=entry, position=position)
             if previous is not None and previous != index:
-                proxy.remove_at(index=previous)
+                proxy._pop_entry(index=previous)
                 index -= previous < index
                 self._note_dead_first(proxy=proxy)
         if not pending:
@@ -507,7 +507,7 @@ class Relation(Generic[T]):
         else:
             position = self._find_existing(child)
             if position is not None:
-                self.related_models.remove_at(index=position)  # type: ignore
+                self.related_models._pop_entry(index=position)  # type: ignore
 
     def get(self) -> Optional[Union[list["Model"], "Model"]]:
         """

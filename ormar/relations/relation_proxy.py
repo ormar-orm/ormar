@@ -119,12 +119,14 @@ class RelationProxy(Generic[T], list[T]):
         :param item: The generic item of the list
         :type item: T
         """
-        self.add_entry(item=item)
+        self._append_entry(item=item)
+        self._hand_edited(before=None)
 
-    def add_entry(self, item: Any) -> None:
+    def _append_entry(self, item: Any) -> None:
         """
         Appends the entry of a child to the list and gives its row a key when
-        the row is not listed yet.
+        the row is not listed yet. Used by the relation itself; ``append`` is
+        the same edit made by hand.
 
         :param item: model, or weak proxy to one, to list
         :type item: Any
@@ -217,26 +219,31 @@ class RelationProxy(Generic[T], list[T]):
 
     def _edit(self, change: Callable[[], Any]) -> None:
         """
-        Applies a plain list edit made by hand, then calls ``_edited`` with the
-        entries listed before it. A hand edit changes only the list in
-        memory: it neither links nor unlinks children.
+        Applies a plain list edit made by hand, then calls ``_hand_edited``
+        with the entries listed before it. A hand edit changes only the list
+        in memory: it neither links nor unlinks children.
 
         :param change: the edit of the list
         :type change: Callable[[], Any]
         """
         before = list.copy(self)
         change()
-        self._edited(before=before)
+        self._hand_edited(before=before)
 
-    def _edited(self, before: list) -> None:
+    def _hand_edited(self, before: Optional[list]) -> None:
         """
-        Runs after every plain list edit made by hand, the one place that
-        knows the entries before and after it: re-indexes the list.
+        Runs after every plain list edit made by hand, and only then: the
+        relation's own changes use ``_append_entry`` and ``_pop_entry``.
+        An edit that moves or replaces entries passes the entries listed
+        before it, and the list is re-indexed in O(n). ``append`` and ``pop``
+        keep the index cache right themselves, in O(1), and pass None.
 
-        :param before: the entries listed before the edit
-        :type before: list
+        :param before: the entries listed before the edit, None for
+            ``append`` and ``pop``
+        :type before: Optional[list]
         """
-        self._reindex(before=before)
+        if before is not None:
+            self._reindex(before=before)
 
     def _reindex(self, before: list) -> None:
         """
@@ -460,15 +467,18 @@ class RelationProxy(Generic[T], list[T]):
         :return: The item at the provided index
         :rtype: "T"
         """
-        return self.remove_at(index=index)
+        popped = self._pop_entry(index=index)
+        self._hand_edited(before=None)
+        return popped
 
-    def remove_at(self, index: SupportsIndex) -> T:
+    def _pop_entry(self, index: SupportsIndex) -> T:
         """
         Removes the entry at ``index`` and keeps the index cache right: the
         key of the removed entry goes, or moves to a later entry of its row,
         and the keys of the later entries move down by one, so removing the
         last entry is O(1). A dead weak reference at or after ``index`` has no
-        key to look up, so the list is re-indexed instead, in O(n).
+        key to look up, so the list is re-indexed instead, in O(n). Used by the
+        relation itself; ``pop`` is the same edit made by hand.
 
         :param index: position of the entry, negative counts from the end
         :type index: SupportsIndex
@@ -734,7 +744,7 @@ class RelationProxy(Generic[T], list[T]):
         if self.type_ == ormar.RelationType.MULTIPLE:
             await self.queryset_proxy.delete_through_instance(item)
 
-        self.remove_at(index=self._relation_cache[item.__hash__()])
+        self._pop_entry(index=self._relation_cache[item.__hash__()])
 
         relation_name = self.related_field_name
         relation = item._orm._get(relation_name)
