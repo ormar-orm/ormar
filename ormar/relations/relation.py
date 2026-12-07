@@ -499,7 +499,10 @@ class Relation(Generic[T]):
         :return: related model/models if set
         :rtype: Optional[Union[list[Model], Model]]
         """
-        self._drop_pending()
+        # the same check as in ``_drop_pending``, made here first as every
+        # read of the relation passes through, and nothing is pending mostly
+        if self._to_remove:
+            self._drop_pending()
         if self._type == RelationType.PRIMARY and is_dead_proxy(self.related_models):
             self.related_models = None
             self._owner.__dict__.pop(self.field_name, None)
