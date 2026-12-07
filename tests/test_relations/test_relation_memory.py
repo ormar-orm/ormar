@@ -420,6 +420,11 @@ async def pickle_round_trip() -> tuple:
     return (author, pickle.loads(pickle.dumps(author)))
 
 
+async def pickle_relation_list() -> tuple:
+    author = await Author.objects.select_related("books").get()
+    return (author, pickle.loads(pickle.dumps(author.books)))
+
+
 async def model_dump_json() -> tuple:
     author = await Author.objects.select_related("books").get()
     return (author, author.model_dump_json())
@@ -498,6 +503,7 @@ async def model_copy_deep() -> tuple:
         pytest.param(create_with_parent, id="create-with-parent"),
         pytest.param(bulk_create_with_parent, id="bulk-create-with-parent"),
         pytest.param(pickle_round_trip, id="pickle-round-trip"),
+        pytest.param(pickle_relation_list, id="pickle-relation-list"),
         pytest.param(model_dump_json, id="model-dump-json"),
         pytest.param(copy_copy, id="copy-copy"),
         pytest.param(model_copy, id="model-copy"),
@@ -734,7 +740,7 @@ async def test_proxy_of_held_owner_loads_related_models(
 
 
 @pytest.mark.asyncio
-async def test_pickled_relation_proxy_unpickles_detached() -> None:
+async def test_pickled_relation_proxy_unpickles_as_a_plain_list() -> None:
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             await seed_rows()
@@ -742,8 +748,7 @@ async def test_pickled_relation_proxy_unpickles_detached() -> None:
 
             restored = pickle.loads(pickle.dumps(author.books))
 
-            # weak handles are pickled as the objects they point to, so the
-            # restored list holds copies of the books with copies of the author
+            assert type(restored) is list
             assert [book.id for book in restored] == [1, 2, 3]
             assert [book.author.id for book in restored] == [1, 1, 1]
             assert all(

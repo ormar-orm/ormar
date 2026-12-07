@@ -310,6 +310,18 @@ class RelationProxy(Generic[T], list[T]):
             copy.deepcopy(model, memo) for model in self if not is_dead_proxy(model)
         ]
 
+    def __reduce__(self) -> tuple[type[list], tuple[list["T"]]]:
+        """
+        A relation proxy belongs to the relation of its owner, so it is
+        pickled as a plain list of the related models (see ``__copy__``)::
+
+            pickle.loads(pickle.dumps(author.books))  # -> [Book(...), Book(...)]
+
+        :return: how to rebuild the proxy: a list of the related models
+        :rtype: tuple[type[list], tuple[list[T]]]
+        """
+        return list, (self.__copy__(),)
+
     def _clear(self) -> None:
         self._relation_cache.clear()
         super().clear()
