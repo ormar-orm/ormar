@@ -114,8 +114,8 @@ class AiosqliteAdapter(DriverAdapter):
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Stream rows of a statement, fetching ``batch_size`` rows at a time.
-        No execution lock is taken: aiosqlite has none, as it runs every call
-        in order on its own thread.
+        No execution lock is taken, aiosqlite runs every call in order on its
+        own thread.
 
         :param raw: pooled raw connection
         :type raw: Any
