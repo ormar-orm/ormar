@@ -201,6 +201,10 @@
 
     On MySQL and PostgreSQL `database.transaction()` stayed in autocommit, so a rollback undid nothing. It now opens a real transaction.
 
+* **Transaction completion waits for native statements** ([#2054](https://github.com/ormar-orm/ormar/issues/2054))
+
+    Tasks sharing a transaction (`asyncio.gather()` inside `database.transaction()`) run their statements on its connection one at a time. The final `COMMIT` or `ROLLBACK` did not wait for them, so it could overlap a statement still running: asyncmy failed with `Command Out of Sync`, aiomysql with `readexactly()` errors and asyncpg with `InterfaceError`. On every driver the transaction now ends and gives its connection back only after the running statement. A statement of another task that waits for the connection after that fails instead of running outside of the transaction, where PostgreSQL and SQLite kept its writes.
+
 * **`values_list(flatten=True)` counts the returned fields**
 
     Flattening without fields now works when only one field is left (e.g. after `exclude_fields()`). A many to many path like `"tags__name"` without `exclude_through=True` raises `QueryDefinitionError` that suggests it, instead of silently returning the through model ids, and `values_list("tags", flatten=True)` raises `QueryDefinitionError` instead of `IndexError`.
