@@ -636,24 +636,11 @@ class Relation(Generic[T]):
         field.register_relation(model=parent, child=referent(value=self._owner))
         return True
 
-    def refresh_parent_key(self, parent: "Model") -> None:
-        """
-        Keeps the new key of ``parent`` when this relation refers to it weakly
-        and its key (or the ``to_field`` it is referenced by) changed.
-
-        :param parent: the parent whose key changed
-        :type parent: Model
-        """
-        related = self.related_models
-        if type(related) in ProxyTypes and referent(value=related) is parent:
-            self._parent_key = self._relation_field().parent_key(parent=parent)
-
     def refresh_children_keys(self, field: "ForeignKeyField") -> None:
         """
         Passes the new key of the owner to the children this reverse relation
         holds, so a child referring to the owner weakly keeps the current key
-        (see ``refresh_parent_key``). Many-to-many relations hold no such
-        children.
+        (see ``get``). Many-to-many relations hold no such children.
 
         :param field: the owner's field of this reverse relation
         :type field: ForeignKeyField
@@ -666,13 +653,22 @@ class Relation(Generic[T]):
             return
         owner = referent(value=self._owner)
         back_name = field.get_related_name()
+        forward = cast("ForeignKeyField", field.to.ormar_config.model_fields[back_name])
+        key = forward.parent_key(parent=owner)
         entries = (
             list.__iter__(related) if isinstance(related, RelationProxy) else (related,)
         )
         for entry in entries:
             # weak entries are children holding the owner themselves
-            if type(entry) not in ProxyTypes:
-                entry._orm.refresh_parent_key(name=back_name, parent=owner)
+            if type(entry) in ProxyTypes:
+                continue
+            relation = entry._orm._relations.get(back_name)
+            if (
+                relation is not None
+                and type(relation.related_models) in ProxyTypes
+                and referent(value=relation.related_models) is owner
+            ):
+                relation._parent_key = key
 
     def __repr__(self) -> str:  # pragma no cover
         if self._pending is not None:

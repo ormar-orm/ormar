@@ -706,19 +706,40 @@ def test_hash_follows_the_key_set_through_pk(
     assert hash(model) == hash(same_row)
 
 
-def held_author() -> tuple:
+class SameKeySet(NamedTuple):
+    """A parent holding a child, and a field of the parent set to its value."""
+
+    parent: Any
+    child: Any
+    name: str
+    value: Any
+    field_name: str
+
+
+def held_author() -> SameKeySet:
     author = Author(id=1, books=[Book(id=1)])
-    return author, author.books[0], "id", 1, "author"
+    return SameKeySet(
+        parent=author,
+        child=author.books[0],
+        name="id",
+        value=1,
+        field_name="author",
+    )
 
 
-def held_author_through_pk() -> tuple:
-    author, book, _, key, field_name = held_author()
-    return author, book, "pk", key, field_name
+def held_author_through_pk() -> SameKeySet:
+    return held_author()._replace(name="pk")
 
 
-def held_country() -> tuple:
+def held_country() -> SameKeySet:
     country = Country(id=1, iso="PL", cities=[City(id=1)])
-    return country, country.cities[0], "iso", "PL", "country"
+    return SameKeySet(
+        parent=country,
+        child=country.cities[0],
+        name="iso",
+        value="PL",
+        field_name="country",
+    )
 
 
 @pytest.mark.parametrize(
@@ -730,7 +751,7 @@ def held_country() -> tuple:
     ],
 )
 def test_setting_the_same_key_leaves_the_hash_and_the_children(
-    build: Callable[[], tuple], monkeypatch: pytest.MonkeyPatch
+    build: Callable[[], SameKeySet], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     parent, child, name, value, field_name = build()
     expected = key_values(model=child, field_name=field_name)

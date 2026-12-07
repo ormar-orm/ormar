@@ -534,10 +534,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         if name in self.ormar_config.model_fields:
             self.__setattr_fields__.add(name)
         if prev_hash is not None:
-            object.__setattr__(self, "__cached_hash__", None)
-            new_hash = hash(self)
-            if prev_hash != new_hash:
-                self._update_relation_cache(prev_hash, new_hash)
+            self._rehash(prev_hash=prev_hash)
 
     def _set_referenced_field(self, name: str, value: Any) -> None:
         """
@@ -569,15 +566,27 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         current = self.__dict__.get(name)
         if name != "pk" and current == previous and self.pk is not None:
             return
-        key_changed = False
-        if prev_hash is not None:
-            object.__setattr__(self, "__cached_hash__", None)
-            new_hash = hash(self)
-            if prev_hash != new_hash:
-                self._update_relation_cache(prev_hash, new_hash)
-                key_changed = True
-        if key_changed or current != previous:
+        key_changed = prev_hash is not None and self._rehash(prev_hash=prev_hash)
+        # a model without registered relations holds no children
+        if (key_changed or current != previous) and self._orm._relations:
             self._orm.refresh_children_keys()
+
+    def _rehash(self, prev_hash: int) -> bool:
+        """
+        Recomputes the hash after a change that may have changed it, and moves
+        the entries of this model in the relation caches when it did.
+
+        :param prev_hash: hash before the change
+        :type prev_hash: int
+        :return: whether the hash changed
+        :rtype: bool
+        """
+        object.__setattr__(self, "__cached_hash__", None)
+        new_hash = hash(self)
+        if prev_hash == new_hash:
+            return False
+        self._update_relation_cache(prev_hash, new_hash)
+        return True
 
     def __getattr__(self, item: str) -> Any:
         """
