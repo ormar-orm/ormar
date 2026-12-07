@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union, cast
 from weakref import proxy
 
 from ormar.relations.relation import RELATION_TYPE_BY_KIND, Relation
@@ -82,15 +82,39 @@ class RelationsManager:
             field, parent, child
         )
 
-        # print('adding parent', parent.get_name(), child.get_name(), child_name)
         parent_relation = parent._orm._get(child_name)
         if parent_relation:
             parent_relation.add(child)  # type: ignore
 
-        # print('adding child', child.get_name(), parent.get_name(), to_name)
         child_relation = child._orm._get(to_name)
         if child_relation:
             child_relation.add(parent)
+
+    def detach(self, name: str) -> None:
+        """
+        Sets the relation with given name to ``None`` when it holds one model,
+        and removes the owner from the other side of that model, so
+        ``album.tracks`` no longer lists ``track`` after ``track.album = None``.
+        Relations holding many models are left unchanged.
+
+        :param name: name of the relation
+        :type name: str
+        """
+        cast(Relation, self._get(name)).detach()
+
+    def unlink(self, name: str, child: "Model") -> None:
+        """
+        Removes ``child``, a model that moved to another parent or to ``None``,
+        from the relation with given name (see ``Relation.unlink``).
+
+        :param name: name of the relation
+        :type name: str
+        :param child: model that no longer points at the owner
+        :type child: Model
+        """
+        relation = self._get(name)
+        if relation is not None:
+            relation.unlink(child=child)
 
     def remove(
         self, name: str, child: Union["NewBaseModel", type["NewBaseModel"]]

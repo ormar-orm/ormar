@@ -128,6 +128,10 @@
 
 ### 🐛 Fixes
 
+* **Setting a foreign key to `None` or to another parent updates the previous parent** ([#1919](https://github.com/ormar-orm/ormar/issues/1919))
+
+    `track.album = None`, `track.album = other_album`, `other_album.tracks = [track]` or `Album(tracks=[track])` left the track in the already loaded `album.tracks`. It is removed from there now; one to one relations go through the same path. Only the instance the album lists is removed, so reassigning a copy of the track, or another instance of its row, leaves `album.tracks` unchanged. Reading `album.tracks` and serializing the album (FastAPI `response_model` included) leave the track out. The list object taken before the move, e.g. `tracks = album.tracks` or the list in `dict(album)`, may still show the track until `album.tracks` is read again, and is a detached copy from then on, so later edits to it do not reach `album.tracks` (serializing or pickling the album counts as such a read); moving a track out and back before that changes nothing. A required foreign key set to `None` is cleared too, so `update()` or `save()` raises `ModelPersistenceError` instead of saving the previous parent again. Thanks to @moneebullah25 for the fix ([#1920](https://github.com/ormar-orm/ormar/pull/1920)).
+
 * **A required foreign key to the model itself no longer recurses without end** ([#2061](https://github.com/ormar-orm/ormar/issues/2061))
 
     `Node(parent=1)` with a `nullable=False` foreign key to `Node`, and loading such rows from the database, raised `RecursionError`, as the key-only parent got a placeholder parent of its own, which got another one. The same happened for a cycle of required relations (`Chicken.egg` and `Egg.chicken`). The key-only parent now leaves its required relation back to a model already in the chain as `None`.
