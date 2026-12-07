@@ -260,8 +260,8 @@ class RelationProxy(Generic[T], list[T]):
                 continue
             except TypeError:
                 raise TypeError(
-                    f"unhashable type: '{type(entry).__name__}' cannot be listed "
-                    "in a relation"
+                    "Relation lists only hold models, got unhashable "
+                    f"'{type(entry).__name__}'"
                 ) from None
         return taken
 
@@ -313,6 +313,7 @@ class RelationProxy(Generic[T], list[T]):
         dead: list[tuple[int, int]] = []
         keys_of_dead: Optional[dict[int, int]] = None
         may_repeat = False
+        leaving: set[int] = set()
         for position, entry in enumerate(list.__iter__(self)):
             try:
                 key = entry.__hash__()
@@ -326,6 +327,13 @@ class RelationProxy(Generic[T], list[T]):
             if pending is None or pending.keeps(entry):
                 if cache.setdefault(key, position) != position:
                     may_repeat = True
+            elif key in leaving:
+                may_repeat = True
+            else:
+                leaving.add(key)
+        if leaving and not leaving.isdisjoint(cache):
+            # an entry waiting to leave may come back (see ``relist``)
+            may_repeat = True
         for dead_key, position in dead:
             cache.setdefault(dead_key, position)
         self._relation_cache = cache
@@ -398,12 +406,14 @@ class RelationProxy(Generic[T], list[T]):
         if listed is not None:
             self._may_repeat = True
 
-    def _pass_key_on(self, key: int, start: int, leaving: Any) -> None:
+    def _pass_key_on(
+        self, key: int, start: int, leaving: Any, stop: Optional[int] = None
+    ) -> None:
         """
-        Hands ``key``, just dropped from the cache, to the next entry of its
-        row from ``start`` on that stays listed, so the row is still found
-        when it is listed twice. Runs only when the list may list a row twice
-        (``_may_repeat``), in O(n); otherwise it is a no-op.
+        Hands ``key`` to the first entry of its row between ``start`` and
+        ``stop`` that stays listed, so the row is still found when it is listed
+        twice. Runs only when the list may list a row twice (``_may_repeat``),
+        in O(n); otherwise it is a no-op, as is finding no such entry.
 
         :param key: key of the row
         :type key: int
@@ -412,11 +422,14 @@ class RelationProxy(Generic[T], list[T]):
         :param leaving: the model leaving the list, whose other entries leave
             with it and do not take the key, or None
         :type leaving: Any
+        :param stop: position to search up to, the end of the list for None
+        :type stop: Optional[int]
         """
         if not self._may_repeat:
             return
         pending = self._pending()
-        for position in range(start, list.__len__(self)):
+        end = list.__len__(self) if stop is None else stop
+        for position in range(start, end):
             entry = list.__getitem__(self, position)
             try:
                 if entry.__hash__() != key:
@@ -524,8 +537,17 @@ class RelationProxy(Generic[T], list[T]):
         :rtype: Optional[int]
         """
         found = self.find_entry(entry=entry, position=position)
-        if found is not None:
-            self._relation_cache[item.__hash__()] = found
+        if found is None:
+            return None
+        key = item.__hash__()
+        cache = self._relation_cache
+        cached = cache.get(key)
+        if cached is not None:
+            self._may_repeat = True
+        if cached is None or cached > found:
+            cache[key] = found
+            # an entry of the row listed by hand before it may stay listed too
+            self._pass_key_on(key=key, start=0, leaving=None, stop=found)
         return found
 
     def position_of(self, item: Any) -> Optional[int]:

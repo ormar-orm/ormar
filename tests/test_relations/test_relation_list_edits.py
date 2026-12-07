@@ -586,6 +586,34 @@ def test_a_row_listed_twice_stays_listed_after_the_list_is_read_again():
     assert [track.pk for track in world.album.tracks] == [3, 2]
 
 
+def test_a_child_listed_again_by_hand_while_waiting_to_leave_keeps_its_first_entry():
+    world = World()
+    world.tracks[0].album = None
+    world.edited.insert(0, world.tracks[0])
+
+    world.tracks[0].album = world.album
+    world.edited.pop(1)
+
+    assert world.tracks[0] in world.edited
+    assert world.edited.index(world.tracks[0]) == 0
+    world.tracks[0].album = None
+    world.tracks[0].album = world.album
+    assert [track.pk for track in world.album.tracks] == [1, 2, 3]
+
+
+def test_a_child_coming_back_after_a_twin_was_keyed_keeps_the_twin_first():
+    world = World()
+    world.tracks[0].album = None
+    twin = Track(id=1)
+    world.edited.insert(0, twin)
+
+    world.tracks[0].album = world.album
+
+    assert world.edited.index(twin) == 0
+    assert listed(owner=world.album) == [1, 1, 2, 3]
+    assert cache_is_right(owner=world.album)
+
+
 def test_moving_a_collected_entry_by_hand_keeps_the_cache_right():
     world = world_with_collected_track()
 
@@ -628,7 +656,7 @@ class Unhashable:
 def test_listing_a_value_without_a_hash_raises_and_keeps_the_list(edit):
     world = World()
 
-    with pytest.raises(TypeError, match="Unhashable|dict"):
+    with pytest.raises(TypeError, match="Relation lists only hold models, got"):
         edit(world.edited)
 
     assert listed(owner=world.album) == [1, 2, 3]
@@ -769,7 +797,7 @@ async def loaded_post() -> tuple[Post, Tag]:
     """
     post = await Post(id=1).save()
     for tag_id in (1, 2, 3):
-        await post.tags.add(await Tag(id=tag_id).save())
+        await post.tags.add(item=await Tag(id=tag_id).save())
     await Tag(id=9).save()
     return (
         await Post.objects.select_related("tags").get(id=1),
