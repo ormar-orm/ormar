@@ -478,8 +478,11 @@ def test_key_change_skips_relations_not_listing_the_model(
     assert len(tree.leaves) == len(leaves)
     del tree.branches[0]
     unsaved.name = "again"
-    assert len(scans) == 1
-    assert scans[0] is tree.branches
+    assert scans == []
+    assert tree.branches.index(unsaved) == 0
+    copied = unsaved.model_copy()
+    copied.name = "copied"
+    assert scans == [tree.branches]
     assert tree.branches.index(unsaved) == 0
 
 

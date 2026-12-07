@@ -1444,11 +1444,11 @@ OPS = (
             ("pop_last", ""),
             ("append", ""),
             ("pop_negative", ""),
-            ("del_first", "del leaves the index cache stale"),
-            ("insert_first", "insert() leaves the index cache stale"),
-            ("extend", "extend() leaves the index cache stale"),
-            ("setitem_first", "item assignment leaves the index cache stale"),
-            ("iadd", "+= raises RelationshipInstanceError"),
+            ("del_first", ""),
+            ("insert_first", ""),
+            ("extend", ""),
+            ("setitem_first", ""),
+            ("iadd", ""),
         )
     ),
     *(
@@ -1467,8 +1467,11 @@ OPS = (
             ),
             (
                 "listed_in_memory",
-                "a new pk of an instance an in-memory list change linked leaves"
-                " the index cache of the list stale",
+                "a list does not learn of a new pk of an instance an in-memory"
+                " list change put in without linking it, as nothing links the"
+                " instance back to the list, so its index cache keeps the old"
+                " key (a documented limitation); a twin of the instance linked"
+                " to the owner is left unlisted as with change_pk_twin",
             ),
         )
     ),
@@ -1567,6 +1570,199 @@ REGRESSION_TRAILS = {
                     "pop_first",
                     None,
                 ),
+            ),
+        ],
+    ),
+    # a hand ``del`` left the index cache stale: linking a listed child again
+    # raised IndexError
+    "del_first_then_relink": (
+        MEMORY,
+        [
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=2, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="del_first",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "del_first",
+                    None,
+                ),
+            ),
+            Step(
+                op_name="reassign",
+                args=(
+                    Ref(model_name="Track", pk=2, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+        ],
+    ),
+    # a hand ``insert()`` left the index cache stale, pointing the keys at the
+    # entries before the insert
+    "insert_first_then_unlink": (
+        MEMORY,
+        [
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="insert_first",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "insert_first",
+                    Ref(model_name="Track", pk=2, twin=0),
+                ),
+            ),
+            Step(
+                op_name="unlink",
+                args=(Ref(model_name="Track", pk=1, twin=0), "album", None),
+            ),
+        ],
+    ),
+    # item assignment left the key of the replaced child in the index cache
+    "setitem_first_then_pop": (
+        MEMORY,
+        [
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=2, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="setitem_first",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "setitem_first",
+                    Ref(model_name="Track", pk=3, twin=0),
+                ),
+            ),
+            Step(
+                op_name="pop_first",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "pop_first",
+                    None,
+                ),
+            ),
+        ],
+    ),
+    # ``+=`` raised RelationshipInstanceError; a child listed by hand is listed
+    # once when linked
+    "iadd_then_attach_it": (
+        MEMORY,
+        [
+            Step(
+                op_name="iadd",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "iadd",
+                    Ref(model_name="Track", pk=2, twin=0),
+                ),
+            ),
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=2, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+        ],
+    ),
+    # a child listed by ``extend()`` is listed once when linked
+    "extend_then_attach_it": (
+        MEMORY,
+        [
+            Step(
+                op_name="extend",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "extend",
+                    Ref(model_name="Track", pk=2, twin=0),
+                ),
+            ),
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=2, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+        ],
+    ),
+    # guards the first-wins index cache: when the first entry of a row listed
+    # twice moves out, its key goes to the twin (``_pass_key_on``), so the
+    # twin stays listed
+    "twin_listed_by_hand_keeps_its_row_when_first_unlinked": (
+        MEMORY,
+        [
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+            Step(op_name="make_twin", args=(Ref(model_name="Track", pk=1, twin=0),)),
+            Step(
+                op_name="append",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "append",
+                    Ref(model_name="Track", pk=1, twin=1),
+                ),
+            ),
+            Step(
+                op_name="attach_twin",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=1),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="unlink",
+                args=(Ref(model_name="Track", pk=1, twin=0), "album", None),
             ),
         ],
     ),

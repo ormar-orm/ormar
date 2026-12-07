@@ -188,6 +188,16 @@ class Relation(Generic[T]):
         self._owner.__dict__[self.field_name] = proxy
         self._pending = None
 
+    def pending_of(self, proxy: RelationProxy) -> Optional[PendingEntries]:
+        """
+        :param proxy: a list of this relation
+        :type proxy: RelationProxy
+        :return: the entries of ``proxy`` waiting to leave it, None when none
+            waits or when the relation no longer uses ``proxy``
+        :rtype: Optional[PendingEntries]
+        """
+        return self._pending if self.related_models is proxy else None
+
     def has_pending(self) -> bool:
         """
         :return: whether some entries wait to leave the list on the next read
@@ -374,26 +384,43 @@ class Relation(Generic[T]):
             self._owner.__dict__[relation_name] = child
             return
         proxy = self._ensure_proxy()
-        # ``_find_existing`` is the membership check *plus* a dead-weakref
-        # probe — when a hash collision lands on a stale entry we need that
-        # probe to note it in ``_pending`` so the next ``get()`` triggers
-        # ``_drop_pending``.
-        existing_index = self._find_existing(child)
-        if self._pending is not None:
-            existing_index = self._keep_pending(
-                proxy=proxy, child=child, existing_index=existing_index
-            )
-        if existing_index is None:
-            pending = self._pending
-            if pending is not None and pending.fill_most_of(listed=list.__len__(proxy)):
-                # new children moving out without a read in between would
-                # otherwise grow the list without bound
-                self._drop_pending()
-                proxy = cast("RelationProxy", self.related_models)
-            proxy.append(child)
-            self._owner.__dict__[relation_name] = proxy
-            return
-        entry = list.__getitem__(proxy, existing_index)
+        reindexed = False
+        while True:
+            try:
+                # ``_find_existing`` is the membership check *plus* a
+                # dead-weakref probe — when a hash collision lands on a stale
+                # entry we need that probe to note it in ``_pending`` so the
+                # next ``get()`` triggers ``_drop_pending``.
+                existing_index = self._find_existing(child)
+                if self._pending is not None:
+                    existing_index = self._keep_pending(
+                        proxy=proxy, child=child, existing_index=existing_index
+                    )
+                if existing_index is None:
+                    pending = self._pending
+                    if pending is not None and pending.fill_most_of(
+                        listed=list.__len__(proxy)
+                    ):
+                        # new children moving out without a read in between
+                        # would otherwise grow the list without bound
+                        self._drop_pending()
+                        proxy = cast("RelationProxy", self.related_models)
+                    proxy._append_entry(item=child)
+                    self._owner.__dict__[relation_name] = proxy
+                    return
+                index: int = existing_index
+                entry = list.__getitem__(proxy, index)
+                break
+            except IndexError:
+                # The key of the row points past the end of the list: the pk
+                # of a model listed by hand, not linked, changed and its entry
+                # was removed, so the list never learnt of it. The first read
+                # of the stale position raises, before anything changed:
+                # re-index and look the child up once more.
+                if reindexed:
+                    raise
+                reindexed = True
+                proxy._reindex(before=list.copy(proxy))
         if entry is child:
             return
         # ``type(...) in ProxyTypes`` is ``is_proxy`` inlined for this hot path
@@ -402,7 +429,7 @@ class Relation(Generic[T]):
             # was registered first (it was built with the owner as its parent):
             # the strong reference keeps it alive. A dead proxy's slot goes to
             # the new child instead of being cleaned up with it.
-            list.__setitem__(proxy, existing_index, child)
+            list.__setitem__(proxy, index, child)
 
     def _keep_pending(
         self, proxy: RelationProxy, child: "Model", existing_index: Optional[int]
@@ -474,7 +501,7 @@ class Relation(Generic[T]):
             entry, position = record
             previous = proxy.find_entry(entry=entry, position=position)
             if previous is not None and previous != index:
-                proxy.pop(index=previous)
+                proxy._pop_entry(index=previous)
                 index -= previous < index
                 self._note_dead_first(proxy=proxy)
         if not pending:
@@ -497,7 +524,7 @@ class Relation(Generic[T]):
         else:
             position = self._find_existing(child)
             if position is not None:
-                self.related_models.pop(position)  # type: ignore
+                self.related_models._pop_entry(index=position)  # type: ignore
 
     def get(self) -> Optional[Union[list["Model"], "Model"]]:
         """

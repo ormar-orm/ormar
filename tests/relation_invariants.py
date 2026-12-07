@@ -246,14 +246,16 @@ def expected_cache(entries: list) -> dict[int, int]:
     """
     :param entries: entries of a relation list
     :type entries: list
-    :return: the index cache matching the live entries
+    :return: the index cache matching the live entries: the key of each row
+        points at the first entry of that row
     :rtype: dict[int, int]
     """
-    return {
-        hash(referent(value=entry)): index
-        for index, entry in enumerate(entries)
-        if referent(value=entry) is not None
-    }
+    cache: dict[int, int] = {}
+    for index, entry in enumerate(entries):
+        model = referent(value=entry)
+        if model is not None:
+            cache.setdefault(hash(model), index)
+    return cache
 
 
 def stale_caches(model: ormar.Model) -> dict[Slot, tuple[dict, dict]]:
