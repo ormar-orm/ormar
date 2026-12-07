@@ -144,9 +144,16 @@ async def test_nothing_lives_after_dropping_the_result(
     assert counter.live() == Counter()
 
 
-def test_nested_frozen_heap_keeps_the_outer_freeze() -> None:
+@pytest.mark.parametrize(
+    "frozen_before", [False, True], ids=["heap_unfrozen", "heap_frozen_before"]
+)
+def test_nested_frozen_heap_keeps_the_outer_freeze(frozen_before: bool) -> None:
+    gc.unfreeze()
+    if frozen_before:
+        gc.freeze()
     with frozen_heap():
         frozen = gc.get_freeze_count()
+        made_inside = [object() for _ in range(1000)]
         with frozen_heap():
             pass
         inner_left = gc.get_freeze_count()
@@ -154,4 +161,4 @@ def test_nested_frozen_heap_keeps_the_outer_freeze() -> None:
         True,
         True,
         0,
-    )
+    ), len(made_inside)

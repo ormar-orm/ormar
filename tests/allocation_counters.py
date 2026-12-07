@@ -100,6 +100,10 @@ class AllocationCounter:
         )
 
 
+FROZEN_BLOCKS = [0]
+"""Number of ``frozen_heap`` blocks open, nested ones included."""
+
+
 @contextmanager
 def frozen_heap() -> Iterator[None]:
     """
@@ -107,12 +111,19 @@ def frozen_heap() -> Iterator[None]:
     reach inside it, so a full collection there scans only the objects made
     in the block: fast in a large test process. Inside an outer frozen block
     the heap is left as the outer block set it.
+
+    Nesting is counted here, not read from ``gc.get_freeze_count()``: Python
+    3.12 starts with objects already frozen, and another test may leave some
+    frozen too. Leaving the outermost block unfreezes all of them, which only
+    makes them collectable again.
     """
-    frozen_before = gc.get_freeze_count() > 0
-    if not frozen_before:
+    outermost = FROZEN_BLOCKS[0] == 0
+    if outermost:
         gc.freeze()
+    FROZEN_BLOCKS[0] += 1
     try:
         yield
     finally:
-        if not frozen_before:
+        FROZEN_BLOCKS[0] -= 1
+        if outermost:
             gc.unfreeze()
