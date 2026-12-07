@@ -20,6 +20,7 @@ class RelationMixin:
 
         ormar_config: OrmarConfig
         _related_names: Optional[set]
+        _ordered_related_names: Optional[tuple[str, ...]]
         _through_names: Optional[set]
         _deferred_relation_names: Optional[frozenset[str]]
         _related_fields: Optional[list]
@@ -150,10 +151,36 @@ class RelationMixin:
         return deferred_names
 
     @classmethod
+    def extract_ordered_related_names(cls) -> tuple[str, ...]:
+        """
+        Returns the names of all relations declared on a model in the order of
+        its fields, reverse relations in the order their models were defined.
+        Cached in cls._ordered_related_names and reset together with
+        cls._related_names::
+
+            Book.extract_ordered_related_names()  # -> ("author", "publisher")
+
+        :return: related field names in field order
+        :rtype: tuple[str, ...]
+        """
+        ordered_names = cls._ordered_related_names
+        if ordered_names is None:
+            ordered_names = tuple(
+                name
+                for name, field in cls.ormar_config.model_fields.items()
+                if isinstance(field, BaseField)
+                and field.is_relation
+                and not field.is_through
+                and not field.skip_field
+            )
+            cls._ordered_related_names = ordered_names
+        return ordered_names
+
+    @classmethod
     def extract_related_names(cls) -> set[str]:
         """
-        Returns list of fields names for all relations declared on a model.
-        List is cached in cls._related_names for quicker access.
+        Returns set of fields names for all relations declared on a model.
+        Set is cached in cls._related_names for quicker access.
 
         :return: set of related fields names
         :rtype: set
@@ -161,15 +188,7 @@ class RelationMixin:
         if cls._related_names is not None:
             return cls._related_names
 
-        related_names = set()
-        for name, field in cls.ormar_config.model_fields.items():
-            if (
-                isinstance(field, BaseField)
-                and field.is_relation
-                and not field.is_through
-                and not field.skip_field
-            ):
-                related_names.add(name)
+        related_names = set(cls.extract_ordered_related_names())
         cls._related_names = related_names
 
         return related_names
