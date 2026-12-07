@@ -30,10 +30,27 @@ class RelationProxy(Generic[T], list[T]):
         field_name: str,
         data_: Any = None,
     ) -> None:
+        """
+        Builds the list of related models of a reverse or many to many relation.
+
+        :param relation: weak handle to the relation the proxy belongs to
+            (``Relation._weak_self``), so the proxy does not keep the relation
+            alive; it raises ``ReferenceError`` once the owner is gone
+        :type relation: Relation
+        :param type_: type of the relation
+        :type type_: RelationType
+        :param to: model the relation leads to
+        :type to: type[Model]
+        :param field_name: name of the relation field on the owner
+        :type field_name: str
+        :param data_: related models to hold, weak proxies to dead models are
+            skipped
+        :type data_: Any
+        """
         self.relation: "Relation[T]" = relation
         self.type_: "RelationType" = type_
         self.field_name = field_name
-        self._owner: "Model" = self.relation.manager.owner
+        self._owner: "Model" = relation._owner
         self._to: type["T"] = to
         self._queryset_proxy: Optional[QuerysetProxy[T]] = None
         self._related_field_name: Optional[str] = None
@@ -292,6 +309,18 @@ class RelationProxy(Generic[T], list[T]):
         return [
             copy.deepcopy(model, memo) for model in self if not is_dead_proxy(model)
         ]
+
+    def __reduce__(self) -> tuple[type[list], tuple[list["T"]]]:
+        """
+        A relation proxy belongs to the relation of its owner, so it is
+        pickled as a plain list of the related models (see ``__copy__``)::
+
+            pickle.loads(pickle.dumps(author.books))  # -> [Book(...), Book(...)]
+
+        :return: how to rebuild the proxy: a list of the related models
+        :rtype: tuple[type[list], tuple[list[T]]]
+        """
+        return list, (self.__copy__(),)
 
     def _clear(self) -> None:
         self._relation_cache.clear()
