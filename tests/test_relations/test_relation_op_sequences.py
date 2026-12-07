@@ -788,7 +788,9 @@ async def mutate_list(
     """
     Change a relation list in memory only. The links it takes out or puts in
     become one-sided and are exempt from the symmetry check: every held
-    instance of a row taken out keeps its link to the owner row, and must.
+    instance of a row taken out keeps its link to the owner row, and must:
+    the links are collected before the change, so one the change drops is
+    reported as a vanished exemption.
 
     :param world: world of the sequence
     :type world: World
@@ -806,6 +808,12 @@ async def mutate_list(
     field = owner.ormar_config.model_fields[list_name]
     back_name = field.get_related_name()
     before = listed_by_row(owner=owner, list_name=list_name)
+    linking_back = [
+        (item, target)
+        for item in world.instances(model_cls=field.to)
+        for target in held_models(model=item, relation_name=back_name)
+        if row_key(model=target) == row_key(model=owner)
+    ]
     LIST_MUTATIONS[mutation_name].apply(
         owner, list_name, getattr(owner, list_name), extra
     )
@@ -823,10 +831,8 @@ async def mutate_list(
             back_name=list_name,
             target=weakref.ref(target),
         )
-        for item in world.instances(model_cls=field.to)
+        for item, target in linking_back
         if row_key(model=item) in removed
-        for target in held_models(model=item, relation_name=back_name)
-        if row_key(model=target) == row_key(model=owner)
     )
     world.exempt_links.extend(
         ExemptLink(
@@ -1028,18 +1034,24 @@ class ListChange(NamedTuple):
     :param pick: which items of ``item_picks`` the change takes
     :param reload_item: load the item again from the database before the change
     :param writes: whether the item rows are written (and compared after)
+    :param links_row: whether the item holds an instance of the owner row after
     """
 
     apply: Callable[[Any, Optional[ormar.Model]], Awaitable[Any]]
     pick: str
     reload_item: bool = False
     writes: bool = True
+    links_row: bool = False
 
 
 LIST_CHANGES = {
-    "add": ListChange(apply=lambda items, item: items.add(item), pick="addable"),
+    "add": ListChange(
+        apply=lambda items, item: items.add(item), pick="addable", links_row=True
+    ),
     "add_twin": ListChange(
-        apply=lambda items, item: items.add(item), pick="addable_twin"
+        apply=lambda items, item: items.add(item),
+        pick="addable_twin",
+        links_row=True,
     ),
     "add_move": ListChange(apply=lambda items, item: items.add(item), pick="moving"),
     "remove": ListChange(apply=lambda items, item: items.remove(item), pick="listed"),
@@ -1169,7 +1181,8 @@ async def change_list(
     item: Optional[ormar.Model],
 ) -> list[ormar.Model]:
     """
-    Change a relation list in the database.
+    Change a relation list in the database. A change linking the item checks
+    it holds an instance of the owner row after.
 
     :param world: world of the sequence
     :type world: World
@@ -1194,6 +1207,13 @@ async def change_list(
     )
     world.hold(models=touched)
     await change.apply(items, target)
+    back_name = owner.ormar_config.model_fields[list_name].get_related_name()
+    assert not change.links_row or row_key(model=owner) in {
+        row_key(model=model)
+        for model in held_models(
+            model=cast(ormar.Model, target), relation_name=back_name
+        )
+    }, f"{change_name} left the item without the owner row"
     return touched if change.writes else []
 
 
@@ -1645,3 +1665,40 @@ async def test_exemption_lasts_until_the_target_links_back() -> None:
         ],
         [],
     )
+
+
+@pytest.mark.asyncio
+async def test_pop_dropping_the_kept_link_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def pop_and_unlink(
+        owner: ormar.Model, name: str, items: Any, extra: Optional[ormar.Model]
+    ) -> None:
+        items.pop(0).album = None
+
+    monkeypatch.setitem(
+        LIST_MUTATIONS,
+        "pop_unlinking",
+        ListMutation(apply=pop_and_unlink, min_length=1, grows=False),
+    )
+    world = World(kind=MEMORY, rng=random.Random(0))
+    album = Album(id=1)
+    track = Track(id=1, album=album)
+    world.hold(models=[album, track])
+    await mutate_list(
+        world=world,
+        owner=album,
+        list_name="tracks",
+        mutation_name="pop_unlinking",
+        extra=None,
+    )
+    world.expire_exemptions(touched=set())
+    lost = Edge(
+        source=row_key(model=track),
+        field_name="album",
+        back_name="tracks",
+        target=row_key(model=album),
+    )
+    assert check_relations(
+        models=world.held, exempt_edges=world.exempt_edges()
+    ) == RelationReport(vanished_exemptions={lost})

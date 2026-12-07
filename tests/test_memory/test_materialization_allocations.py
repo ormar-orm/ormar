@@ -4,6 +4,7 @@ per related row, so the cost grows linearly with the rows, and nothing stays
 alive once the result is dropped and collected.
 """
 
+import gc
 from collections import Counter
 from typing import Any, Awaitable, Callable
 
@@ -11,7 +12,7 @@ import pytest
 import pytest_asyncio
 
 from tests import cross_check
-from tests.allocation_counters import AllocationCounter
+from tests.allocation_counters import AllocationCounter, frozen_heap
 from tests.lifespan import init_tests
 from tests.model_zoo import Album, Post, Tag, Track, zoo_config
 
@@ -141,3 +142,16 @@ async def test_nothing_lives_after_dropping_the_result(
     assert counter.live().total() > 0
     del result
     assert counter.live() == Counter()
+
+
+def test_nested_frozen_heap_keeps_the_outer_freeze() -> None:
+    with frozen_heap():
+        frozen = gc.get_freeze_count()
+        with frozen_heap():
+            pass
+        inner_left = gc.get_freeze_count()
+    assert (frozen > 0, inner_left == frozen, gc.get_freeze_count()) == (
+        True,
+        True,
+        0,
+    )
