@@ -267,7 +267,7 @@ class RelationProxy(Generic[T], list[T]):
         Pops the index off the list and returns it. By default,
         it pops off the element at index 0.
         This also clears the value from the relation cache and moves the
-        cache entries of the later entries down by one, in O(n).
+        cache entries of the later entries down by one.
 
         :param index: The index to pop
         :type index: SupportsIndex
@@ -275,15 +275,57 @@ class RelationProxy(Generic[T], list[T]):
         :rtype: "T"
         """
         position = range(list.__len__(self))[index]
-        cache = self._relation_cache
-        # keys are shifted through the cache, so the key of a dead weak
-        # reference, which has no hash to look it up by, moves with it
-        for key, idx in list(cache.items()):
-            if idx == position:
-                del cache[key]
-            elif idx > position:
-                cache[key] = idx - 1
+        self._forget_popped(position=position)
+        self._shift_after(position=position)
         return list.pop(self, position)
+
+    def _forget_popped(self, position: int) -> None:
+        """
+        Drops the cache entry of the entry at ``position``, which is popped:
+        its own key when the key points at this slot, or at a slot that does
+        not hold its row (a stale key after a plain list edit); a dead weak
+        reference has no key to look up, so the key pointing at the slot is
+        dropped.
+
+        :param position: position of the popped entry
+        :type position: int
+        """
+        cache = self._relation_cache
+        try:
+            key = list.__getitem__(self, position).__hash__()
+        except ReferenceError:
+            for hash_, idx in list(cache.items()):
+                if idx == position:
+                    del cache[hash_]
+            return
+        cached = cache.get(key)
+        if cached is None:
+            return
+        held = list.__getitem__(self, cached) if cached < list.__len__(self) else None
+        if cached == position or not is_same_row(stored=held, key=key):
+            del cache[key]
+
+    def _shift_after(self, position: int) -> None:
+        """
+        Moves the cache entries of the entries after ``position`` down by one,
+        by the key of each entry, so popping from the end stays O(1). From
+        the first dead weak reference on, which has no key to look up, every
+        later cache entry is moved instead.
+
+        :param position: position of the popped entry
+        :type position: int
+        """
+        cache = self._relation_cache
+        for idx in range(position + 1, list.__len__(self)):
+            try:
+                key = list.__getitem__(self, idx).__hash__()
+            except ReferenceError:
+                for hash_, cached in list(cache.items()):
+                    if cached >= idx:
+                        cache[hash_] = cached - 1
+                return
+            if cache.get(key) == idx:
+                cache[key] = idx - 1
 
     def __contains__(self, item: object) -> bool:
         """

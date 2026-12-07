@@ -1196,3 +1196,30 @@ def test_collected_tracks_around_a_moved_back_track_keep_the_cache(scenario, exp
     album, _ = scenario()
 
     assert cache_matches_list(album=album)
+
+
+@pytest.mark.parametrize(
+    "reorder",
+    [
+        pytest.param(lambda listed: listed.reverse(), id="reverse"),
+        pytest.param(lambda listed: listed.sort(key=lambda t: -t.id), id="sort"),
+    ],
+)
+def test_popping_after_reordering_held_list_unlists_only_popped_track(reorder):
+    album, tracks = album_with_tracks(count=4)
+    listed = album.tracks
+    reorder(listed)
+
+    listed.pop(0)
+
+    assert [track in album.tracks for track in tracks] == [True, True, True, False]
+
+
+def test_popping_every_track_from_the_end_keeps_the_cache_empty():
+    album, tracks = album_with_tracks(count=50)
+    listed = album.tracks
+
+    while listed:
+        listed.pop(list.__len__(listed) - 1)
+
+    assert album._orm._get("tracks").related_models._relation_cache == {}

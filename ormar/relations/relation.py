@@ -447,7 +447,7 @@ class Relation(Generic[T]):
         was appended to the list again by hand (``tracks.append(track)``)
         while its previous entry waited to leave: the record is cancelled and
         that previous entry is removed from the list now. A dead weak reference
-        left in the list is noted, as the record no longer drops it on a read.
+        first in the list is noted, as in ``_keep_pending``.
 
         :param proxy: the relation's proxy
         :type proxy: RelationProxy
@@ -466,9 +466,7 @@ class Relation(Generic[T]):
             if previous is not None and previous != index:
                 proxy.pop(index=previous)
                 index -= previous < index
-                if any(is_dead_proxy(value=entry) for entry in list.__iter__(proxy)):
-                    # the record no longer leaves the dead entries out on a read
-                    pending.add_dead()
+                self._note_dead_first(proxy=proxy)
         if not pending:
             self._pending = None
         return index
