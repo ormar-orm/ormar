@@ -156,6 +156,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         _orm_persisted: bool
         _orm_persisted_key: Any
         _related_names: Optional[set]
+        _ordered_related_names: Optional[tuple[str, ...]]
         _through_names: Optional[set]
         _related_names_hash: str
         _quick_access_fields: set
@@ -1464,11 +1465,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: current model dict with child models converted to dictionaries
         :rtype: dict
         """
-        related_names = self.extract_related_names()
         fields = filter_not_excluded_fields(
-            fields=[
-                name for name in self.ormar_config.model_fields if name in related_names
-            ],
+            fields=self.extract_ordered_related_names(),
             include=include,
             exclude=exclude,
         )
