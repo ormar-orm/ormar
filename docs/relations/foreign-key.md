@@ -30,6 +30,8 @@ By default it's child (source) `Model` name + s, like courses in snippet below:
 
 Reverse relation exposes API to manage related objects also from parent side.
 
+Setting the foreign key of a child to another parent or to `None` removes it from the previous parent's list, e.g. `course.department = None` from `department.courses`. A list held from before, e.g. `courses = department.courses`, may still show the course until `department.courses` is read again, and is a detached copy from then on: later edits to it do not reach `department.courses`.
+
 ### Skipping reverse relation
 
 If you are sure you don't want the reverse relation you can use `skip_reverse=True`

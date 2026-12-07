@@ -1,5 +1,5 @@
 import copy
-from typing import TYPE_CHECKING, Any, Generic, Iterable, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
 
 from typing_extensions import SupportsIndex
 
@@ -87,53 +87,6 @@ class RelationProxy(Generic[T], list[T]):
     def __getitem__(self, item: Any) -> "T":  # type: ignore
         return super().__getitem__(item)
 
-    # The edits below are plain list edits by position. Positions count the
-    # entries of children that moved out and wait to leave the list, as reads
-    # of a proxy held across the move show them (see ``Relation._edit``).
-
-    def __setitem__(self, index: Any, value: Any) -> None:
-        self.relation._edit(
-            edited=self, edit=lambda: list.__setitem__(self, index, value)
-        )
-
-    def __delitem__(self, index: Any) -> None:
-        self.relation._edit(edited=self, edit=lambda: list.__delitem__(self, index))
-
-    def __iadd__(self, other: Iterable["T"]) -> "RelationProxy[T]":  # type: ignore[override,misc]
-        return self.relation._edit(edited=self, edit=lambda: list.__iadd__(self, other))
-
-    def insert(self, index: SupportsIndex, item: "T") -> None:
-        """
-        Inserts an item into the list in place, like ``list.insert``.
-
-        :param index: position to insert at
-        :type index: SupportsIndex
-        :param item: The generic item of the list
-        :type item: T
-        """
-        self.relation._edit(edited=self, edit=lambda: list.insert(self, index, item))
-
-    def extend(self, items: Iterable["T"]) -> None:
-        """
-        Extends the list in place, like ``list.extend``.
-
-        :param items: items to add at the end
-        :type items: Iterable[T]
-        """
-        self.relation._edit(edited=self, edit=lambda: list.extend(self, items))
-
-    def sort(self, *args: Any, **kwargs: Any) -> None:
-        """
-        Sorts the list in place, like ``list.sort``.
-        """
-        self.relation._edit(edited=self, edit=lambda: list.sort(self, *args, **kwargs))
-
-    def reverse(self) -> None:
-        """
-        Reverses the list in place, like ``list.reverse``.
-        """
-        self.relation._edit(edited=self, edit=lambda: list.reverse(self))
-
     def append(self, item: "T") -> None:
         """
         Appends an item to the list in place
@@ -197,9 +150,9 @@ class RelationProxy(Generic[T], list[T]):
     def forget(self, item: "T") -> Optional[int]:
         """
         Drops ``item`` from the index cache, so it no longer counts as listed,
-        and returns its position; the owning relation removes the entry from
-        the list later (see ``Relation._drop_pending``). Only ``item`` itself
-        is forgotten, not another instance of its row.
+        and returns its position; the owning relation drops the entry from the
+        list on its next read (see ``Relation._drop_pending``). Only ``item``
+        itself is forgotten, not another instance of its row.
 
         The cached position is checked first, in O(1). When it is out of date
         (after a plain list edit like ``del proxy[0]``), ``item`` is looked up
@@ -229,18 +182,55 @@ class RelationProxy(Generic[T], list[T]):
             del self._relation_cache[key]
         return position
 
-    def _kept_entries(self, positions: set[int]) -> list["T"]:
+    def entries_without(self, pending: dict[int, tuple[Any, int]]) -> list["T"]:
         """
-        :param positions: positions of the entries to leave out
-        :type positions: set[int]
-        :return: the entries not at ``positions``, without dead weak references
+        Lists the entries kept on a read of the relation: without the entries
+        of children that moved out (``pending``, by the id of the model) and
+        without dead weak references.
+
+        :param pending: listed entry and its position, by the id of its model
+        :type pending: dict[int, tuple[Any, int]]
+        :return: entries to keep
         :rtype: list[T]
         """
-        return [
-            entry
-            for position, entry in enumerate(list.__iter__(self))
-            if position not in positions and referent(entry) is not None
-        ]
+        kept = []
+        for entry in list.__iter__(self):
+            model = referent(entry)
+            if model is not None and pending.get(id(model), (None,))[0] is not entry:
+                kept.append(entry)
+        return kept
+
+    def relist(self, item: "T", entry: Any, position: int) -> bool:
+        """
+        Lists ``item`` again under its key, when ``entry``, its entry that
+        waited to leave the list, is still in the list: at ``position``, or
+        found by identity in O(n) when plain list edits moved it.
+
+        :param item: model listed again
+        :type item: T
+        :param entry: the entry of ``item`` in the list
+        :type entry: Any
+        :param position: where the entry was when ``item`` moved out
+        :type position: int
+        :return: whether the entry is still listed
+        :rtype: bool
+        """
+        if (
+            position >= list.__len__(self)
+            or list.__getitem__(self, position) is not entry
+        ):
+            position = next(
+                (
+                    index
+                    for index, listed in enumerate(list.__iter__(self))
+                    if listed is entry
+                ),
+                -1,
+            )
+            if position < 0:
+                return False
+        self._relation_cache[item.__hash__()] = position
+        return True
 
     def index(self, item: T, *args: Any) -> int:
         """
@@ -270,18 +260,6 @@ class RelationProxy(Generic[T], list[T]):
         Pops the index off the list and returns it. By default,
         it pops off the element at index 0.
         This also clears the value from the relation cache.
-
-        :param index: The index to pop
-        :type index: SupportsIndex
-        :return: The item at the provided index
-        :rtype: "T"
-        """
-        return self.relation._edit(edited=self, edit=lambda: self._pop_at(index=index))
-
-    def _pop_at(self, index: SupportsIndex) -> T:
-        """
-        Pops the entry at ``index`` and shifts the index cache of the later
-        entries.
 
         :param index: The index to pop
         :type index: SupportsIndex

@@ -60,10 +60,10 @@ class Relation(Generic[T]):
     Keeps related Models and handles adding/removing of the children.
     """
 
-    _forgotten: Optional[dict[int, int]] = None
-    """Positions of the children in ``_to_remove`` that moved out, by the id of
-    the model (its key can change meanwhile), so one moving back keeps its
-    entry; built on the first such move."""
+    _pending: Optional[dict[int, tuple[Any, int]]] = None
+    """Entries of children that moved out and leave the list on its next read,
+    with their position then, by the id of the model; built on the first move.
+    The entry is kept so the id is not reused meanwhile."""
 
     def __init__(
         self,
@@ -130,7 +130,7 @@ class Relation(Generic[T]):
             related_models = cast("RelationProxy", self.related_models)
             related_models._clear()
             self._to_remove = set()
-            self._forgotten = None
+            self._pending = None
             self._owner.__dict__[self.field_name] = None
 
     @property
@@ -158,107 +158,29 @@ class Relation(Generic[T]):
 
     def _drop_pending(self) -> None:
         """
-        Drops the entries marked in ``_to_remove`` from the ``RelationProxy``:
-        dead weak references, and children that moved to another parent.
-        Marking them and dropping them at once, on the next read of the
-        relation, keeps moving many children out of one parent linear.
+        Drops the entries of children that moved to another parent and the
+        dead weak references from the ``RelationProxy``. Marking them and
+        dropping them at once, on the next read of the relation, keeps moving
+        many children out of one parent linear.
 
         The relation gets a new proxy, so a loop over the previous one keeps
-        its positions; a proxy held from before shows the moved children until
-        the relation is read again::
+        its positions::
 
             for track in album.tracks:
                 track.album = other_album
                 album.tracks  # the loop still visits every track
+
+        A proxy held from before shows the moved children until the relation is
+        read again, and is a detached copy afterwards.
         """
-        if not self._to_remove:
+        if not (self._to_remove or self._pending):
             return
         proxy = cast("RelationProxy", self.related_models)
-        proxy = self._new_proxy(data=proxy._kept_entries(positions=self._to_remove))
+        proxy = self._new_proxy(data=proxy.entries_without(pending=self._pending or {}))
         self.related_models = proxy
         self._owner.__dict__[self.field_name] = proxy
         self._to_remove = set()
-        self._forgotten = None
-
-    def _edit(self, edited: RelationProxy, edit: Callable[[], Any]) -> Any:
-        """
-        Runs ``edit``, a plain list edit by position of ``edited`` (``insert``,
-        ``pop``, ``del``, ``sort``...), keeping the marks in ``_to_remove`` on
-        the entries they were made for, wherever the edit moves them.
-
-        :param edited: the proxy edited
-        :type edited: RelationProxy
-        :param edit: the edit
-        :type edit: Callable[[], Any]
-        :return: what ``edit`` returns
-        :rtype: Any
-        """
-        if not self._to_remove or edited is not self.related_models:
-            return edit()
-        marked = self._occurrences(entries=edited, positions=self._to_remove)
-        result = edit()
-        moved = self._positions_of(entries=edited, occurrences=marked)
-        self._to_remove = set(moved.values())
-        if self._forgotten:
-            self._forgotten = {
-                key: moved[position]
-                for key, position in self._forgotten.items()
-                if position in moved
-            }
-        return result
-
-    @staticmethod
-    def _occurrences(
-        entries: RelationProxy, positions: set[int]
-    ) -> dict[tuple[int, int], int]:
-        """
-        Names the entries at ``positions`` by object and occurrence, as one
-        object can be listed twice (e.g. appended by hand).
-
-        :param entries: the list
-        :type entries: RelationProxy
-        :param positions: positions to name
-        :type positions: set[int]
-        :return: position by (object id, how many times it is listed before)
-        :rtype: dict[tuple[int, int], int]
-        """
-        ids = {id(list.__getitem__(entries, position)) for position in positions}
-        seen: dict[int, int] = {}
-        named = {}
-        for position, entry in enumerate(list.__iter__(entries)):
-            key = id(entry)
-            if key in ids:
-                occurrence = seen.get(key, 0)
-                seen[key] = occurrence + 1
-                if position in positions:
-                    named[(key, occurrence)] = position
-        return named
-
-    @staticmethod
-    def _positions_of(
-        entries: RelationProxy, occurrences: dict[tuple[int, int], int]
-    ) -> dict[int, int]:
-        """
-        :param entries: the list after an edit
-        :type entries: RelationProxy
-        :param occurrences: positions before the edit, named by ``_occurrences``
-        :type occurrences: dict[tuple[int, int], int]
-        :return: new position by position before the edit, for the named
-            entries still listed
-        :rtype: dict[int, int]
-        """
-        ids = {key for key, _ in occurrences}
-        seen: dict[int, int] = {}
-        moved = {}
-        for position, entry in enumerate(list.__iter__(entries)):
-            key = id(entry)
-            if key in ids:
-                occurrence = seen.get(key, 0)
-                seen[key] = occurrence + 1
-                previous = occurrences.get((key, occurrence))
-                if previous is not None:
-                    moved[previous] = position
-        return moved
+        self._pending = None
 
     def _find_existing(
         self, child: Union["NewBaseModel", type["NewBaseModel"]]
@@ -291,6 +213,8 @@ class Relation(Generic[T]):
 
     def _relation_field(self) -> "ForeignKeyField":
         """
+        Looks up the owner's field of this relation.
+
         :return: the owner's field of this relation, looked up on demand so
             relations do not keep a reference to it
         :rtype: ForeignKeyField
@@ -356,12 +280,13 @@ class Relation(Generic[T]):
                 self.related_models = None
                 self._owner.__dict__.pop(self.field_name, None)
             return
-        position = cast("RelationProxy", related).forget(item=child)
+        proxy = cast("RelationProxy", related)
+        position = proxy.forget(item=child)
         if position is not None:
-            self._to_remove.add(position)
-            if self._forgotten is None:
-                self._forgotten = {}
-            self._forgotten[id(referent(child))] = position
+            if self._pending is None:
+                self._pending = {}
+            entry = list.__getitem__(proxy, position)
+            self._pending[id(referent(entry))] = (entry, position)
 
     def detach(self) -> None:
         """
@@ -424,9 +349,9 @@ class Relation(Generic[T]):
         # ``_drop_pending``.
         existing_index = self._find_existing(child)
         if existing_index is None:
-            if self._forgotten and self._keep_pending(proxy=proxy, child=child):
+            if self._pending and self._keep_pending(proxy=proxy, child=child):
                 return
-            pending = len(self._to_remove)
+            pending = len(self._pending or ())
             if pending > 16 and pending * 2 > list.__len__(proxy):
                 # new children moving out without a read in between would
                 # otherwise grow the list without bound
@@ -461,14 +386,14 @@ class Relation(Generic[T]):
         :rtype: bool
         """
         model = referent(child)
-        position = cast(dict, self._forgotten).pop(id(model), None)
-        if position is None or position not in self._to_remove:
+        pending = cast(dict, self._pending)
+        entry, position = pending.get(id(model), (None, 0))
+        if referent(entry) is not model:
             return False
-        if referent(list.__getitem__(proxy, position)) is not model:
-            return False
-        self._to_remove.discard(position)
-        proxy._relation_cache[child.__hash__()] = position
-        return True
+        del pending[id(model)]
+        return cast("RelationProxy", proxy).relist(
+            item=child, entry=entry, position=position
+        )
 
     def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:
         """
@@ -501,7 +426,7 @@ class Relation(Generic[T]):
         """
         # the same check as in ``_drop_pending``, made here first as every
         # read of the relation passes through, and nothing is pending mostly
-        if self._to_remove:
+        if self._to_remove or self._pending:
             self._drop_pending()
         if self._type == RelationType.PRIMARY and is_dead_proxy(self.related_models):
             self.related_models = None

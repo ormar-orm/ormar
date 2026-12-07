@@ -8,6 +8,7 @@ import pytest_asyncio
 
 import ormar
 from ormar.exceptions import ModelPersistenceError
+from ormar.relations.utils import is_dead_proxy
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -815,7 +816,7 @@ def test_popping_from_held_list_after_a_track_moved_and_another_collected():
 
     popped = listed.pop(1)
 
-    assert popped is not None
+    assert is_dead_proxy(popped)
     assert pks(album.tracks) == [3]
 
 
@@ -880,7 +881,7 @@ def test_moving_a_track_back_after_its_key_changed_keeps_one_entry():
     assert pks(album.tracks) == [9, 2]
 
 
-def test_editing_held_list_keeps_the_mark_on_the_moved_entry_listed_twice():
+def test_moved_entry_listed_twice_by_hand_leaves_with_both_copies():
     album, tracks = album_with_tracks(count=3)
     listed = album.tracks
     tracks[0].album = Album(id=2)
@@ -888,7 +889,7 @@ def test_editing_held_list_keeps_the_mark_on_the_moved_entry_listed_twice():
 
     listed.pop(1)
 
-    assert pks(album.tracks) == [3, 1]
+    assert pks(album.tracks) == [3]
 
 
 def test_moving_new_tracks_out_without_reading_does_not_grow_the_list():
@@ -913,3 +914,14 @@ def test_moving_a_track_back_after_its_entry_was_replaced_lists_it_again():
     tracks[0].album = album
 
     assert 1 in pks(album.tracks)
+
+
+def test_held_list_is_detached_once_the_relation_is_read_again():
+    album, tracks = album_with_tracks(count=2)
+    listed = album.tracks
+    tracks[0].album = None
+    assert pks(album.tracks) == [2]
+
+    listed.append(Track(id=9))
+
+    assert pks(album.tracks) == [2]
