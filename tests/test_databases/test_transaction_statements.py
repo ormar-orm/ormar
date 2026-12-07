@@ -8,12 +8,12 @@ behaviour against the real servers is in ``test_mysql_transactions.py`` and
 
 import asyncio
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import pytest
 
-from ormar.databases.connection import DatabaseConnection
-from ormar.databases.native.adapters.base import execute_mutex
+from ormar.databases.connection import PENDING_RELEASES, DatabaseConnection
+from ormar.databases.native.adapters.base import execute_mutex, statements_waiting
 
 MYSQL = "mysql+asyncmy://user:pass@127.0.0.1:1/db"
 SQLITE = "sqlite+aiosqlite:///db.sqlite"
@@ -42,7 +42,7 @@ class FakeDriver:
         self.error: Any = None
 
     def cursor(self) -> FakeCursor:
-        return FakeCursor(self)
+        return FakeCursor(driver=self)
 
 
 class FakeAdaptedConnection:
@@ -50,10 +50,21 @@ class FakeAdaptedConnection:
         self._execute_mutex = asyncio.Lock()
 
 
+class FakeRecord:
+    """The pool's record of the connection, recording its invalidation."""
+
+    def __init__(self, sent: List[str]) -> None:
+        self.sent = sent
+
+    def invalidate(self) -> None:
+        self.sent.append("pooled connection invalidated")
+
+
 class FakeRaw:
     def __init__(self, driver: FakeDriver) -> None:
         self.driver_connection = driver
         self.dbapi_connection = FakeAdaptedConnection()
+        self._connection_record = FakeRecord(sent=driver.sent)
 
 
 class FakeSyncConnection:
@@ -72,11 +83,13 @@ class FakeConnection:
         self.sent: List[str] = []
         self.options: Dict[str, Any] = {}
         self.dialect = FakeDialect()
-        self.driver = FakeDriver(self.sent)
-        self.raw = FakeRaw(self.driver)
-        self.sync_connection = FakeSyncConnection(self.raw)
+        self.driver = FakeDriver(sent=self.sent)
+        self.raw = FakeRaw(driver=self.driver)
+        self.sync_connection = FakeSyncConnection(raw=self.raw)
         self.invalidated = False
         self.closed = False
+        # runs while the pool resets the connection on close
+        self.on_close: Optional[Callable[[], Awaitable[None]]] = None
 
     @property
     def lock(self) -> asyncio.Lock:
@@ -97,6 +110,8 @@ class FakeConnection:
         self.sync_connection._dbapi_connection = None
 
     async def close(self) -> None:
+        if self.on_close is not None:
+            await self.on_close()
         self.sent.append("close, locked" if self.lock.locked() else "close")
         self.closed = True
 
@@ -133,8 +148,8 @@ class FakeTransaction:
 )
 async def test_begin_transaction(url, options, sent, isolation):
     connection = FakeConnection()
-    database = DatabaseConnection(url, **options)
-    assert await database.begin_transaction(connection) == "transaction"
+    database = DatabaseConnection(url=url, **options)
+    assert await database.begin_transaction(connection=connection) == "transaction"
     assert connection.sent == sent
     assert connection.options.get("isolation_level") == isolation
 
@@ -150,7 +165,7 @@ async def test_begin_transaction(url, options, sent, isolation):
 )
 async def test_release_restores_autocommit_on_mysql(ended, sent):
     connection = FakeConnection()
-    database = DatabaseConnection(MYSQL)
+    database = DatabaseConnection(url=MYSQL)
     await database.release_transaction_connection(
         connection=connection, ended=ended, raise_errors=True
     )
@@ -162,7 +177,7 @@ async def test_release_restores_autocommit_on_mysql(ended, sent):
 @pytest.mark.parametrize("url", [SQLITE, POSTGRES])
 async def test_release_without_autocommit_switch_only_closes(url):
     connection = FakeConnection()
-    database = DatabaseConnection(url)
+    database = DatabaseConnection(url=url)
     await database.release_transaction_connection(
         connection=connection, ended=False, raise_errors=True
     )
@@ -173,7 +188,7 @@ async def test_release_without_autocommit_switch_only_closes(url):
 async def test_release_skips_invalidated_connection():
     connection = FakeConnection()
     await connection.invalidate()
-    await DatabaseConnection(MYSQL).release_transaction_connection(
+    await DatabaseConnection(url=MYSQL).release_transaction_connection(
         connection=connection, ended=True, raise_errors=True
     )
     assert connection.sent == ["close"]
@@ -184,7 +199,7 @@ async def test_release_skips_invalidated_connection():
 async def test_failed_restore_invalidates_connection(raise_errors):
     connection = FakeConnection()
     connection.driver.error = ConnectionError("lost")
-    database = DatabaseConnection(MYSQL)
+    database = DatabaseConnection(url=MYSQL)
     if raise_errors:
         with pytest.raises(ConnectionError):
             await database.release_transaction_connection(
@@ -209,9 +224,9 @@ async def test_failed_restore_invalidates_connection(raise_errors):
 )
 async def test_finish_ends_and_releases_under_the_lock(url, commit, sent):
     connection = FakeConnection()
-    await DatabaseConnection(url).finish_transaction(
+    await DatabaseConnection(url=url).finish_transaction(
         connection=connection,
-        transaction=FakeTransaction(connection),
+        transaction=FakeTransaction(connection=connection),
         commit=commit,
         raise_errors=True,
     )
@@ -223,7 +238,7 @@ class RollbackWithWaitingStatement(FakeTransaction):
     """Rolls back while a task sharing the connection waits for its lock."""
 
     def __init__(self, connection: FakeConnection) -> None:
-        super().__init__(connection)
+        super().__init__(connection=connection)
         self.statement_ran_after: List[str] = []
         self.statement: Any = None
 
@@ -241,8 +256,8 @@ class RollbackWithWaitingStatement(FakeTransaction):
 @pytest.mark.parametrize("url", [MYSQL, SQLITE, POSTGRES])
 async def test_finish_drops_connection_a_statement_waits_for(url):
     connection = FakeConnection()
-    transaction = RollbackWithWaitingStatement(connection)
-    await DatabaseConnection(url).finish_transaction(
+    transaction = RollbackWithWaitingStatement(connection=connection)
+    await DatabaseConnection(url=url).finish_transaction(
         connection=connection, transaction=transaction, commit=False, raise_errors=True
     )
     await transaction.statement
@@ -261,9 +276,9 @@ async def test_finish_drops_connection_a_statement_waits_for(url):
 async def test_finish_cancelled_waiting_for_the_lock_releases_after_it(url, sent):
     connection = FakeConnection()
     finish = asyncio.create_task(
-        DatabaseConnection(url).finish_transaction(
+        DatabaseConnection(url=url).finish_transaction(
             connection=connection,
-            transaction=FakeTransaction(connection),
+            transaction=FakeTransaction(connection=connection),
             commit=True,
             raise_errors=True,
         )
@@ -284,9 +299,9 @@ async def test_finish_ends_invalidated_connection_without_the_lock():
     connection = FakeConnection()
     lock = connection.lock
     await connection.invalidate()
-    await DatabaseConnection(MYSQL).finish_transaction(
+    await DatabaseConnection(url=MYSQL).finish_transaction(
         connection=connection,
-        transaction=FakeTransaction(connection),
+        transaction=FakeTransaction(connection=connection),
         commit=False,
         raise_errors=True,
     )
@@ -309,3 +324,76 @@ def test_driver_without_sqlalchemy_lock_gets_one_lock_per_connection():
     assert isinstance(lock, asyncio.Lock)
     assert execute_mutex(raw=raw) is lock
     assert execute_mutex(raw=other) is not lock
+
+
+@pytest.mark.asyncio
+async def test_finish_cancelled_again_while_waiting_still_releases():
+    connection = FakeConnection()
+    finish = asyncio.create_task(
+        DatabaseConnection(url=MYSQL).finish_transaction(
+            connection=connection,
+            transaction=FakeTransaction(connection=connection),
+            commit=True,
+            raise_errors=True,
+        )
+    )
+    async with connection.lock:
+        await asyncio.sleep(0)
+        # a cancel scope cancels the wait for the release too
+        for _ in range(2):
+            finish.cancel()
+            await asyncio.sleep(0)
+        with pytest.raises(asyncio.CancelledError):
+            await finish
+        assert connection.sent == []
+    await asyncio.gather(*PENDING_RELEASES)
+    assert connection.sent == ["ROLLBACK", "SET autocommit=1", "close, locked"]
+    assert not PENDING_RELEASES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [MYSQL, SQLITE, POSTGRES])
+async def test_statement_waiting_since_the_pool_reset_drops_pooled_connection(url):
+    connection = FakeConnection()
+    statements = []
+
+    async def statement() -> None:
+        async with connection.lock:
+            pass
+
+    async def let_statement_reach_the_lock() -> None:
+        statements.append(asyncio.create_task(statement()))
+        await asyncio.sleep(0)
+
+    connection.on_close = let_statement_reach_the_lock
+    await DatabaseConnection(url=url).finish_transaction(
+        connection=connection,
+        transaction=FakeTransaction(connection=connection),
+        commit=False,
+        raise_errors=True,
+    )
+    await statements[0]
+    assert connection.sent[-2:] == ["close, locked", "pooled connection invalidated"]
+    assert not connection.invalidated
+
+
+def test_lock_without_waiters_attribute_counts_as_waited_for():
+    lock = asyncio.Lock()
+    assert not statements_waiting(mutex=lock)
+    del lock._waiters
+    assert statements_waiting(mutex=lock)
+
+
+class DriverWithoutWeakReferences:
+    """A driver connection that cannot be referenced weakly, like asyncmy's."""
+
+    __slots__ = ()
+
+
+def test_driver_without_weak_references_gets_a_lock_of_its_own():
+    raw = SimpleNamespace(
+        dbapi_connection=object(), driver_connection=DriverWithoutWeakReferences()
+    )
+    lock = execute_mutex(raw=raw)
+    assert isinstance(lock, asyncio.Lock)
+    assert execute_mutex(raw=raw) is not lock

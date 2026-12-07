@@ -1,12 +1,12 @@
 import asyncio
 
+import anyio
 import pytest
 import sqlalchemy as sa
-from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncTransaction
 
 import ormar
-from ormar.databases.connection import DatabaseConnection
+from ormar.databases.connection import PENDING_RELEASES, DatabaseConnection
 from ormar.databases.query_executor import QueryExecutor
 from tests.lifespan import init_tests
 from tests.settings import (
@@ -49,7 +49,7 @@ async def test_getting_raw_connection():
     database = DatabaseConnection(ASYNC_DATABASE_URL)
     async with database:
         async with database.connection() as conn:
-            result = await conn.execute(text("SELECT 123"))
+            result = await conn.execute(sa.text("SELECT 123"))
             async with database.transaction():
                 async with database.connection() as conn2:
                     assert conn2 != conn
@@ -176,19 +176,23 @@ async def test_standalone_query_uses_autocommit():
         # native path's autocommit is covered in test_native_transactions.py.
         native_backend = database.native_backend
         database.native_backend = None
-        event.listen(database.engine.sync_engine, "before_cursor_execute", capture)
+        sa.event.listen(database.engine.sync_engine, "before_cursor_execute", capture)
         try:
             await Team.objects.create(name="Standalone")
             await Team.objects.get(name="Standalone")
         finally:
-            event.remove(database.engine.sync_engine, "before_cursor_execute", capture)
+            sa.event.remove(
+                database.engine.sync_engine, "before_cursor_execute", capture
+            )
             database.native_backend = native_backend
 
         async with database.transaction():
             await Team.objects.create(name="InsideTransaction")
             async with database.engine.connect() as other:
                 visible = await other.scalar(
-                    text("SELECT COUNT(*) FROM teams WHERE name = 'InsideTransaction'")
+                    sa.text(
+                        "SELECT COUNT(*) FROM teams WHERE name = 'InsideTransaction'"
+                    )
                 )
         assert await Team.objects.filter(name="InsideTransaction").count() == 1
 
@@ -472,7 +476,9 @@ async def test_transaction_ends_after_statement_of_task_sharing_it(commit):
     async with database:
         async with database.transaction(force_rollback=not commit):
             await Team.objects.create(name="shared")
-            sibling = asyncio.create_task(run_slow_statement(database, started))
+            sibling = asyncio.create_task(
+                run_slow_statement(database=database, started=started)
+            )
             # the sibling's statement runs on the connection when this resumes
             await started.wait()
         await sibling
@@ -512,7 +518,7 @@ async def test_timeout_in_transaction_raises_timeout_error():
             async with asyncio.timeout(0.05):
                 async with database.transaction():
                     await Team.objects.create(name="timed out")
-                    await run_slow_statement(database, asyncio.Event())
+                    await run_slow_statement(database=database, started=asyncio.Event())
         assert not await Team.objects.filter(name="timed out").exists()
         await assert_no_transaction_left(database)
 
@@ -527,4 +533,53 @@ async def test_error_in_transaction_with_invalidated_connection_is_raised():
                 await database.get_transaction_connection().invalidate()
                 raise Rollback()
         assert not await Team.objects.filter(name="invalidated").exists()
+        await assert_no_transaction_left(database)
+
+
+@pytest.mark.asyncio
+async def test_cancel_scope_while_transaction_waits_for_statement_releases_it():
+    database = base_ormar_config.database
+    started = asyncio.Event()
+    async with database:
+        # an anyio cancel scope (FastAPI timeouts) cancels every later await
+        # too, including the wait for the release
+        with anyio.move_on_after(0.1):
+            async with database.transaction():
+                await Team.objects.create(name="cancelled")
+                sibling = asyncio.create_task(
+                    run_slow_statement(database=database, started=started)
+                )
+                await started.wait()
+        await asyncio.gather(sibling, *PENDING_RELEASES)
+        assert not await Team.objects.filter(name="cancelled").exists()
+        await assert_no_transaction_left(database)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit", [True, False], ids=["commit", "rollback"])
+async def test_statement_reaching_connection_during_pool_reset_fails(commit):
+    database = base_ormar_config.database
+    resetting = asyncio.Event()
+
+    def let_sibling_run(dbapi_connection, connection_record, reset_state):
+        if not resetting.is_set():
+            resetting.set()
+            sa.util.await_only(asyncio.sleep(0))
+
+    async def sibling():
+        await resetting.wait()
+        await Team.objects.create(name="during reset")
+
+    async with database:
+        async with database.transaction(force_rollback=not commit):
+            await Team.objects.create(name="shared")
+            sibling_task = asyncio.create_task(sibling())
+            await asyncio.sleep(0)
+            sa.event.listen(database.engine.sync_engine, "reset", let_sibling_run)
+        sa.event.remove(database.engine.sync_engine, "reset", let_sibling_run)
+        with pytest.raises(sa.exc.SQLAlchemyError):
+            await sibling_task
+        assert not await Team.objects.filter(name="during reset").exists()
+        assert await Team.objects.filter(name="shared").count() == int(commit)
+        await Team.objects.delete(name="shared")
         await assert_no_transaction_left(database)

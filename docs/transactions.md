@@ -320,7 +320,8 @@ An `asyncio.TaskGroup` cancels the other tasks and waits for them before the blo
 async with database.transaction():
     await asyncio.gather(fails(), writes_more())
 # fails() raised: the transaction is rolled back,
-# the next statement of writes_more() raises an error (ResourceClosedError)
+# the next statement of writes_more() raises an error,
+# e.g. ResourceClosedError
 ```
 
 !!!warning

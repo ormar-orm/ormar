@@ -290,29 +290,40 @@ def execute_mutex(raw: Any) -> asyncio.Lock:
     :rtype: asyncio.Lock
     """
     mutex = getattr(raw.dbapi_connection, "_execute_mutex", None)
-    if mutex is None:
-        mutex = DRIVER_LOCKS.get(raw.driver_connection)
+    if mutex is not None:
+        return mutex
+    driver = raw.driver_connection
+    try:
+        mutex = DRIVER_LOCKS.get(driver)
         if mutex is None:
-            mutex = DRIVER_LOCKS[raw.driver_connection] = asyncio.Lock()
+            mutex = DRIVER_LOCKS[driver] = asyncio.Lock()
+    except TypeError:
+        # a driver connection without weak references gets a lock no other
+        # statement takes, so its statements are not serialized
+        mutex = asyncio.Lock()
     return mutex
 
 
-def statements_waiting(raw: Any) -> bool:
+def statements_waiting(mutex: asyncio.Lock) -> bool:
     """
     Tell if statements of other tasks wait for the execution lock of a
     connection (see ``execute_mutex``), e.g. tasks of an ``asyncio.gather``
     still running when the transaction they share ends::
 
         async with execute_mutex(raw):
-            statements_waiting(raw)  # True while a sibling waits for the lock
+            statements_waiting(mutex=execute_mutex(raw))  # True while a sibling waits
 
-    :param raw: pooled raw connection
-    :type raw: Any
-    :return: tasks wait for the lock
+    :param mutex: execution lock of the connection
+    :type mutex: asyncio.Lock
+    :return: tasks wait for the lock, also when that cannot be told
     :rtype: bool
     """
-    # an asyncio.Lock keeps a future of each waiting task in ``_waiters``
-    return bool(execute_mutex(raw=raw)._waiters)
+    # asyncio.Lock has no public way to tell this; it keeps a future of each
+    # waiting task in ``_waiters`` (None before the first wait) on Python
+    # 3.11 to 3.15. Without the attribute, assume waiting statements.
+    if not hasattr(mutex, "_waiters"):
+        return True
+    return bool(mutex._waiters)
 
 
 def established_raw_connection(connection: AsyncConnection) -> Optional[Any]:

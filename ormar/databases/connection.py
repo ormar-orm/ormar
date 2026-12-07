@@ -5,7 +5,7 @@ DatabaseConnection module - provides async database connection management.
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
-from typing import Any, AsyncIterator, Optional, Type
+from typing import Any, AsyncContextManager, AsyncIterator, Optional, Set, Type
 
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import PoolResetState
+from sqlalchemy.util import greenlet_spawn
 
 from ormar.databases.dialects import DialectRules, rules_for
 from ormar.databases.native.adapters import ADAPTERS, DriverAdapter, select_adapter
@@ -34,6 +35,10 @@ from ormar.fields.parsers import deserialize_json_column, serialize_json_column
 _transaction_connection: ContextVar[Optional[AsyncConnection]] = ContextVar(
     "_transaction_connection", default=None
 )
+
+# releases of transactions cancelled while waiting for their connection's
+# lock (see ``DatabaseConnection.finish_transaction``), referenced until done
+PENDING_RELEASES: Set["asyncio.Future[None]"] = set()
 
 
 class DatabaseConnection:
@@ -333,9 +338,13 @@ class DatabaseConnection:
 
         A connection invalidated in the transaction (e.g. a cancelled
         statement) runs no statement any more, so it is ended without the
-        lock. A ``"commit"`` or ``"rollback"`` event listener of the engine
-        must not run SQL on the connection, it would wait for the lock held
-        here forever.
+        lock. A task cancelled while it waits for the lock still gives the
+        connection back once the running statement is done, also when it is
+        cancelled again meanwhile (an anyio cancel scope).
+
+        A ``"commit"`` or ``"rollback"`` event listener of the engine must not
+        run SQL on the connection, it would wait for the lock held here
+        forever.
 
         :param connection: connection the transaction runs on
         :type connection: AsyncConnection
@@ -369,11 +378,31 @@ class DatabaseConnection:
         finally:
             if not released:
                 # cancelled while a statement of a task sharing the
-                # transaction held the lock
-                async with lock:
-                    await self.release_transaction_connection(
-                        connection=connection, ended=False, raise_errors=False
-                    )
+                # transaction held the lock: release once it is done, in a
+                # task, as a cancel scope cancels every await of this one
+                release = asyncio.ensure_future(
+                    self._release_after_lock(connection=connection, lock=lock)
+                )
+                PENDING_RELEASES.add(release)
+                release.add_done_callback(PENDING_RELEASES.discard)
+                await asyncio.shield(release)
+
+    async def _release_after_lock(
+        self, connection: AsyncConnection, lock: AsyncContextManager[Any]
+    ) -> None:
+        """
+        Release the connection of a transaction that did not end, once the
+        statement holding the connection's lock is done.
+
+        :param connection: connection the transaction ran on
+        :type connection: AsyncConnection
+        :param lock: execution lock of the connection
+        :type lock: AsyncContextManager[Any]
+        """
+        async with lock:
+            await self.release_transaction_connection(
+                connection=connection, ended=False, raise_errors=False
+            )
 
     async def release_transaction_connection(
         self, connection: AsyncConnection, *, ended: bool, raise_errors: bool
@@ -406,9 +435,36 @@ class DatabaseConnection:
                 raise
         finally:
             raw = established_raw_connection(connection=connection)
-            if raw is not None and statements_waiting(raw=raw):
+            if raw is not None and statements_waiting(mutex=execute_mutex(raw=raw)):
                 await connection.invalidate()
-            await connection.close()
+                raw = None
+            if raw is None:
+                await connection.close()
+            else:
+                await self._close_dropping_late_statements(
+                    connection=connection, raw=raw
+                )
+
+    async def _close_dropping_late_statements(
+        self, connection: AsyncConnection, raw: Any
+    ) -> None:
+        """
+        Close a connection, then invalidate its pooled connection if
+        statements of other tasks started waiting for its lock meanwhile:
+        the pool reset (aiomysql's ``ROLLBACK``) lets other tasks run, and
+        their statements would otherwise run on the pooled connection
+        outside of any transaction once the lock is released.
+
+        :param connection: connection the transaction ran on
+        :type connection: AsyncConnection
+        :param raw: its pooled raw connection
+        :type raw: Any
+        """
+        mutex = execute_mutex(raw=raw)
+        record = raw._connection_record
+        await connection.close()
+        if statements_waiting(mutex=mutex):
+            await greenlet_spawn(record.invalidate)
 
     async def _restore_autocommit(
         self, connection: AsyncConnection, *, rollback: bool
