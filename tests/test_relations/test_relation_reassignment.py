@@ -1063,3 +1063,12 @@ def test_serializing_album_after_a_track_moved_leaves_it_out(dump):
     tracks[0].album = None
 
     assert [track["id"] for track in dump(album)] == [2, 3]
+
+
+def test_collected_track_is_not_in_the_list():
+    album, tracks = album_with_tracks(count=2)
+    listed_entry = list.__getitem__(album.tracks, 0)
+    del tracks[0]
+    gc.collect()
+
+    assert listed_entry not in album.tracks

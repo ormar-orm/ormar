@@ -168,12 +168,12 @@ class Relation(Generic[T]):
                 album.tracks  # the loop still visits every track
 
         A proxy held from before shows the moved children until the relation is
-        read again, and is a detached copy afterwards.
+        read again, and is a detached copy afterwards. Called only while some
+        entries are pending.
         """
-        if self._pending is None:
-            return
         proxy = cast("RelationProxy", self.related_models)
-        proxy = self._new_proxy(data=proxy.entries_without(pending=self._pending))
+        pending = cast(PendingEntries, self._pending)
+        proxy = self._new_proxy(data=proxy.entries_without(pending=pending))
         self.related_models = proxy
         self._owner.__dict__[self.field_name] = proxy
         self._pending = None
@@ -518,5 +518,6 @@ class Relation(Generic[T]):
         return copied
 
     def __repr__(self) -> str:  # pragma no cover
-        self._drop_pending()
+        if self._pending is not None:
+            self._drop_pending()
         return str(self.related_models)
