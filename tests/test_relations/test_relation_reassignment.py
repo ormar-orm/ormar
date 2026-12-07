@@ -676,3 +676,18 @@ def test_reassigning_copy_of_profile_keeps_original_linked(copier, new_user):
 
     assert related_pk(user, "profile") == 1
     assert profile.user is user
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "new_album", [pytest.param(2, id="other_album"), pytest.param(None, id="none")]
+)
+async def test_reassigning_separately_loaded_track_keeps_listed_one(new_album):
+    album, track = await album_with_track()
+    twin = await Track.objects.get(id=1)
+    twin.album = album
+
+    twin.album = None if new_album is None else await Album(id=new_album).save()
+
+    assert pks(album.tracks) == [1]
+    assert track.album is album
