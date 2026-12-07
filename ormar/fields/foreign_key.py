@@ -893,26 +893,103 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :rtype: Model
         """
         key_only_model = None
-        target_fields = self.target_fields()
-        related_names = self.to.extract_related_names()
-        own_keys = set(value.keys()) - related_names
-        nested_keys = value.keys() & related_names - {self.get_related_name()}
-        if (
-            own_keys == set(target_fields)
-            and all(value.get(field) is not None for field in target_fields)
-            and all(value[name] is None or value[name] == [] for name in nested_keys)
-            and not self.is_through
-        ):
+        if self.is_key_only_dict(value=value):
             key_only_model = self.to_key_only(**value)
             model = cast(
                 "Model",
                 self.to._internal_construct(_pk_only=True, _excluded=None, **value),
             )
         else:
-            model = self.to(**value)
+            model = self.to(
+                **self.with_required_back_reference(value=value, parent=child)
+            )
         if to_register:
             self.register_relation(model=model, child=child)
         return key_only_model if key_only_model is not None else model
+
+    def with_required_back_reference(self, value: dict, parent: "Model") -> dict:
+        """
+        Adds the parent under the back-reference of a reverse relation when the
+        related model requires it and the dictionary lacks it (or holds None),
+        e.g. a foreign key that is part of the related model's primary key.
+        Serialized reverse relations omit the back-reference, so the related
+        model could not be validated without it. Called for dicts that are not
+        key-only. The passed dictionary is not modified.
+
+        :param value: dictionary of a related Model
+        :type value: dict
+        :param parent: model that holds this reverse relation
+        :type parent: Model
+        :return: the dictionary, or its copy with the parent added
+        :rtype: dict
+        """
+        back_reference = self.required_back_reference
+        if back_reference is None or value.get(back_reference) is not None:
+            return value
+        return {**value, back_reference: parent}
+
+    def target_field_set(self) -> frozenset[str]:
+        """
+        Fields of the related model the foreign key references, as a set built
+        once per target (a re-targeted field builds its own).
+
+        :return: set of the referenced field names
+        :rtype: frozenset[str]
+        """
+        cached = self.__dict__.get("target_field_set_cache")
+        if cached is not None and cached[0] is self.to:
+            return cached[1]
+        target_fields = frozenset(self.target_fields())
+        self.__dict__["target_field_set_cache"] = (self.to, target_fields)
+        return target_fields
+
+    def is_key_only_dict(self, value: dict) -> bool:
+        """
+        Checks if a dict of a related model holds only the referenced key fields
+        (all set), with other relations empty or only the relation back to the
+        owner. Such a dict builds a key-only model without validation.
+
+        :param value: dictionary of a related Model
+        :type value: dict
+        :return: whether the dict builds a key-only model
+        :rtype: bool
+        """
+        if self.is_through:
+            return False
+        target_fields = self.target_field_set()
+        related_names = self.to.extract_related_names()
+        if value.keys() - related_names != target_fields:
+            return False
+        for field in target_fields:
+            if value[field] is None:
+                return False
+        back_reference = self.get_related_name()
+        for name in value.keys() & related_names:
+            nested = value[name]
+            if name != back_reference and nested is not None and nested != []:
+                return False
+        return True
+
+    def lacks_back_reference(self, value: Any) -> bool:
+        """
+        Checks if a value of this reverse relation, whose related model requires
+        its parent (``required_back_reference`` is set), holds a dict that does
+        not name the parent (the key is missing or None) and is not a key-only
+        dict. Such children can only be built once the parent is validated.
+
+        :param value: value passed for the relation: a dict, a model or a list
+        :type value: Any
+        :return: whether a dict in the value lacks the required back-reference
+        :rtype: bool
+        """
+        back_reference = cast(str, self.required_back_reference)
+        items = value if isinstance(value, list) else (value,)
+        return any(
+            isinstance(item, dict)
+            and item.get(back_reference) is None
+            and not self.is_key_only_dict(value=item)
+            for item in items
+        )
 
     def _construct_model_from_pk(
         self, value: Any, child: "Model", to_register: bool
