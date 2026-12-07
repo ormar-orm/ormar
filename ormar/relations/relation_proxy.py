@@ -232,12 +232,7 @@ class RelationProxy(Generic[T], list[T]):
         :return: position of the entry, None when it is no longer listed
         :rtype: Optional[int]
         """
-        found: Optional[int] = position
-        if (
-            position >= list.__len__(self)
-            or list.__getitem__(self, position) is not entry
-        ):
-            found = self.find_entry(entry=entry, position=position)
+        found = self.find_entry(entry=entry, position=position)
         if found is not None:
             self._relation_cache[item.__hash__()] = found
         return found
@@ -271,7 +266,8 @@ class RelationProxy(Generic[T], list[T]):
         """
         Pops the index off the list and returns it. By default,
         it pops off the element at index 0.
-        This also clears the value from the relation cache.
+        This also clears the value from the relation cache and moves the
+        cache entries of the later entries down by one, in O(n).
 
         :param index: The index to pop
         :type index: SupportsIndex
@@ -280,24 +276,13 @@ class RelationProxy(Generic[T], list[T]):
         """
         position = range(list.__len__(self))[index]
         cache = self._relation_cache
-        try:
-            key = list.__getitem__(self, position).__hash__()
-            if cache.get(key) == position:
+        # keys are shifted through the cache, so the key of a dead weak
+        # reference, which has no hash to look it up by, moves with it
+        for key, idx in list(cache.items()):
+            if idx == position:
                 del cache[key]
-        except ReferenceError:
-            for hash_, idx in cache.items():
-                if idx == position:
-                    del cache[hash_]
-                    break
-        for idx in range(position + 1, list.__len__(self)):
-            try:
-                key = list.__getitem__(self, idx).__hash__()
-            except ReferenceError:
-                # a dead weak reference has no key to shift
-                continue
-            if cache.get(key) == idx:
+            elif idx > position:
                 cache[key] = idx - 1
-
         return list.pop(self, position)
 
     def __contains__(self, item: object) -> bool:

@@ -444,9 +444,10 @@ class Relation(Generic[T]):
     def _keep_listed(self, proxy: RelationProxy, model: "Model", index: int) -> int:
         """
         Keeps ``model`` listed once, at ``index``, when it comes back after it
-        was put into the list again by hand (``tracks.append(track)``) while
-        its previous entry waited to leave: the record is cancelled and that
-        previous entry is removed from the list now.
+        was appended to the list again by hand (``tracks.append(track)``)
+        while its previous entry waited to leave: the record is cancelled and
+        that previous entry is removed from the list now. A dead weak reference
+        left in the list is noted, as the record no longer drops it on a read.
 
         :param proxy: the relation's proxy
         :type proxy: RelationProxy
@@ -463,8 +464,11 @@ class Relation(Generic[T]):
             entry, position = record
             previous = proxy.find_entry(entry=entry, position=position)
             if previous is not None and previous != index:
-                proxy.pop(previous)
+                proxy.pop(index=previous)
                 index -= previous < index
+                if any(is_dead_proxy(value=entry) for entry in list.__iter__(proxy)):
+                    # the record no longer leaves the dead entries out on a read
+                    pending.add_dead()
         if not pending:
             self._pending = None
         return index

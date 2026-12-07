@@ -1052,6 +1052,18 @@ def test_setting_new_tracks_to_none_and_collecting_them_does_not_grow_the_list()
     assert list.__len__(album._orm._get("tracks").related_models) < 50
 
 
+def test_setting_new_tracks_to_none_and_collecting_them_leaves_none_listed():
+    album = Album(id=1)
+
+    for track_id in range(1, 201):
+        track = Track(id=track_id, album=album)
+        track.album = None
+    del track
+    gc.collect()
+
+    assert pks(album.tracks) == []
+
+
 @pytest.mark.parametrize(
     "dump",
     [
@@ -1098,3 +1110,89 @@ def test_moving_a_track_back_after_putting_it_into_held_list_lists_it_once(build
     tracks[0].album = album
 
     assert pks(album.tracks) == [2, 3, 1]
+
+
+def cache_matches_list(album):
+    proxy = album._orm._get("tracks").related_models
+    cache = proxy._relation_cache
+    live_keyed = all(
+        cache.get(entry.__hash__()) == index
+        for index, entry in enumerate(list.__iter__(proxy))
+        if not is_dead_proxy(entry)
+    )
+    one_key_per_slot = len(set(cache.values())) == len(cache)
+    return live_keyed and one_key_per_slot
+
+
+def collected_track_listed_last_then_moved_back_by_hand():
+    album, tracks = album_with_tracks(count=3)
+    Track(id=9, album=album)
+    gc.collect()
+    listed = album.tracks
+    tracks[0].album = None
+    listed.append(tracks[0])
+    tracks[0].album = album
+    readded = Track(id=9)
+    readded.album = album
+    return album, [tracks, readded]
+
+
+def collected_tracks_listed_after_one_moved_back_by_hand():
+    album = Album(id=1)
+    track = Track(id=1, album=album)
+    Track(id=2, album=album)
+    Track(id=3, album=album)
+    gc.collect()
+    listed = album.tracks
+    track.album = None
+    listed.append(track)
+    track.album = album
+    readded = [Track(id=2), Track(id=3)]
+    for model in readded:
+        model.album = album
+    return album, [track, readded]
+
+
+def popping_before_a_collected_track_then_adding_its_row():
+    album = Album(id=1)
+    first = Track(id=1, album=album)
+    Track(id=2, album=album)
+    last = Track(id=3, album=album)
+    gc.collect()
+    album.tracks.pop(0)
+    readded = Track(id=2)
+    readded.album = album
+    return album, [first, last, readded]
+
+
+COLLECTED_EDGE_CASES = [
+    pytest.param(
+        collected_track_listed_last_then_moved_back_by_hand,
+        [2, 3, 9, 1],
+        id="dead_only_mid",
+    ),
+    pytest.param(
+        collected_tracks_listed_after_one_moved_back_by_hand,
+        [2, 3, 1],
+        id="dead_prev_then_add",
+    ),
+    pytest.param(
+        popping_before_a_collected_track_then_adding_its_row,
+        [2, 3],
+        id="dead_plain_pop",
+    ),
+]
+
+
+@pytest.mark.parametrize("scenario, expected", COLLECTED_EDGE_CASES)
+def test_collected_tracks_around_a_moved_back_track_leave_the_list(scenario, expected):
+    album, _ = scenario()
+
+    assert pks(album.tracks) == expected
+
+
+@pytest.mark.parametrize("scenario, expected", COLLECTED_EDGE_CASES)
+def test_collected_tracks_around_a_moved_back_track_keep_the_cache(scenario, expected):
+    album, _ = scenario()
+
+    assert cache_matches_list(album=album)
