@@ -178,6 +178,15 @@ class Relation(Generic[T]):
         self._owner.__dict__[self.field_name] = proxy
         self._pending = None
 
+    def has_pending(self) -> bool:
+        """
+        :return: whether some entries wait to leave the list on the next read
+            of the relation, so the list in the owner's ``__dict__`` still
+            shows them
+        :rtype: bool
+        """
+        return self._pending is not None
+
     def _pending_entries(self) -> PendingEntries:
         """
         :return: the entries waiting to leave the list, built on first use
@@ -199,7 +208,7 @@ class Relation(Generic[T]):
         """
         first = list.__getitem__(proxy, 0)
         # ``is_dead_proxy`` inlined for this hot path
-        if type(first) in ProxyTypes and referent(first) is None:
+        if type(first) in ProxyTypes and referent(value=first) is None:
             self._pending_entries().add_dead()
 
     def _find_existing(
@@ -267,7 +276,9 @@ class Relation(Generic[T]):
         :param field: the owner's field of this relation
         :type field: ForeignKeyField
         """
-        previous._orm.unlink(name=field.get_related_name(), child=referent(self._owner))
+        previous._orm.unlink(
+            name=field.get_related_name(), child=referent(value=self._owner)
+        )
 
     def unlink(self, child: "Model") -> None:
         """
@@ -294,10 +305,7 @@ class Relation(Generic[T]):
         proxy = cast("RelationProxy", related)
         position = proxy.forget(item=child)
         if position is not None:
-            pending = self._pending
-            if pending is None:
-                pending = self._pending = PendingEntries()
-            pending.add(
+            self._pending_entries().add(
                 model=child, entry=list.__getitem__(proxy, position), position=position
             )
 
@@ -409,13 +417,18 @@ class Relation(Generic[T]):
             not listed
         :rtype: Optional[int]
         """
-        listed_dead = existing_index is not None and is_dead_proxy(
-            list.__getitem__(proxy, existing_index)
-        )
-        if existing_index is not None and not listed_dead:
-            return existing_index
+        listed_dead = False
+        if existing_index is not None:
+            listed_model = referent(value=list.__getitem__(proxy, existing_index))
+            if listed_model is referent(value=child):
+                return self._keep_listed(
+                    proxy=proxy, model=listed_model, index=existing_index
+                )
+            if listed_model is not None:
+                return existing_index
+            listed_dead = True
         pending = cast(PendingEntries, self._pending)
-        record = pending.take(model=referent(child))
+        record = pending.take(model=referent(value=child))
         if record is None:
             return existing_index
         entry, position = record
@@ -427,6 +440,34 @@ class Relation(Generic[T]):
         if not pending:
             self._pending = None
         return existing_index if kept_index is None else kept_index
+
+    def _keep_listed(self, proxy: RelationProxy, model: "Model", index: int) -> int:
+        """
+        Keeps ``model`` listed once, at ``index``, when it comes back after it
+        was put into the list again by hand (``tracks.append(track)``) while
+        its previous entry waited to leave: the record is cancelled and that
+        previous entry is removed from the list now.
+
+        :param proxy: the relation's proxy
+        :type proxy: RelationProxy
+        :param model: the child itself, listed at ``index``
+        :type model: Model
+        :param index: position of the entry of ``model`` to keep
+        :type index: int
+        :return: position of the kept entry
+        :rtype: int
+        """
+        pending = self._pending_entries()
+        record = pending.take(model=model)
+        if record is not None:
+            entry, position = record
+            previous = proxy.find_entry(entry=entry, position=position)
+            if previous is not None and previous != index:
+                proxy.pop(previous)
+                index -= previous < index
+        if not pending:
+            self._pending = None
+        return index
 
     def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:
         """
@@ -457,11 +498,13 @@ class Relation(Generic[T]):
         :return: related model/models if set
         :rtype: Optional[Union[list[Model], Model]]
         """
-        # the same check as in ``_drop_pending``, made here first as every
-        # read of the relation passes through, and nothing is pending mostly
+        # every read of the relation passes through, so the pending entries
+        # are dropped here; nothing is pending mostly
         if self._pending is not None:
             self._drop_pending()
-        if self._type == RelationType.PRIMARY and is_dead_proxy(self.related_models):
+        if self._type == RelationType.PRIMARY and is_dead_proxy(
+            value=self.related_models
+        ):
             self.related_models = None
             self._owner.__dict__.pop(self.field_name, None)
         if self.related_models is None and self._type in (
@@ -498,7 +541,7 @@ class Relation(Generic[T]):
             through=self._through,
         )
         related = self.related_models
-        if is_dead_proxy(related):
+        if is_dead_proxy(value=related):
             return copied
         if isinstance(related, RelationProxy):
             # the entries waiting to leave are left out without dropping them
@@ -510,7 +553,9 @@ class Relation(Generic[T]):
             )
             copied.related_models = copied._new_proxy(
                 data=[
-                    copy_value(model) for model in entries if not is_dead_proxy(model)
+                    copy_value(model)
+                    for model in entries
+                    if not is_dead_proxy(value=model)
                 ]
             )
         elif related is not None:

@@ -295,7 +295,7 @@ def add_field_serializer_for_reverse_relations(
         holds the children that moved to another parent until the relation is
         read, so it is read through the relation then.
         """
-        if type(children) is RelationProxy and children.relation._pending is not None:
+        if type(children) is RelationProxy and children.relation.has_pending():
             children = children.relation.get()  # type: ignore[assignment]
         try:
             try:

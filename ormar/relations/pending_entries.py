@@ -82,7 +82,7 @@ class PendingEntries:
         :rtype: Optional[tuple[Any, int]]
         """
         record = self._moved.get(id(model))
-        if record is None or referent(record[0]) is not model:
+        if record is None or referent(value=record[0]) is not model:
             return None
         del self._moved[id(model)]
         self._leaving -= 1
@@ -96,18 +96,19 @@ class PendingEntries:
             not dead and its model has no record
         :rtype: bool
         """
-        model = referent(entry)
+        model = referent(value=entry)
         if model is None:
             return False
         record = self._moved.get(id(model))
-        return record is None or referent(record[0]) is not model
+        return record is None or referent(value=record[0]) is not model
 
     def fill_most_of(self, listed: int) -> bool:
         """
         :param listed: number of entries in the list
         :type listed: int
-        :return: whether more than ``DROP_PENDING_AFTER`` entries wait to leave
-            and they are more than half of the list
+        :return: whether, by an approximate count (a dead entry counts only
+            while it is recorded), more than ``DROP_PENDING_AFTER`` entries wait
+            to leave and they are more than half of the list
         :rtype: bool
         """
         return self._leaving > DROP_PENDING_AFTER and self._leaving * 2 > listed

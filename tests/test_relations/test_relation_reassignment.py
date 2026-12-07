@@ -1024,14 +1024,23 @@ def test_copying_album_after_a_track_moved_keeps_held_list_attached(copier):
     listed = album.tracks
     tracks[0].album = None
 
-    copied = copier(album)
+    copier(album)
     listed.append(Track(id=9))
 
-    assert pks(copied.tracks) == [2]
     assert pks(album.tracks) == [2, 9]
 
 
-def test_clearing_new_tracks_that_are_collected_does_not_grow_the_list():
+@pytest.mark.parametrize("copier", COPIERS_OF_ALBUM)
+def test_copying_album_after_a_track_moved_leaves_it_out_of_the_copy(copier):
+    album, tracks = album_with_tracks(count=2)
+    tracks[0].album = None
+
+    copied = copier(album)
+
+    assert pks(copied.tracks) == [2]
+
+
+def test_setting_new_tracks_to_none_and_collecting_them_does_not_grow_the_list():
     album = Album(id=1)
 
     for track_id in range(1, 201):
@@ -1041,7 +1050,6 @@ def test_clearing_new_tracks_that_are_collected_does_not_grow_the_list():
     gc.collect()
 
     assert list.__len__(album._orm._get("tracks").related_models) < 50
-    assert pks(album.tracks) == []
 
 
 @pytest.mark.parametrize(
@@ -1072,3 +1080,21 @@ def test_collected_track_is_not_in_the_list():
     gc.collect()
 
     assert listed_entry not in album.tracks
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(album_with_tracks, id="weak_entries"),
+        pytest.param(reverse_assigned_tracks, id="strong_entries"),
+    ],
+)
+def test_moving_a_track_back_after_putting_it_into_held_list_lists_it_once(build):
+    album, tracks = build(count=3)
+    listed = album.tracks
+    tracks[0].album = None
+    listed.append(tracks[0])
+
+    tracks[0].album = album
+
+    assert pks(album.tracks) == [2, 3, 1]

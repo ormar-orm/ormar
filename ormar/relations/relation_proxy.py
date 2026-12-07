@@ -195,11 +195,33 @@ class RelationProxy(Generic[T], list[T]):
         """
         return [entry for entry in list.__iter__(self) if pending.keeps(entry)]
 
+    def find_entry(self, entry: Any, position: int) -> Optional[int]:
+        """
+        Finds ``entry`` itself in the list: at ``position``, or by identity in
+        O(n) when plain list edits moved it.
+
+        :param entry: entry to look for
+        :type entry: Any
+        :param position: where the entry was last known to be
+        :type position: int
+        :return: position of the entry, None when it is no longer listed
+        :rtype: Optional[int]
+        """
+        if position < list.__len__(self) and list.__getitem__(self, position) is entry:
+            return position
+        return next(
+            (
+                index
+                for index, listed in enumerate(list.__iter__(self))
+                if listed is entry
+            ),
+            None,
+        )
+
     def relist(self, item: "T", entry: Any, position: int) -> Optional[int]:
         """
         Lists ``item`` again under its key, when ``entry``, its entry that
-        waited to leave the list, is still in the list: at ``position``, or
-        found by identity in O(n) when plain list edits moved it.
+        waited to leave the list, is still in the list (see ``find_entry``).
 
         :param item: model listed again
         :type item: T
@@ -210,22 +232,15 @@ class RelationProxy(Generic[T], list[T]):
         :return: position of the entry, None when it is no longer listed
         :rtype: Optional[int]
         """
+        found: Optional[int] = position
         if (
             position >= list.__len__(self)
             or list.__getitem__(self, position) is not entry
         ):
-            position = next(
-                (
-                    index
-                    for index, listed in enumerate(list.__iter__(self))
-                    if listed is entry
-                ),
-                -1,
-            )
-            if position < 0:
-                return None
-        self._relation_cache[item.__hash__()] = position
-        return position
+            found = self.find_entry(entry=entry, position=position)
+        if found is not None:
+            self._relation_cache[item.__hash__()] = found
+        return found
 
     def position_of(self, item: Any) -> Optional[int]:
         """
