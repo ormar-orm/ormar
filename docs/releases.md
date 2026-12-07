@@ -203,6 +203,10 @@
 
 ### ⚡ Performance
 
+* **Dropped query results and their related models are freed right away** ([#2068](https://github.com/ormar-orm/ormar/issues/2068))
+
+    The relation bookkeeping of each model held itself in a reference cycle, so a dropped model kept its related models alive until Python's cyclic garbage collector ran: `del author` after `select_related("books")` left all the books in memory until then. The back-references are weak now, and a dropped model, its relations and its related models are freed by reference counting as soon as the last reference to them is gone. Deep copies (`copy.deepcopy()`, `model_copy(deep=True)`) still hold each other strongly and wait for the collector. Pickling a relation list (`author.books`) gives a plain list of its models, like `copy.copy()`. The internal `relation` attribute of a relation list or its queryset proxy (`author.books.relation`) raises `ReferenceError` once the model that owns the relation is gone; the public methods behave as before.
+
 * **Rows of models without relations are built in one tight loop**
 
     A query without joins of a model with no relations, excluded fields or JSON snapshot (`partial_updates`) now sets each instance's final state directly, instead of going through the per-row construction steps. Loading 10k such rows takes about 30% less CPU (66 → 47 ms on PostgreSQL, 63 → 44 ms on MySQL in local timings).

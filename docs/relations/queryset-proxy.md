@@ -30,6 +30,18 @@ But at the same time it exposes subset of QuerySet API, so you can filter, creat
     Note that value returned by `create` or created in `get_or_create` and `update_or_create`
     if model does not exist will be added to relation list (not clearing it).
 
+!!!warning
+    A relation list (`author.books`) and its queryset proxy (`author.books.filter(...)`) need the model that owns them to be alive, so keep a reference to the model, not only to `author.books`.
+
+    Once the model is gone, loading, adding or removing models through them raises `ReferenceError`.
+
+    ```python
+    await (await Author.objects.get()).books.all()  # ReferenceError
+
+    author = await Author.objects.get()
+    await author.books.all()  # [Book(...), Book(...)]
+    ```
+
 ## Read data from database
 
 ### get

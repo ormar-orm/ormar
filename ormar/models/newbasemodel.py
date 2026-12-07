@@ -9,6 +9,7 @@ from typing import (
     AbstractSet,
     Any,
     Callable,
+    Iterable,
     Literal,
     Mapping,
     MutableSequence,
@@ -750,27 +751,56 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :param new_hash: The hash to update to
         :type new_hash: int
         """
+        self._update_cache_of_relations(
+            relations=list(self._orm._relations.values()),
+            prev_hash=prev_hash,
+            new_hash=new_hash,
+            recurse=True,
+        )
 
-        def _update_cache(relations: list[Relation], recurse: bool = True) -> None:
-            for relation in relations:
-                # Read ``related_models`` directly (rather than calling
-                # ``relation.get()``) so an un-materialized reverse/m2m
-                # proxy stays un-materialized — there is nothing in an
-                # empty proxy to migrate hashes for.
-                relation_proxy = relation.related_models
-                if is_dead_proxy(relation_proxy):
-                    continue
-                if hasattr(relation_proxy, "update_cache"):
-                    relation_proxy.update_cache(  # type: ignore
-                        prev_hash=prev_hash, new_hash=new_hash, item=self
-                    )
-                elif recurse and hasattr(relation_proxy, "_orm"):
-                    _update_cache(
-                        relation_proxy._orm._relations.values(),  # type: ignore
-                        recurse=False,
-                    )
+    def _update_cache_of_relations(
+        self,
+        relations: Iterable[Relation],
+        prev_hash: int,
+        new_hash: int,
+        recurse: bool,
+    ) -> None:
+        """
+        Moves the cache entry of this model from ``prev_hash`` to ``new_hash``
+        in every relation proxy of ``relations`` and, with ``recurse``, in the
+        relation proxies of the related models.
 
-        _update_cache(list(self._orm._relations.values()))
+        A method and not a recursive closure: a closure calling itself is a
+        reference cycle that would keep this model alive until the cyclic gc.
+
+        :param relations: relations to update
+        :type relations: Iterable[Relation]
+        :param prev_hash: The previous hash to update
+        :type prev_hash: int
+        :param new_hash: The hash to update to
+        :type new_hash: int
+        :param recurse: whether to update the relations of related models too
+        :type recurse: bool
+        """
+        for relation in relations:
+            # Read ``related_models`` directly (rather than calling
+            # ``relation.get()``) so an un-materialized reverse/m2m
+            # proxy stays un-materialized — there is nothing in an
+            # empty proxy to migrate hashes for.
+            relation_proxy = relation.related_models
+            if is_dead_proxy(relation_proxy):
+                continue
+            if hasattr(relation_proxy, "update_cache"):
+                relation_proxy.update_cache(  # type: ignore
+                    prev_hash=prev_hash, new_hash=new_hash, item=self
+                )
+            elif recurse and hasattr(relation_proxy, "_orm"):
+                self._update_cache_of_relations(
+                    relations=relation_proxy._orm._relations.values(),  # type: ignore
+                    prev_hash=prev_hash,
+                    new_hash=new_hash,
+                    recurse=False,
+                )
 
     def _snapshot_json_fields(self) -> None:
         """
