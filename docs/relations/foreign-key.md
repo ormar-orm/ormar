@@ -197,6 +197,11 @@ await department.courses.remove(course)  # removes this course
 Loading the relation again, e.g. with `await department.courses.all()`, replaces the edited list with the models from the database.
 Use `add()`, `remove()` or the foreign key of the child to change the relation itself.
 
+!!!warning
+    A model put into the list by hand, and not linked to its owner, does not tell the list when its primary key changes.
+    The list then keeps finding it under its old key: linking it afterwards lists it twice, and a model with the old key may be taken for it.
+    Load the relation again, or link the model instead of listing it by hand, before changing its primary key.
+
 ## QuerysetProxy
 
 Reverse relation exposes QuerysetProxy API that allows you to query related model like you would issue a normal Query.

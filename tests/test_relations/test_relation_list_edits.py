@@ -32,6 +32,7 @@ class Track(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     album: Optional[Album] = ormar.ForeignKey(Album, related_name="tracks")
+    bonus_album: Optional[Album] = ormar.ForeignKey(Album, related_name="bonus_tracks")
 
 
 class Tag(ormar.Model):
@@ -58,15 +59,36 @@ async def database():
 
 
 def entries(owner: ormar.Model, name: str = "tracks") -> RelationProxy:
-    """Returns the relation list of ``owner`` without reading the relation."""
+    """
+    Returns the relation list of ``owner`` without reading the relation.
+
+    :param owner: model owning the relation
+    :type owner: ormar.Model
+    :param name: name of the relation field
+    :type name: str
+    :return: the list of the relation, entries waiting to leave included
+    :rtype: RelationProxy
+    """
     relation = owner._orm._get(name)
     assert relation is not None
     return relation._ensure_proxy()
 
 
 def listed(owner: ormar.Model, name: str = "tracks") -> list:
-    """Returns the pks listed by ``owner``, ``"dead"`` for a collected entry."""
-    models = [referent(value=entry) for entry in list.__iter__(entries(owner, name))]
+    """
+    Returns the pks listed by ``owner``, without reading the relation.
+
+    :param owner: model owning the relation
+    :type owner: ormar.Model
+    :param name: name of the relation field
+    :type name: str
+    :return: pk of every entry, ``"dead"`` for a collected one
+    :rtype: list
+    """
+    models = [
+        referent(value=entry)
+        for entry in list.__iter__(entries(owner=owner, name=name))
+    ]
     return ["dead" if model is None else model.pk for model in models]
 
 
@@ -74,8 +96,15 @@ def cache_is_right(owner: ormar.Model, name: str = "tracks") -> bool:
     """
     Checks the index cache: every live entry has the key of its row, pointing
     at the first entry of that row, and no key points at another row.
+
+    :param owner: model owning the relation
+    :type owner: ormar.Model
+    :param name: name of the relation field
+    :type name: str
+    :return: whether the cache is right
+    :rtype: bool
     """
-    proxy = entries(owner, name)
+    proxy = entries(owner=owner, name=name)
     cache = proxy._relation_cache
     expected: dict[int, int] = {}
     for position, entry in enumerate(list.__iter__(proxy)):
@@ -106,7 +135,11 @@ class World:
 
     @property
     def edited(self) -> RelationProxy:
-        return entries(self.album)
+        """
+        :return: the list of album 1, without reading the relation
+        :rtype: RelationProxy
+        """
+        return entries(owner=self.album)
 
 
 EDITS: dict[str, Callable[[World], Any]] = {
@@ -125,6 +158,15 @@ EDITS: dict[str, Callable[[World], Any]] = {
         world.album, "tracks", world.album.tracks.__iadd__([world.unlinked])
     ),
     "imul": lambda world: world.edited.__imul__(2),
+    "imul_zero": lambda world: world.edited.__imul__(0),
+    "imul_negative": lambda world: world.edited.__imul__(-1),
+    "sort_reverse": lambda world: world.edited.sort(
+        key=lambda track: track.id, reverse=True
+    ),
+    "del_extended_slice": lambda world: world.edited.__delitem__(slice(None, None, 2)),
+    "set_extended_slice": lambda world: world.edited.__setitem__(
+        slice(None, None, 2), [world.unlinked, world.tracks[1]]
+    ),
     "append_listed": lambda world: world.edited.append(world.tracks[0]),
     "pop_first": lambda world: world.edited.pop(0),
     "pop_negative": lambda world: world.edited.pop(-1),
@@ -144,6 +186,11 @@ AFTER_EDIT = {
     "iadd": [1, 2, 3, 9],
     "iadd_attribute": [1, 2, 3, 9],
     "imul": [1, 2, 3, 1, 2, 3],
+    "imul_zero": [],
+    "imul_negative": [],
+    "sort_reverse": [3, 2, 1],
+    "del_extended_slice": [2],
+    "set_extended_slice": [9, 2, 2],
     "append_listed": [1, 2, 3, 1],
     "pop_first": [2, 3],
     "pop_negative": [1, 2],
@@ -156,8 +203,8 @@ def test_editing_the_list_keeps_the_cache_right(edit):
 
     EDITS[edit](world)
 
-    assert listed(world.album) == AFTER_EDIT[edit]
-    assert cache_is_right(world.album)
+    assert listed(owner=world.album) == AFTER_EDIT[edit]
+    assert cache_is_right(owner=world.album)
 
 
 @pytest.mark.parametrize("edit", EDITS)
@@ -173,18 +220,42 @@ def test_listed_rows_are_found_after_editing_the_list(edit):
 
 
 def link_listed(world: World) -> None:
+    """
+    Links track 3, listed already, to album 1 again.
+
+    :param world: the albums and tracks of the test
+    :type world: World
+    """
     world.tracks[2].album = world.album
 
 
 def link_unlinked(world: World) -> None:
+    """
+    Links track 9 to album 1.
+
+    :param world: the albums and tracks of the test
+    :type world: World
+    """
     world.unlinked.album = world.album
 
 
 def link_twin(world: World) -> None:
+    """
+    Links a new instance of the row of track 3 to album 1.
+
+    :param world: the albums and tracks of the test
+    :type world: World
+    """
     world.kept.append(Track(id=3, album=world.album))
 
 
 def link_new(world: World) -> None:
+    """
+    Links a new track 50 to album 1.
+
+    :param world: the albums and tracks of the test
+    :type world: World
+    """
     world.kept.append(Track(id=50, album=world.album))
 
 
@@ -217,8 +288,8 @@ def test_linking_after_editing_the_list_lists_each_row_once(edit, link, expected
 
     link(world)
 
-    assert listed(world.album) == expected
-    assert cache_is_right(world.album)
+    assert listed(owner=world.album) == expected
+    assert cache_is_right(owner=world.album)
 
 
 def test_linking_a_child_replaced_by_hand_lists_it_again():
@@ -227,7 +298,7 @@ def test_linking_a_child_replaced_by_hand_lists_it_again():
 
     world.tracks[0].album = world.album
 
-    assert listed(world.album) == [3, 2, 3, 1]
+    assert listed(owner=world.album) == [3, 2, 3, 1]
 
 
 def test_list_edits_do_not_link_or_unlink_children():
@@ -245,8 +316,8 @@ def test_key_change_after_editing_the_list_keeps_the_cache_right():
 
     world.tracks[2].id = 33
 
-    assert listed(world.album) == [33, 2, 1]
-    assert cache_is_right(world.album)
+    assert listed(owner=world.album) == [33, 2, 1]
+    assert cache_is_right(owner=world.album)
 
 
 def test_key_change_of_a_copy_listed_by_hand_keeps_both_rows_found():
@@ -256,8 +327,8 @@ def test_key_change_of_a_copy_listed_by_hand_keeps_both_rows_found():
 
     copied.id = 7
 
-    assert listed(world.album) == [1, 2, 3, 7]
-    assert cache_is_right(world.album)
+    assert listed(owner=world.album) == [1, 2, 3, 7]
+    assert cache_is_right(owner=world.album)
 
 
 def test_key_change_to_a_listed_row_keeps_its_first_entry_found():
@@ -265,8 +336,8 @@ def test_key_change_to_a_listed_row_keeps_its_first_entry_found():
 
     world.tracks[2].id = 1
 
-    assert listed(world.album) == [1, 2, 1]
-    assert cache_is_right(world.album)
+    assert listed(owner=world.album) == [1, 2, 1]
+    assert cache_is_right(owner=world.album)
 
 
 @pytest.mark.parametrize(
@@ -284,8 +355,8 @@ def test_popping_first_of_two_entries_of_a_row_keeps_the_other_found(edit, expec
 
     world.edited.pop(0)
 
-    assert listed(world.album) == expected
-    assert cache_is_right(world.album)
+    assert listed(owner=world.album) == expected
+    assert cache_is_right(owner=world.album)
 
 
 @pytest.mark.parametrize(
@@ -301,8 +372,8 @@ def test_popping_by_position_keeps_the_cache_right(position, expected):
 
     world.edited.pop(position)
 
-    assert listed(world.album) == expected
-    assert cache_is_right(world.album)
+    assert listed(owner=world.album) == expected
+    assert cache_is_right(owner=world.album)
 
 
 @pytest.mark.parametrize(
@@ -316,10 +387,10 @@ def test_popping_by_position_keeps_the_cache_right(position, expected):
 def test_popping_outside_the_list_raises_like_a_list(build, position):
     album = Album(id=1)
     album.tracks = build()
-    expected = list(entries(album))
+    expected = list(entries(owner=album))
 
     with pytest.raises(IndexError) as raised:
-        entries(album).pop(position)
+        entries(owner=album).pop(position)
     with pytest.raises(IndexError) as from_list:
         expected.pop(position)
 
@@ -327,7 +398,10 @@ def test_popping_outside_the_list_raises_like_a_list(build, position):
 
 
 def world_with_collected_track() -> World:
-    """Album 1 listing track 1, a collected track 2 and track 3."""
+    """
+    :return: album 1 listing track 1, a collected track 2 and track 3
+    :rtype: World
+    """
     world = World()
     del world.tracks[1]
     gc.collect()
@@ -349,25 +423,26 @@ def test_collected_entry_keeps_its_slot_for_its_row_after_list_edits(edit, expec
 
     world.kept.append(Track(id=2, album=world.album))
 
-    assert listed(world.album) == expected
-    assert cache_is_right(world.album)
+    assert listed(owner=world.album) == expected
+    assert cache_is_right(owner=world.album)
 
 
-@pytest.mark.parametrize(
-    "edit, expected",
-    [
-        pytest.param(lambda proxy: proxy.pop(1), [1, 3], id="collected"),
-        pytest.param(lambda proxy: proxy.insert(0, Track(id=7)), None, id="insert"),
-    ],
-)
-def test_editing_a_list_with_a_collected_entry_keeps_the_cache_right(edit, expected):
+def test_popping_a_collected_entry_keeps_the_cache_right():
     world = world_with_collected_track()
 
-    edit(world.edited)
+    world.edited.pop(1)
 
-    if expected is not None:
-        assert listed(world.album) == expected
-    assert cache_is_right(world.album)
+    assert listed(owner=world.album) == [1, 3]
+    assert cache_is_right(owner=world.album)
+
+
+def test_inserting_into_a_list_with_a_collected_entry_keeps_the_cache_right():
+    world = world_with_collected_track()
+
+    world.edited.insert(0, Track(id=7))
+
+    assert listed(owner=world.album) == [7, 1, "dead", 3]
+    assert cache_is_right(owner=world.album)
 
 
 def test_editing_a_list_held_after_its_owner_is_gone():
@@ -392,7 +467,7 @@ def test_editing_a_list_while_a_moved_track_waits_to_leave_keeps_it_out():
     held.reverse()
 
     assert world.tracks[0] not in held
-    assert listed(world.album) == [3, 2, 1]
+    assert listed(owner=world.album) == [3, 2, 1]
     assert [track.pk for track in world.album.tracks] == [3, 2]
 
 
@@ -412,7 +487,7 @@ def test_assigning_the_relation_list_to_itself_changes_nothing():
 
     world.album.tracks = world.album.tracks
 
-    assert listed(world.album) == [1, 2, 3]
+    assert listed(owner=world.album) == [1, 2, 3]
 
 
 def test_assigning_the_relation_list_of_another_owner_raises():
@@ -422,8 +497,261 @@ def test_assigning_the_relation_list_of_another_owner_raises():
         world.album.tracks = world.other_album.tracks
 
 
+def world_with_twin_listed_by_hand() -> tuple[World, Track]:
+    """
+    :return: album 1 listing tracks 1, 2, 3, and a new instance of the row of
+        track 1 appended by hand; that instance
+    :rtype: tuple[World, Track]
+    """
+    world = World()
+    twin = Track(id=1)
+    world.edited.append(twin)
+    return world, twin
+
+
+def test_moving_out_the_first_entry_of_a_row_keeps_its_twin_listed():
+    world, twin = world_with_twin_listed_by_hand()
+
+    world.tracks[0].album = None
+
+    assert twin in world.edited
+    assert world.edited.index(twin) == 3
+    assert [track.pk for track in world.album.tracks] == [2, 3, 1]
+    assert world.album.tracks[2] is twin
+
+
+def test_linking_a_twin_listed_by_hand_after_the_first_entry_moved_out():
+    world, twin = world_with_twin_listed_by_hand()
+    world.tracks[0].album = None
+
+    twin.album = world.album
+
+    assert [track.pk for track in world.album.tracks] == [2, 3, 1]
+    assert cache_is_right(owner=world.album)
+
+
+def test_key_change_of_the_first_entry_of_a_row_keeps_its_twin_listed():
+    world, twin = world_with_twin_listed_by_hand()
+
+    world.tracks[0].id = 11
+    twin.album = world.album
+
+    assert twin in world.album.tracks
+    assert listed(owner=world.album) == [11, 2, 3, 1]
+    assert cache_is_right(owner=world.album)
+
+
+def test_moving_out_a_child_listed_twice_leaves_no_entry_of_it():
+    world = World()
+    world.edited.append(world.tracks[0])
+
+    world.tracks[0].album = None
+
+    assert world.tracks[0] not in world.edited
+    assert [track.pk for track in world.album.tracks] == [2, 3]
+
+
+def test_moving_out_both_entries_of_a_row_lists_neither():
+    world, twin = world_with_twin_listed_by_hand()
+    twin.album = world.album
+    twin.album = None
+
+    world.tracks[0].album = None
+
+    assert world.tracks[0] not in world.edited
+    assert [track.pk for track in world.album.tracks] == [2, 3]
+
+
+def test_moving_out_the_first_entry_of_a_row_past_a_collected_entry():
+    world = world_with_collected_track()
+    twin = Track(id=1)
+    world.edited.append(twin)
+
+    world.tracks[0].album = None
+
+    assert world.edited.index(twin) == 3
+    assert [track.pk for track in world.album.tracks] == [3, 1]
+
+
+def test_a_row_listed_twice_stays_listed_after_the_list_is_read_again():
+    world = World()
+    twin = Track(id=2)
+    world.edited.append(twin)
+    world.tracks[0].album = None
+    assert [track.pk for track in world.album.tracks] == [2, 3, 2]
+
+    world.tracks[1].album = None
+
+    assert twin in world.album.tracks
+    assert [track.pk for track in world.album.tracks] == [3, 2]
+
+
+def test_moving_a_collected_entry_by_hand_keeps_the_cache_right():
+    world = world_with_collected_track()
+
+    world.edited.insert(0, world.edited.pop(1))
+
+    assert listed(owner=world.album) == ["dead", 1, 3]
+    assert cache_is_right(owner=world.album)
+
+
+def test_key_change_to_a_row_listed_later_keeps_both_rows_found():
+    world = World()
+
+    world.tracks[0].id = 3
+    world.tracks[2].id = 33
+
+    assert listed(owner=world.album) == [3, 2, 33]
+    assert cache_is_right(owner=world.album)
+
+
+class Unhashable:
+    """A value with no hash, which a relation list cannot index."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda proxy: proxy.__setitem__(0, {"id": 5}), id="set"),
+        pytest.param(
+            lambda proxy: proxy.__setitem__(slice(0, 1), [Unhashable()]),
+            id="set_slice",
+        ),
+        pytest.param(lambda proxy: proxy.insert(0, Unhashable()), id="insert"),
+        pytest.param(lambda proxy: proxy.extend([Unhashable()]), id="extend"),
+        pytest.param(lambda proxy: proxy.__iadd__([Unhashable()]), id="iadd"),
+        pytest.param(lambda proxy: proxy.append(Unhashable()), id="append"),
+    ],
+)
+def test_listing_a_value_without_a_hash_raises_and_keeps_the_list(edit):
+    world = World()
+
+    with pytest.raises(TypeError, match="Unhashable|dict"):
+        edit(world.edited)
+
+    assert listed(owner=world.album) == [1, 2, 3]
+    assert cache_is_right(owner=world.album)
+
+
+def failing_after(count: int) -> Any:
+    """
+    :param count: how many values to give before failing
+    :type count: int
+    :return: a generator of new tracks that raises ``RuntimeError`` after
+        ``count`` of them
+    :rtype: Any
+    """
+    for track_id in range(20, 20 + count):
+        yield Track(id=track_id)
+    raise RuntimeError("generator failed")
+
+
+def test_extending_with_a_failing_generator_keeps_the_list():
+    world = World()
+
+    with pytest.raises(RuntimeError):
+        world.edited.extend(failing_after(count=2))
+
+    assert listed(owner=world.album) == [1, 2, 3]
+    assert cache_is_right(owner=world.album)
+
+
+class FailingKey:
+    """Sort key whose comparisons raise after ``limit`` of them."""
+
+    def __init__(self, value: int, calls: list, limit: int) -> None:
+        """
+        :param value: the value compared
+        :type value: int
+        :param calls: shared count of comparisons made
+        :type calls: list
+        :param limit: comparisons allowed before raising
+        :type limit: int
+        """
+        self.value = value
+        self.calls = calls
+        self.limit = limit
+
+    def __lt__(self, other: "FailingKey") -> bool:
+        """
+        :param other: key compared with
+        :type other: FailingKey
+        :raises RuntimeError: once the comparisons exceed the limit
+        :return: whether this key sorts first
+        :rtype: bool
+        """
+        self.calls.append(1)
+        if len(self.calls) > self.limit:
+            raise RuntimeError("comparison failed")
+        return self.value < other.value
+
+
+def test_sorting_with_a_failing_key_keeps_the_cache_right():
+    album = Album(id=1)
+    tracks = [Track(id=track_id, album=album) for track_id in (5, 3, 9, 1, 7, 2)]
+    calls: list = []
+
+    with pytest.raises(RuntimeError):
+        entries(owner=album).sort(
+            key=lambda track: FailingKey(value=track.id, calls=calls, limit=6)
+        )
+
+    assert sorted(listed(owner=album)) == [1, 2, 3, 5, 7, 9]
+    assert cache_is_right(owner=album)
+    tracks[0].album = None
+    assert sorted(track.pk for track in album.tracks) == [1, 2, 3, 7, 9]
+
+
+@pytest.mark.parametrize("listed_before", [True, False])
+def test_linking_a_row_whose_key_went_stale_past_the_end_lists_it(listed_before):
+    album = Album(id=1)
+    linked = (
+        [Track(id=track_id, album=album) for track_id in (1, 2, 3)]
+        if listed_before
+        else []
+    )
+    unlinked = Track(id=9)
+    entries(owner=album).append(unlinked)
+    unlinked.id = 99
+    entries(owner=album).pop(-1)
+
+    relinked = Track(id=9, album=album)
+
+    assert [track.pk for track in album.tracks] == [*(t.pk for t in linked), 9]
+    assert relinked in album.tracks
+    assert cache_is_right(owner=album)
+
+
+def test_assigning_the_list_of_a_relation_to_another_relation_raises():
+    world = World()
+
+    with pytest.raises(RelationshipInstanceError):
+        world.album.bonus_tracks = world.album.tracks
+
+    assert listed(owner=world.album) == [1, 2, 3]
+    assert listed(owner=world.album, name="bonus_tracks") == []
+    assert all(track.bonus_album is None for track in world.tracks)
+
+
+def test_adding_to_a_many_to_many_list_through_the_attribute_lists_it_by_hand():
+    post = Post(id=1)
+    tags = [Tag(id=tag_id) for tag_id in (1, 2)]
+    post.tags = [tags[0]]
+
+    post.tags += [tags[1]]
+
+    assert listed(owner=post, name="tags") == [1, 2]
+    assert cache_is_right(owner=post, name="tags")
+    assert post not in tags[1].posts
+
+
 async def loaded_album() -> tuple[Album, Track]:
-    """Album 1 loaded with tracks 1, 2, 3, and track 9 not linked."""
+    """
+    :return: album 1 loaded with tracks 1, 2, 3, and track 9 not linked
+    :rtype: tuple[Album, Track]
+    """
     album = await Album(id=1).save()
     for track_id in (1, 2, 3):
         await Track(id=track_id, album=album).save()
@@ -435,7 +763,10 @@ async def loaded_album() -> tuple[Album, Track]:
 
 
 async def loaded_post() -> tuple[Post, Tag]:
-    """Post 1 loaded with tags 1, 2, 3, and tag 9 not linked."""
+    """
+    :return: post 1 loaded with tags 1, 2, 3, and tag 9 not linked
+    :rtype: tuple[Post, Tag]
+    """
     post = await Post(id=1).save()
     for tag_id in (1, 2, 3):
         await post.tags.add(await Tag(id=tag_id).save())
@@ -453,19 +784,51 @@ LOADERS = [
 
 
 async def add_third(relation, unlinked):
-    await relation.add(list.__getitem__(relation, len(relation) - 1))
+    """
+    Adds the last listed model again.
+
+    :param relation: the edited relation list
+    :type relation: RelationProxy
+    :param unlinked: a saved model not linked to the owner
+    :type unlinked: ormar.Model
+    """
+    await relation.add(item=list.__getitem__(relation, len(relation) - 1))
 
 
 async def add_unlinked(relation, unlinked):
-    await relation.add(unlinked)
+    """
+    Adds the model not linked yet.
+
+    :param relation: the edited relation list
+    :type relation: RelationProxy
+    :param unlinked: a saved model not linked to the owner
+    :type unlinked: ormar.Model
+    """
+    await relation.add(item=unlinked)
 
 
 async def remove_third(relation, unlinked):
+    """
+    Removes the model with pk 3.
+
+    :param relation: the edited relation list
+    :type relation: RelationProxy
+    :param unlinked: a saved model not linked to the owner
+    :type unlinked: ormar.Model
+    """
     third = [model for model in relation if model.pk == 3][0]
-    await relation.remove(third)
+    await relation.remove(item=third)
 
 
 async def load_all(relation, unlinked):
+    """
+    Loads the relation from the database.
+
+    :param relation: the edited relation list
+    :type relation: RelationProxy
+    :param unlinked: a saved model not linked to the owner
+    :type unlinked: ormar.Model
+    """
     await relation.all()
 
 
@@ -539,8 +902,8 @@ async def test_relation_changes_after_editing_the_list(
 
     await change(relation, unlinked)
 
-    assert listed(owner, name) == expected
-    assert cache_is_right(owner, name)
+    assert listed(owner=owner, name=name) == expected
+    assert cache_is_right(owner=owner, name=name)
 
 
 @pytest.mark.asyncio
@@ -551,4 +914,4 @@ async def test_removing_a_child_popped_by_hand_raises(database, load, name):
     popped = relation.pop(-1)
 
     with pytest.raises(NoMatch):
-        await relation.remove(popped)
+        await relation.remove(item=popped)

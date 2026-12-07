@@ -7,7 +7,7 @@ from typing_extensions import Self, SupportsIndex
 import ormar
 from ormar.exceptions import NoMatch, RelationshipInstanceError
 from ormar.relations.querysetproxy import QuerysetProxy
-from ormar.relations.utils import is_dead_proxy, is_same_model
+from ormar.relations.utils import is_dead_proxy, is_same_model, referent
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model, RelationType
@@ -28,7 +28,13 @@ class RelationProxy(Generic[T], list[T]):
     lookups run in O(1). Plain list edits (``del``, ``insert``, ``sort``, item
     assignment, ``extend``, ``+=`` ...) change only the list in memory and
     re-index it, in O(n).
+
+    Only edits by hand list a row twice. ``_may_repeat`` notes that the list
+    may hold a row twice, so a key that leaves its entry is handed to the next
+    entry of its row; a list without repeated rows skips that search.
     """
+
+    _may_repeat: bool = False
 
     def __init__(
         self,
@@ -69,7 +75,8 @@ class RelationProxy(Generic[T], list[T]):
         if data_ is not None:
             cache = self._relation_cache
             for position, model in enumerate(data_):
-                cache.setdefault(model.__hash__(), position)
+                if cache.setdefault(model.__hash__(), position) != position:
+                    self._may_repeat = True
                 validated_data.append(model)
         super().__init__(validated_data or ())
 
@@ -118,7 +125,9 @@ class RelationProxy(Generic[T], list[T]):
 
         :param item: The generic item of the list
         :type item: T
+        :raises TypeError: when ``item`` has no hash, the list stays as it was
         """
+        self._check_hashable(entries=(item,))
         self._append_entry(item=item)
         self._hand_edited(before=None)
 
@@ -131,7 +140,9 @@ class RelationProxy(Generic[T], list[T]):
         :param item: model, or weak proxy to one, to list
         :type item: Any
         """
-        self._relation_cache.setdefault(item.__hash__(), list.__len__(self))
+        position = list.__len__(self)
+        if self._relation_cache.setdefault(item.__hash__(), position) != position:
+            self._may_repeat = True
         list.append(self, item)
 
     def __setitem__(self, index: Any, value: Any) -> None:
@@ -142,7 +153,12 @@ class RelationProxy(Generic[T], list[T]):
         :type index: Any
         :param value: new entry, or entries for a slice
         :type value: Any
+        :raises TypeError: when an entry has no hash, the list stays as it was
         """
+        if isinstance(index, slice):
+            value = self._check_hashable(entries=value)
+        else:
+            self._check_hashable(entries=(value,))
         self._edit(change=lambda: list.__setitem__(self, index, value))
 
     def __delitem__(self, index: Any) -> None:
@@ -162,28 +178,34 @@ class RelationProxy(Generic[T], list[T]):
         :type index: SupportsIndex
         :param item: entry to insert
         :type item: T
+        :raises TypeError: when ``item`` has no hash, the list stays as it was
         """
+        self._check_hashable(entries=(item,))
         self._edit(change=lambda: list.insert(self, index, item))
 
     def extend(self, items: Iterable["T"]) -> None:
         """
         Appends entries by hand, in memory only (see ``_edit``).
 
-        :param items: entries to append
+        :param items: entries to append; taken all before the list changes
         :type items: Iterable[T]
+        :raises TypeError: when an entry has no hash, the list stays as it was
         """
-        self._edit(change=lambda: list.extend(self, items))
+        entries = self._check_hashable(entries=items)
+        self._edit(change=lambda: list.extend(self, entries))
 
     def __iadd__(self, items: Iterable["T"]) -> Self:  # type: ignore[override,misc]
         """
         Appends entries by hand with ``+=``, in memory only (see ``_edit``).
 
-        :param items: entries to append
+        :param items: entries to append; taken all before the list changes
         :type items: Iterable[T]
+        :raises TypeError: when an entry has no hash, the list stays as it was
         :return: this list
         :rtype: RelationProxy
         """
-        self._edit(change=lambda: list.extend(self, items))
+        entries = self._check_hashable(entries=items)
+        self._edit(change=lambda: list.extend(self, entries))
         return self
 
     def __imul__(self, times: SupportsIndex) -> Self:
@@ -217,18 +239,48 @@ class RelationProxy(Generic[T], list[T]):
         """
         self._edit(change=lambda: list.sort(self, key=key, reverse=reverse))
 
+    @staticmethod
+    def _check_hashable(entries: Iterable[Any]) -> list:
+        """
+        Checks that new entries can be indexed before they are listed, so an
+        entry without a hash (e.g. a dict) raises and leaves the list as it
+        was, instead of failing the re-index of an already changed list.
+
+        :param entries: entries to list
+        :type entries: Iterable[Any]
+        :raises TypeError: when an entry has no hash
+        :return: the entries, taken all
+        :rtype: list
+        """
+        taken = list(entries)
+        for entry in taken:
+            try:
+                entry.__hash__()
+            except ReferenceError:
+                continue
+            except TypeError:
+                raise TypeError(
+                    f"unhashable type: '{type(entry).__name__}' cannot be listed "
+                    "in a relation"
+                ) from None
+        return taken
+
     def _edit(self, change: Callable[[], Any]) -> None:
         """
         Applies a plain list edit made by hand, then calls ``_hand_edited``
-        with the entries listed before it. A hand edit changes only the list
-        in memory: it neither links nor unlinks children.
+        with the entries listed before it, also when the edit raises part-way
+        (e.g. a sort key that fails), as the list may have changed already.
+        A hand edit changes only the list in memory: it neither links nor
+        unlinks children.
 
         :param change: the edit of the list
         :type change: Callable[[], Any]
         """
         before = list.copy(self)
-        change()
-        self._hand_edited(before=before)
+        try:
+            change()
+        finally:
+            self._hand_edited(before=before)
 
     def _hand_edited(self, before: Optional[list]) -> None:
         """
@@ -260,6 +312,7 @@ class RelationProxy(Generic[T], list[T]):
         cache: dict[int, int] = {}
         dead: list[tuple[int, int]] = []
         keys_of_dead: Optional[dict[int, int]] = None
+        may_repeat = False
         for position, entry in enumerate(list.__iter__(self)):
             try:
                 key = entry.__hash__()
@@ -271,10 +324,13 @@ class RelationProxy(Generic[T], list[T]):
                     dead.append((dead_key, position))
                 continue
             if pending is None or pending.keeps(entry):
-                cache.setdefault(key, position)
+                if cache.setdefault(key, position) != position:
+                    may_repeat = True
         for dead_key, position in dead:
             cache.setdefault(dead_key, position)
         self._relation_cache = cache
+        if may_repeat != self._may_repeat:
+            self._may_repeat = may_repeat
 
     def _keys_by_entry(self, before: list) -> dict[int, int]:
         """
@@ -313,7 +369,9 @@ class RelationProxy(Generic[T], list[T]):
         the old key does not list ``item`` and is skipped in O(1). When the
         key points at another instance of the row, listed first, that instance
         keeps the key and ``item`` is looked up in the list by identity, in
-        O(n). The new key points at the first entry of its row.
+        O(n). When the key pointed at ``item``, it goes to the next entry of
+        the old row, if one is listed (see ``_pass_key_on``). The new key
+        points at the first entry of its row.
 
         :param prev_hash: The hash to update
         :type prev_hash: int
@@ -329,12 +387,48 @@ class RelationProxy(Generic[T], list[T]):
             return
         if is_same_model(stored=list.__getitem__(self, idx), model=item):
             del cache[prev_hash]
+            self._pass_key_on(key=prev_hash, start=idx + 1, leaving=None)
         else:
             idx = self._find_by_identity(item=item)
             if idx is None:
                 return
-        if cache.get(new_hash, idx) >= idx:
+        listed = cache.get(new_hash)
+        if listed is None or listed > idx:
             cache[new_hash] = idx
+        if listed is not None:
+            self._may_repeat = True
+
+    def _pass_key_on(self, key: int, start: int, leaving: Any) -> None:
+        """
+        Hands ``key``, just dropped from the cache, to the next entry of its
+        row from ``start`` on that stays listed, so the row is still found
+        when it is listed twice. Runs only when the list may list a row twice
+        (``_may_repeat``), in O(n); otherwise it is a no-op.
+
+        :param key: key of the row
+        :type key: int
+        :param start: position to search from
+        :type start: int
+        :param leaving: the model leaving the list, whose other entries leave
+            with it and do not take the key, or None
+        :type leaving: Any
+        """
+        if not self._may_repeat:
+            return
+        pending = self._pending()
+        for position in range(start, list.__len__(self)):
+            entry = list.__getitem__(self, position)
+            try:
+                if entry.__hash__() != key:
+                    continue
+            except ReferenceError:
+                continue
+            if referent(value=entry) is leaving or (
+                pending is not None and not pending.keeps(entry)
+            ):
+                continue
+            self._relation_cache[key] = position
+            return
 
     def _find_by_identity(self, item: "T") -> Optional[int]:
         """
@@ -357,7 +451,8 @@ class RelationProxy(Generic[T], list[T]):
         Drops ``item`` from the index cache, so it no longer counts as listed,
         and returns its position; the owning relation drops the entry from the
         list on its next read (see ``Relation._drop_pending``). Only ``item``
-        itself is forgotten, not another instance of its row.
+        itself is forgotten, not another instance of its row: the key goes to
+        the next entry of that row, if one is listed (see ``_pass_key_on``).
 
         The cached position is checked first, in O(1). When it holds another
         instance of the row, ``item`` is looked up in the list by identity, in
@@ -375,6 +470,7 @@ class RelationProxy(Generic[T], list[T]):
         cached = list.__getitem__(self, position)
         if cached is item or is_same_model(stored=cached, model=item):
             del self._relation_cache[key]
+            self._pass_key_on(key=key, start=position + 1, leaving=referent(value=item))
             return position
         return self._find_by_identity(item=item)
 
