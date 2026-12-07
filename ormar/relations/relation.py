@@ -90,6 +90,7 @@ class Relation(Generic[T]):
         self._owner: "Model" = manager.owner
         self._type: RelationType = type_
         # entries that leave the list on its next read, built on the first one
+        # and None again when none is left, so a check for None is enough
         self._pending: Optional[PendingEntries] = None
         self.to: type["T"] = to
         self._through = through
@@ -169,7 +170,7 @@ class Relation(Generic[T]):
         A proxy held from before shows the moved children until the relation is
         read again, and is a detached copy afterwards.
         """
-        if not self._pending:
+        if self._pending is None:
             return
         proxy = cast("RelationProxy", self.related_models)
         proxy = self._new_proxy(data=proxy.entries_without(pending=self._pending))
@@ -293,8 +294,11 @@ class Relation(Generic[T]):
         proxy = cast("RelationProxy", related)
         position = proxy.forget(item=child)
         if position is not None:
-            self._pending_entries().add(
-                entry=list.__getitem__(proxy, position), position=position
+            pending = self._pending
+            if pending is None:
+                pending = self._pending = PendingEntries()
+            pending.add(
+                model=child, entry=list.__getitem__(proxy, position), position=position
             )
 
     def detach(self) -> None:
@@ -357,12 +361,13 @@ class Relation(Generic[T]):
         # probe to note it in ``_pending`` so the next ``get()`` triggers
         # ``_drop_pending``.
         existing_index = self._find_existing(child)
-        if self._pending:
+        if self._pending is not None:
             existing_index = self._keep_pending(
                 proxy=proxy, child=child, existing_index=existing_index
             )
         if existing_index is None:
-            if self._pending and self._pending.fill_most_of(listed=list.__len__(proxy)):
+            pending = self._pending
+            if pending is not None and pending.fill_most_of(listed=list.__len__(proxy)):
                 # new children moving out without a read in between would
                 # otherwise grow the list without bound
                 self._drop_pending()
@@ -454,7 +459,7 @@ class Relation(Generic[T]):
         """
         # the same check as in ``_drop_pending``, made here first as every
         # read of the relation passes through, and nothing is pending mostly
-        if self._pending:
+        if self._pending is not None:
             self._drop_pending()
         if self._type == RelationType.PRIMARY and is_dead_proxy(self.related_models):
             self.related_models = None
@@ -500,7 +505,7 @@ class Relation(Generic[T]):
             # here, so a list held from the owner stays its relation's list
             entries = (
                 related.entries_without(pending=self._pending)
-                if self._pending
+                if self._pending is not None
                 else related
             )
             copied.related_models = copied._new_proxy(

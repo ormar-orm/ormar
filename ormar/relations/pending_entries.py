@@ -40,20 +40,23 @@ class PendingEntries:
         """
         return bool(self._leaving or self._may_have_dead)
 
-    def add(self, entry: Any, position: int) -> None:
+    def add(self, model: Any, entry: Any, position: int) -> None:
         """
-        Records ``entry`` of a child that moved out, listed at ``position``.
+        Records ``entry`` of ``model``, a child that moved out, listed at
+        ``position``.
 
         A record of another entry under the same id belongs to a dead model
         whose id the child reuses (or to a second entry of the child, listed by
         hand): that entry is left to the check for dead weak references.
 
+        :param model: the moved child itself, not a weak proxy
+        :type model: Any
         :param entry: entry of the moved child, the model or a weak proxy to it
         :type entry: Any
         :param position: position of the entry in the list
         :type position: int
         """
-        key = id(referent(entry))
+        key = id(model)
         previous = self._moved.get(key)
         if previous is not None and previous[0] is not entry:
             self._may_have_dead = True
