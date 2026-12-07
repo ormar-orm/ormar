@@ -152,6 +152,10 @@
     book.model_dump_json()
     # {"id":1,"title":"Dune","author":{...},"publisher":{...},"editor":{...}}
     ```
+
+* **Editing a reverse or many to many relation list by hand keeps later relation changes right**
+
+    `del album.tracks[0]`, `insert()`, `sort()`, `reverse()`, item assignment, `extend()`, `+=` and `*=` left the index of the list out of date, so setting a foreign key, `add()`, `remove()`, `all()` or `pop()` afterwards raised `IndexError` or `KeyError`, or removed the wrong child. Such edits still change only the list in memory, and the list is re-indexed after each of them. A model put into the list by hand counts as listed, so linking it later does not list it twice, and a row listed twice stays listed when its first entry moves out or changes its primary key. An edit that raises part-way, e.g. `sort()` with a comparison that fails, still re-indexes the list. `extend()` and `+=` take all the given entries before the list changes, so a failing generator leaves it as it was, and a value without a hash (e.g. a dict) raises `TypeError` before the list changes. `album.tracks += [track]` no longer raises `RelationshipInstanceError`.
 * **Models with a reverse relation whose children require them can be pickled and rebuilt from a dump** ([#2049](https://github.com/ormar-orm/ormar/issues/2049))
 
     A child with a not nullable foreign key back to its parent (e.g. a through model whose primary key is made of its foreign keys) could not be built from a dict, as a dump leaves out that back-reference. `pickle`, `Student(**student.model_dump())` and `Student.model_validate(...)` raised `ValidationError`, and so did `Shelf(books=[{"title": "Dune"}])`. Such dict children now get the parent as their back-reference, also when the dict holds an explicit `None` for it. Such a dict is built after the parent is validated, and so is the whole value of its relation (a list mixing it with models included): the parent's validators see that relation empty. Values without such a dict (models, dicts that name the parent, dicts with only the child's primary key) are validated as before.
@@ -196,6 +200,10 @@
 * **Transactions on an engine with `isolation_level="AUTOCOMMIT"` really open one**
 
     On MySQL and PostgreSQL `database.transaction()` stayed in autocommit, so a rollback undid nothing. It now opens a real transaction.
+
+* **Transaction completion waits for native statements** ([#2054](https://github.com/ormar-orm/ormar/issues/2054))
+
+    Tasks sharing a transaction (`asyncio.gather()` inside `database.transaction()`) run their statements on its connection one at a time. The final `COMMIT` or `ROLLBACK` did not wait for them, so it could overlap a statement still running: asyncmy failed with `Command Out of Sync`, aiomysql with `readexactly()` errors and asyncpg with `InterfaceError`. On every driver the transaction now ends and gives its connection back only after the running statement. A statement of another task that waits for the connection after that fails instead of running outside of the transaction, where PostgreSQL and SQLite kept its writes.
 
 * **`values_list(flatten=True)` counts the returned fields**
 

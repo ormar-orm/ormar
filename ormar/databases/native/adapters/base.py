@@ -9,10 +9,11 @@ driver hides those differences behind ``fetch_all``, ``execute``,
 """
 
 import abc
-import contextlib
+import asyncio
+import warnings
+import weakref
 from typing import (
     Any,
-    AsyncContextManager,
     AsyncGenerator,
     Dict,
     List,
@@ -21,6 +22,7 @@ from typing import (
     Type,
 )
 
+from sqlalchemy import exc
 from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -33,6 +35,12 @@ from ormar.databases.native.compiler import (
 
 # rows fetched per round trip by ``QuerySet.iterate()``
 ITERATE_BATCH_SIZE = 100
+
+# locks of driver connections SQLAlchemy keeps no lock for (see
+# ``execute_mutex``)
+DRIVER_LOCKS: "weakref.WeakKeyDictionary[Any, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class DriverAdapter(abc.ABC):
@@ -260,10 +268,10 @@ def first_value(bound: BoundStatement, row: Any) -> Any:
     return next(iter(row_to_dict(plan=bound.plan, values=row).values()))
 
 
-def execute_mutex(raw: Any) -> AsyncContextManager[Any]:
+def execute_mutex(raw: Any) -> asyncio.Lock:
     """
     Return the lock SQLAlchemy's driver wrapper uses to run one statement at a
-    time on a connection, or a no-op when the wrapper has none.
+    time on a connection.
 
     asyncpg and asyncmy fail when two statements run on one connection at
     once (e.g. two tasks sharing a transaction with ``asyncio.gather``).
@@ -273,12 +281,78 @@ def execute_mutex(raw: Any) -> AsyncContextManager[Any]:
         async with execute_mutex(raw):
             rows = await raw.driver_connection.fetch(sql, *args)
 
-    aiosqlite has no lock; it runs calls one by one on its own thread.
+    SQLAlchemy before 2.1 gives aiosqlite no lock, as aiosqlite runs calls one
+    by one on its own thread. Native statements then take a lock of the
+    driver connection kept here, so the end of a transaction still waits for
+    them (see ``DatabaseConnection.finish_transaction``).
 
     :param raw: pooled raw connection
     :type raw: Any
-    :return: async lock or a no-op context manager
-    :rtype: AsyncContextManager[Any]
+    :return: lock of the connection
+    :rtype: asyncio.Lock
     """
-    mutex = getattr(raw.dbapi_connection, "_execute_mutex", None)
-    return mutex if mutex is not None else contextlib.nullcontext()
+    adapted = raw.dbapi_connection
+    if adapted is None:
+        # back in the pool: a statement that waited for the connection of a
+        # transaction that ended must not run on it
+        raise exc.ResourceClosedError("This Connection is closed")
+    mutex = getattr(adapted, "_execute_mutex", None)
+    if mutex is not None:
+        return mutex
+    driver = raw.driver_connection
+    try:
+        mutex = DRIVER_LOCKS.get(driver)
+        if mutex is None:
+            mutex = DRIVER_LOCKS[driver] = asyncio.Lock()
+    except TypeError:
+        # a driver connection without weak references gets a lock no other
+        # statement takes, so its statements are not serialized
+        mutex = asyncio.Lock()
+    return mutex
+
+
+def statements_waiting(mutex: asyncio.Lock) -> bool:
+    """
+    Tell if statements of other tasks wait for the execution lock of a
+    connection (see ``execute_mutex``), e.g. tasks of an ``asyncio.gather``
+    still running when the transaction they share ends::
+
+        async with execute_mutex(raw):
+            statements_waiting(mutex=execute_mutex(raw))  # True while a sibling waits
+
+    :param mutex: execution lock of the connection
+    :type mutex: asyncio.Lock
+    :return: tasks wait for the lock, also when that cannot be told
+    :rtype: bool
+    """
+    # asyncio.Lock has no public way to tell this; it keeps a future of each
+    # waiting task in ``_waiters`` (None before the first wait) on Python
+    # 3.11 to 3.15. Without the attribute, assume waiting statements, which
+    # drops every connection a transaction ran on instead of pooling it.
+    if not hasattr(mutex, "_waiters"):
+        warnings.warn(
+            "asyncio.Lock has no _waiters, transaction connections are not "
+            "returned to the pool",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return True
+    return bool(mutex._waiters)
+
+
+def established_raw_connection(connection: AsyncConnection) -> Optional[Any]:
+    """
+    Return the pooled raw connection an established SQLAlchemy connection
+    holds, without the greenlet of ``get_raw_connection()``::
+
+        established_raw_connection(connection=conn)  # pooled connection
+        established_raw_connection(connection=invalidated)  # None
+
+    :param connection: SQLAlchemy connection
+    :type connection: AsyncConnection
+    :return: pooled raw connection, or None when the connection is not
+        connected yet, invalidated or closed
+    :rtype: Optional[Any]
+    """
+    sync_connection = connection.sync_connection
+    return None if sync_connection is None else sync_connection._dbapi_connection

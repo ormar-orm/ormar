@@ -20,13 +20,16 @@ from typing import (
     cast,
 )
 
-from sqlalchemy import text, util
+from sqlalchemy import exc, text, util
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.sql import Executable
 from sqlalchemy.sql.compiler import SQLCompiler
 
-from ormar.databases.native.adapters.base import ITERATE_BATCH_SIZE
+from ormar.databases.native.adapters.base import (
+    ITERATE_BATCH_SIZE,
+    established_raw_connection,
+)
 from ormar.databases.native.backend import NativeBackend
 from ormar.databases.native.compiler import (
     BoundBatch,
@@ -301,15 +304,12 @@ class QueryExecutor:
         :return: pooled raw connection
         """
         if self._raw is None:
-            # an established connection already holds its pooled connection;
-            # only a lazy, not yet connected one needs SQLAlchemy's greenlet
-            sync_connection = self._connection.sync_connection
-            if sync_connection is not None and (
-                sync_connection._dbapi_connection is not None
-            ):
-                self._raw = sync_connection._dbapi_connection
-            else:
-                self._raw = await self._connection.get_raw_connection()
+            # only a lazy, not yet connected connection needs SQLAlchemy's
+            # greenlet
+            raw = established_raw_connection(connection=self._connection)
+            if raw is None:
+                raw = await self._connection.get_raw_connection()
+            self._raw = raw
         return self._raw
 
     async def _run(
@@ -347,10 +347,17 @@ class QueryExecutor:
         KeyboardInterrupt, ...), as SQLAlchemy does, so a connection left
         mid-statement never returns to the pool.
 
+        A call that waited for the connection of a transaction that ended
+        meanwhile (see ``DatabaseConnection.finish_transaction``) finds it
+        given back to the pool and raises ``ResourceClosedError``, as a
+        statement on a closed connection does.
+
         :param error: exception raised during the call
         """
         if util.is_exit_exception(e=error):
             await self._connection.invalidate()
+        elif self._connection.closed:
+            raise exc.ResourceClosedError("This Connection is closed") from error
         raise error
 
     async def _translate(
