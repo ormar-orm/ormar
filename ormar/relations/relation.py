@@ -188,6 +188,16 @@ class Relation(Generic[T]):
         self._owner.__dict__[self.field_name] = proxy
         self._pending = None
 
+    def pending_of(self, proxy: RelationProxy) -> Optional[PendingEntries]:
+        """
+        :param proxy: a list of this relation
+        :type proxy: RelationProxy
+        :return: the entries of ``proxy`` waiting to leave it, None when none
+            waits or when the relation no longer uses ``proxy``
+        :rtype: Optional[PendingEntries]
+        """
+        return self._pending if self.related_models is proxy else None
+
     def has_pending(self) -> bool:
         """
         :return: whether some entries wait to leave the list on the next read
@@ -390,7 +400,7 @@ class Relation(Generic[T]):
                 # otherwise grow the list without bound
                 self._drop_pending()
                 proxy = cast("RelationProxy", self.related_models)
-            proxy.append(child)
+            proxy.add_entry(item=child)
             self._owner.__dict__[relation_name] = proxy
             return
         entry = list.__getitem__(proxy, existing_index)
@@ -474,7 +484,7 @@ class Relation(Generic[T]):
             entry, position = record
             previous = proxy.find_entry(entry=entry, position=position)
             if previous is not None and previous != index:
-                proxy.pop(index=previous)
+                proxy.remove_at(index=previous)
                 index -= previous < index
                 self._note_dead_first(proxy=proxy)
         if not pending:
@@ -497,7 +507,7 @@ class Relation(Generic[T]):
         else:
             position = self._find_existing(child)
             if position is not None:
-                self.related_models.pop(position)  # type: ignore
+                self.related_models.remove_at(index=position)  # type: ignore
 
     def get(self) -> Optional[Union[list["Model"], "Model"]]:
         """

@@ -1,12 +1,13 @@
 import copy
-from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
+import operator
+from typing import TYPE_CHECKING, Any, Callable, Generic, Iterable, Optional, TypeVar
 
-from typing_extensions import SupportsIndex
+from typing_extensions import Self, SupportsIndex
 
 import ormar
 from ormar.exceptions import NoMatch, RelationshipInstanceError
 from ormar.relations.querysetproxy import QuerysetProxy
-from ormar.relations.utils import is_dead_proxy, is_same_model, is_same_row
+from ormar.relations.utils import is_dead_proxy, is_same_model
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model, RelationType
@@ -21,6 +22,12 @@ else:
 class RelationProxy(Generic[T], list[T]):
     """
     Proxy of the Relation that is a list with special methods.
+
+    Its index cache (``_relation_cache``) maps the key of every listed row
+    to the position of the first entry of that row, so membership checks and
+    lookups run in O(1). Plain list edits (``del``, ``insert``, ``sort``, item
+    assignment, ``extend``, ``+=`` ...) change only the list in memory and
+    re-index it, in O(n).
     """
 
     def __init__(
@@ -60,11 +67,10 @@ class RelationProxy(Generic[T], list[T]):
 
         validated_data = []
         if data_ is not None:
-            idx = 0
-            for d in data_:
-                self._relation_cache[d.__hash__()] = idx
-                validated_data.append(d)
-                idx += 1
+            cache = self._relation_cache
+            for position, model in enumerate(data_):
+                cache.setdefault(model.__hash__(), position)
+                validated_data.append(model)
         super().__init__(validated_data or ())
 
     @property
@@ -107,14 +113,187 @@ class RelationProxy(Generic[T], list[T]):
 
     def append(self, item: "T") -> None:
         """
-        Appends an item to the list in place
+        Appends an item to the list in place, by hand: the item is listed but
+        not linked to the owner.
 
         :param item: The generic item of the list
         :type item: T
         """
-        idx = list.__len__(self)
-        self._relation_cache[item.__hash__()] = idx
-        super().append(item)
+        self.add_entry(item=item)
+
+    def add_entry(self, item: Any) -> None:
+        """
+        Appends the entry of a child to the list and gives its row a key when
+        the row is not listed yet.
+
+        :param item: model, or weak proxy to one, to list
+        :type item: Any
+        """
+        self._relation_cache.setdefault(item.__hash__(), list.__len__(self))
+        list.append(self, item)
+
+    def __setitem__(self, index: Any, value: Any) -> None:
+        """
+        Replaces entries by hand, in memory only (see ``_edit``).
+
+        :param index: position or slice to replace
+        :type index: Any
+        :param value: new entry, or entries for a slice
+        :type value: Any
+        """
+        self._edit(change=lambda: list.__setitem__(self, index, value))
+
+    def __delitem__(self, index: Any) -> None:
+        """
+        Removes entries by hand, in memory only (see ``_edit``).
+
+        :param index: position or slice to remove
+        :type index: Any
+        """
+        self._edit(change=lambda: list.__delitem__(self, index))
+
+    def insert(self, index: SupportsIndex, item: "T") -> None:
+        """
+        Inserts an entry by hand, in memory only (see ``_edit``).
+
+        :param index: position to insert at
+        :type index: SupportsIndex
+        :param item: entry to insert
+        :type item: T
+        """
+        self._edit(change=lambda: list.insert(self, index, item))
+
+    def extend(self, items: Iterable["T"]) -> None:
+        """
+        Appends entries by hand, in memory only (see ``_edit``).
+
+        :param items: entries to append
+        :type items: Iterable[T]
+        """
+        self._edit(change=lambda: list.extend(self, items))
+
+    def __iadd__(self, items: Iterable["T"]) -> Self:  # type: ignore[override,misc]
+        """
+        Appends entries by hand with ``+=``, in memory only (see ``_edit``).
+
+        :param items: entries to append
+        :type items: Iterable[T]
+        :return: this list
+        :rtype: RelationProxy
+        """
+        self._edit(change=lambda: list.extend(self, items))
+        return self
+
+    def __imul__(self, times: SupportsIndex) -> Self:
+        """
+        Repeats the entries by hand with ``*=``, in memory only (see ``_edit``).
+
+        :param times: how many times the entries are listed
+        :type times: SupportsIndex
+        :return: this list
+        :rtype: RelationProxy
+        """
+        self._edit(change=lambda: list.__imul__(self, times))
+        return self
+
+    def reverse(self) -> None:
+        """
+        Reverses the entries by hand, in memory only (see ``_edit``).
+        """
+        self._edit(change=lambda: list.reverse(self))
+
+    def sort(
+        self, *, key: Optional[Callable[["T"], Any]] = None, reverse: bool = False
+    ) -> None:
+        """
+        Sorts the entries by hand, in memory only (see ``_edit``).
+
+        :param key: sort key of an entry
+        :type key: Optional[Callable[[T], Any]]
+        :param reverse: whether to sort in descending order
+        :type reverse: bool
+        """
+        self._edit(change=lambda: list.sort(self, key=key, reverse=reverse))
+
+    def _edit(self, change: Callable[[], Any]) -> None:
+        """
+        Applies a plain list edit made by hand, then calls ``_edited`` with the
+        entries listed before it. A hand edit changes only the list in
+        memory: it neither links nor unlinks children.
+
+        :param change: the edit of the list
+        :type change: Callable[[], Any]
+        """
+        before = list.copy(self)
+        change()
+        self._edited(before=before)
+
+    def _edited(self, before: list) -> None:
+        """
+        Runs after every plain list edit made by hand, the one place that
+        knows the entries before and after it: re-indexes the list.
+
+        :param before: the entries listed before the edit
+        :type before: list
+        """
+        self._reindex(before=before)
+
+    def _reindex(self, before: list) -> None:
+        """
+        Rebuilds the index cache from the list, in O(n): the key of each row
+        points at its first entry. Entries waiting to leave the list (see
+        ``PendingEntries``) stay out of it. A dead weak reference has no key
+        to look up, so it keeps the key it had in the cache, found by its
+        position in ``before``; a live entry of the row takes precedence.
+
+        :param before: the entries listed when the cache was last right
+        :type before: list
+        """
+        pending = self._pending()
+        cache: dict[int, int] = {}
+        dead: list[tuple[int, int]] = []
+        keys_of_dead: Optional[dict[int, int]] = None
+        for position, entry in enumerate(list.__iter__(self)):
+            try:
+                key = entry.__hash__()
+            except ReferenceError:
+                if keys_of_dead is None:
+                    keys_of_dead = self._keys_by_entry(before=before)
+                dead_key = keys_of_dead.get(id(entry))
+                if dead_key is not None:
+                    dead.append((dead_key, position))
+                continue
+            if pending is None or pending.keeps(entry):
+                cache.setdefault(key, position)
+        for dead_key, position in dead:
+            cache.setdefault(dead_key, position)
+        self._relation_cache = cache
+
+    def _keys_by_entry(self, before: list) -> dict[int, int]:
+        """
+        :param before: the entries listed when the cache was last right
+        :type before: list
+        :return: the cached key of each keyed entry of ``before``, by the id of
+            the entry
+        :rtype: dict[int, int]
+        """
+        return {
+            id(before[position]): key
+            for key, position in self._relation_cache.items()
+            if position < len(before)
+        }
+
+    def _pending(self) -> Optional["PendingEntries"]:
+        """
+        :return: the entries of this list waiting to leave it, None when
+            there are none, when the relation no longer uses this list, or
+            when the relation is gone with its owner
+        :rtype: Optional[PendingEntries]
+        """
+        try:
+            return self.relation.pending_of(proxy=self)
+        except ReferenceError:
+            return None
 
     def update_cache(self, prev_hash: int, new_hash: int, item: "T") -> None:
         """
@@ -125,9 +304,9 @@ class RelationProxy(Generic[T], list[T]):
         Only ``item`` itself is re-keyed: another model with the same key
         (e.g. a copy) is not in this relation. A relation without an entry for
         the old key does not list ``item`` and is skipped in O(1). When the
-        entry does not hold ``item`` (stale after a plain list edit like
-        ``del proxy[0]``), the item is looked up in the list by identity, in
-        O(n), and the stale entry is dropped.
+        key points at another instance of the row, listed first, that instance
+        keeps the key and ``item`` is looked up in the list by identity, in
+        O(n). The new key points at the first entry of its row.
 
         :param prev_hash: The hash to update
         :type prev_hash: int
@@ -136,18 +315,19 @@ class RelationProxy(Generic[T], list[T]):
         :param item: model whose hash changed
         :type item: T
         """
-        idx = self._relation_cache.get(prev_hash)
+        cache = self._relation_cache
+        idx = cache.get(prev_hash)
         if idx is None:
             # nothing with this key is listed, as in most relations of a parent
             return
-        if idx >= list.__len__(self) or not is_same_model(
-            stored=list.__getitem__(self, idx), model=item
-        ):
+        if is_same_model(stored=list.__getitem__(self, idx), model=item):
+            del cache[prev_hash]
+        else:
             idx = self._find_by_identity(item=item)
             if idx is None:
                 return
-        del self._relation_cache[prev_hash]
-        self._relation_cache[new_hash] = idx
+        if cache.get(new_hash, idx) >= idx:
+            cache[new_hash] = idx
 
     def _find_by_identity(self, item: "T") -> Optional[int]:
         """
@@ -172,9 +352,9 @@ class RelationProxy(Generic[T], list[T]):
         list on its next read (see ``Relation._drop_pending``). Only ``item``
         itself is forgotten, not another instance of its row.
 
-        The cached position is checked first, in O(1). When it is out of date
-        (after a plain list edit like ``del proxy[0]``), ``item`` is looked up
-        in the list by identity, in O(n).
+        The cached position is checked first, in O(1). When it holds another
+        instance of the row, ``item`` is looked up in the list by identity, in
+        O(n).
 
         :param item: model to forget
         :type item: T
@@ -185,20 +365,11 @@ class RelationProxy(Generic[T], list[T]):
         position = self._relation_cache.get(key)
         if position is None:
             return None
-        try:
-            cached = list.__getitem__(self, position)
-        except IndexError:
-            cached = None
-        if cached is item or (
-            cached is not None and is_same_model(stored=cached, model=item)
-        ):
+        cached = list.__getitem__(self, position)
+        if cached is item or is_same_model(stored=cached, model=item):
             del self._relation_cache[key]
             return position
-        position = self._find_by_identity(item=item)
-        if position is not None and not is_same_row(stored=cached, key=key):
-            # the key pointed at a stale position, not at another instance
-            del self._relation_cache[key]
-        return position
+        return self._find_by_identity(item=item)
 
     def entries_without(self, pending: "PendingEntries") -> list["T"]:
         """
@@ -281,71 +452,73 @@ class RelationProxy(Generic[T], list[T]):
 
     def pop(self, index: SupportsIndex = 0) -> T:
         """
-        Pops the index off the list and returns it. By default,
-        it pops off the element at index 0.
-        This also clears the value from the relation cache and moves the
-        cache entries of the later entries down by one.
+        Pops the entry at ``index`` off the list and returns it, by default
+        the first one. A pop by hand changes only the list in memory.
 
         :param index: The index to pop
         :type index: SupportsIndex
         :return: The item at the provided index
         :rtype: "T"
         """
-        position = range(list.__len__(self))[index]
-        self._forget_popped(position=position)
-        self._shift_after(position=position)
-        return list.pop(self, position)
+        return self.remove_at(index=index)
 
-    def _forget_popped(self, position: int) -> None:
+    def remove_at(self, index: SupportsIndex) -> T:
         """
-        Drops the cache entry of the entry at ``position``, which is popped:
-        its own key when the key points at this slot, or at a slot that does
-        not hold its row (a stale key after a plain list edit); a dead weak
-        reference has no key to look up, so the key pointing at the slot is
-        dropped.
+        Removes the entry at ``index`` and keeps the index cache right: the
+        key of the removed entry goes, or moves to a later entry of its row,
+        and the keys of the later entries move down by one, so removing the
+        last entry is O(1). A dead weak reference at or after ``index`` has no
+        key to look up, so the list is re-indexed instead, in O(n).
 
-        :param position: position of the popped entry
-        :type position: int
+        :param index: position of the entry, negative counts from the end
+        :type index: SupportsIndex
+        :raises IndexError: like ``list.pop``, for a position outside the list
+        :return: the removed entry
+        :rtype: T
         """
-        cache = self._relation_cache
+        length = list.__len__(self)
+        position = operator.index(index)
+        if position < 0:
+            position += length
+        if not 0 <= position < length:
+            return list.pop(self, index)
         try:
-            key = list.__getitem__(self, position).__hash__()
+            keys = [
+                list.__getitem__(self, idx).__hash__()
+                for idx in range(position, length)
+            ]
         except ReferenceError:
-            for cache_key, cached_position in list(cache.items()):
-                if cached_position == position:
-                    del cache[cache_key]
-            return
-        cached = cache.get(key)
-        if cached == position:
-            del cache[key]
-            return
-        if cached is None:
-            return
-        held = list.__getitem__(self, cached) if cached < list.__len__(self) else None
-        if not is_same_row(stored=held, key=key):
-            del cache[key]
-
-    def _shift_after(self, position: int) -> None:
-        """
-        Moves the cache entries of the entries after ``position`` down by one,
-        by the key of each entry, so popping from the end stays O(1). From
-        the first dead weak reference on, which has no key to look up, every
-        later cache entry is moved instead.
-
-        :param position: position of the popped entry
-        :type position: int
-        """
+            before = list.copy(self)
+            removed = list.pop(self, position)
+            self._reindex(before=before)
+            return removed
+        removed = list.pop(self, position)
         cache = self._relation_cache
-        for idx in range(position + 1, list.__len__(self)):
-            try:
-                key = list.__getitem__(self, idx).__hash__()
-            except ReferenceError:
-                for cache_key, cached in list(cache.items()):
-                    if cached >= idx:
-                        cache[cache_key] = cached - 1
-                return
-            if cache.get(key) == idx:
+        removed_key = keys[0]
+        moves_key = cache.get(removed_key) == position
+        if moves_key:
+            del cache[removed_key]
+        for idx in range(position + 1, length):
+            key = keys[idx - position]
+            cached = cache.get(key)
+            if cached == idx:
                 cache[key] = idx - 1
+            elif cached is None and moves_key and key == removed_key:
+                moves_key = self._is_leaving(entry=list.__getitem__(self, idx - 1))
+                if not moves_key:
+                    cache[key] = idx - 1
+        return removed
+
+    def _is_leaving(self, entry: Any) -> bool:
+        """
+        :param entry: entry of the list
+        :type entry: Any
+        :return: whether ``entry`` waits to leave the list, so it does not
+            take the key of its row
+        :rtype: bool
+        """
+        pending = self._pending()
+        return pending is not None and not pending.keeps(entry)
 
     def __contains__(self, item: object) -> bool:
         """
@@ -561,7 +734,7 @@ class RelationProxy(Generic[T], list[T]):
         if self.type_ == ormar.RelationType.MULTIPLE:
             await self.queryset_proxy.delete_through_instance(item)
 
-        self.pop(self._relation_cache[item.__hash__()])
+        self.remove_at(index=self._relation_cache[item.__hash__()])
 
         relation_name = self.related_field_name
         relation = item._orm._get(relation_name)

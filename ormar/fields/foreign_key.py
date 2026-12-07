@@ -870,6 +870,34 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             for val in value
         ]
 
+    def _keep_own_relation_list(
+        self, value: list, child: "Model", to_register: bool
+    ) -> Any:
+        """
+        Keeps the relation list of ``child`` assigned back to it, as
+        ``album.tracks += [track]`` does after editing the list in place; the
+        list is not linked again, as a plain list edit changes only the list
+        in memory. The list of another owner is refused like any other value
+        that is not a model, a dict of one or a list of them.
+
+        :param value: a relation list
+        :type value: list
+        :param child: model the list is assigned to
+        :type child: Model
+        :param to_register: flag if the relation should be set in RelationshipManager
+        :type to_register: bool
+        :raises RelationshipInstanceError: for the list of another owner
+        :return: the list
+        :rtype: Any
+        """
+        relation = child._orm._get(self.name)
+        if relation is None or relation.related_models is not value:
+            return self._construct_model_from_pk(
+                value=value, child=child, to_register=to_register
+            )
+        child.__dict__[self.name] = value
+        return value
+
     def _construct_model_from_dict(
         self, value: dict, child: "Model", to_register: bool
     ) -> "Model":
@@ -1186,6 +1214,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         return {
             "dict": self._construct_model_from_dict,
             "list": self._extract_model_from_sequence,
+            "RelationProxy": self._keep_own_relation_list,
         }
 
     def expand_relationship(
