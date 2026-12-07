@@ -789,8 +789,9 @@ async def mutate_list(
     Change a relation list in memory only. The links it takes out or puts in
     become one-sided and are exempt from the symmetry check: every held
     instance of a row taken out keeps its link to the owner row, and must:
-    the links are collected before the change, so one the change drops is
-    reported as a vanished exemption.
+    the links are collected before the change, and each must still be held
+    by the same instance after it, which the row-level checks cannot see when
+    a twin keeps the link or the owner itself is taken out.
 
     :param world: world of the sequence
     :type world: World
@@ -824,6 +825,16 @@ async def mutate_list(
         for model in (owner, after[row])
     )
     removed = before.keys() - after.keys()
+    dropped = [
+        (row_key(model=item), row_key(model=target))
+        for item, target in linking_back
+        if row_key(model=item) in removed
+        and not any(
+            model is target
+            for model in held_models(model=item, relation_name=back_name)
+        )
+    ]
+    assert dropped == [], f"{mutation_name} dropped the link back of {dropped}"
     world.exempt_links.extend(
         ExemptLink(
             source=weakref.ref(item),
@@ -1667,38 +1678,81 @@ async def test_exemption_lasts_until_the_target_links_back() -> None:
     )
 
 
+def pop_and_unlink(
+    owner: ormar.Model, name: str, items: Any, extra: Optional[ormar.Model]
+) -> None:
+    """
+    Pop the first item and drop its link back to the owner, as a broken
+    ``pop()`` would.
+
+    :param owner: instance owning the list
+    :type owner: ormar.Model
+    :param name: name of the list
+    :type name: str
+    :param items: the list
+    :type items: Any
+    :param extra: unused, no item is put in
+    :type extra: Optional[ormar.Model]
+    """
+    back_name = owner.ormar_config.model_fields[name].get_related_name()
+    setattr(items.pop(0), back_name, None)
+
+
+def single_track() -> tuple[ormar.Model, list[ormar.Model]]:
+    """
+    :return: album 1 and its track 1
+    :rtype: tuple[ormar.Model, list[ormar.Model]]
+    """
+    album = Album(id=1)
+    return album, [album, Track(id=1, album=album)]
+
+
+def twin_tracks() -> tuple[ormar.Model, list[ormar.Model]]:
+    """
+    :return: album 1 and two instances of track 1 linked to it, one listed
+    :rtype: tuple[ormar.Model, list[ormar.Model]]
+    """
+    album = Album(id=1)
+    return album, [album, Track(id=1, album=album), Track(id=1, album=album)]
+
+
+def self_parented_node() -> tuple[ormar.Model, list[ormar.Model]]:
+    """
+    :return: node 1 parenting itself
+    :rtype: tuple[ormar.Model, list[ormar.Model]]
+    """
+    node = Node(id=1)
+    node.parent = node
+    return node, [node]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("build", "list_name"),
+    [
+        pytest.param(single_track, "tracks", id="single"),
+        pytest.param(twin_tracks, "tracks", id="twin_keeps_the_row_linked"),
+        pytest.param(self_parented_node, "children", id="owner_taken_out"),
+    ],
+)
 async def test_pop_dropping_the_kept_link_is_reported(
     monkeypatch: pytest.MonkeyPatch,
+    build: Callable[[], tuple[ormar.Model, list[ormar.Model]]],
+    list_name: str,
 ) -> None:
-    def pop_and_unlink(
-        owner: ormar.Model, name: str, items: Any, extra: Optional[ormar.Model]
-    ) -> None:
-        items.pop(0).album = None
-
     monkeypatch.setitem(
         LIST_MUTATIONS,
         "pop_unlinking",
         ListMutation(apply=pop_and_unlink, min_length=1, grows=False),
     )
     world = World(kind=MEMORY, rng=random.Random(0))
-    album = Album(id=1)
-    track = Track(id=1, album=album)
-    world.hold(models=[album, track])
-    await mutate_list(
-        world=world,
-        owner=album,
-        list_name="tracks",
-        mutation_name="pop_unlinking",
-        extra=None,
-    )
-    world.expire_exemptions(touched=set())
-    lost = Edge(
-        source=row_key(model=track),
-        field_name="album",
-        back_name="tracks",
-        target=row_key(model=album),
-    )
-    assert check_relations(
-        models=world.held, exempt_edges=world.exempt_edges()
-    ) == RelationReport(vanished_exemptions={lost})
+    owner, models = build()
+    world.hold(models=models)
+    with pytest.raises(AssertionError, match="pop_unlinking dropped the link back"):
+        await mutate_list(
+            world=world,
+            owner=owner,
+            list_name=list_name,
+            mutation_name="pop_unlinking",
+            extra=None,
+        )
