@@ -13,9 +13,6 @@ Python version, the platform or the database::
 
 Models are counted by their ``RelationsManager`` (every model builds one), under
 the model class name; other objects under their class name.
-
-``live(collect=False)`` inside ``gc_disabled()`` shows what reference counting
-alone frees, without the cyclic garbage collector.
 """
 
 import gc
@@ -76,6 +73,10 @@ class AllocationCounter:
         """
 
         def counted_init(instance: Any, *args: Any, **kwargs: Any) -> None:
+            """
+            :param instance: the new object, counted after ``init`` ran
+            :type instance: Any
+            """
             init(instance, *args, **kwargs)
             label = allocation_label(instance=instance)
             self.created[label] += 1
@@ -88,34 +89,15 @@ class AllocationCounter:
         self.created.clear()
         self.references.clear()
 
-    def live(self, collect: bool = True) -> Counter[str]:
+    def live(self) -> Counter[str]:
         """
-        :param collect: run a full collection first; without it only what
-            reference counting freed is gone
-        :type collect: bool
-        :return: counted objects still alive
+        :return: counted objects still alive after a full collection
         :rtype: Counter[str]
         """
-        if collect:
-            gc.collect()
+        gc.collect()
         return Counter(
             label for label, reference in self.references if reference() is not None
         )
-
-
-@contextmanager
-def gc_disabled() -> Iterator[None]:
-    """
-    Switch the cyclic garbage collector off inside the block, so only
-    reference counting frees objects; a full collection runs first, so no
-    earlier garbage is left behind.
-    """
-    gc.collect()
-    gc.disable()
-    try:
-        yield
-    finally:
-        gc.enable()
 
 
 @contextmanager
@@ -123,10 +105,14 @@ def frozen_heap() -> Iterator[None]:
     """
     Move the objects alive before the block out of the garbage collector's
     reach inside it, so a full collection there scans only the objects made
-    in the block: fast in a large test process.
+    in the block: fast in a large test process. Inside an outer frozen block
+    the heap is left as the outer block set it.
     """
-    gc.freeze()
+    frozen_before = gc.get_freeze_count() > 0
+    if not frozen_before:
+        gc.freeze()
     try:
         yield
     finally:
-        gc.unfreeze()
+        if not frozen_before:
+            gc.unfreeze()

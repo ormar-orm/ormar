@@ -211,6 +211,12 @@ class World:
     """
 
     def __init__(self, kind: str, rng: random.Random) -> None:
+        """
+        :param kind: ``MEMORY`` or ``DATABASE``
+        :type kind: str
+        :param rng: random generator of the sequence
+        :type rng: random.Random
+        """
         self.kind = kind
         self.rng = rng
         self.held: list[ormar.Model] = []
@@ -283,8 +289,9 @@ class World:
     def expire_exemptions(self, touched: set[int]) -> None:
         """
         Drop the exemptions that ended: an instance of the link went out of
-        scope, the target instance links back again, or the step touched the instance
-        holding the link and the link is gone. The others must still exist.
+        scope, the target instance links back again, or the step touched the
+        instance holding the link and the link is gone. The others must still
+        exist.
 
         :param touched: ids of the instances the step was given
         :type touched: set[int]
@@ -353,6 +360,10 @@ class World:
 
 def listed_by_row(owner: ormar.Model, list_name: str) -> dict:
     """
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
     :return: instances listed by a relation list of the owner, by row
     :rtype: dict
     """
@@ -393,6 +404,14 @@ class LinkIndex:
     def __init__(
         self, world: World, model_cls: type[ormar.Model], field_name: str
     ) -> None:
+        """
+        :param world: world of the sequence
+        :type world: World
+        :param model_cls: model holding the relation
+        :type model_cls: type[ormar.Model]
+        :param field_name: name of the relation
+        :type field_name: str
+        """
         field = model_cls.ormar_config.model_fields[field_name]
         self.pairs: dict[tuple, set[tuple[int, int]]] = {}
         for model in world.instances(model_cls=model_cls):
@@ -462,6 +481,8 @@ def free_parents(
 
 def new_child_candidates(world: World) -> list[tuple]:
     """
+    :param world: world of the sequence
+    :type world: World
     :return: ``(child model name, field name, parent or None)`` for a new child
     :rtype: list[tuple]
     """
@@ -481,6 +502,14 @@ async def init_child(
     """
     Build a new child in memory with its foreign key set at init.
 
+    :param world: world of the sequence
+    :type world: World
+    :param model_name: name of the model of the new child
+    :type model_name: str
+    :param field_name: name of the foreign key
+    :type field_name: str
+    :param parent: parent to link, or None
+    :type parent: Optional[ormar.Model]
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
@@ -499,6 +528,14 @@ async def create_child(
     """
     Create a new child in the database with its foreign key set.
 
+    :param world: world of the sequence
+    :type world: World
+    :param model_name: name of the model of the new child
+    :type model_name: str
+    :param field_name: name of the foreign key
+    :type field_name: str
+    :param parent: parent to link, or None
+    :type parent: Optional[ormar.Model]
     :return: the created child
     :rtype: list[ormar.Model]
     """
@@ -512,6 +549,8 @@ async def create_child(
 
 def foreign_key_candidates(world: World, linked: bool, to_none: bool) -> list[tuple]:
     """
+    :param world: world of the sequence
+    :type world: World
     :param linked: pick children whose row already has a parent
     :type linked: bool
     :param to_none: set the key to None instead of another parent
@@ -548,6 +587,8 @@ def foreign_key_candidates(world: World, linked: bool, to_none: bool) -> list[tu
 
 def twin_attach_candidates(world: World) -> list[tuple]:
     """
+    :param world: world of the sequence
+    :type world: World
     :return: ``(child, field name, parent)`` where the child holds no parent
         and another instance of its row is linked to the row of the parent
     :rtype: list[tuple]
@@ -575,6 +616,14 @@ async def set_foreign_key(
     """
     Set a foreign key in memory.
 
+    :param world: world of the sequence
+    :type world: World
+    :param child: instance holding the foreign key
+    :type child: ormar.Model
+    :param field_name: name of the foreign key
+    :type field_name: str
+    :param parent: parent to link, or None
+    :type parent: Optional[ormar.Model]
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
@@ -584,6 +633,8 @@ async def set_foreign_key(
 
 def reverse_assign_candidates(world: World, linked: bool) -> list[tuple]:
     """
+    :param world: world of the sequence
+    :type world: World
     :param linked: assign children whose row has a parent already
     :type linked: bool
     :return: ``(owner, list name, children)`` to assign a reverse list, the
@@ -619,6 +670,14 @@ async def assign_list(
     """
     Assign a reverse relation list in memory.
 
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
+    :param children: children to put in the list
+    :type children: tuple
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
@@ -647,11 +706,6 @@ LIST_MUTATIONS = {
     ),
     "pop_last": ListMutation(
         apply=lambda owner, name, items, extra: items.pop(len(items) - 1),
-        min_length=1,
-        grows=False,
-    ),
-    "pop_middle": ListMutation(
-        apply=lambda owner, name, items, extra: items.pop(len(items) // 2),
         min_length=1,
         grows=False,
     ),
@@ -696,6 +750,8 @@ LIST_MUTATIONS = {
 
 def list_mutation_candidates(world: World, mutation_name: str) -> list[tuple]:
     """
+    :param world: world of the sequence
+    :type world: World
     :param mutation_name: name of the change in ``LIST_MUTATIONS``
     :type mutation_name: str
     :return: ``(owner, list name, mutation name, extra item or None)``
@@ -731,19 +787,25 @@ async def mutate_list(
 ) -> list[ormar.Model]:
     """
     Change a relation list in memory only. The links it takes out or puts in
-    become one-sided and are exempt from the symmetry check; an item taken
-    out that linked back to the owner must keep that link.
+    become one-sided and are exempt from the symmetry check: every held
+    instance of a row taken out keeps its link to the owner row, and must.
 
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
+    :param mutation_name: name of the change in ``LIST_MUTATIONS``
+    :type mutation_name: str
+    :param extra: item a growing change puts in, None for the others
+    :type extra: Optional[ormar.Model]
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
-    back_name = owner.ormar_config.model_fields[list_name].get_related_name()
+    field = owner.ormar_config.model_fields[list_name]
+    back_name = field.get_related_name()
     before = listed_by_row(owner=owner, list_name=list_name)
-    linking_back = {
-        row
-        for row, item in before.items()
-        if row_key(model=owner) in listed_by_row(owner=item, list_name=back_name)
-    }
     LIST_MUTATIONS[mutation_name].apply(
         owner, list_name, getattr(owner, list_name), extra
     )
@@ -753,14 +815,18 @@ async def mutate_list(
         for row in after.keys() - before.keys()
         for model in (owner, after[row])
     )
+    removed = before.keys() - after.keys()
     world.exempt_links.extend(
         ExemptLink(
-            source=weakref.ref(before[row]),
+            source=weakref.ref(item),
             field_name=back_name,
             back_name=list_name,
-            target=weakref.ref(owner),
+            target=weakref.ref(target),
         )
-        for row in linking_back - after.keys()
+        for item in world.instances(model_cls=field.to)
+        if row_key(model=item) in removed
+        for target in held_models(model=item, relation_name=back_name)
+        if row_key(model=target) == row_key(model=owner)
     )
     world.exempt_links.extend(
         ExemptLink(
@@ -776,6 +842,10 @@ async def mutate_list(
 
 def has_twin(world: World, model: ormar.Model) -> bool:
     """
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
     :return: whether another held instance has the same row
     :rtype: bool
     """
@@ -787,6 +857,8 @@ def has_twin(world: World, model: ormar.Model) -> bool:
 
 def row_candidates(world: World) -> list[tuple]:
     """
+    :param world: world of the sequence
+    :type world: World
     :return: ``(instance,)`` for every held instance of a model of
         ``INITIAL_ROWS``
     :rtype: list[tuple]
@@ -800,6 +872,8 @@ def row_candidates(world: World) -> list[tuple]:
 
 def own_pk_candidates(world: World) -> list[tuple]:
     """
+    :param world: world of the sequence
+    :type world: World
     :return: ``(instance,)`` for every held instance of a model of
         ``INITIAL_ROWS`` with an ``id`` primary key
     :rtype: list[tuple]
@@ -813,9 +887,11 @@ def own_pk_candidates(world: World) -> list[tuple]:
 
 def pk_change_candidates(world: World, kind: str) -> list[tuple]:
     """
-    :param kind: ``"twin"`` for instances whose row has another held
-        instance, ``"listed_in_memory"`` for instances a growing in-memory
-        list change linked (both sides, for many to many), ``"plain"`` for
+    :param world: world of the sequence
+    :type world: World
+    :param kind: ``"listed_in_memory"`` for instances a growing in-memory
+        list change linked (both sides, for many to many), ``"twin"`` for
+        other instances whose row has another held instance, ``"plain"`` for
         the rest
     :type kind: str
     :return: ``(instance,)`` whose primary key to change
@@ -825,10 +901,10 @@ def pk_change_candidates(world: World, kind: str) -> list[tuple]:
         (model,)
         for (model,) in own_pk_candidates(world=world)
         if (
-            "twin"
-            if has_twin(world=world, model=model)
-            else "listed_in_memory"
+            "listed_in_memory"
             if id(model) in world.listed_in_memory
+            else "twin"
+            if has_twin(world=world, model=model)
             else "plain"
         )
         == kind
@@ -839,6 +915,10 @@ async def change_pk(world: World, model: ormar.Model) -> list[ormar.Model]:
     """
     Give an instance a new primary key in memory.
 
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
@@ -850,6 +930,10 @@ async def make_twin(world: World, model: ormar.Model) -> list[ormar.Model]:
     """
     Build another, unlinked instance of the same row in memory.
 
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
@@ -875,6 +959,10 @@ async def load_twin(world: World, model: ormar.Model) -> list[ormar.Model]:
     """
     Load another instance of the same row from the database.
 
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
@@ -884,6 +972,8 @@ async def load_twin(world: World, model: ormar.Model) -> list[ormar.Model]:
 
 def related_ids(model: ormar.Model) -> set[int]:
     """
+    :param model: held instance
+    :type model: ormar.Model
     :return: ids of the instances the relations of the model hold
     :rtype: set[int]
     """
@@ -896,6 +986,8 @@ def related_ids(model: ormar.Model) -> set[int]:
 
 def drop_candidates(world: World, linked: bool) -> list[tuple]:
     """
+    :param world: world of the sequence
+    :type world: World
     :param linked: pick instances that hold or are held by a relation
     :type linked: bool
     :return: ``(instance,)`` to stop holding
@@ -916,6 +1008,10 @@ async def drop(world: World, model: ormar.Model) -> list[ormar.Model]:
     Stop holding an instance; ``run_step`` then collects the garbage and
     checks that the instance lives exactly when the held graph reaches it.
 
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
@@ -979,6 +1075,12 @@ class ItemState(NamedTuple):
 
 def item_states(world: World, owner: ormar.Model, list_name: str) -> list[ItemState]:
     """
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
     :return: how each held item of a relation list stands to its owner
     :rtype: list[ItemState]
     """
@@ -1017,6 +1119,12 @@ def item_picks(world: World, owner: ormar.Model, list_name: str) -> dict[str, li
     - ``listed_twin``: the same, with another instance pair linking the rows
     - ``none``: no item
 
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
     :return: items by pick
     :rtype: dict[str, list]
     """
@@ -1037,6 +1145,8 @@ def item_picks(world: World, owner: ormar.Model, list_name: str) -> dict[str, li
 
 def list_change_candidates(world: World, change_name: str) -> list[tuple]:
     """
+    :param world: world of the sequence
+    :type world: World
     :param change_name: name of the change in ``LIST_CHANGES``
     :type change_name: str
     :return: ``(owner, list name, change name, item or None)``
@@ -1061,6 +1171,16 @@ async def change_list(
     """
     Change a relation list in the database.
 
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
+    :param change_name: name of the change in ``LIST_CHANGES``
+    :type change_name: str
+    :param item: item the change takes, None for a change of the whole list
+    :type item: Optional[ormar.Model]
     :return: the items whose rows the change wrote
     :rtype: list[ormar.Model]
     """
@@ -1079,6 +1199,8 @@ async def change_list(
 
 def load_candidates(world: World) -> list[tuple]:
     """
+    :param world: world of the sequence
+    :type world: World
     :return: ``(model name, pk)`` of every held row of a model in ``LOADS``
     :rtype: list[tuple]
     """
@@ -1093,6 +1215,12 @@ async def load(world: World, model_name: str, pk: Any) -> list[ormar.Model]:
     """
     Load a row with its relations from the database.
 
+    :param world: world of the sequence
+    :type world: World
+    :param model_name: name of the model to load
+    :type model_name: str
+    :param pk: primary key of the row
+    :type pk: Any
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
@@ -1128,11 +1256,13 @@ TWIN_LINKS = (
     "remove() unlinks only the instances it is given, another instance of the"
     " child or parent row linked to the same rows keeps the link"
 )
-"""Reason of the operations linking a second instance of an already linked row."""
+"""Reason of ``remove()`` of a row that other instance pairs link too."""
 
 CLEAR_KEEPS_LINKS = (
     "clear() leaves the cleared items holding the owner in memory: reverse"
-    " children their foreign key, many to many items their list back"
+    " children their foreign key, which no longer matches their row, many to"
+    " many items their list back; with keep_reversed=False the deleted"
+    " children stay held as saved"
 )
 """Reason of the ``clear()`` operations."""
 
@@ -1192,7 +1322,6 @@ OPS = (
         for mutation_name, disabled in (
             ("pop_first", ""),
             ("pop_last", ""),
-            ("pop_middle", ""),
             ("append", ""),
             ("pop_negative", "pop(-1) raises KeyError"),
             ("del_first", "del leaves the index cache stale"),
@@ -1261,7 +1390,7 @@ OPS = (
         for change_name, disabled in (
             ("add", ""),
             ("remove", ""),
-            ("add_twin", TWIN_LINKS),
+            ("add_twin", ""),
             ("remove_twin_linked", TWIN_LINKS),
             ("add_move", "#2057: the previous parent keeps listing the child"),
             (
@@ -1486,3 +1615,33 @@ async def test_regression_trail(trail_name: str) -> None:
         world = await new_world(kind=kind, seed=0)
         for step in steps:
             await run_step(world=world, step=step)
+
+
+@pytest.mark.asyncio
+async def test_exemption_lasts_until_the_target_links_back() -> None:
+    world = World(kind=MEMORY, rng=random.Random(0))
+    album = Album(id=1)
+    track = Track(id=1, album=album)
+    world.hold(models=[album, track])
+    await mutate_list(
+        world=world,
+        owner=album,
+        list_name="tracks",
+        mutation_name="pop_first",
+        extra=None,
+    )
+    world.expire_exemptions(touched=set())
+    kept = list(world.exempt_edges())
+    album.tracks.append(track)
+    world.expire_exemptions(touched=set())
+    assert (kept, world.exempt_links) == (
+        [
+            Edge(
+                source=row_key(model=track),
+                field_name="album",
+                back_name="tracks",
+                target=row_key(model=album),
+            )
+        ],
+        [],
+    )

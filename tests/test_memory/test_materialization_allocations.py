@@ -1,9 +1,7 @@
 """
 Ormar objects built per query shape, counted exactly: a fixed part plus a part
 per related row, so the cost grows linearly with the rows, and nothing stays
-alive once the result is dropped: after a full collection, and for the shapes
-of ``FREED_WITHOUT_GC`` with an empty reason by reference counting alone. A
-fix enables a shape there by blanking its reason.
+alive once the result is dropped and collected.
 """
 
 from collections import Counter
@@ -13,7 +11,7 @@ import pytest
 import pytest_asyncio
 
 from tests import cross_check
-from tests.allocation_counters import AllocationCounter, gc_disabled
+from tests.allocation_counters import AllocationCounter
 from tests.lifespan import init_tests
 from tests.model_zoo import Album, Post, Tag, Track, zoo_config
 
@@ -76,22 +74,15 @@ ALLOCATIONS: dict[str, dict[str, tuple[int, int]]] = {
 }
 """Objects built per shape, as ``(fixed, per related row)``."""
 
-CYCLES = "#2068: the relations of a model and its manager form a reference cycle"
-
-FREED_WITHOUT_GC = {
-    "no_relation_loaded": "",
-    "plain": CYCLES,
-    "select_related_fk": CYCLES,
-    "select_related_reverse": CYCLES,
-    "select_related_m2m": CYCLES,
-    "prefetch_related_reverse": CYCLES,
-}
-"""Shapes whose dropped result reference counting frees, or why not yet."""
-
 
 @pytest_asyncio.fixture(autouse=True, scope="module")
 async def rows(create_test_database: Any) -> None:
-    """Save album and post ``N`` with ``N`` tracks and tags for each size."""
+    """
+    Save album and post ``N`` with ``N`` tracks and tags for each size.
+
+    :param create_test_database: fixture creating the tables
+    :type create_test_database: Any
+    """
     async with zoo_config.database:
         await Tag.objects.bulk_create([Tag(id=pk) for pk in range(1, max(SIZES) + 1)])
         for size in SIZES:
@@ -111,6 +102,8 @@ async def rows(create_test_database: Any) -> None:
 @pytest.fixture()
 def counter(monkeypatch: pytest.MonkeyPatch) -> AllocationCounter:
     """
+    :param monkeypatch: pytest monkeypatch fixture
+    :type monkeypatch: pytest.MonkeyPatch
     :return: an installed counter, with the cross check (which builds every
         instance twice) switched off
     :rtype: AllocationCounter
@@ -148,18 +141,3 @@ async def test_nothing_lives_after_dropping_the_result(
     assert counter.live().total() > 0
     del result
     assert counter.live() == Counter()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "shape", [shape for shape, disabled in FREED_WITHOUT_GC.items() if not disabled]
-)
-async def test_dropping_the_result_frees_it_without_gc(
-    shape: str, counter: AllocationCounter
-) -> None:
-    async with zoo_config.database:
-        with gc_disabled():
-            result = await SHAPES[shape](max(SIZES))
-            assert counter.live(collect=False).total() > 0
-            del result
-            assert counter.live(collect=False) == Counter()

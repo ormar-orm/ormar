@@ -64,6 +64,7 @@ mkdocs build
 ### Changing relations
 
 Relation changes run the relation invariant op sequences with every operation enabled.
+Disabled operations your change does not touch are expected to keep failing; check that the ones it should fix pass.
 
 ```bash
 ORMAR_INVARIANT_OPS=all pytest tests/test_relations/test_relation_op_sequences.py
@@ -75,6 +76,6 @@ Rerun a single seed with `pytest "tests/test_relations/test_relation_op_sequence
 
 Operations that fail on master carry a `disabled` reason in `OPS`.
 A fix enables its operation by deleting the `disabled=` line, or by blanking the reason for operations listed as `(name, reason)` pairs.
-Disabled rows of the round-trip matrix, the dump key order test and the memory gates are enabled the same way.
+Disabled rows of the dump key order test are enabled the same way, and a round-trip path skipping a check (`changes_original`, `dies_with_original`) by deleting that line.
 
 [API documentation]: ./api/index.md

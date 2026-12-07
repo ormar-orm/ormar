@@ -330,7 +330,8 @@ def lost_keys(model: ormar.Model) -> set[Slot]:
     Foreign keys of the instance whose parent went out of scope: the relation
     holds a dead weak reference, so the key reads as None. Every key is then
     read through the attribute, which must not raise ``ReferenceError``
-    (reading may drop the dead reference, so it comes after).
+    (reading may drop the dead reference, so it comes after). That read drops
+    the dead reference, so a later check no longer reports the same key.
 
     :param model: model instance
     :type model: ormar.Model
@@ -350,14 +351,29 @@ def lost_keys(model: ormar.Model) -> set[Slot]:
     }
 
 
+def read_relation_lists(model: ormar.Model) -> None:
+    """
+    Read every relation list of the instance through its attribute, as a user
+    does, so changes ormar applies on access (a removal kept pending until the
+    next read) are applied before the lists are checked. Foreign keys are not
+    read here, as reading one drops a dead reference ``lost_keys`` reports.
+
+    :param model: model instance
+    :type model: ormar.Model
+    """
+    for relation_name in relation_lists(model=model):
+        getattr(model, relation_name)
+
+
 def check_relations(
     models: Iterable[ormar.Model], exempt_edges: frozenset[Edge] = frozenset()
 ) -> RelationReport:
     """
     Check the relation invariants of the given instances.
 
-    :param models: instances to check; links to instances outside of them are
-        checked against what is reachable from them
+    :param models: instances to check, their relation lists read first as a
+        user reads them; links to instances outside of them are checked
+        against what is reachable from them
     :type models: Iterable[ormar.Model]
     :param exempt_edges: one-sided links that are expected, e.g. a child taken
         out of a reverse list with ``pop()`` keeps its foreign key; each must
@@ -366,6 +382,8 @@ def check_relations(
     :return: findings, equal to ``RelationReport()`` when all invariants hold
     :rtype: RelationReport
     """
+    for model in reachable_models(roots=models):
+        read_relation_lists(model=model)
     checked = reachable_models(roots=models)
     edges = graph_edges(roots=checked)
     return RelationReport(

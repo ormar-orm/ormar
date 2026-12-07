@@ -83,20 +83,19 @@ def keys_by_seed() -> dict[str, dict[str, list[str]]]:
         "print(json.dumps({name: dump_keys(model_cls=model)"
         " for name, (model, _) in KEY_ORDER_MODELS.items()}))\n"
     )
-    outputs = {
+    runs = {
         seed: subprocess.run(
             [sys.executable, "-c", script],
             cwd=Path(__file__).parents[2],
             env={**os.environ, "PYTHONHASHSEED": seed},
             capture_output=True,
             text=True,
-            check=True,
-        ).stdout
+        )
         for seed in HASH_SEEDS
     }
-    return {
-        seed: json.loads(output.splitlines()[-1]) for seed, output in outputs.items()
-    }
+    failed = {seed: run.stderr for seed, run in runs.items() if run.returncode}
+    assert failed == {}, failed
+    return {seed: json.loads(run.stdout.splitlines()[-1]) for seed, run in runs.items()}
 
 
 @pytest.mark.parametrize("name", ENABLED)

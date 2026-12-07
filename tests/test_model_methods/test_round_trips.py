@@ -2,9 +2,8 @@
 Round-trip matrix: every relation graph of the zoo through every way of
 rebuilding a model (pickle, dump and init, validation, copies).
 
-A path with ``disabled`` (or ``changes_original``) set does not run (or skips
-the unchanged-original check) yet, the text says why; a fix enables it by
-deleting that line.
+A path with ``changes_original`` or ``dies_with_original`` set skips that
+check yet, the text says why; a fix enables the check by deleting that line.
 """
 
 import gc
@@ -43,7 +42,6 @@ class RoundTrip(NamedTuple):
     """
     A way of rebuilding a model, from ``REBUILDS``.
 
-    :param disabled: why the path does not run yet, empty when it runs
     :param changes_original: why the path changes the original model, empty
         when it does not; the check that the original stays unchanged skips
         the path until it is fixed
@@ -51,7 +49,6 @@ class RoundTrip(NamedTuple):
         is collected, empty when it does not; the check skips the path
     """
 
-    disabled: str = ""
     changes_original: str = ""
     dies_with_original: str = ""
 
@@ -99,6 +96,10 @@ def loaded(
     model_cls: type[ormar.Model], pk: Any = 1
 ) -> Callable[[], Awaitable[ormar.Model]]:
     """
+    :param model_cls: model to load
+    :type model_cls: type[ormar.Model]
+    :param pk: primary key of the row, 1 by default
+    :type pk: Any
     :return: loads a row of the model with the relations of ``LOADS``
     :rtype: Callable[[], Awaitable[ormar.Model]]
     """
@@ -123,17 +124,14 @@ GRAPHS: dict[str, Callable[[], Awaitable[ormar.Model]]] = {
 }
 """Relation graphs to rebuild, by name."""
 
-ENABLED_CASES = [
-    (graph_name, path_name)
-    for graph_name in GRAPHS
-    for path_name, path in PATHS.items()
-    if not path.disabled
-]
-"""``(graph name, path name)`` of every enabled case."""
+CASES = [(graph_name, path_name) for graph_name in GRAPHS for path_name in PATHS]
+"""``(graph name, path name)`` of every case."""
 
 
 def as_params(cases: list[tuple[str, str]]) -> list[Any]:
     """
+    :param cases: ``(graph name, path name)`` cases
+    :type cases: list[tuple[str, str]]
     :return: the cases as pytest params named ``graph-path``
     :rtype: list[Any]
     """
@@ -145,6 +143,9 @@ async def rows(create_test_database: Any) -> AsyncIterator[None]:
     """
     Save one row of each graph, with two related rows where a list is loaded,
     and keep the database connected for the whole module.
+
+    :param create_test_database: fixture creating the tables
+    :type create_test_database: Any
     """
     async with zoo_config.database:
         album = await Album.objects.create(id=1)
@@ -169,7 +170,7 @@ async def rows(create_test_database: Any) -> AsyncIterator[None]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("graph_name, path_name", as_params(cases=ENABLED_CASES))
+@pytest.mark.parametrize("graph_name, path_name", as_params(cases=CASES))
 async def test_rebuilt_model_matches_original(graph_name: str, path_name: str) -> None:
     original = await GRAPHS[graph_name]()
     result = REBUILDS[path_name](original)
@@ -183,9 +184,7 @@ async def test_rebuilt_model_matches_original(graph_name: str, path_name: str) -
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "graph_name, path_name",
-    as_params(
-        cases=[case for case in ENABLED_CASES if not PATHS[case[1]].dies_with_original]
-    ),
+    as_params(cases=[case for case in CASES if not PATHS[case[1]].dies_with_original]),
 )
 async def test_rebuilt_model_survives_the_original(
     graph_name: str, path_name: str
@@ -203,9 +202,7 @@ async def test_rebuilt_model_survives_the_original(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "graph_name, path_name",
-    as_params(
-        cases=[case for case in ENABLED_CASES if not PATHS[case[1]].changes_original]
-    ),
+    as_params(cases=[case for case in CASES if not PATHS[case[1]].changes_original]),
 )
 async def test_rebuilding_leaves_original_unchanged(
     graph_name: str, path_name: str

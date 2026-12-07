@@ -1,3 +1,9 @@
+"""
+Self-tests of ``tests/relation_invariants.py``: every finding of
+``check_relations`` is reported on a graph broken on purpose, a clean graph
+reports nothing, and the database comparison sees a changed row.
+"""
+
 import gc
 import weakref
 from typing import cast
