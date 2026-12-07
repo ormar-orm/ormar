@@ -752,6 +752,18 @@ def test_linking_a_row_whose_key_went_stale_past_the_end_lists_it(listed_before)
     assert cache_is_right(owner=album)
 
 
+def test_linking_a_row_whose_key_stays_stale_after_reindexing_raises(monkeypatch):
+    album = Album(id=1)
+    unlinked = Track(id=9)
+    entries(owner=album).append(unlinked)
+    unlinked.id = 99
+    entries(owner=album).pop(-1)
+    monkeypatch.setattr(RelationProxy, "_reindex", lambda self, before: None)
+
+    with pytest.raises(IndexError):
+        Track(id=9, album=album)
+
+
 def test_assigning_the_list_of_a_relation_to_another_relation_raises():
     world = World()
 
