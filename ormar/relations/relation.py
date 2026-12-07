@@ -219,9 +219,9 @@ class Relation(Generic[T]):
             link = field.link
             if link.values_for(related=previous) == link.values_for(related=new):
                 return
-        self._unlink_owner_from(previous=previous)
+        self._unlink_owner_from(previous=previous, field=field)
 
-    def _unlink_owner_from(self, previous: "Model") -> None:
+    def _unlink_owner_from(self, previous: "Model", field: "ForeignKeyField") -> None:
         """
         Removes the owner from the other side of ``previous``, the model this
         relation held, so a track moved to another album or set to ``None`` is
@@ -229,11 +229,10 @@ class Relation(Generic[T]):
 
         :param previous: model, or weak proxy to one, the relation held
         :type previous: Model
+        :param field: the owner's field of this relation
+        :type field: ForeignKeyField
         """
-        previous._orm.unlink(
-            name=self._relation_field().get_related_name(),
-            child=referent(self._owner),
-        )
+        previous._orm.unlink(name=field.get_related_name(), child=referent(self._owner))
 
     def unlink(self, child: "Model") -> None:
         """
@@ -271,7 +270,10 @@ class Relation(Generic[T]):
         previous = self.related_models
         if previous is None or self._type != RelationType.PRIMARY:
             return
-        self._unlink_owner_from(previous=previous)  # type: ignore[arg-type]
+        self._unlink_owner_from(
+            previous=previous,  # type: ignore[arg-type]
+            field=self._relation_field(),
+        )
         self.related_models = None
         self._owner.__dict__.pop(self.field_name, None)
 
