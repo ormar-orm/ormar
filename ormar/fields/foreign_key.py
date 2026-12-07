@@ -4,6 +4,7 @@ from functools import cached_property
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     ForwardRef,
     NamedTuple,
     Optional,
@@ -1049,6 +1050,61 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :rtype: Any
         """
         return self.link.values_for(related=related)[self.name]
+
+    def parent_key(self, parent: Any) -> Any:
+        """
+        The value this foreign key stores for ``parent``, kept by a child that
+        refers to its parent weakly, so it can restore a key-only parent once
+        the parent is gone (see ``Relation.get``)::
+
+            Book.author, Author(id=4) -> 4
+            City.country (to_field="iso"), Country(iso="PL") -> "PL"
+            Line.order, Order(tenant_id=1, number=7) -> (1, 7)
+
+        :param parent: related model, or a weak proxy to one
+        :type parent: Any
+        :return: the value, ``None`` while the parent lacks (part of) it
+        :rtype: Any
+        """
+        # built once per target, as this runs for every child registered
+        # under its parent
+        cached = self.__dict__.get("parent_key_cache")
+        if cached is None or cached[0] is not self.to:
+            cached = (self.to, self.parent_key_reader())
+            self.__dict__["parent_key_cache"] = cached
+        return cached[1](parent)
+
+    def parent_key_reader(self) -> Callable[[Any], Any]:
+        """
+        Build the reader of ``parent_key``: a plain field referenced alone is
+        read from the parent's ``__dict__``, other keys through the link seen
+        from the parent.
+
+        :return: callable reading the key of a parent
+        :rtype: Callable[[Any], Any]
+        """
+        from_parent = self.link.mirrored()
+        pairs = from_parent.pairs
+        target_field = pairs[0].source_field
+        if (
+            len(pairs) == 1
+            and not self.to.ormar_config.model_fields[target_field].is_relation
+            and len(self.to.get_field_names_of_column(column=pairs[0].source_column))
+            == 1
+        ):
+
+            def read_field(parent: Any) -> Any:
+                return parent.__dict__.get(target_field)
+
+            return read_field
+
+        def read_link(parent: Any) -> Any:
+            key = from_parent.key_of(model=parent)
+            if type(key) is tuple and None in key:
+                return None
+            return key
+
+        return read_link
 
     def flat_fields(self) -> tuple[str, ...]:
         """

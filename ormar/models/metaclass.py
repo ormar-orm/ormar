@@ -3,6 +3,7 @@ import sys
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
+from weakref import ProxyTypes
 
 import pydantic
 import sqlalchemy
@@ -47,6 +48,7 @@ from ormar.models.ormar_config import OrmarConfig
 from ormar.models.quick_access_views import quick_access_set
 from ormar.queryset import FieldAccessor, QuerySet
 from ormar.queryset.field_accessor import key_accessor
+from ormar.relations.utils import referent
 from ormar.signals import Signal
 
 if TYPE_CHECKING:  # pragma no cover
@@ -76,6 +78,7 @@ def add_cached_properties(new_model: type["Model"]) -> None:
     new_model._through_names = None
     new_model._related_fields = None
     new_model._related_field_map = None
+    new_model._referenced_fields = None
     new_model._json_fields = set()
     new_model._loaded_json_fields = set()
     new_model._bytes_fields = set()
@@ -636,15 +639,31 @@ def add_field_descriptor(
         setattr(new_model, name, PydanticDescriptor(name=name))
 
 
-def get_serializer() -> Callable:
+def get_serializer(field_name: str) -> Callable:
+    """
+    Build the serializer of a relation field, used by pydantic-core
+    (``TypeAdapter``, a FastAPI ``response_model``), which reads the value
+    from the model's ``__dict__``.
+
+    :param field_name: name of the relation field
+    :type field_name: str
+    :return: wrap serializer of the field
+    :rtype: Callable
+    """
+
     def serialize(
         self: "Model",
         value: Optional["Model"],
         handler: SerializerFunctionWrapHandler,
     ) -> Any:
         """
-        Serialize a value if it's not expired weak reference.
+        Serialize a value if it's not expired weak reference. A weak reference
+        to a dropped parent is read through the relation, which gives the
+        key-only parent it restores (see ``Relation.get``).
         """
+        # ``is_dead_proxy`` inlined for this hot path
+        if type(value) in ProxyTypes and referent(value=value) is None:
+            value = cast(Optional["Model"], self._orm.get(field_name))
         try:
             try:
                 with warnings.catch_warnings():
@@ -731,7 +750,7 @@ class ModelMetaclass(pydantic._internal._model_construction.ModelMetaclass):
                 if field.is_relation:
                     decorator = field_serializer(
                         field_name, mode="wrap", check_fields=False
-                    )(get_serializer())
+                    )(get_serializer(field_name=field_name))
                     attrs[f"serialize_{field_name}"] = decorator
 
         with building_schemas():

@@ -520,8 +520,13 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :rtype: None
         """
         prev_hash = hash(self)
-        if name in self.ormar_config.pk.fields:
+        key_fields = self.ormar_config.pk.fields
+        if name in key_fields:
             self.remember_persisted_key()
+        # a frozenset with at least ``pk`` in it, so ``or`` skips the call
+        referenced = type(self)._referenced_fields or self.extract_referenced_fields()
+        is_referenced = name in referenced
+        previous = self.__dict__.get(name) if is_referenced else None
 
         if hasattr(self, name):
             object.__setattr__(self, name, value)
@@ -533,12 +538,19 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             self.__setattr_fields__.add(name)
 
         # In this case, the hash could have changed, so update it
-        if name in self.ormar_config.pk.fields or self.pk is None:
+        key_changed = False
+        if name in key_fields or name == "pk" or self.pk is None:
             object.__setattr__(self, "__cached_hash__", None)
             new_hash = hash(self)
 
             if prev_hash != new_hash:
                 self._update_relation_cache(prev_hash, new_hash)
+                key_changed = True
+
+        # children referring to this model weakly keep its key (see
+        # ``Relation.get``); ``pk`` itself is not in ``__dict__``
+        if is_referenced and (key_changed or self.__dict__.get(name) != previous):
+            self._orm.refresh_children_keys()
 
     def __getattr__(self, item: str) -> Any:
         """
