@@ -144,10 +144,18 @@
 
     A key-only dict (`Node(parent={"id": 1})`) still fails validation with `Field required`.
 
+* **`model_dump()` lists relations in the order they are declared** ([#2063](https://github.com/ormar-orm/ormar/issues/2063))
+
+    The relations of a dump came in an order that changed between Python processes (it followed string hashing), so `model_dump()` and `model_dump_json()` of the same model could give a different key order on every run. Relations now come in the order of the model's fields, after the plain fields as before. Reverse relations follow in the order their models were defined. Only the key order changes, the content is the same.
+
+    ```python
+    book.model_dump_json()
+    # {"id":1,"title":"Dune","author":{...},"publisher":{...},"editor":{...}}
+    ```
+
 * **Editing a reverse or many to many relation list by hand keeps later relation changes right**
 
     `del album.tracks[0]`, `insert()`, `sort()`, `reverse()`, item assignment, `extend()`, `+=` and `*=` left the index of the list out of date, so setting a foreign key, `add()`, `remove()`, `all()` or `pop()` afterwards raised `IndexError` or `KeyError`, or removed the wrong child. Such edits still change only the list in memory, and the list is re-indexed after each of them. A model put into the list by hand counts as listed, so linking it later does not list it twice, and a row listed twice stays listed when its first entry moves out or changes its primary key. An edit that raises part-way, e.g. `sort()` with a comparison that fails, still re-indexes the list. `extend()` and `+=` take all the given entries before the list changes, so a failing generator leaves it as it was, and a value without a hash (e.g. a dict) raises `TypeError` before the list changes. `album.tracks += [track]` no longer raises `RelationshipInstanceError`.
-
 * **Models with a reverse relation whose children require them can be pickled and rebuilt from a dump** ([#2049](https://github.com/ormar-orm/ormar/issues/2049))
 
     A child with a not nullable foreign key back to its parent (e.g. a through model whose primary key is made of its foreign keys) could not be built from a dict, as a dump leaves out that back-reference. `pickle`, `Student(**student.model_dump())` and `Student.model_validate(...)` raised `ValidationError`, and so did `Shelf(books=[{"title": "Dune"}])`. Such dict children now get the parent as their back-reference, also when the dict holds an explicit `None` for it. Such a dict is built after the parent is validated, and so is the whole value of its relation (a list mixing it with models included): the parent's validators see that relation empty. Values without such a dict (models, dicts that name the parent, dicts with only the child's primary key) are validated as before.
