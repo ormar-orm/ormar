@@ -44,8 +44,8 @@ class RelationProxy(Generic[T], list[T]):
         :type to: type[Model]
         :param field_name: name of the relation field on the owner
         :type field_name: str
-        :param data_: related models to hold, weak proxies to dead models are
-            skipped
+        :param data_: related models to hold; the callers leave out weak
+            proxies to dead models
         :type data_: Any
         """
         self.relation: "Relation[T]" = relation
