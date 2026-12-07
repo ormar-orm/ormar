@@ -398,7 +398,10 @@ def linked_rows(world: World, model_cls: type[ormar.Model], field_name: str) -> 
 class LinkIndex:
     """
     Instance pairs linked through one relation, by the rows of the pair,
-    collected from both sides of the relation.
+    collected from both sides of the relation, and the rows linked to a
+    key-only stub: a related instance without a primary key, e.g. the parent
+    of a ``to_field`` foreign key loaded without it, whose row the harness
+    cannot tell apart from the held instances of that row.
     """
 
     def __init__(
@@ -414,6 +417,7 @@ class LinkIndex:
         """
         field = model_cls.ormar_config.model_fields[field_name]
         self.pairs: dict[tuple, set[tuple[int, int]]] = {}
+        self.stub_linked: set = set()
         for model in world.instances(model_cls=model_cls):
             for related in held_models(model=model, relation_name=field_name):
                 self.add(model=model, related=related)
@@ -435,6 +439,8 @@ class LinkIndex:
         self.pairs.setdefault(
             (row_key(model=model), row_key(model=related)), set()
         ).add((id(model), id(related)))
+        if related.pk is None:
+            self.stub_linked.add(row_key(model=model))
 
     def is_fresh(self, model: ormar.Model, related: ormar.Model) -> bool:
         """
@@ -452,13 +458,15 @@ class LinkIndex:
         """
         :param model: instance holding the relation
         :type model: ormar.Model
-        :return: whether each row the row of the instance is linked to is
-            linked through one instance pair only, holding this instance, so
-            moving it leaves no other instance of either row linked
+        :return: whether the row of the instance is linked to each of its
+            related rows through one instance pair only, holding this
+            instance, and to no key-only stub (it may stand for a row held
+            through another instance), so moving the instance leaves no other
+            instance of either row linked
         :rtype: bool
         """
         row = row_key(model=model)
-        return all(
+        return row not in self.stub_linked and all(
             len(linked) == 1 and next(iter(linked))[0] == id(model)
             for (model_row, related_row), linked in self.pairs.items()
             if model_row == row
@@ -573,8 +581,9 @@ def foreign_key_candidates(
     :type linked: bool
     :param to_none: set the key to None instead of another parent
     :type to_none: bool
-    :param twin_linked: pick linked children whose row is linked to its
-        parent row through other instances too (see ``LinkIndex.moves_alone``)
+    :param twin_linked: pick the linked children that do not move alone (see
+        ``LinkIndex.moves_alone``): another instance pair links the child row
+        to a parent row, or the child row is linked to a key-only stub
     :type twin_linked: bool
     :return: ``(child, field name, parent or None)`` to set a foreign key to
         another row than the current one, a parent no other instance pair
@@ -667,9 +676,10 @@ def reverse_assign_candidates(
     :type world: World
     :param linked: assign children whose row has a parent already
     :type linked: bool
-    :param twin_linked: with ``linked``, assign children whose row is linked
-        to its parent row through other instances too (see
-        ``LinkIndex.moves_alone``)
+    :param twin_linked: with ``linked``, assign the children that do not move
+        alone (see ``LinkIndex.moves_alone``): another instance pair links the
+        child row to a parent row, or the child row is linked to a key-only
+        stub
     :type twin_linked: bool
     :return: ``(owner, list name, children)`` to assign a reverse list, the
         children of distinct rows and not linked to the owner row through other
@@ -1133,7 +1143,7 @@ class ItemState(NamedTuple):
     links_back: bool
     """the owner lists this very instance and the instance lists the owner"""
     moves_alone: bool
-    """no other instance pair links the item row to its parent rows"""
+    """the item moves alone, see ``LinkIndex.moves_alone``"""
 
 
 def item_states(world: World, owner: ormar.Model, list_name: str) -> list[ItemState]:
@@ -1178,10 +1188,10 @@ def item_picks(world: World, owner: ormar.Model, list_name: str) -> dict[str, li
     - ``addable``: free and fresh items (see ``ItemState``)
     - ``addable_twin``: free items whose row is linked to the owner row through
       other instances of the item or of the owner
-    - ``moving``: items whose row has another parent, linked to it through
-      this instance only (see ``LinkIndex.moves_alone``)
-    - ``moving_twin``: items whose row has another parent, linked to it
-      through other instances too
+    - ``moving``: items whose row has another parent, that move alone (see
+      ``LinkIndex.moves_alone``)
+    - ``moving_twin``: items whose row has another parent, that do not move
+      alone
     - ``listed``: listed instances that link back to the owner instance, no
       other instance pair linking the two rows
     - ``listed_twin``: the same, with another instance pair linking the rows
@@ -1340,9 +1350,12 @@ TWIN_LINKS = (
 """Reason of ``remove()`` of a row that other instance pairs link too."""
 
 TWIN_MOVES = (
-    "moving a child to another parent or to None unlinks only the instance"
-    " pair it holds (the documented rule of #2057), another instance of the"
-    " child or parent row linked to the same rows keeps the link"
+    "moving a child to another parent or to None removes only that instance"
+    " from the parent instance it holds (the #2057 release note says only the"
+    " listed instance is removed): another instance of the child row keeps"
+    " its link to the old parent row, and another instance of the old parent"
+    " row, a key-only stub included, keeps listing the child (the docs do not"
+    " mention this)"
 )
 """Reason of the moves of a child row that other instance pairs link too."""
 
@@ -1723,6 +1736,91 @@ async def test_regression_trail(trail_name: str) -> None:
         world = await new_world(kind=kind, seed=0)
         for step in steps:
             await run_step(world=world, step=step)
+
+
+STUB_MOVE_START = [
+    Step(
+        op_name="create_child",
+        args=("Sticker", "label", Ref(model_name="Label", pk=1, twin=0)),
+    ),
+    Step(op_name="load_twin", args=(Ref(model_name="Sticker", pk=101, twin=0),)),
+]
+"""Steps leaving a second instance of a sticker holding a key-only label stub."""
+
+STUB_MOVES = {
+    "reassign": (
+        Step(
+            op_name="unlink",
+            args=(
+                Ref(model_name="Sticker", pk=101, twin=0),
+                "label",
+                None,
+            ),
+        ),
+        (
+            Ref(model_name="Sticker", pk=101, twin=1),
+            "label",
+            Ref(model_name="Label", pk=1, twin=0),
+        ),
+        ("reassign", "reassign_twin_linked"),
+    ),
+    "add_move": (
+        Step(
+            op_name="remove",
+            args=(
+                Ref(model_name="Label", pk=1, twin=0),
+                "stickers",
+                "remove",
+                Ref(model_name="Sticker", pk=101, twin=0),
+            ),
+        ),
+        (
+            Ref(model_name="Label", pk=1, twin=0),
+            "stickers",
+            Ref(model_name="Sticker", pk=101, twin=1),
+        ),
+        ("add_move", "add_move_twin_linked"),
+    ),
+}
+"""
+Moves of the sticker instance holding a key-only label stub to the full
+instance of the stub's label row: the step unlinking the other sticker
+instance, the instances of the move, and the operation that moves alone and
+the one for twin-linked moves. The stub keeps listing the sticker, like
+another instance of a parent row does, so only the twin-linked operation may
+pick the move.
+"""
+
+
+def move_instances(args: tuple) -> tuple:
+    """
+    :param args: candidate of a foreign key change or of a list change
+    :type args: tuple
+    :return: the arguments without the name of a list change
+    :rtype: tuple
+    """
+    return tuple(value for value in args if value not in LIST_CHANGES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("move_name", STUB_MOVES)
+async def test_moving_off_a_key_only_stub_is_twin_linked(move_name: str) -> None:
+    before, instances, op_names = STUB_MOVES[move_name]
+    async with zoo_config.database:
+        await clear_tables()
+        world = await new_world(kind=DATABASE, seed=0)
+        for step in [*STUB_MOVE_START, before]:
+            await run_step(world=world, step=step)
+        picked_by = [
+            op_name
+            for op_name in op_names
+            if instances
+            in [
+                move_instances(args=world.ref(value=args))
+                for args in OPS_BY_NAME[op_name].candidates(world)
+            ]
+        ]
+    assert picked_by == [op_names[1]]
 
 
 @pytest.mark.asyncio
