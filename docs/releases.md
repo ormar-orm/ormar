@@ -132,6 +132,18 @@
 
     `track.album = None`, `track.album = other_album`, `other_album.tracks = [track]` or `Album(tracks=[track])` left the track in the already loaded `album.tracks`. It is removed from there now; one to one relations go through the same path. Only the instance the album lists is removed, so reassigning a copy of the track, or another instance of its row, leaves `album.tracks` unchanged. Reading `album.tracks` and serializing the album (FastAPI `response_model` included) leave the track out. The list object taken before the move, e.g. `tracks = album.tracks` or the list in `dict(album)`, may still show the track until `album.tracks` is read again, and is a detached copy from then on, so later edits to it do not reach `album.tracks` (serializing or pickling the album counts as such a read); moving a track out and back before that changes nothing. A required foreign key set to `None` is cleared too, so `update()` or `save()` raises `ModelPersistenceError` instead of saving the previous parent again. Thanks to @moneebullah25 for the fix ([#1920](https://github.com/ormar-orm/ormar/pull/1920)).
 
+* **A required foreign key to the model itself no longer recurses without end** ([#2061](https://github.com/ormar-orm/ormar/issues/2061))
+
+    `Node(parent=1)` with a `nullable=False` foreign key to `Node`, and loading such rows from the database, raised `RecursionError`, as the key-only parent got a placeholder parent of its own, which got another one. The same happened for a cycle of required relations (`Chicken.egg` and `Egg.chicken`). The key-only parent now leaves its required relation back to a model already in the chain as `None`.
+
+    ```python
+    node = Node(name="leaf", parent=1)
+    node.parent.pk  # 1
+    node.parent.parent  # None
+    ```
+
+    A key-only dict (`Node(parent={"id": 1})`) still fails validation with `Field required`.
+
 * **Editing a reverse or many to many relation list by hand keeps later relation changes right**
 
     `del album.tracks[0]`, `insert()`, `sort()`, `reverse()`, item assignment, `extend()`, `+=` and `*=` left the index of the list out of date, so setting a foreign key, `add()`, `remove()`, `all()` or `pop()` afterwards raised `IndexError` or `KeyError`, or removed the wrong child. Such edits still change only the list in memory, and the list is re-indexed after each of them. A model put into the list by hand counts as listed, so linking it later does not list it twice, and a row listed twice stays listed when its first entry moves out or changes its primary key. An edit that raises part-way, e.g. `sort()` with a comparison that fails, still re-indexes the list. `extend()` and `+=` take all the given entries before the list changes, so a failing generator leaves it as it was, and a value without a hash (e.g. a dict) raises `TypeError` before the list changes. `album.tracks += [track]` no longer raises `RelationshipInstanceError`.
