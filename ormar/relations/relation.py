@@ -1,5 +1,7 @@
 from enum import Enum
-from typing import TYPE_CHECKING, Generic, Optional, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, TypeVar, Union, cast
+from weakref import ProxyTypes
+from weakref import proxy as weak_proxy
 
 import ormar  # noqa I100
 from ormar.exceptions import RelationshipInstanceError  # noqa I100
@@ -12,7 +14,7 @@ from ormar.fields.relation_kind import (
     THROUGH,
 )
 from ormar.relations.relation_proxy import RelationProxy
-from ormar.relations.utils import is_dead_proxy
+from ormar.relations.utils import is_dead_proxy, is_replaceable_entry, referent
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel, T
@@ -67,7 +69,12 @@ class Relation(Generic[T]):
         some special behavior, as it exposes QuerySetProxy and allows querying the
         related models already pre filtered by parent model.
 
-        :param manager: reference to relation manager
+        The relation keeps only the (weak) owner of the ``manager``, not the
+        manager itself, and its proxies refer back to it weakly, so the manager,
+        the relation and its related models are freed by reference counting
+        when the owner is dropped.
+
+        :param manager: relations manager of the owner
         :type manager: RelationsManager
         :param type_: type of the relation
         :type type_: RelationType
@@ -78,8 +85,10 @@ class Relation(Generic[T]):
         :param through: model through which relation goes for m2m relations
         :type through: type[Model]
         """
-        self.manager = manager
         self._owner: "Model" = manager.owner
+        # weak handle to this relation shared by all its proxies, built with
+        # the first proxy (see ``_new_proxy``)
+        self._weak_self: Optional["Relation[T]"] = None
         self._type: RelationType = type_
         self._to_remove: set = set()
         self.to: type["T"] = to
@@ -101,12 +110,7 @@ class Relation(Generic[T]):
         """
         proxy = self.related_models
         if not isinstance(proxy, RelationProxy):
-            proxy = RelationProxy(
-                relation=self,
-                type_=self._type,
-                to=self.to,
-                field_name=self.field_name,
-            )
+            proxy = self._new_proxy(data=None)
             self.related_models = proxy
         return proxy
 
@@ -125,6 +129,30 @@ class Relation(Generic[T]):
             raise RelationshipInstanceError("Relation does not have through model!")
         return self._through
 
+    def _new_proxy(self, data: Optional[list["Model"]]) -> RelationProxy:
+        """
+        Builds a ``RelationProxy`` of this relation.
+
+        The proxy refers to the relation through ``_weak_self``, a weak handle
+        shared by all proxies of this relation, so the relation is not kept
+        in a reference cycle with its own proxy.
+
+        :param data: models the proxy holds, None for an empty proxy
+        :type data: Optional[list[Model]]
+        :return: a ``RelationProxy`` of this relation holding ``data``
+        :rtype: RelationProxy
+        """
+        weak_self = self._weak_self
+        if weak_self is None:
+            weak_self = self._weak_self = weak_proxy(self)
+        return RelationProxy(
+            relation=weak_self,
+            type_=self._type,
+            to=self.to,
+            field_name=self.field_name,
+            data_=data,
+        )
+
     def _clean_related(self) -> None:
         """
         Removes dead weakrefs from RelationProxy.
@@ -134,13 +162,7 @@ class Relation(Generic[T]):
             for i, x in enumerate(self.related_models)  # type: ignore
             if i not in self._to_remove
         ]
-        proxy = RelationProxy(
-            relation=self,
-            type_=self._type,
-            to=self.to,
-            field_name=self.field_name,
-            data_=cleaned_data,
-        )
+        proxy = self._new_proxy(data=cleaned_data)
         self.related_models = proxy
         self._owner.__dict__[self.field_name] = proxy
         self._to_remove = set()
@@ -165,10 +187,9 @@ class Relation(Generic[T]):
             # We need to clear the weakrefs that don't point to anything anymore
             # There's an assumption here that if some of the related models
             # went out of scope, then they all did, so we can just check the first one
-            try:
-                self.related_models[0].__repr__.__self__
-                return self.related_models.index(child)
-            except ReferenceError:
+            first = list.__getitem__(self.related_models, 0)
+            # ``is_dead_proxy`` inlined for this hot path
+            if type(first) in ProxyTypes and referent(first) is None:
                 missing = self.related_models._get_list_of_missing_weakrefs()
                 self._to_remove.update(missing)
             return self.related_models.index(child)
@@ -197,9 +218,22 @@ class Relation(Generic[T]):
         # probe — when a hash collision lands on a stale entry we need that
         # probe to populate ``_to_remove`` so the next ``get()`` triggers
         # ``_clean_related``.
-        if self._find_existing(child) is None:
+        existing_index = self._find_existing(child)
+        if existing_index is None:
             proxy.append(child)
             self._owner.__dict__[relation_name] = proxy
+            return
+        entry = list.__getitem__(proxy, existing_index)
+        if entry is child:
+            return
+        # ``type(...) in ProxyTypes`` is ``is_proxy`` inlined for this hot path
+        if type(entry) in ProxyTypes and is_replaceable_entry(entry=entry, child=child):
+            # A weak proxy to the same child is listed when its forward relation
+            # was registered first (it was built with the owner as its parent):
+            # the strong reference keeps it alive. A dead proxy's slot goes to
+            # the new child instead of being cleaned up with it.
+            proxy[existing_index] = child
+            self._to_remove.discard(existing_index)
 
     def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:
         """
@@ -241,6 +275,45 @@ class Relation(Generic[T]):
         ):
             return self._ensure_proxy()
         return self.related_models
+
+    def copy_to(
+        self, manager: "RelationsManager", copy_value: Callable[[Any], Any]
+    ) -> "Relation":
+        """
+        Build this relation for a copy of its owner, held by the copy's
+        ``manager``, with each live related model replaced by
+        ``copy_value(model)``. Nothing is registered on the related models,
+        so they do not change::
+
+            # shallow copy: the copy holds the same related models
+            relation.copy_to(manager=copied._orm, copy_value=lambda model: model)
+
+        :param manager: relations manager of the copy
+        :type manager: RelationsManager
+        :param copy_value: returns the model the copy holds for a related model
+        :type copy_value: Callable[[Any], Any]
+        :return: relation of the copy
+        :rtype: Relation
+        """
+        copied = Relation(
+            manager=manager,
+            type_=self._type,
+            field_name=self.field_name,
+            to=self.to,
+            through=self._through,
+        )
+        related = self.related_models
+        if is_dead_proxy(related):
+            return copied
+        if isinstance(related, RelationProxy):
+            copied.related_models = copied._new_proxy(
+                data=[
+                    copy_value(model) for model in related if not is_dead_proxy(model)
+                ]
+            )
+        elif related is not None:
+            copied.related_models = copy_value(related)
+        return copied
 
     def __repr__(self) -> str:  # pragma no cover
         if self._to_remove:

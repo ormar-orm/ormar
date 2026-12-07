@@ -49,10 +49,24 @@ class QuerysetProxy(Generic[T]):
         type_: "RelationType",
         qryset: Optional["QuerySet[T]"] = None,
     ) -> None:
+        """
+        Builds the queryset of the related models of the relation owner.
+
+        :param relation: weak handle to the relation (``Relation._weak_self``),
+            which raises ``ReferenceError`` once the owner is gone
+        :type relation: Relation
+        :param to: model the relation leads to
+        :type to: type[Model]
+        :param type_: type of the relation
+        :type type_: RelationType
+        :param qryset: queryset of the related models, set later by the
+            ``RelationProxy`` when not given
+        :type qryset: Optional[QuerySet]
+        """
         self.relation: "Relation" = relation
         self._queryset: Optional["QuerySet[T]"] = qryset
         self.type_: "RelationType" = type_
-        self._owner: Union[CallableProxyType, "Model"] = self.relation.manager.owner
+        self._owner: Union[CallableProxyType, "Model"] = relation._owner
         self.related_field_name = self._owner.ormar_config.model_fields[
             self.relation.field_name
         ].get_related_name()
