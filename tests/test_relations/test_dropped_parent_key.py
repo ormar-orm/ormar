@@ -554,6 +554,11 @@ async def parent_without_key() -> tuple:
     return author, author.books[0]
 
 
+async def composite_parent_without_full_key() -> tuple:
+    order = Order(tenant_id=1, lines=[Line(id=1)])
+    return order, order.lines[0]
+
+
 async def removed_through_queryset_proxy() -> tuple:
     author = await Author.objects.select_related("books").get(id=1)
     book = author.books[0]
@@ -573,6 +578,9 @@ async def parent_key_cleared() -> tuple:
     [
         pytest.param(set_to_none, id="set-to-none"),
         pytest.param(parent_without_key, id="parent-without-key"),
+        pytest.param(
+            composite_parent_without_full_key, id="composite-parent-without-full-key"
+        ),
         pytest.param(removed_through_queryset_proxy, id="queryset-proxy-remove"),
         pytest.param(parent_key_cleared, id="parent-key-cleared"),
     ],
@@ -583,9 +591,9 @@ async def test_child_without_a_parent_key_reads_none(
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             await seed_rows()
-            book = await drop_parent(build=build)
+            child = await drop_parent(build=build)
 
-    assert book.author is None
+    assert getattr(child, "order" if isinstance(child, Line) else "author") is None
 
 
 @pytest.mark.asyncio

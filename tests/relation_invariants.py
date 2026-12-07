@@ -327,11 +327,12 @@ def unsynced_slots(model: ormar.Model) -> set[Slot]:
 
 def lost_keys(model: ormar.Model) -> set[Slot]:
     """
-    Foreign keys of the instance whose parent went out of scope: the relation
-    holds a dead weak reference, so the key reads as None. Every key is then
-    read through the attribute, which must not raise ``ReferenceError``
-    (reading may drop the dead reference, so it comes after). That read drops
-    the dead reference, so a later check no longer reports the same key.
+    Foreign keys of the instance whose parent went out of scope and that read
+    as None: the relation holds a dead weak reference, and the instance keeps
+    no key of the parent to restore it from. Every key is read through the
+    attribute, which must not raise ``ReferenceError`` (reading replaces the
+    dead reference, so it comes after). That read drops the dead reference, so
+    a later check no longer reports the same key.
 
     :param model: model instance
     :type model: ormar.Model
@@ -343,11 +344,14 @@ def lost_keys(model: ormar.Model) -> set[Slot]:
         for relation_name in forward_keys(model=model)
         if is_dead_proxy(value=stored_value(model=model, relation_name=relation_name))
     }
-    for relation_name in forward_keys(model=model):
-        getattr(model, relation_name)
+    read = {
+        relation_name: getattr(model, relation_name)
+        for relation_name in forward_keys(model=model)
+    }
     return {
         Slot(owner=row_key(model=model), field_name=relation_name)
         for relation_name in dead
+        if read[relation_name] is None
     }
 
 
