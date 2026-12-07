@@ -60,11 +60,6 @@ class Relation(Generic[T]):
     Keeps related Models and handles adding/removing of the children.
     """
 
-    _pending: Optional[dict[int, tuple[Any, int]]] = None
-    """Entries of children that moved out and leave the list on its next read,
-    with their position then, by the id of the model; built on the first move.
-    The entry is kept so the id is not reused meanwhile."""
-
     def __init__(
         self,
         manager: "RelationsManager",
@@ -93,7 +88,11 @@ class Relation(Generic[T]):
         self.manager = manager
         self._owner: "Model" = manager.owner
         self._type: RelationType = type_
-        self._to_remove: set = set()
+        # entries that leave the list on its next read: of children that moved
+        # out, by the id of the model, and dead weak references, by their own
+        # id, with their position then; built on the first one. Keeping the
+        # entry keeps its id from being reused meanwhile.
+        self._pending: Optional[dict[int, tuple[Any, int]]] = None
         self.to: type["T"] = to
         self._through = through
         self.field_name: str = field_name
@@ -129,7 +128,6 @@ class Relation(Generic[T]):
         elif self.related_models is not None:
             related_models = cast("RelationProxy", self.related_models)
             related_models._clear()
-            self._to_remove = set()
             self._pending = None
             self._owner.__dict__[self.field_name] = None
 
@@ -173,13 +171,12 @@ class Relation(Generic[T]):
         A proxy held from before shows the moved children until the relation is
         read again, and is a detached copy afterwards.
         """
-        if not (self._to_remove or self._pending):
+        if not self._pending:
             return
         proxy = cast("RelationProxy", self.related_models)
-        proxy = self._new_proxy(data=proxy.entries_without(pending=self._pending or {}))
+        proxy = self._new_proxy(data=proxy.entries_without(pending=self._pending))
         self.related_models = proxy
         self._owner.__dict__[self.field_name] = proxy
-        self._to_remove = set()
         self._pending = None
 
     def _find_existing(
@@ -205,8 +202,12 @@ class Relation(Generic[T]):
             first = list.__getitem__(self.related_models, 0)
             # ``is_dead_proxy`` inlined for this hot path
             if type(first) in ProxyTypes and referent(first) is None:
-                missing = self.related_models._get_list_of_missing_weakrefs()
-                self._to_remove.update(missing)
+                proxy = self.related_models
+                if self._pending is None:
+                    self._pending = {}
+                for position in proxy._get_list_of_missing_weakrefs():
+                    entry = list.__getitem__(proxy, position)
+                    self._pending[id(entry)] = (entry, position)
             return self.related_models._relation_cache[
                 child.__hash__()  # type: ignore[call-arg]
             ]
@@ -345,7 +346,7 @@ class Relation(Generic[T]):
         proxy = self._ensure_proxy()
         # ``_find_existing`` is the membership check *plus* a dead-weakref
         # probe — when a hash collision lands on a stale entry we need that
-        # probe to populate ``_to_remove`` so the next ``get()`` triggers
+        # probe to populate ``_pending`` so the next ``get()`` triggers
         # ``_drop_pending``.
         existing_index = self._find_existing(child)
         if existing_index is None and self._pending:
@@ -370,7 +371,6 @@ class Relation(Generic[T]):
             # the strong reference keeps it alive. A dead proxy's slot goes to
             # the new child instead of being cleaned up with it.
             list.__setitem__(proxy, existing_index, child)
-            self._to_remove.discard(existing_index)
 
     def _keep_pending(self, proxy: RelationProxy, child: "Model") -> Optional[int]:
         """
@@ -424,7 +424,7 @@ class Relation(Generic[T]):
         """
         # the same check as in ``_drop_pending``, made here first as every
         # read of the relation passes through, and nothing is pending mostly
-        if self._to_remove or self._pending:
+        if self._pending:
             self._drop_pending()
         if self._type == RelationType.PRIMARY and is_dead_proxy(self.related_models):
             self.related_models = None
