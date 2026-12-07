@@ -99,6 +99,7 @@ def reset_relation_caches(model: type["Model"]) -> None:
     :type model: type[Model]
     """
     model._related_names = None
+    model._ordered_related_names = None
     model._related_fields = None
     model._related_field_map = None
     model._through_names = None

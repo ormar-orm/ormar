@@ -70,7 +70,7 @@ def normalize_to_dict(items: Union[set, dict, None]) -> Optional[dict]:
 
 
 def filter_not_excluded_fields(
-    fields: Union[list, set],
+    fields: Union[list, set, tuple],
     include: Optional[dict],
     exclude: Optional[dict],
 ) -> list:
@@ -80,7 +80,7 @@ def filter_not_excluded_fields(
     serialization.
 
     :param fields: candidate field names
-    :type fields: Union[list, set]
+    :type fields: Union[list, set, tuple]
     :param include: fields to include
     :type include: Optional[dict]
     :param exclude: fields to exclude
