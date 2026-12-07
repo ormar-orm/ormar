@@ -9,9 +9,9 @@ debugging go into ``REGRESSION_TRAILS``.
 ``OPS`` is the registry of operations. An operation with a ``disabled`` reason
 does not run yet; a fix enables it by deleting its ``disabled=`` line, or for
 the operations listed as ``(name, reason)`` pairs by blanking the reason.
-``ORMAR_INVARIANT_OPS=reassign,unlink`` runs those disabled operations too,
-``ORMAR_INVARIANT_OPS=all`` runs every operation, and
-``ORMAR_INVARIANT_SEEDS=500`` runs more seeds.
+``ORMAR_INVARIANT_OPS=reassign_twin_linked,unlink_twin_linked`` runs those
+disabled operations too, ``ORMAR_INVARIANT_OPS=all`` runs every operation,
+and ``ORMAR_INVARIANT_SEEDS=500`` runs more seeds.
 
 Semantics the invariants encode:
 
@@ -448,6 +448,22 @@ class LinkIndex:
         linked = self.pairs.get((row_key(model=model), row_key(model=related)), set())
         return linked <= {(id(model), id(related))}
 
+    def moves_alone(self, model: ormar.Model) -> bool:
+        """
+        :param model: instance holding the relation
+        :type model: ormar.Model
+        :return: whether each row the row of the instance is linked to is
+            linked through one instance pair only, holding this instance, so
+            moving it leaves no other instance of either row linked
+        :rtype: bool
+        """
+        row = row_key(model=model)
+        return all(
+            len(linked) == 1 and next(iter(linked))[0] == id(model)
+            for (model_row, related_row), linked in self.pairs.items()
+            if model_row == row
+        )
+
 
 def free_parents(
     world: World, child_cls: type[ormar.Model], field_name: str
@@ -547,7 +563,9 @@ async def create_child(
     return [child]
 
 
-def foreign_key_candidates(world: World, linked: bool, to_none: bool) -> list[tuple]:
+def foreign_key_candidates(
+    world: World, linked: bool, to_none: bool, twin_linked: bool = False
+) -> list[tuple]:
     """
     :param world: world of the sequence
     :type world: World
@@ -555,6 +573,9 @@ def foreign_key_candidates(world: World, linked: bool, to_none: bool) -> list[tu
     :type linked: bool
     :param to_none: set the key to None instead of another parent
     :type to_none: bool
+    :param twin_linked: pick linked children whose row is linked to its
+        parent row through other instances too (see ``LinkIndex.moves_alone``)
+    :type twin_linked: bool
     :return: ``(child, field name, parent or None)`` to set a foreign key to
         another row than the current one, a parent no other instance pair
         links to the child row
@@ -571,7 +592,9 @@ def foreign_key_candidates(world: World, linked: bool, to_none: bool) -> list[tu
         )
         for child in world.instances(model_cls=child_cls):
             child_links = links[row_key(model=child)]
-            if bool(child_links) is not linked:
+            if bool(child_links) is not linked or (
+                linked and index.moves_alone(model=child) is twin_linked
+            ):
                 continue
             candidates.extend(
                 (child, field_name, parent)
@@ -614,7 +637,9 @@ async def set_foreign_key(
     world: World, child: ormar.Model, field_name: str, parent: Optional[ormar.Model]
 ) -> list[ormar.Model]:
     """
-    Set a foreign key in memory.
+    Set a foreign key, and in the database world save the child, so the
+    rows keep the links the instances hold (a one to one key the database
+    still holds would block linking its parent again).
 
     :param world: world of the sequence
     :type world: World
@@ -624,19 +649,28 @@ async def set_foreign_key(
     :type field_name: str
     :param parent: parent to link, or None
     :type parent: Optional[ormar.Model]
-    :return: no model written to the database
+    :return: the child in the database world, no model in memory
     :rtype: list[ormar.Model]
     """
     setattr(child, field_name, parent)
-    return []
+    if world.kind == MEMORY:
+        return []
+    await child.update()
+    return [child]
 
 
-def reverse_assign_candidates(world: World, linked: bool) -> list[tuple]:
+def reverse_assign_candidates(
+    world: World, linked: bool, twin_linked: bool = False
+) -> list[tuple]:
     """
     :param world: world of the sequence
     :type world: World
     :param linked: assign children whose row has a parent already
     :type linked: bool
+    :param twin_linked: with ``linked``, assign children whose row is linked
+        to its parent row through other instances too (see
+        ``LinkIndex.moves_alone``)
+    :type twin_linked: bool
     :return: ``(owner, list name, children)`` to assign a reverse list, the
         children of distinct rows and not linked to the owner row through other
         instances
@@ -656,6 +690,7 @@ def reverse_assign_candidates(world: World, linked: bool) -> list[tuple]:
                 child
                 for row, child in first_of_each_row.items()
                 if bool(links[row]) is linked
+                and (not linked or index.moves_alone(model=child) is not twin_linked)
                 and index.is_fresh(model=child, related=owner)
             ]
             if children:
@@ -1065,6 +1100,9 @@ LIST_CHANGES = {
         links_row=True,
     ),
     "add_move": ListChange(apply=lambda items, item: items.add(item), pick="moving"),
+    "add_move_twin_linked": ListChange(
+        apply=lambda items, item: items.add(item), pick="moving_twin"
+    ),
     "remove": ListChange(apply=lambda items, item: items.remove(item), pick="listed"),
     "remove_twin_linked": ListChange(
         apply=lambda items, item: items.remove(item), pick="listed_twin"
@@ -1094,6 +1132,8 @@ class ItemState(NamedTuple):
     """no other instance pair links the owner row and the item row"""
     links_back: bool
     """the owner lists this very instance and the instance lists the owner"""
+    moves_alone: bool
+    """no other instance pair links the item row to its parent rows"""
 
 
 def item_states(world: World, owner: ormar.Model, list_name: str) -> list[ItemState]:
@@ -1112,6 +1152,7 @@ def item_states(world: World, owner: ormar.Model, list_name: str) -> list[ItemSt
     owner_row = {row_key(model=owner)}
     links = linked_rows(world=world, model_cls=field.to, field_name=back_name)
     index = LinkIndex(world=world, model_cls=type(owner), field_name=list_name)
+    back_index = LinkIndex(world=world, model_cls=field.to, field_name=back_name)
     listed = listed_by_row(owner=owner, list_name=list_name)
     return [
         ItemState(
@@ -1123,6 +1164,7 @@ def item_states(world: World, owner: ormar.Model, list_name: str) -> list[ItemSt
                 model is owner
                 for model in held_models(model=item, relation_name=back_name)
             ),
+            moves_alone=back_index.moves_alone(model=item),
         )
         for item in world.instances(model_cls=field.to)
         for row in [row_key(model=item)]
@@ -1136,7 +1178,10 @@ def item_picks(world: World, owner: ormar.Model, list_name: str) -> dict[str, li
     - ``addable``: free and fresh items (see ``ItemState``)
     - ``addable_twin``: free items whose row is linked to the owner row through
       other instances of the item or of the owner
-    - ``moving``: items whose row has another parent
+    - ``moving``: items whose row has another parent, linked to it through
+      this instance only (see ``LinkIndex.moves_alone``)
+    - ``moving_twin``: items whose row has another parent, linked to it
+      through other instances too
     - ``listed``: listed instances that link back to the owner instance, no
       other instance pair linking the two rows
     - ``listed_twin``: the same, with another instance pair linking the rows
@@ -1157,7 +1202,12 @@ def item_picks(world: World, owner: ormar.Model, list_name: str) -> dict[str, li
         "addable_twin": [
             state.item for state in states if state.free and not state.fresh
         ],
-        "moving": [state.item for state in states if not state.free],
+        "moving": [
+            state.item for state in states if not state.free and state.moves_alone
+        ],
+        "moving_twin": [
+            state.item for state in states if not state.free and not state.moves_alone
+        ],
         "listed": [state.item for state in states if state.links_back and state.fresh],
         "listed_twin": [
             state.item for state in states if state.links_back and not state.fresh
@@ -1289,6 +1339,13 @@ TWIN_LINKS = (
 )
 """Reason of ``remove()`` of a row that other instance pairs link too."""
 
+TWIN_MOVES = (
+    "moving a child to another parent or to None unlinks only the instance"
+    " pair it holds (the documented rule of #2057), another instance of the"
+    " child or parent row linked to the same rows keeps the link"
+)
+"""Reason of the moves of a child row that other instance pairs link too."""
+
 CLEAR_KEEPS_LINKS = (
     "clear() leaves the cleared items holding the owner in memory: reverse"
     " children their foreign key, which no longer matches their row, many to"
@@ -1324,13 +1381,27 @@ OPS = (
         name="reassign",
         candidates=partial(foreign_key_candidates, linked=True, to_none=False),
         run=set_foreign_key,
-        disabled="#2057: the previous parent keeps listing the child",
+    ),
+    Op(
+        name="reassign_twin_linked",
+        candidates=partial(
+            foreign_key_candidates, linked=True, to_none=False, twin_linked=True
+        ),
+        run=set_foreign_key,
+        disabled=TWIN_MOVES,
     ),
     Op(
         name="unlink",
         candidates=partial(foreign_key_candidates, linked=True, to_none=True),
         run=set_foreign_key,
-        disabled="#2057: the previous parent keeps listing the child",
+    ),
+    Op(
+        name="unlink_twin_linked",
+        candidates=partial(
+            foreign_key_candidates, linked=True, to_none=True, twin_linked=True
+        ),
+        run=set_foreign_key,
+        disabled=TWIN_MOVES,
     ),
     Op(
         name="assign_list",
@@ -1341,7 +1412,12 @@ OPS = (
         name="assign_list_move",
         candidates=partial(reverse_assign_candidates, linked=True),
         run=assign_list,
-        disabled="#2057: the previous parent keeps listing the moved children",
+    ),
+    Op(
+        name="assign_list_move_twin_linked",
+        candidates=partial(reverse_assign_candidates, linked=True, twin_linked=True),
+        run=assign_list,
+        disabled=TWIN_MOVES,
     ),
     *(
         Op(
@@ -1354,7 +1430,7 @@ OPS = (
             ("pop_first", ""),
             ("pop_last", ""),
             ("append", ""),
-            ("pop_negative", "pop(-1) raises KeyError"),
+            ("pop_negative", ""),
             ("del_first", "del leaves the index cache stale"),
             ("insert_first", "insert() leaves the index cache stale"),
             ("extend", "extend() leaves the index cache stale"),
@@ -1423,7 +1499,8 @@ OPS = (
             ("remove", ""),
             ("add_twin", ""),
             ("remove_twin_linked", TWIN_LINKS),
-            ("add_move", "#2057: the previous parent keeps listing the child"),
+            ("add_move", ""),
+            ("add_move_twin_linked", TWIN_MOVES),
             (
                 "remove_other_instance",
                 "remove() of another instance of the row leaves the held instance"
