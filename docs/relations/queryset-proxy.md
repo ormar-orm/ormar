@@ -33,7 +33,7 @@ But at the same time it exposes subset of QuerySet API, so you can filter, creat
 !!!warning
     A relation list (`author.books`) and its queryset proxy (`author.books.filter(...)`) need the model that owns them to be alive, so keep a reference to the model, not only to `author.books`.
 
-    Once the model is gone, querying through them raises `ReferenceError`.
+    Once the model is gone, loading, adding or removing models through them raises `ReferenceError`.
 
     ```python
     await (await Author.objects.get()).books.all()  # ReferenceError

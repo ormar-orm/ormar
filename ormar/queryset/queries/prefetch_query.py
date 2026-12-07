@@ -1,10 +1,10 @@
 import abc
 import copy
 import logging
-import weakref
 from abc import abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence, Union, cast
+from weakref import proxy as weak_proxy
 
 import ormar_rust_utils
 
@@ -36,7 +36,7 @@ class Node(abc.ABC):
     def __init__(self, relation_field: "ForeignKeyField", parent: "Node") -> None:
         # weak, as the parent holds its children: the tree is freed by
         # reference counting when the query is done
-        self.parent: "Node" = weakref.proxy(parent)
+        self.parent: "Node" = weak_proxy(parent)
         self.children: list["Node"] = []
         parent.children.append(self)
         self.relation_field = relation_field

@@ -445,13 +445,6 @@ async def model_copy_deep() -> tuple:
     return (author, author.model_copy(deep=True))
 
 
-# deep copies hold each other strongly on purpose (#2065), the copied graph
-# is one model-level cycle until a follow-up of #2068 makes it weak
-DEEP_COPY_CYCLE = pytest.mark.xfail(
-    strict=True, reason="deep copies hold each other strongly (#2065)"
-)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "build",
@@ -508,8 +501,6 @@ DEEP_COPY_CYCLE = pytest.mark.xfail(
         pytest.param(model_dump_json, id="model-dump-json"),
         pytest.param(copy_copy, id="copy-copy"),
         pytest.param(model_copy, id="model-copy"),
-        pytest.param(copy_deepcopy, id="copy-deepcopy", marks=DEEP_COPY_CYCLE),
-        pytest.param(model_copy_deep, id="model-copy-deep", marks=DEEP_COPY_CYCLE),
     ],
 )
 async def test_dropped_graph_is_freed_without_the_cyclic_gc(
@@ -534,6 +525,39 @@ async def test_dropped_graph_is_freed_without_the_cyclic_gc(
     assert garbage == []
 
 
+# deep copies hold each other strongly on purpose (#2065), so a copied graph
+# is one cycle; the #2068 follow-up (deep copy as a spanning tree) frees it by
+# reference counting and flips this test
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(copy_deepcopy, id="copy-deepcopy"),
+        pytest.param(model_copy_deep, id="model-copy-deep"),
+    ],
+)
+async def test_deep_copies_are_freed_only_by_the_cyclic_gc(
+    build: Callable[[], Awaitable[tuple]],
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await seed_rows()
+            gc.collect()
+            gc.disable()
+            try:
+                graph = await build()
+                refs = tracked_refs(roots=graph)
+                del graph
+                alive_before_collect = alive_type_names(refs=refs)
+                gc.collect()
+                alive_after_collect = alive_type_names(refs=refs)
+            finally:
+                gc.enable()
+
+    assert alive_before_collect != []
+    assert alive_after_collect == []
+
+
 @pytest.mark.asyncio
 async def test_prefetch_tree_is_freed_without_the_cyclic_gc() -> None:
     async with base_ormar_config.database:
@@ -543,7 +567,9 @@ async def test_prefetch_tree_is_freed_without_the_cyclic_gc() -> None:
             gc.disable()
             try:
                 await Author.objects.prefetch_related("books").get()
-                nodes = [item for item in gc.get_objects() if isinstance(item, Node)]
+                nodes = [
+                    item for item in gc.get_objects() if issubclass(type(item), Node)
+                ]
             finally:
                 gc.enable()
 
@@ -705,3 +731,23 @@ async def test_proxy_of_held_owner_loads_related_models(
 
             assert [book.id for book in loaded] == expected
             assert [book.author.id for book in loaded] == [1] * len(expected)
+
+
+@pytest.mark.asyncio
+async def test_pickled_relation_proxy_unpickles_detached() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await seed_rows()
+            author = await Author.objects.select_related("books").get()
+
+            restored = pickle.loads(pickle.dumps(author.books))
+
+            # weak handles are pickled as the objects they point to, so the
+            # restored list holds copies of the books with copies of the author
+            assert [book.id for book in restored] == [1, 2, 3]
+            assert [book.author.id for book in restored] == [1, 1, 1]
+            assert all(
+                restored_book is not book and restored_book.author is not author
+                for restored_book, book in zip(restored, author.books)
+            )
+            assert [book.id for book in author.books] == [1, 2, 3]
