@@ -73,6 +73,22 @@ def is_same_model(stored: Any, model: Any) -> bool:
     return referent(stored) is model
 
 
+def is_same_row(stored: Any, key: int) -> bool:
+    """
+    Checks if an entry of a relation list is a live model with the given key,
+    seeing through weak proxies.
+
+    :param stored: entry of a relation list, or None
+    :type stored: Any
+    :param key: hash of the row
+    :type key: int
+    :return: whether ``stored`` is a live model of that row
+    :rtype: bool
+    """
+    held = referent(stored) if stored is not None else None
+    return held is not None and held.__hash__() == key
+
+
 def get_relations_sides_and_names(
     to_field: ForeignKeyField, parent: "Model", child: "Model"
 ) -> tuple["Model", "Model", str, str]:

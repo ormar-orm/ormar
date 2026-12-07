@@ -575,9 +575,9 @@ def test_moving_every_track_out_of_one_album(move, expected_target):
 @pytest.mark.parametrize(
     "index, expected_popped, expected_left",
     [
-        pytest.param(0, 1, [3], id="before_moved"),
-        pytest.param(1, 2, [1, 3], id="moved"),
-        pytest.param(2, 3, [1], id="after_moved"),
+        pytest.param(0, 1, [3], id="first"),
+        pytest.param(1, 3, [1], id="last"),
+        pytest.param(-1, 3, [1], id="negative"),
     ],
 )
 def test_popping_from_held_list_after_a_track_moved(
@@ -691,3 +691,134 @@ async def test_reassigning_separately_loaded_track_keeps_listed_one(new_album):
 
     assert pks(album.tracks) == [1]
     assert track.album is album
+
+
+@pytest.mark.parametrize(
+    "edit, expected",
+    [
+        pytest.param(
+            lambda listed: listed.insert(0, Track(id=9)), [9, 2, 3, 4], id="insert"
+        ),
+        pytest.param(
+            lambda listed: listed.sort(key=lambda track: -track.id),
+            [4, 3, 2],
+            id="sort",
+        ),
+        pytest.param(lambda listed: listed.reverse(), [4, 3, 2], id="reverse"),
+        pytest.param(lambda listed: listed.__delitem__(0), [3, 4], id="del_index"),
+        pytest.param(
+            lambda listed: listed.__delitem__(slice(0, 2)), [4], id="del_slice"
+        ),
+        pytest.param(
+            lambda listed: listed.__setitem__(0, Track(id=8)), [8, 3, 4], id="set_index"
+        ),
+        pytest.param(
+            lambda listed: listed.extend([Track(id=7)]), [2, 3, 4, 7], id="extend"
+        ),
+        pytest.param(
+            lambda listed: listed.__iadd__([Track(id=7)]), [2, 3, 4, 7], id="iadd"
+        ),
+    ],
+)
+def test_editing_held_list_after_a_track_moved_skips_the_moved_track(edit, expected):
+    album, tracks = album_with_tracks(count=4)
+    listed = album.tracks
+    tracks[0].album = Album(id=2)
+
+    edit(listed)
+
+    assert pks(album.tracks) == expected
+
+
+@pytest.mark.parametrize(
+    "read, expected",
+    [
+        pytest.param(len, 2, id="len"),
+        pytest.param(bool, True, id="bool"),
+        pytest.param(lambda listed: pks(listed), [1, 3], id="iter"),
+        pytest.param(lambda listed: pks(reversed(listed)), [3, 1], id="reversed"),
+        pytest.param(lambda listed: listed[1].pk, 3, id="getitem"),
+        pytest.param(lambda listed: listed.index(listed[1]), 1, id="index"),
+        pytest.param(lambda listed: pks(copy.copy(listed)), [1, 3], id="copy"),
+    ],
+)
+def test_reading_held_list_after_a_track_moved_skips_the_moved_track(read, expected):
+    album, tracks = album_with_tracks(count=3)
+    listed = album.tracks
+    tracks[1].album = None
+
+    assert read(listed) == expected
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda listed: listed.__delitem__(0), id="del_first"),
+        pytest.param(lambda listed: listed.reverse(), id="reverse"),
+    ],
+)
+def test_moving_a_track_after_plain_list_edit_unlists_it(edit):
+    album, tracks = album_with_tracks(count=4)
+    edit(album.tracks)
+
+    tracks[3].album = Album(id=2)
+
+    assert 4 not in pks(album.tracks)
+
+
+def test_moving_a_deleted_track_keeps_the_others_listed():
+    album, tracks = album_with_tracks(count=4)
+    del album.tracks[3]
+
+    tracks[3].album = Album(id=2)
+
+    assert pks(album.tracks) == [1, 2, 3]
+
+
+def test_popping_from_held_list_after_a_track_moved_and_another_collected():
+    album, tracks = album_with_tracks(count=3)
+    listed = album.tracks
+    del tracks[1]
+    gc.collect()
+    tracks[0].album = Album(id=2)
+
+    popped = listed.pop(0)
+
+    assert popped.pk == 3
+    assert pks(album.tracks) == []
+
+
+def test_popping_before_a_collected_track_keeps_the_cache_of_the_others():
+    album, tracks = album_with_tracks(count=4)
+    del tracks[1]
+    gc.collect()
+
+    album.tracks.pop(0)
+
+    assert album.tracks.index(tracks[2]) == 2
+
+
+def test_moving_a_track_out_and_back_does_not_grow_the_list():
+    album, other_album = Album(id=1), Album(id=2)
+    track = Track(id=1, album=album)
+
+    for _ in range(1000):
+        track.album = other_album
+        track.album = album
+
+    assert list.__len__(album._orm._get("tracks").related_models) < 50
+    assert pks(album.tracks) == [1]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_track_after_another_moved_removes_it():
+    async with base_ormar_config.database:
+        album = await Album(id=1).save()
+        tracks = [
+            await Track(id=track_id, album=album).save() for track_id in (1, 2, 3)
+        ]
+        tracks[0].album = None
+
+        await album.tracks.remove(tracks[2])
+
+        assert pks(album.tracks) == [2]

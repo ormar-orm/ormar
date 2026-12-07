@@ -187,7 +187,11 @@ class Relation(Generic[T]):
             if type(first) in ProxyTypes and referent(first) is None:
                 missing = self.related_models._get_list_of_missing_weakrefs()
                 self._to_remove.update(missing)
-            return self.related_models.index(child)
+            # the cache, not ``index()``: that drops the positions just marked,
+            # which ``add`` still reads
+            return self.related_models._relation_cache[
+                child.__hash__()  # type: ignore[call-arg]
+            ]
 
     def _relation_field(self) -> "ForeignKeyField":
         """
@@ -321,6 +325,11 @@ class Relation(Generic[T]):
         # ``_clean_related``.
         existing_index = self._find_existing(child)
         if existing_index is None:
+            pending = len(self._to_remove)
+            if pending > 16 and pending * 2 > list.__len__(proxy):
+                # children moving out and back in without a read in between
+                # would otherwise grow the list without bound
+                self._clean_related()
             proxy.append(child)
             self._owner.__dict__[relation_name] = proxy
             return
@@ -333,7 +342,7 @@ class Relation(Generic[T]):
             # was registered first (it was built with the owner as its parent):
             # the strong reference keeps it alive. A dead proxy's slot goes to
             # the new child instead of being cleaned up with it.
-            proxy[existing_index] = child
+            list.__setitem__(proxy, existing_index, child)
             self._to_remove.discard(existing_index)
 
     def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:
@@ -351,6 +360,13 @@ class Relation(Generic[T]):
                 del self._owner.__dict__[relation_name]
         else:
             position = self._find_existing(child)
+            if position is not None and self._to_remove:
+                # ``pop`` drops the marked positions first, which shifts the
+                # position of ``child``
+                self._clean_related()
+                position = self.related_models._relation_cache.get(  # type: ignore
+                    child.__hash__()  # type: ignore[call-arg]
+                )
             if position is not None:
                 self.related_models.pop(position)  # type: ignore
 
