@@ -26,6 +26,7 @@ from ormar.models.descriptors import RelationDescriptor
 from ormar.models.helpers.rebuild import mark_for_rebuild
 from ormar.models.helpers.sqlalchemy import adjust_through_many_to_many_model
 from ormar.models.relation_graph import RelationGraph
+from ormar.relations.relation_proxy import RelationProxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model
@@ -98,6 +99,7 @@ def reset_relation_caches(model: type["Model"]) -> None:
     :type model: type[Model]
     """
     model._related_names = None
+    model._ordered_related_names = None
     model._related_fields = None
     model._related_field_map = None
     model._through_names = None
@@ -289,7 +291,13 @@ def add_field_serializer_for_reverse_relations(
         """
         Serialize a list of nodes, handling circular references
         by excluding the children.
+
+        Pydantic passes the list from the owner's ``__dict__``, which still
+        holds the children that moved to another parent until the relation is
+        read, so it is read through the relation then.
         """
+        if type(children) is RelationProxy and children.relation.has_pending():
+            children = children.relation.get()  # type: ignore[assignment]
         try:
             try:
                 with warnings.catch_warnings():
