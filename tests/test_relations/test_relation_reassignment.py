@@ -1,8 +1,10 @@
 import copy
 import gc
+import json
 import weakref
 from typing import ForwardRef, Optional
 
+import pydantic
 import pytest
 import pytest_asyncio
 
@@ -925,3 +927,139 @@ def test_held_list_is_detached_once_the_relation_is_read_again():
     listed.append(Track(id=9))
 
     assert pks(album.tracks) == [2]
+
+
+@pytest.mark.asyncio
+async def test_adding_moved_track_back_through_held_list_keeps_the_cache():
+    async with base_ormar_config.database:
+        album = await Album(id=1).save()
+        tracks = [await Track(id=track_id, album=album).save() for track_id in (1, 2)]
+        listed = album.tracks
+        tracks[0].album = None
+
+        await listed.add(tracks[0])
+        await album.tracks.remove(tracks[0])
+
+        assert pks(album.tracks) == [2]
+
+
+def test_moving_a_track_back_after_the_first_track_was_collected():
+    album, tracks = album_with_tracks(count=2)
+    tracks[1].album = None
+    del tracks[0]
+    gc.collect()
+
+    tracks[0].album = album
+
+    assert pks(album.tracks) == [2]
+
+
+def test_second_entry_of_a_moved_track_leaves_with_it():
+    album, tracks = album_with_tracks(count=3)
+    listed = album.tracks
+    tracks[0].album = None
+    listed.append(weakref.proxy(tracks[0], lambda _: None))
+    tracks[0].album = album
+
+    tracks[0].album = None
+
+    assert pks(album.tracks) == [2, 3]
+
+
+def reverse_assigned_tracks(count):
+    album = Album(id=1)
+    tracks = [Track(id=track_id) for track_id in range(1, count + 1)]
+    album.tracks = tracks
+    return album, tracks
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(album_with_tracks, id="weak_entries"),
+        pytest.param(reverse_assigned_tracks, id="strong_entries"),
+    ],
+)
+def test_moving_a_track_back_over_a_collected_copy_keeps_it_listed(build):
+    album, tracks = build(count=2)
+    tracks[0].album = None
+    copied = Track(id=1)
+    copied.album = album
+    del copied
+    gc.collect()
+
+    tracks[0].album = album
+
+    assert pks(album.tracks) == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(album_with_tracks, id="weak_entries"),
+        pytest.param(reverse_assigned_tracks, id="strong_entries"),
+    ],
+)
+def test_moved_track_put_back_into_held_list_by_hand_leaves_with_it(build):
+    album, tracks = build(count=3)
+    listed = album.tracks
+    tracks[2].album = None
+
+    listed.insert(0, tracks[2])
+
+    assert pks(album.tracks) == [1, 2]
+
+
+COPIERS_OF_ALBUM = [
+    pytest.param(copy.copy, id="copy"),
+    pytest.param(copy.deepcopy, id="deepcopy"),
+    pytest.param(lambda model: model.model_copy(), id="model_copy"),
+    pytest.param(lambda model: model.model_copy(deep=True), id="model_copy_deep"),
+]
+
+
+@pytest.mark.parametrize("copier", COPIERS_OF_ALBUM)
+def test_copying_album_after_a_track_moved_keeps_held_list_attached(copier):
+    album, tracks = album_with_tracks(count=2)
+    listed = album.tracks
+    tracks[0].album = None
+
+    copied = copier(album)
+    listed.append(Track(id=9))
+
+    assert pks(copied.tracks) == [2]
+    assert pks(album.tracks) == [2, 9]
+
+
+def test_clearing_new_tracks_that_are_collected_does_not_grow_the_list():
+    album = Album(id=1)
+
+    for track_id in range(1, 201):
+        track = Track(id=track_id, album=album)
+        track.album = None
+    del track
+    gc.collect()
+
+    assert list.__len__(album._orm._get("tracks").related_models) < 50
+    assert pks(album.tracks) == []
+
+
+@pytest.mark.parametrize(
+    "dump",
+    [
+        pytest.param(lambda album: album.model_dump()["tracks"], id="model_dump"),
+        pytest.param(
+            lambda album: pydantic.TypeAdapter(Album).dump_python(album)["tracks"],
+            id="type_adapter",
+        ),
+        pytest.param(
+            lambda album: json.loads(album.model_dump_json())["tracks"],
+            id="model_dump_json",
+        ),
+    ],
+)
+def test_serializing_album_after_a_track_moved_leaves_it_out(dump):
+    album, tracks = reverse_assigned_tracks(count=3)
+    tracks[0].album = None
+
+    assert [track["id"] for track in dump(album)] == [2, 3]

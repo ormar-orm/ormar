@@ -462,12 +462,12 @@ async def move_by_construct(track, album):
 @pytest.mark.parametrize(
     "move",
     [
-        move_by_assigning,
-        move_by_assigning_pk,
-        move_by_reverse_assignment,
-        move_by_reverse_add,
-        move_by_constructor,
-        move_by_construct,
+        pytest.param(move_by_assigning, id="assigning"),
+        pytest.param(move_by_assigning_pk, id="assigning_pk"),
+        pytest.param(move_by_reverse_assignment, id="reverse_assignment"),
+        pytest.param(move_by_reverse_add, id="reverse_add"),
+        pytest.param(move_by_constructor, id="constructor"),
+        pytest.param(move_by_construct, id="construct"),
     ],
 )
 async def test_moving_track_to_other_album_removes_it_from_previous_one(move):

@@ -30,7 +30,9 @@ By default it's child (source) `Model` name + s, like courses in snippet below:
 
 Reverse relation exposes API to manage related objects also from parent side.
 
-Setting the foreign key of a child to another parent or to `None` removes it from the previous parent's list, e.g. `course.department = None` from `department.courses`. A list held from before, e.g. `courses = department.courses`, may still show the course until `department.courses` is read again, and is a detached copy from then on: later edits to it do not reach `department.courses`.
+Setting the foreign key of a child to another parent or to `None` removes it from the previous parent's list, e.g. `course.department = None` from `department.courses`. Reading `department.courses` and serializing the department (`model_dump()`, `model_dump_json()`, a FastAPI `response_model`) leave the course out.
+
+The list object taken before, e.g. `courses = department.courses` or the list in `dict(department)`, may still show the course until `department.courses` is read again, and is a detached copy from then on: later edits to it do not reach `department.courses`. A course that moved out and is put back into that list with a list method, e.g. `courses.insert(0, course)`, leaves with it; set `course.department = department` instead.
 
 ### Skipping reverse relation
 

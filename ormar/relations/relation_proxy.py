@@ -6,13 +6,14 @@ from typing_extensions import SupportsIndex
 import ormar
 from ormar.exceptions import NoMatch, RelationshipInstanceError
 from ormar.relations.querysetproxy import QuerysetProxy
-from ormar.relations.utils import is_dead_proxy, is_same_model, is_same_row, referent
+from ormar.relations.utils import is_dead_proxy, is_same_model, is_same_row
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model, RelationType
     from ormar.models import T
     from ormar.queryset import QuerySet
     from ormar.relations import Relation
+    from ormar.relations.pending_entries import PendingEntries
 else:
     T = TypeVar("T", bound="Model")
 
@@ -182,23 +183,17 @@ class RelationProxy(Generic[T], list[T]):
             del self._relation_cache[key]
         return position
 
-    def entries_without(self, pending: dict[int, tuple[Any, int]]) -> list["T"]:
+    def entries_without(self, pending: "PendingEntries") -> list["T"]:
         """
         Lists the entries kept on a read of the relation: without the entries
-        of children that moved out (``pending``, by the id of the model) and
-        without dead weak references.
+        waiting to leave the list (see ``PendingEntries.keeps``).
 
-        :param pending: listed entry and its position, by the id of its model
-        :type pending: dict[int, tuple[Any, int]]
+        :param pending: entries waiting to leave the list
+        :type pending: PendingEntries
         :return: entries to keep
         :rtype: list[T]
         """
-        kept = []
-        for entry in list.__iter__(self):
-            model = referent(entry)
-            if model is not None and pending.get(id(model), (None,))[0] is not entry:
-                kept.append(entry)
-        return kept
+        return [entry for entry in list.__iter__(self) if pending.keeps(entry)]
 
     def relist(self, item: "T", entry: Any, position: int) -> Optional[int]:
         """
@@ -232,6 +227,22 @@ class RelationProxy(Generic[T], list[T]):
         self._relation_cache[item.__hash__()] = position
         return position
 
+    def position_of(self, item: Any) -> Optional[int]:
+        """
+        Looks up the position of the entry listed under the key of ``item`` in
+        the index cache, in O(1).
+
+        :param item: model, or weak proxy to one, to look for
+        :type item: Any
+        :return: position of the entry of the row of ``item``, or None when
+            the row is not listed (or ``item`` is a dead weak proxy)
+        :rtype: Optional[int]
+        """
+        try:
+            return self._relation_cache.get(item.__hash__())
+        except ReferenceError:
+            return None
+
     def index(self, item: T, *args: Any) -> int:
         """
         Gets the index of the item in the list
@@ -240,20 +251,6 @@ class RelationProxy(Generic[T], list[T]):
         :type item: "T"
         """
         return self._relation_cache[item.__hash__()]
-
-    def _get_list_of_missing_weakrefs(self) -> set[int]:
-        """
-        Iterates through the list and checks for weakrefs.
-
-        :return: The set of missing weakref indices
-        :rtype: set[int]
-        """
-        to_remove = set()
-        for ind, relation_child in enumerate(self[:]):
-            if referent(relation_child) is None:
-                to_remove.add(ind)
-
-        return to_remove
 
     def pop(self, index: SupportsIndex = 0) -> T:
         """
@@ -529,7 +526,6 @@ class RelationProxy(Generic[T], list[T]):
         :type item: Model
         """
         self._verify_writable(item=item)
-        new_idx = len(self) if item not in self else self.index(item)
         relation_name = self.related_field_name
         await self._owner.signals.pre_relation_add.send(
             sender=self._owner.__class__,
@@ -549,7 +545,6 @@ class RelationProxy(Generic[T], list[T]):
             check_exists = not item.saved
             setattr(item, relation_name, self._owner)
             await item.upsert(__force_save__=check_exists)
-        self._relation_cache[item.__hash__()] = new_idx
         await self._owner.signals.post_relation_add.send(
             sender=self._owner.__class__,
             instance=self._owner,
