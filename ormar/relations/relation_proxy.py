@@ -200,7 +200,7 @@ class RelationProxy(Generic[T], list[T]):
                 kept.append(entry)
         return kept
 
-    def relist(self, item: "T", entry: Any, position: int) -> bool:
+    def relist(self, item: "T", entry: Any, position: int) -> Optional[int]:
         """
         Lists ``item`` again under its key, when ``entry``, its entry that
         waited to leave the list, is still in the list: at ``position``, or
@@ -212,8 +212,8 @@ class RelationProxy(Generic[T], list[T]):
         :type entry: Any
         :param position: where the entry was when ``item`` moved out
         :type position: int
-        :return: whether the entry is still listed
-        :rtype: bool
+        :return: position of the entry, None when it is no longer listed
+        :rtype: Optional[int]
         """
         if (
             position >= list.__len__(self)
@@ -228,9 +228,9 @@ class RelationProxy(Generic[T], list[T]):
                 -1,
             )
             if position < 0:
-                return False
+                return None
         self._relation_cache[item.__hash__()] = position
-        return True
+        return position
 
     def index(self, item: T, *args: Any) -> int:
         """

@@ -348,9 +348,9 @@ class Relation(Generic[T]):
         # probe to populate ``_to_remove`` so the next ``get()`` triggers
         # ``_drop_pending``.
         existing_index = self._find_existing(child)
+        if existing_index is None and self._pending:
+            existing_index = self._keep_pending(proxy=proxy, child=child)
         if existing_index is None:
-            if self._pending and self._keep_pending(proxy=proxy, child=child):
-                return
             pending = len(self._pending or ())
             if pending > 16 and pending * 2 > list.__len__(proxy):
                 # new children moving out without a read in between would
@@ -372,28 +372,26 @@ class Relation(Generic[T]):
             list.__setitem__(proxy, existing_index, child)
             self._to_remove.discard(existing_index)
 
-    def _keep_pending(self, proxy: RelationProxy, child: "Model") -> bool:
+    def _keep_pending(self, proxy: RelationProxy, child: "Model") -> Optional[int]:
         """
-        Keeps ``child`` in place when it moved out and comes back before its
-        entry left the list, so ``track.album = None; track.album = album``
-        changes nothing, as when it never moved.
+        Keeps the entry of ``child`` in place when it moved out and comes back
+        before the entry left the list, so ``track.album = None; track.album =
+        album`` changes nothing, as when it never moved.
 
         :param proxy: the relation's proxy
         :type proxy: RelationProxy
         :param child: model added to the relation
         :type child: Model
-        :return: whether ``child`` was kept in place
-        :rtype: bool
+        :return: position of the kept entry, None when there is none
+        :rtype: Optional[int]
         """
         model = referent(child)
         pending = cast(dict, self._pending)
         entry, position = pending.get(id(model), (None, 0))
         if referent(entry) is not model:
-            return False
+            return None
         del pending[id(model)]
-        return cast("RelationProxy", proxy).relist(
-            item=child, entry=entry, position=position
-        )
+        return proxy.relist(item=child, entry=entry, position=position)
 
     def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:
         """
