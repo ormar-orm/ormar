@@ -294,15 +294,18 @@ class RelationProxy(Generic[T], list[T]):
         try:
             key = list.__getitem__(self, position).__hash__()
         except ReferenceError:
-            for hash_, idx in list(cache.items()):
-                if idx == position:
-                    del cache[hash_]
+            for cache_key, cached_position in list(cache.items()):
+                if cached_position == position:
+                    del cache[cache_key]
             return
         cached = cache.get(key)
+        if cached == position:
+            del cache[key]
+            return
         if cached is None:
             return
         held = list.__getitem__(self, cached) if cached < list.__len__(self) else None
-        if cached == position or not is_same_row(stored=held, key=key):
+        if not is_same_row(stored=held, key=key):
             del cache[key]
 
     def _shift_after(self, position: int) -> None:
@@ -320,9 +323,9 @@ class RelationProxy(Generic[T], list[T]):
             try:
                 key = list.__getitem__(self, idx).__hash__()
             except ReferenceError:
-                for hash_, cached in list(cache.items()):
+                for cache_key, cached in list(cache.items()):
                     if cached >= idx:
-                        cache[hash_] = cached - 1
+                        cache[cache_key] = cached - 1
                 return
             if cache.get(key) == idx:
                 cache[key] = idx - 1
