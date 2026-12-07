@@ -121,6 +121,12 @@ class City(ormar.Model):
     )
 
 
+class Note(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="mem_notes")
+
+    id: int = ormar.Integer(primary_key=True)
+
+
 class Order(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="mem_orders")
 
@@ -398,9 +404,11 @@ async def queryset_get_or_create_with_parent() -> tuple:
 
 
 async def save_new_model() -> tuple:
-    tag = Tag()
-    await tag.save()
-    return (tag,)
+    # no rows are seeded with explicit ids in this table, so the database
+    # sequence gives a free key that is set on the model after the insert
+    note = Note()
+    await note.save()
+    return (note,)
 
 
 async def create_with_parent() -> tuple:
