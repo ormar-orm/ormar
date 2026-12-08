@@ -617,6 +617,20 @@ class Relation(Generic[T]):
             if position is not None:
                 self.related_models._pop_entry(index=position)  # type: ignore
 
+    def remove_all(self) -> None:
+        """
+        Removes all models from the list of a reverse or many to many relation,
+        from the last one, so each removal takes the last entry (O(1)). Dead
+        weak references cannot be found to be removed: the first one left is
+        noted, so the next read drops them (as a removal from the front would).
+        """
+        proxy = self.related_models
+        if isinstance(proxy, RelationProxy):
+            for item in reversed(proxy[:]):
+                self.remove(item)
+            if list.__len__(proxy):
+                self._note_dead_first(proxy=proxy)
+
     def get(self) -> Optional[Union[list["Model"], "Model"]]:
         """
         Return the related model or models from RelationProxy.
