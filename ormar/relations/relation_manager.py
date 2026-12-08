@@ -116,6 +116,19 @@ class RelationsManager:
         if relation is not None:
             relation.unlink(child=child)
 
+    def refresh_children_keys(self) -> None:
+        """
+        Passes the new key of the owner (its primary key, or a field a
+        ``to_field`` foreign key references) to the loaded children that refer
+        to it weakly, so they keep the current key once the owner is dropped.
+        """
+        field_map = self._field_map
+        for name, relation in self._relations.items():
+            field = field_map[name]
+            # only reverse relations hold children
+            if field.virtual:
+                relation.refresh_children_keys(field=field)
+
     def remove(
         self, name: str, child: Union["NewBaseModel", type["NewBaseModel"]]
     ) -> None:

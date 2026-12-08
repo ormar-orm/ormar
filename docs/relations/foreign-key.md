@@ -36,6 +36,8 @@ The list object taken before, e.g. `courses = department.courses` or the list in
 
 Serializing or pickling the department (`model_dump()`, `model_dump_json()`, `TypeAdapter`, a FastAPI `response_model`, `pickle.dumps(department)`) counts as a read of `department.courses` too, so a list taken before a course moved is a detached copy afterwards.
 
+A course the department lists, e.g. after `Department(courses=[course])` or `select_related("courses")`, refers back to the department weakly, so holding only the course does not keep the department alive. Once the department is gone, `course.department` reads a pk-only `Department` with the key the department had last, like a course loaded without `select_related()`, and `update()` keeps the foreign key. A copy of the course made with `copy.copy()` or `model_copy()` holds the department itself.
+
 ### Skipping reverse relation
 
 If you are sure you don't want the reverse relation you can use `skip_reverse=True`
