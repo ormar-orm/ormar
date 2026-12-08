@@ -9,22 +9,31 @@ on:
 
 jobs:
   tests:
-    name: "Python ${{ matrix.python-version }}${{ matrix.sqlalchemy && format(' / SQLAlchemy {0}', matrix.sqlalchemy) || '' }}"
+    name: "Python ${{ matrix.python-version }}${{ matrix.sqlalchemy && format(' / SQLAlchemy {0}', matrix.sqlalchemy) || '' }} / ${{ matrix.database }}"
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        database: ["mysql", "postgres", "sqlite"]
         # an empty value keeps the locked SQLAlchemy; with a value in the
-        # dimension the include below adds a job instead of extending 3.11
+        # dimension the include below adds jobs instead of extending 3.11
         sqlalchemy: [""]
         include:
           # the lowest supported SQLAlchemy, the other jobs use the locked one
           - python-version: "3.11"
             sqlalchemy: "2.0.50"
+            database: "mysql"
+          - python-version: "3.11"
+            sqlalchemy: "2.0.50"
+            database: "postgres"
+          - python-version: "3.11"
+            sqlalchemy: "2.0.50"
+            database: "sqlite"
       fail-fast: false
     services:
+      # an empty image skips the service, so each job starts only its database
       mysql:
-        image: mysql:8.0
+        image: ${{ matrix.database == 'mysql' && 'mysql:8.0' || '' }}
         env:
           MYSQL_USER: username
           MYSQL_PASSWORD: password
@@ -35,7 +44,7 @@ jobs:
         options: --health-cmd="mysqladmin ping" --health-interval=10s --health-timeout=5s --health-retries=3
 
       postgres:
-        image: postgres:10.8
+        image: ${{ matrix.database == 'postgres' && 'postgres:10.8' || '' }}
         env:
           POSTGRES_USER: username
           POSTGRES_PASSWORD: password
@@ -73,6 +82,7 @@ jobs:
       run: pip install "sqlalchemy[asyncio]==${{ matrix.sqlalchemy }}"
 
     - name: Grant MySQL global privileges
+      if: matrix.database == 'mysql'
       # The schema-per-model tests create extra databases for cross-schema
       # FKs/M2M; the default GH Actions service container only grants the
       # user access to MYSQL_DATABASE. Mirror what scripts/mysql-init/ does
@@ -80,17 +90,21 @@ jobs:
       run: mysql -h 127.0.0.1 -uroot -ppassword -e "GRANT ALL PRIVILEGES ON *.* TO 'username'@'%'; FLUSH PRIVILEGES;"
 
     - name: Run mysql
+      if: matrix.database == 'mysql'
       env:
         DATABASE_URL: "mysql://username:password@127.0.0.1:3306/testsuite"
       run: bash scripts/test.sh
 
     - name: Connect to PostgreSQL with CLI
+      if: matrix.database == 'postgres'
       run: docker exec postgres psql -U username -c 'SELECT VERSION();' testsuite
 
     - name: Show max connections
+      if: matrix.database == 'postgres'
       run: docker exec postgres psql -U username -c 'SHOW max_connections;' testsuite
 
     - name: Alter max connections
+      if: matrix.database == 'postgres'
       run: |
         
         docker exec -i postgres bash << EOF
@@ -101,14 +115,17 @@ jobs:
         until docker exec postgres pg_isready -U username -h localhost; do sleep 1; done
 
     - name: Show max connections
+      if: matrix.database == 'postgres'
       run: docker exec postgres psql -U username -c 'SHOW max_connections;' testsuite
 
     - name: Run postgres
+      if: matrix.database == 'postgres'
       env:
         DATABASE_URL: "postgresql://username:password@localhost:5432/testsuite"
       run: bash scripts/test.sh
 
     - name: Run sqlite
+      if: matrix.database == 'sqlite'
       env:
         DATABASE_URL: "sqlite:///testsuite"
       run: bash scripts/test.sh
@@ -125,3 +142,17 @@ jobs:
       if: github.event.pull_request.head.repo.full_name == 'collerek/ormar'
       env:
         CC_TEST_REPORTER_ID:  ${{ secrets.CC_COVERAGE_TOKEN }}
+
+  results:
+    # the required checks are named per Python version; each one passes when
+    # every backend job of the run passed
+    name: "Python ${{ matrix.python-version }}"
+    if: always()
+    needs: tests
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+    - name: Check the backend jobs
+      run: test "${{ needs.tests.result }}" = "success"

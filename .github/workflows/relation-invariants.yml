@@ -1,0 +1,66 @@
+# Runs the seeded relation operation sequences with many more seeds than the
+# pull request tests, on every backend.
+
+name: relation-invariants
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  invariants:
+    name: "Relation invariants / ${{ matrix.database }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      matrix:
+        database: ["mysql", "postgres", "sqlite"]
+      fail-fast: false
+    services:
+      # an empty image skips the service, so each job starts only its database
+      mysql:
+        image: ${{ matrix.database == 'mysql' && 'mysql:8.0' || '' }}
+        env:
+          MYSQL_USER: username
+          MYSQL_PASSWORD: password
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: testsuite
+        ports:
+          - 3306:3306
+        options: --health-cmd="mysqladmin ping" --health-interval=10s --health-timeout=5s --health-retries=3
+
+      postgres:
+        image: ${{ matrix.database == 'postgres' && 'postgres:10.8' || '' }}
+        env:
+          POSTGRES_USER: username
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: testsuite
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        submodules: false
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+
+    - name: Install Poetry
+      uses: snok/install-poetry@v1.4
+      with:
+        version: 2.3.2
+        virtualenvs-create: false
+
+    - name: Install dependencies
+      run: poetry install --extras "all"
+
+    - name: Run the relation operation sequences
+      env:
+        DATABASE_URL: ${{ matrix.database == 'mysql' && 'mysql://username:password@127.0.0.1:3306/testsuite' || matrix.database == 'postgres' && 'postgresql://username:password@localhost:5432/testsuite' || 'sqlite:///testsuite' }}
+        ORMAR_INVARIANT_SEEDS: "300"
+      run: PYTHONPATH=. pytest tests/test_relations/test_relation_op_sequences.py
