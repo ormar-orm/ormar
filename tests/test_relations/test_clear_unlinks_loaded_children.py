@@ -94,6 +94,66 @@ async def cleared(owner: ormar.Model, relation: str, keep_reversed: bool) -> Non
     await getattr(owner, relation).clear(keep_reversed=keep_reversed)
 
 
+async def album_with_loaded_tracks() -> tuple[Album, list[Track]]:
+    album, _ = await album_with_tracks()
+    album = await Album.objects.select_related(related="tracks").get(pk=album.pk)
+    return album, list(album.tracks)
+
+
+async def post_with_loaded_tags() -> tuple[Post, list[Tag]]:
+    post, _ = await post_with_tags()
+    post = await Post.objects.select_related(related="tags").get(pk=post.pk)
+    return post, list(post.tags)
+
+
+UNLINKED = ChildState(owner_lists=False, child_links=False, saved=True)
+"""A child kept in the database, no longer linked to its former owner."""
+DELETED = ChildState(owner_lists=False, child_links=True, saved=False)
+"""A deleted child: out of the list, marked not saved, still holding its key."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    argnames=("build", "relation", "state", "keep_reversed", "expected"),
+    argvalues=[
+        pytest.param(
+            album_with_tracks, "tracks", track_state, True, UNLINKED, id="fk-keep"
+        ),
+        pytest.param(
+            album_with_tracks, "tracks", track_state, False, DELETED, id="fk-delete"
+        ),
+        pytest.param(
+            album_with_loaded_tracks,
+            "tracks",
+            track_state,
+            True,
+            UNLINKED,
+            id="fk-loaded-keep",
+        ),
+        pytest.param(
+            album_with_loaded_tracks,
+            "tracks",
+            track_state,
+            False,
+            DELETED,
+            id="fk-loaded-delete",
+        ),
+        pytest.param(post_with_tags, "tags", tag_state, True, UNLINKED, id="m2m"),
+        pytest.param(
+            post_with_loaded_tags, "tags", tag_state, True, UNLINKED, id="m2m-loaded"
+        ),
+    ],
+)
+async def test_clear_unlinks_children_in_memory(
+    build: Any, relation: str, state: Any, keep_reversed: bool, expected: ChildState
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            owner, children = await build()
+            await cleared(owner=owner, relation=relation, keep_reversed=keep_reversed)
+            assert [state(owner, child) for child in children] == [expected] * 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     argnames=("build", "relation", "state"),
@@ -102,23 +162,29 @@ async def cleared(owner: ormar.Model, relation: str, keep_reversed: bool) -> Non
         pytest.param(post_with_tags, "tags", tag_state, id="many_to_many"),
     ],
 )
-@pytest.mark.parametrize(
-    argnames="keep_reversed",
-    argvalues=[pytest.param(True, id="keep"), pytest.param(False, id="delete")],
-)
-async def test_clear_leaves_children_in_memory_as_remove_does(
-    build: Any, relation: str, state: Any, keep_reversed: bool
+async def test_clear_leaves_kept_children_as_remove_does(
+    build: Any, relation: str, state: Any
 ) -> None:
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             owner, children = await build()
-            await removed_one_by_one(
-                owner=owner, relation=relation, keep_reversed=keep_reversed
-            )
+            await removed_one_by_one(owner=owner, relation=relation, keep_reversed=True)
             removed = [state(owner, child) for child in children]
             owner, children = await build()
-            await cleared(owner=owner, relation=relation, keep_reversed=keep_reversed)
+            await cleared(owner=owner, relation=relation, keep_reversed=True)
             assert [state(owner, child) for child in children] == removed
+
+
+@pytest.mark.asyncio
+async def test_remove_of_item_listed_by_hand_with_unread_back_list() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            post = await Post.objects.create(title="p")
+            await Tag.objects.create(name="t")
+            tag = await Tag.objects.get(name="t")
+            post.tags.append(tag)
+            await post.tags.remove(tag)
+            assert tag not in post.tags
 
 
 @pytest.mark.asyncio

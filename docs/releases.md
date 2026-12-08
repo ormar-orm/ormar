@@ -15,6 +15,7 @@
 * Pickling a child given to its parent by its key, e.g. `Album(id=1, tracks=[{"id": 2}]).tracks[0]`, building a model from its dump and saving it with `bulk_create()` keep the album; it was `None`.
 * `TypeAdapter` and a FastAPI `response_model` give `null` for the `-1` placeholder of a required relation of a pk-only model, instead of dumping the placeholder with its relations.
 * `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, a many to many `tag.posts` no longer lists the post, and a deleted book is marked as not saved.
+* `post.tags.append(tag)` followed by `await post.tags.remove(tag)` no longer raises `ValueError` when `tag.posts` was never read.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
 
@@ -287,6 +288,10 @@ Highlights:
 * **Key-only models can be pickled** ([#2084](https://github.com/ormar-orm/ormar/pull/2084))
 
     `pickle.dumps()` of a model holding only its primary key raised `AttributeError: __pydantic_private__`: a parent given by its key (`Track(album=8).album`), or a child given as a key or as a dict of its key (`Album(tracks=[{"id": 2}]).tracks[0]`). Such a model is now pickled as it is dumped, and loads back as a key-only model.
+
+* **`remove()` of a many to many item put in the list by hand**
+
+    `post.tags.append(tag)` followed by `await post.tags.remove(tag)` raised `ValueError: Cannot find existing models in parent relation type` when `tag.posts` was never read. The item is now removed.
 
 ### ⚡ Performance
 
