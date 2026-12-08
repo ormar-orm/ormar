@@ -11,9 +11,9 @@ does not run yet; a fix enables it by deleting its ``disabled=`` line, or for
 the operations listed as ``(name, reason)`` pairs by blanking the reason.
 ``ORMAR_INVARIANT_OPS=reassign_twin_linked,unlink_twin_linked`` runs those
 disabled operations too, ``ORMAR_INVARIANT_OPS=all`` runs every operation,
-and ``ORMAR_INVARIANT_SEEDS=500`` runs more seeds. The default seed counts
-keep the pull request CI short; the nightly ``relation-invariants`` workflow
-runs many more on every backend.
+and ``ORMAR_INVARIANT_SEEDS=500`` runs more seeds. The defaults (30 memory and 10
+database seeds) keep the pull request CI short; the nightly
+``relation-invariants`` workflow runs 300 on every backend.
 
 Semantics the invariants encode:
 

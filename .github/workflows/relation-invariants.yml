@@ -12,6 +12,7 @@ jobs:
   invariants:
     name: "Relation invariants / ${{ matrix.database }}"
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     strategy:
       matrix:
         database: ["mysql", "postgres", "sqlite"]

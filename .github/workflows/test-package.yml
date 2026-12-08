@@ -144,8 +144,8 @@ jobs:
         CC_TEST_REPORTER_ID:  ${{ secrets.CC_COVERAGE_TOKEN }}
 
   results:
-    # the required checks are named per Python version: each one passes when
-    # every backend job passed
+    # the required checks are named per Python version; each one passes when
+    # every backend job of the run passed
     name: "Python ${{ matrix.python-version }}"
     if: always()
     needs: tests
