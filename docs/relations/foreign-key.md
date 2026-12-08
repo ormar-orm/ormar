@@ -206,7 +206,7 @@ Like with remove, by default, `clear()` nulls the ForeigKey column on child mode
 await department.courses.clear()
 ```
 
-The courses already loaded in `department.courses` are left as `remove()` leaves them.
+The courses already loaded in `department.courses` no longer point at the department.
 
 ```python
 await department.courses.clear()

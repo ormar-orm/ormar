@@ -129,10 +129,11 @@ class QuerysetProxy(Generic[T]):
 
     def _clean_items_on_load(self) -> None:
         """
-        Cleans the current list of the related models.
+        Cleans the current list of the related models, from the last one, so
+        each removal takes the last entry of the list (O(1)).
         """
         if isinstance(self.relation.related_models, MutableSequence):
-            for item in self.relation.related_models[:]:
+            for item in reversed(self.relation.related_models[:]):
                 self.relation.remove(item)
 
     def _get_through_columns(self) -> tuple[str, str]:
@@ -305,8 +306,8 @@ class QuerysetProxy(Generic[T]):
         should be kept or deleted from the database too (False means that models
         will be deleted, and not only removed from relation).
 
-        The related models loaded in the relation are left in memory as
-        ``remove()`` leaves them (see ``_unlink_cleared``).
+        The related models loaded in the relation are unlinked from the owner in
+        memory too (see ``_unlink_cleared``).
 
         :param keep_reversed: flag if reverse models in reverse FK should be deleted
         or not, keep_reversed=False deletes them from database.
@@ -333,13 +334,12 @@ class QuerysetProxy(Generic[T]):
 
     def _unlink_cleared(self, keep_reversed: bool) -> None:
         """
-        Leaves the related models loaded in the relation as ``remove()`` leaves
-        them, after ``clear()`` changed their rows: none is listed by the owner
-        any more and a many to many item no longer lists the owner back. A
-        reverse child whose foreign key holds the owner row (the rows
-        ``clear()`` changed) no longer points at the owner when it was kept and
-        is marked as not saved when it was deleted (it keeps its foreign key, so
-        saving it again restores it).
+        Unlinks the related models loaded in the relation, after ``clear()``
+        changed their rows: none is listed by the owner any more and a many to
+        many item no longer lists the owner back. A reverse child whose foreign
+        key holds the owner row (the rows ``clear()`` changed) no longer points
+        at the owner when it was kept, and is marked as not saved when it was
+        deleted; a deleted child keeps its foreign key in memory.
 
         :param keep_reversed: whether reverse children were kept, not deleted
         :type keep_reversed: bool
@@ -360,7 +360,7 @@ class QuerysetProxy(Generic[T]):
                 if keep_reversed:
                     item._orm.detach(name=back_name)
                 else:
-                    item.set_save_status(False)
+                    item.set_save_status(status=False)
                     item.set_persisted(persisted=False)
         self._clean_items_on_load()
 

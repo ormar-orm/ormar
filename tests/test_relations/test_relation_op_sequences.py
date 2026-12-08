@@ -1718,8 +1718,8 @@ OPS = (
             ),
             (
                 "clear_delete",
-                "clear(keep_reversed=False), like remove(keep_reversed=False), leaves"
-                " the deleted children holding the owner in their foreign key",
+                "clear(keep_reversed=False) leaves the deleted children holding the"
+                " owner in their foreign key in memory",
             ),
         )
     ),
