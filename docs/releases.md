@@ -154,7 +154,7 @@ Highlights:
     node.parent.parent  # None
     ```
 
-    A key-only dict (`Node(parent={"id": 1})`) still fails validation with `Field required`.
+    A key-only dict (`Node(parent={"id": 1})`) still fails validation with `Field required`. Thanks to @itzzdev09.
 
 * **`model_dump()` lists relations in the order they are declared** ([#2063](https://github.com/ormar-orm/ormar/issues/2063), [#2067](https://github.com/ormar-orm/ormar/pull/2067))
 
@@ -164,6 +164,8 @@ Highlights:
     book.model_dump_json()
     # {"id":1,"title":"Dune","author":{...},"publisher":{...},"editor":{...}}
     ```
+
+    Thanks to @itzzdev09.
 
 * **Editing a reverse or many to many relation list by hand keeps later relation changes right** ([#2076](https://github.com/ormar-orm/ormar/pull/2076))
 
@@ -178,9 +180,11 @@ Highlights:
     shelf.books[0].shelf.id  # 1
     ```
 
+    Thanks to @agustin18.
+
 * **The parent's list keeps a child added after the child named the parent** ([#2058](https://github.com/ormar-orm/ormar/pull/2058))
 
-    After `note = Note(shelf=shelf)` the parent listed the child only by a weak reference, and `shelf.notes = [note]` did not change that, so once the last other reference to the child was gone, `shelf.notes` held a dead reference that raised `ReferenceError` when used. The list holds the child itself now. A child added with the same primary key as a listed one that no longer exists replaces it instead of being dropped.
+    After `note = Note(shelf=shelf)` the parent listed the child only by a weak reference, and `shelf.notes = [note]` did not change that, so once the last other reference to the child was gone, `shelf.notes` held a dead reference that raised `ReferenceError` when used. The list holds the child itself now. A child added with the same primary key as a listed one that no longer exists replaces it instead of being dropped. Thanks to @agustin18.
 
 * **Flattened required relations of nested models are optional in `get_pydantic()` schemas** ([#2059](https://github.com/ormar-orm/ormar/pull/2059))
 
@@ -192,7 +196,7 @@ Highlights:
 
 * **`~` on a filter group returns a negated copy** ([#2045](https://github.com/ormar-orm/ormar/pull/2045))
 
-    `~group` negated the group in place, so `group` itself excluded its rows afterwards. The original group is left unchanged now.
+    `~group` negated the group in place, so `group` itself excluded its rows afterwards. The original group is left unchanged now. Thanks to @agustin18.
 
 * **`load_all(exclude=...)` works with excluded own fields that have `nullable=False`** ([#2027](https://github.com/ormar-orm/ormar/pull/2027))
 
@@ -204,7 +208,7 @@ Highlights:
 
 * **`iexact` no longer treats `%` and `_` as wildcards** ([#2015](https://github.com/ormar-orm/ormar/pull/2015))
 
-    `iexact` is compiled to `ILIKE`, but only `contains`, `startswith` and `endswith` escaped the wildcards in the value, so `filter(name__iexact="a_c")` also matched `"abc"` and `"100%"` matched `"1000"`. The value is now escaped the same way, without the surrounding `%`.
+    `iexact` is compiled to `ILIKE`, but only `contains`, `startswith` and `endswith` escaped the wildcards in the value, so `filter(name__iexact="a_c")` also matched `"abc"` and `"100%"` matched `"1000"`. The value is now escaped the same way, without the surrounding `%`. Thanks to @zzoraemon043.
 
 * **A many to many relation inherited from an abstract model works when the child has no explicit `tablename`** ([#1123](https://github.com/ormar-orm/ormar/issues/1123), [#2016](https://github.com/ormar-orm/ormar/pull/2016))
 
@@ -220,7 +224,7 @@ Highlights:
 
 * **Transaction completion waits for native statements** ([#2054](https://github.com/ormar-orm/ormar/issues/2054), [#2060](https://github.com/ormar-orm/ormar/pull/2060))
 
-    Tasks sharing a transaction (`asyncio.gather()` inside `database.transaction()`) run their statements on its connection one at a time. The final `COMMIT` or `ROLLBACK` did not wait for them, so it could overlap a statement still running: asyncmy failed with `Command Out of Sync`, aiomysql with `readexactly()` errors and asyncpg with `InterfaceError`. On every driver the transaction now ends and gives its connection back only after the running statement. A statement of another task that waits for the connection after that fails instead of running outside of the transaction, where PostgreSQL and SQLite kept its writes.
+    Tasks sharing a transaction (`asyncio.gather()` inside `database.transaction()`) run their statements on its connection one at a time. The final `COMMIT` or `ROLLBACK` did not wait for them, so it could overlap a statement still running: asyncmy failed with `Command Out of Sync`, aiomysql with `readexactly()` errors and asyncpg with `InterfaceError`. On every driver the transaction now ends and gives its connection back only after the running statement. A statement of another task that waits for the connection after that fails instead of running outside of the transaction, where PostgreSQL and SQLite kept its writes. Thanks to @agustin18.
 
 * **`values_list(flatten=True)` counts the returned fields** ([#2026](https://github.com/ormar-orm/ormar/pull/2026))
 
