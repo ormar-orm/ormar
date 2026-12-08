@@ -1,3 +1,4 @@
+import gc
 from typing import Any, NamedTuple, Optional
 
 import pytest
@@ -218,3 +219,62 @@ async def test_clear_skips_hand_listed_item_not_listing_the_owner() -> None:
             post.tags.append(tag)
             await post.tags.clear()
             assert (tag in post.tags, post in tag.posts) == (False, False)
+
+
+async def album_with_dropped_track() -> tuple[Album, list[Track]]:
+    album = await Album.objects.create(name="a")
+    tracks = [
+        await Track.objects.create(title=title, album=album)
+        for title in ("1", "2", "3", "4", "5")
+    ]
+    del tracks[2]
+    gc.collect()
+    return album, tracks
+
+
+async def tag_with_dropped_post() -> tuple[Tag, list[Post]]:
+    tag = await Tag.objects.create(name="t")
+    posts = [await Post.objects.create(title=title) for title in ("1", "2", "3")]
+    for post in posts:
+        await post.tags.add(tag)
+    del post, posts[1]
+    gc.collect()
+    return tag, posts
+
+
+def post_state(tag: Tag, post: Post) -> ChildState:
+    return ChildState(
+        owner_lists=post in tag.posts,
+        child_links=tag in post.tags,
+        saved=post.saved,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    argnames=("build", "relation", "state"),
+    argvalues=[
+        pytest.param(album_with_dropped_track, "tracks", track_state, id="fk"),
+        pytest.param(tag_with_dropped_post, "posts", post_state, id="m2m"),
+    ],
+)
+async def test_clear_skips_children_no_longer_in_memory(
+    build: Any, relation: str, state: Any
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            owner, children = await build()
+            await cleared(owner=owner, relation=relation, keep_reversed=True)
+            assert [state(owner, child) for child in children] == [UNLINKED] * len(
+                children
+            )
+
+
+@pytest.mark.asyncio
+async def test_reload_after_dropped_child_keeps_row_order() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            album, _ = await album_with_dropped_track()
+            loaded = await album.tracks.all()
+            assert [track.title for track in loaded] == ["1", "2", "3", "4", "5"]
+            assert [track.title for track in album.tracks] == ["1", "2", "3", "4", "5"]

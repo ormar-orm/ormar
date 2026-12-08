@@ -16,6 +16,7 @@ from typing import (  # noqa: I100, I201
 
 import ormar  # noqa: I100, I202
 from ormar.exceptions import ModelPersistenceError, NoMatch, QueryDefinitionError
+from ormar.relations.utils import is_dead_proxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import (
@@ -129,12 +130,9 @@ class QuerysetProxy(Generic[T]):
 
     def _clean_items_on_load(self) -> None:
         """
-        Cleans the current list of the related models, from the last one, so
-        each removal takes the last entry of the list (O(1)).
+        Cleans the current list of the related models.
         """
-        if isinstance(self.relation.related_models, MutableSequence):
-            for item in reversed(self.relation.related_models[:]):
-                self.relation.remove(item)
+        self.relation.remove_all()
 
     def _get_through_columns(self) -> tuple[str, str]:
         """
@@ -346,7 +344,11 @@ class QuerysetProxy(Generic[T]):
         """
         related = self.relation.related_models
         # a list never read holds no loaded models
-        items = list(related) if isinstance(related, MutableSequence) else []
+        items = (
+            [item for item in related if not is_dead_proxy(value=item)]
+            if isinstance(related, MutableSequence)
+            else []
+        )
         back_name = self.related_field_name
         if self.type_ == ormar.RelationType.MULTIPLE:
             for item in items:
