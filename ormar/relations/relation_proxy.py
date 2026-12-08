@@ -932,7 +932,11 @@ class RelationProxy(Generic[T], list[T]):
         return list, (self.__copy__(),)
 
     def _clear(self) -> None:
+        """
+        Empties the list and its index; an empty list lists no row twice.
+        """
         self._relation_cache.clear()
+        self._may_repeat = False
         super().clear()
 
     def _initialize_queryset(self) -> None:
