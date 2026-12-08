@@ -63,6 +63,8 @@ from tests.relation_invariants import (
     Edge,
     RelationReport,
     check_relations,
+    foreign_key_values,
+    forward_keys,
     graph_edges,
     held_models,
     reachable_models,
@@ -1082,6 +1084,74 @@ async def drop(world: World, model: ormar.Model) -> list[ormar.Model]:
     return []
 
 
+def parent_drop_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(instance,)`` for every held instance linked only as the
+        parent of a reverse foreign key or one to one, and listing exactly the
+        held instances whose foreign key holds it, so after it is dropped
+        its children alone refer to it; a ``Label`` is left out, as the
+        key-only label restored from a ``to_field`` key has no pk, so the
+        checks see another row
+    :rtype: list[tuple]
+    """
+    candidates = []
+    for (model,) in row_candidates(world=world):
+        fields = model.ormar_config.model_fields
+        children = {
+            relation_name: held_models(model=model, relation_name=relation_name)
+            for relation_name in model.extract_related_names()
+        }
+        linked = [name for name, related in children.items() if related]
+        if not linked or any(
+            not fields[name].virtual or fields[name].is_multi or type(model) is Label
+            for name in linked
+        ):
+            continue
+        listed = {id(child) for related in children.values() for child in related}
+        holders = {
+            id(held)
+            for held in world.held
+            for relation_name in forward_keys(model=held)
+            if any(
+                parent is model
+                for parent in held_models(model=held, relation_name=relation_name)
+            )
+        }
+        if holders == listed:
+            candidates.append((model,))
+    return candidates
+
+
+async def drop_parent(world: World, model: ormar.Model) -> list[ormar.Model]:
+    """
+    Stop holding a parent, collect the garbage and read every foreign key of
+    the held instances, as a user does. A child the parent held refers to it
+    weakly: once the parent is gone, the child reads a key-only parent of the
+    same row, which lists the child. Every held foreign key keeps its value,
+    and the key-only parents are held from then on.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model: held parent
+    :type model: ormar.Model
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    world.release(model=model)
+    keys = {id(held): foreign_key_values(model=held) for held in world.held}
+    world.dropped = weakref.ref(model)
+    del model
+    gc.collect()
+    for held in world.held:
+        for relation_name in forward_keys(model=held):
+            getattr(held, relation_name)
+    assert {id(held): foreign_key_values(model=held) for held in world.held} == keys
+    world.hold(models=list(world.held))
+    return []
+
+
 class ListChange(NamedTuple):
     """
     A database change of a relation list.
@@ -1498,8 +1568,13 @@ OPS = (
         candidates=partial(drop_candidates, linked=True),
         run=drop,
         disabled="a model held only through weak references dies: its parent"
-        " shows a dead entry, or its child loses the foreign key (reads None,"
-        " update() writes NULL)",
+        " shows a dead entry",
+        collects=True,
+    ),
+    Op(
+        name="drop_parent",
+        candidates=parent_drop_candidates,
+        run=drop_parent,
         collects=True,
     ),
     *(
