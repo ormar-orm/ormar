@@ -250,6 +250,10 @@ Highlights:
 
     Changing the key of one instance of a row moved the relation cache entry of another instance with the same key, which made `book in author.books` false for the book still in the list. Only the entry of the instance in the list moves now.
 
+* **`bulk_create()` of models given reverse or many to many children** ([#2080](https://github.com/ormar-orm/ormar/pull/2080))
+
+    `Author.objects.bulk_create([Author(name="a", books=[book])])` raised `KeyError: 'books'`, and so did a many to many relation given in the constructor. The children are now left out of the insert, as in `save()`: only the authors are inserted, and the books are saved by their own side or with `save_related()`. A reverse one to one relation set on the model no longer takes the place of the model's own primary key: `bulk_create()` kept an explicit primary key out of the insert, and `bulk_update()` of a model loaded with `select_related()` of such a relation updated no row.
+
 * **Key-only models can be pickled** ([#2084](https://github.com/ormar-orm/ormar/pull/2084))
 
     `pickle.dumps()` of a model holding only its primary key raised `AttributeError: __pydantic_private__`: a parent given by its key (`Track(album=8).album`), or a child given as a key or as a dict of its key (`Album(tracks=[{"id": 2}]).tracks[0]`). Such a model is now pickled as it is dumped, and loads back as a key-only model.

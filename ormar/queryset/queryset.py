@@ -2296,6 +2296,9 @@ class QuerySet(Generic[T]):
         ``update_values`` are given), ``update_values`` and fields with
         ``on_update``. Skipped objects are marked as saved too.
 
+        As in ``save()``, reverse and many to many relations of the models
+        are not saved.
+
         Bulk operations do not send signals.
 
         :param objects: ormar models already initialized and ready to save, or
