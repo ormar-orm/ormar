@@ -206,6 +206,13 @@ Like with remove, by default, `clear()` nulls the ForeigKey column on child mode
 await department.courses.clear()
 ```
 
+The courses already loaded in `department.courses` are left as `remove()` leaves them.
+
+```python
+await department.courses.clear()
+course.department  # None
+```
+
 If you want to remove the children altogether from the database, set `keep_reversed=False`
 
 ```python

@@ -600,7 +600,8 @@ class Relation(Generic[T]):
     def remove(self, child: Union["NewBaseModel", type["NewBaseModel"]]) -> None:
         """
         Removes child Model from relation, either sets None as related model or removes
-        it from the list in RelationProxy depending on relation type.
+        it from the list in RelationProxy depending on relation type. A list not
+        built yet holds nothing to remove.
 
         :param child: model to remove from relation
         :type child: Model
@@ -611,7 +612,7 @@ class Relation(Generic[T]):
                 self.related_models = None
                 self._parent_key = None
                 del self._owner.__dict__[relation_name]
-        else:
+        elif self.related_models is not None:
             position = self._find_existing(child)
             if position is not None:
                 self.related_models._pop_entry(index=position)  # type: ignore

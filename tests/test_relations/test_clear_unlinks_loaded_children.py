@@ -1,0 +1,154 @@
+from typing import Any, NamedTuple, Optional
+
+import pytest
+
+import ormar
+from tests.lifespan import init_tests
+from tests.settings import create_config
+
+base_ormar_config = create_config()
+
+
+class Album(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="clear_albums")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=100)
+
+
+class Track(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="clear_tracks")
+
+    id: int = ormar.Integer(primary_key=True)
+    title: str = ormar.String(max_length=100)
+    album: Optional[Album] = ormar.ForeignKey(Album)
+
+
+class Tag(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="clear_tags")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=100)
+
+
+class Post(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="clear_posts")
+
+    id: int = ormar.Integer(primary_key=True)
+    title: str = ormar.String(max_length=100)
+    tags = ormar.ManyToMany(Tag)
+
+
+create_test_database = init_tests(base_ormar_config)
+
+
+class ChildState(NamedTuple):
+    """What a cleared or removed child and its former owner hold in memory."""
+
+    owner_lists: bool
+    child_links: bool
+    saved: bool
+
+
+async def album_with_tracks() -> tuple[Album, list[Track]]:
+    album = await Album.objects.create(name="a")
+    tracks = [
+        await Track.objects.create(title=title, album=album) for title in ("1", "2")
+    ]
+    return album, tracks
+
+
+async def post_with_tags() -> tuple[Post, list[Tag]]:
+    post = await Post.objects.create(title="p")
+    tags = [await Tag.objects.create(name=name) for name in ("1", "2")]
+    for tag in tags:
+        await post.tags.add(tag)
+    return post, tags
+
+
+def track_state(album: Album, track: Track) -> ChildState:
+    return ChildState(
+        owner_lists=track in album.tracks,
+        child_links=track.album is not None and track.album.pk == album.pk,
+        saved=track.saved,
+    )
+
+
+def tag_state(post: Post, tag: Tag) -> ChildState:
+    return ChildState(
+        owner_lists=tag in post.tags,
+        child_links=post in tag.posts,
+        saved=tag.saved,
+    )
+
+
+async def removed_one_by_one(
+    owner: ormar.Model, relation: str, keep_reversed: bool
+) -> None:
+    items = getattr(owner, relation)
+    for item in list(items):
+        await items.remove(item, keep_reversed=keep_reversed)
+
+
+async def cleared(owner: ormar.Model, relation: str, keep_reversed: bool) -> None:
+    await getattr(owner, relation).clear(keep_reversed=keep_reversed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    argnames=("build", "relation", "state"),
+    argvalues=[
+        pytest.param(album_with_tracks, "tracks", track_state, id="reverse_fk"),
+        pytest.param(post_with_tags, "tags", tag_state, id="many_to_many"),
+    ],
+)
+@pytest.mark.parametrize(
+    argnames="keep_reversed",
+    argvalues=[pytest.param(True, id="keep"), pytest.param(False, id="delete")],
+)
+async def test_clear_leaves_children_in_memory_as_remove_does(
+    build: Any, relation: str, state: Any, keep_reversed: bool
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            owner, children = await build()
+            await removed_one_by_one(
+                owner=owner, relation=relation, keep_reversed=keep_reversed
+            )
+            removed = [state(owner, child) for child in children]
+            owner, children = await build()
+            await cleared(owner=owner, relation=relation, keep_reversed=keep_reversed)
+            assert [state(owner, child) for child in children] == removed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    argnames="keep_reversed",
+    argvalues=[pytest.param(True, id="keep"), pytest.param(False, id="delete")],
+)
+async def test_clear_leaves_hand_listed_child_of_another_row(
+    keep_reversed: bool,
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            album = await Album.objects.create(name="a")
+            other = await Album.objects.create(name="b")
+            track = await Track.objects.create(title="t", album=other)
+            album.tracks.append(track)
+            await album.tracks.clear(keep_reversed=keep_reversed)
+            assert (track in album.tracks, track.album, track.saved) == (
+                False,
+                other,
+                True,
+            )
+
+
+@pytest.mark.asyncio
+async def test_clear_skips_hand_listed_item_not_listing_the_owner() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            post = await Post.objects.create(title="p")
+            tag = await Tag.objects.create(name="t")
+            post.tags.append(tag)
+            await post.tags.clear()
+            assert (tag in post.tags, post in tag.posts) == (False, False)
