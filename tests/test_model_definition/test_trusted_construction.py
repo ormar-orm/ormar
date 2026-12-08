@@ -185,6 +185,8 @@ def test_eligibility():
 
 
 def test_trusted_build_equals_init_build():
+    # rows are built this way only after the model passed this check
+    assert Plain.trusted_row_construction() is True
     row = {
         "id": 1,
         "name": "n",
@@ -201,8 +203,8 @@ def test_trusted_build_equals_init_build():
     }
     for excluded in (frozenset(), frozenset({"note", "ratio"})):
         values = {k: v for k, v in row.items() if k not in excluded}
-        trusted = Plain._construct_from_row(excluded, values)
-        built = Plain._construct_with_excluded(excluded, **values)
+        trusted = Plain._construct_from_row(excluded=excluded, values=values)
+        built = Plain._construct_with_excluded(excluded=excluded, **values)
         assert trusted.__dict__ == built.__dict__
         assert trusted.__pydantic_fields_set__ == built.__pydantic_fields_set__
         assert trusted.model_dump() == built.model_dump()
