@@ -2,9 +2,21 @@
 
 ## 0.31.0
 
+Highlights:
+
+* **SQL expressions everywhere**: `ormar.Func` calls any SQL function, `F()`, functions and other expressions can be the filtered side of a comparison, and like lookups take expression values. [#2018](https://github.com/ormar-orm/ormar/pull/2018), [#2019](https://github.com/ormar-orm/ormar/pull/2019), [#2020](https://github.com/ormar-orm/ormar/pull/2020)
+* **Conditional expressions** with `ormar.Case` and `ormar.When` in `update()`, filters and upsert `update_values`. [#2021](https://github.com/ormar-orm/ormar/pull/2021), [#2022](https://github.com/ormar-orm/ormar/pull/2022)
+* **Aggregates of related rows**: `ormar.Count`, `Sum`, `Avg`, `Min` and `Max` as correlated subqueries, and `QuerySet.annotate()` to select any expression per row. [#2024](https://github.com/ormar-orm/ormar/pull/2024), [#2026](https://github.com/ormar-orm/ormar/pull/2026)
+* **Filtering on JSON paths**: `F("info")["address"]["street"].as_string()`. [#2023](https://github.com/ormar-orm/ormar/pull/2023)
+* **`bulk_create()` takes dictionaries** and `tablename_factory` builds default table names (`ormar.snake_case_tablename`). [#2017](https://github.com/ormar-orm/ormar/pull/2017), [#2016](https://github.com/ormar-orm/ormar/pull/2016)
+* **Literal defaults in the database**: simple literal defaults become the column `DEFAULT`; `not_null_defaults=True` opts in to the `NOT NULL` columns 0.32 makes the default. [#2025](https://github.com/ormar-orm/ormar/pull/2025), [#2027](https://github.com/ormar-orm/ormar/pull/2027)
+* **Relation fixes**: moving a child to another parent, editing relation lists by hand, copying, pickling and dumping models with relations, required self-referencing foreign keys. [#2057](https://github.com/ormar-orm/ormar/pull/2057), [#2076](https://github.com/ormar-orm/ormar/pull/2076), [#2065](https://github.com/ormar-orm/ormar/pull/2065), [#2058](https://github.com/ormar-orm/ormar/pull/2058), [#2067](https://github.com/ormar-orm/ormar/pull/2067), [#2066](https://github.com/ormar-orm/ormar/pull/2066)
+* **Performance**: dropped models are freed without the cyclic gc, faster row building and saving, fewer round trips for MySQL transactions and asyncmy queries. [#2070](https://github.com/ormar-orm/ormar/pull/2070), [#2047](https://github.com/ormar-orm/ormar/pull/2047), [#2053](https://github.com/ormar-orm/ormar/pull/2053), [#2052](https://github.com/ormar-orm/ormar/pull/2052), [#2048](https://github.com/ormar-orm/ormar/pull/2048), [#2050](https://github.com/ormar-orm/ormar/pull/2050)
+* The deprecated `map` relation traversal is removed. [#2059](https://github.com/ormar-orm/ormar/pull/2059)
+
 ### ✨ Breaking changes
 
-* **Simple literal defaults are set as the column default in the database**
+* **Simple literal defaults are set as the column default in the database** ([#2025](https://github.com/ormar-orm/ormar/pull/2025))
 
     A `default` of `bool`, `int`, `float`, `Decimal`, or `str` on a `String` field now also gives the column a `DEFAULT` in the database. Before, `ormar.Boolean(default=False)` made a nullable column without a default, so adding it to an existing table left `NULL` in the old rows (and in rows inserted outside ormar). Callables, `Text`, `JSON`, `LargeBinary`, `Enum`, `UUID`, date and time fields, encrypted fields, primary keys and relations are not changed, an explicit `server_default` wins, and nullability stays the same. Runtime behaviour does not change: the field's `server_default` stays `None` and ormar still fills the default in python.
 
@@ -16,11 +28,11 @@
     is_active: bool = ormar.Boolean(default=False)  # is_active BOOLEAN DEFAULT false
     ```
 
-* **`sum()` and `avg()` count each row once when the query joins a reverse or many to many relation**
+* **`sum()` and `avg()` count each row once when the query joins a reverse or many to many relation** ([#2030](https://github.com/ormar-orm/ormar/pull/2030))
 
     A reverse foreign key or many to many join (from `select_related()`, a filter or a related column) returns one row per related model, and `sum()` / `avg()` counted the repeated rows: `Writer.objects.select_related("articles").sum("rating")` added the rating of a writer with 2 articles twice. Each column repeated by such a join is now aggregated over its distinct rows: own fields count once per queried row, related fields once per row of the relation path (for a many to many relation, once per link, e.g. `Article.objects.sum("topics__priority")`), and fields reached through foreign keys only once per queried row (`Article.objects.sum("writer__rating")`). With `limit()` / `offset()` each limited row counts once. Results of such queries were inflated before and change now. `max()` and `min()` are not affected.
 
-* **The `map` relation traversal is removed**
+* **The `map` relation traversal is removed** ([#2059](https://github.com/ormar-orm/ormar/pull/2059))
 
     As announced in 0.30.0, the deprecated `map` relation traversal is removed. The relation tree cached on each model class is gone too. So are the `ORMAR_RELATION_TRAVERSAL` environment variable and `ormar.models.traversal.set_relation_traversal()`. `model_dump()`, `save_related()` and `select_all(follow=True)` / `load_all(follow=True)` always use the path based traversal, the default since 0.30.0. `get_pydantic()` always builds the named, recursive models of 0.30.0 and does not walk relation paths.
 
@@ -33,7 +45,7 @@
 
 ### ⚠️ Deprecations
 
-* **Fields with a literal default become NOT NULL in 0.32**
+* **Fields with a literal default become NOT NULL in 0.32** ([#2027](https://github.com/ormar-orm/ormar/pull/2027))
 
     A field with a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a `String` field) is nullable today, and each model with such fields now emits a `DeprecationWarning` listing them. In 0.32 they become `NOT NULL` with a non-`Optional` pydantic type. Opt in now with `OrmarConfig(not_null_defaults=True)` (`copy()` passes it on), keep the old behaviour with `nullable=True` on the field, or with `not_null_defaults=False` for the whole config. Existing columns need a backfill before the migration, see [NOT NULL literal defaults](models/migrations.md#not-null-literal-defaults-not_null_defaults). Projects running pytest with `filterwarnings = error` fail at collection until they set `not_null_defaults` (either value).
 
@@ -44,7 +56,7 @@
 
 ### 🆕 Features
 
-* **`tablename_factory` in `OrmarConfig` and snake case table names** ([#1123](https://github.com/ormar-orm/ormar/issues/1123))
+* **`tablename_factory` in `OrmarConfig` and snake case table names** ([#1123](https://github.com/ormar-orm/ormar/issues/1123), [#2016](https://github.com/ormar-orm/ormar/pull/2016))
 
     A function that builds the default table name from the class name. Set it once on the base config, `copy()` passes it on; an explicit `tablename` still wins. `ormar.snake_case_tablename` gives `user_profiles` for `UserProfile` and `http_requests` for `HTTPRequest`. Default through tables use the factory of the model that declares the relation (`user_profiles_tags`). Without a factory the names do not change. See [table names](models/index.md#table-names).
 
@@ -81,7 +93,7 @@
 
     Comparisons of `F()` and expressions now return filters: `F("a") == x` used to be `False`, `F("a") < x` raised `TypeError`.
 
-* **Conditional expressions: `ormar.Case` and `ormar.When`**
+* **Conditional expressions: `ormar.Case` and `ormar.When`** ([#2021](https://github.com/ormar-orm/ormar/pull/2021), [#2022](https://github.com/ormar-orm/ormar/pull/2022))
 
     `Case(*whens, default=None)` takes the value of the first `When` whose condition holds. Conditions take the arguments of `filter()` (keyword filters, `and_()` / `or_()`, `Model.field == value`, comparisons of expressions); values are literals or expressions. Works in `update()`, in filter values and as the filtered side (conditions on own fields and on fields reached through foreign keys, rows without the related row take the next branch or the default), and in upsert `update_values` (conditions on own fields and `Inserted()` values). See [conditional expressions](queries/update.md#conditional-expressions) and [expressions on conflict](queries/create.md#expressions-on-conflict).
 
@@ -91,7 +103,7 @@
     )
     ```
 
-* **Filtering on JSON paths** (part of [#548](https://github.com/ormar-orm/ormar/issues/548))
+* **Filtering on JSON paths** (part of [#548](https://github.com/ormar-orm/ormar/issues/548), [#2023](https://github.com/ormar-orm/ormar/pull/2023))
 
     `F("info")["address"]["street"]` and `Publisher.info["tags"][0]` read a value inside an `ormar.JSON` field with each database's JSON operators, cast with `as_string()`, `as_integer()`, `as_float()` or `as_boolean()` (required). A JSON path is an expression: compare it like `F()` expressions, use it as a filter value, in `update()` values and in upsert `update_values`; paths through foreign keys are joined. A missing key reads as `NULL`. See [filtering on JSON fields](queries/filter-and-sort.md#filtering-on-json-fields).
 
@@ -100,7 +112,7 @@
     await Author.objects.filter(F("publisher__info")["staff"].as_integer() > 10).all()
     ```
 
-* **Aggregates of related rows: `ormar.Count`, `Sum`, `Avg`, `Min` and `Max`**
+* **Aggregates of related rows: `ormar.Count`, `Sum`, `Avg`, `Min` and `Max`** ([#2024](https://github.com/ormar-orm/ormar/pull/2024))
 
     Compute one value per row of the queried model over its related rows, reached through a reverse foreign key or a many to many relation and optionally further through foreign keys. Chainable `.filter()` and `.exclude()`, taking the same arguments as on a queryset, restrict the aggregated rows of any of them, `Count` takes `distinct=True`. They are correlated subqueries usable wherever expressions are: compared in `filter()` / `exclude()`, as filter values, in `update()` and inside `Case` and functions. See [aggregates of related rows](queries/aggregations.md#aggregates-of-related-rows).
 
@@ -113,7 +125,7 @@
     )
     ```
 
-* **Annotations: `QuerySet.annotate()` and `ormar.annotations_of()`**
+* **Annotations: `QuerySet.annotate()` and `ormar.annotations_of()`** ([#2026](https://github.com/ormar-orm/ormar/pull/2026))
 
     `QuerySet.annotate(**expressions)` selects any expression (aggregates, `Func`, `Case`, arithmetic of fields) for each row under a name: read it with `ormar.annotations_of(model)`, return it from `values()` / `values_list()` and order by it with `order_by()`, also with `select_related()` and `limit()`. Annotations are not dumped or saved. See [annotations](queries/aggregations.md#annotations).
 
@@ -128,11 +140,11 @@
 
 ### 🐛 Fixes
 
-* **Setting a foreign key to `None` or to another parent updates the previous parent** ([#1919](https://github.com/ormar-orm/ormar/issues/1919))
+* **Setting a foreign key to `None` or to another parent updates the previous parent** ([#1919](https://github.com/ormar-orm/ormar/issues/1919), [#2057](https://github.com/ormar-orm/ormar/pull/2057))
 
     `track.album = None`, `track.album = other_album`, `other_album.tracks = [track]` or `Album(tracks=[track])` left the track in the already loaded `album.tracks`. It is removed from there now; one to one relations go through the same path. Only the instance the album lists is removed, so reassigning a copy of the track, or another instance of its row, leaves `album.tracks` unchanged. Reading `album.tracks` and serializing the album (FastAPI `response_model` included) leave the track out. The list object taken before the move, e.g. `tracks = album.tracks` or the list in `dict(album)`, may still show the track until `album.tracks` is read again, and is a detached copy from then on, so later edits to it do not reach `album.tracks` (serializing or pickling the album counts as such a read); moving a track out and back before that changes nothing. A required foreign key set to `None` is cleared too, so `update()` or `save()` raises `ModelPersistenceError` instead of saving the previous parent again. Thanks to @moneebullah25 for the fix ([#1920](https://github.com/ormar-orm/ormar/pull/1920)).
 
-* **A required foreign key to the model itself no longer recurses without end** ([#2061](https://github.com/ormar-orm/ormar/issues/2061))
+* **A required foreign key to the model itself no longer recurses without end** ([#2061](https://github.com/ormar-orm/ormar/issues/2061), [#2066](https://github.com/ormar-orm/ormar/pull/2066))
 
     `Node(parent=1)` with a `nullable=False` foreign key to `Node`, and loading such rows from the database, raised `RecursionError`, as the key-only parent got a placeholder parent of its own, which got another one. The same happened for a cycle of required relations (`Chicken.egg` and `Egg.chicken`). The key-only parent now leaves its required relation back to a model already in the chain as `None`.
 
@@ -144,7 +156,7 @@
 
     A key-only dict (`Node(parent={"id": 1})`) still fails validation with `Field required`.
 
-* **`model_dump()` lists relations in the order they are declared** ([#2063](https://github.com/ormar-orm/ormar/issues/2063))
+* **`model_dump()` lists relations in the order they are declared** ([#2063](https://github.com/ormar-orm/ormar/issues/2063), [#2067](https://github.com/ormar-orm/ormar/pull/2067))
 
     The relations of a dump came in an order that changed between Python processes (it followed string hashing), so `model_dump()` and `model_dump_json()` of the same model could give a different key order on every run. Relations now come in the order of the model's fields, after the plain fields as before. Reverse relations follow in the order their models were defined. Only the key order changes, the content is the same.
 
@@ -153,10 +165,11 @@
     # {"id":1,"title":"Dune","author":{...},"publisher":{...},"editor":{...}}
     ```
 
-* **Editing a reverse or many to many relation list by hand keeps later relation changes right**
+* **Editing a reverse or many to many relation list by hand keeps later relation changes right** ([#2076](https://github.com/ormar-orm/ormar/pull/2076))
 
     `del album.tracks[0]`, `insert()`, `sort()`, `reverse()`, item assignment, `extend()`, `+=` and `*=` left the index of the list out of date, so setting a foreign key, `add()`, `remove()`, `all()` or `pop()` afterwards raised `IndexError` or `KeyError`, or removed the wrong child. Such edits still change only the list in memory, and the list is re-indexed after each of them. A model put into the list by hand counts as listed, so linking it later does not list it twice, and a row listed twice stays listed when its first entry moves out or changes its primary key. An edit that raises part-way, e.g. `sort()` with a comparison that fails, still re-indexes the list. `extend()` and `+=` take all the given entries before the list changes, so a failing generator leaves it as it was, and a value without a hash (e.g. a dict) raises `TypeError` before the list changes. `album.tracks += [track]` no longer raises `RelationshipInstanceError`.
-* **Models with a reverse relation whose children require them can be pickled and rebuilt from a dump** ([#2049](https://github.com/ormar-orm/ormar/issues/2049))
+
+* **Models with a reverse relation whose children require them can be pickled and rebuilt from a dump** ([#2049](https://github.com/ormar-orm/ormar/issues/2049), [#2058](https://github.com/ormar-orm/ormar/pull/2058))
 
     A child with a not nullable foreign key back to its parent (e.g. a through model whose primary key is made of its foreign keys) could not be built from a dict, as a dump leaves out that back-reference. `pickle`, `Student(**student.model_dump())` and `Student.model_validate(...)` raised `ValidationError`, and so did `Shelf(books=[{"title": "Dune"}])`. Such dict children now get the parent as their back-reference, also when the dict holds an explicit `None` for it. Such a dict is built after the parent is validated, and so is the whole value of its relation (a list mixing it with models included): the parent's validators see that relation empty. Values without such a dict (models, dicts that name the parent, dicts with only the child's primary key) are validated as before.
 
@@ -165,99 +178,107 @@
     shelf.books[0].shelf.id  # 1
     ```
 
-* **The parent's list keeps a child added after the child named the parent**
+* **The parent's list keeps a child added after the child named the parent** ([#2058](https://github.com/ormar-orm/ormar/pull/2058))
 
     After `note = Note(shelf=shelf)` the parent listed the child only by a weak reference, and `shelf.notes = [note]` did not change that, so once the last other reference to the child was gone, `shelf.notes` held a dead reference that raised `ReferenceError` when used. The list holds the child itself now. A child added with the same primary key as a listed one that no longer exists replaces it instead of being dropped.
 
-* **Flattened required relations of nested models are optional in `get_pydantic()` schemas**
+* **Flattened required relations of nested models are optional in `get_pydantic()` schemas** ([#2059](https://github.com/ormar-orm/ormar/pull/2059))
 
     A required relation flattened in a nested model (`Author.get_pydantic(flatten_fields="books__author")`) was a required pk in the schema. The dump leaves it out, as its target model is already on the path, so validating the dump failed with `Field required`. It is now `Optional` with a `None` default, like the nested relations.
 
-* **`get_pydantic()` no longer grows with every relation defined after it was called**
+* **`get_pydantic()` no longer grows with every relation defined after it was called** ([#2062](https://github.com/ormar-orm/ormar/pull/2062))
 
     Registering a relation (defining a related model, `update_forward_refs()`) makes `get_pydantic()` rebuild its models, and the rebuilt models of related models nested the previous ones, which nested the ones before. Each rebuild took about 3 times the time and memory of the previous one, and nested models could miss the newly registered relation. Rebuilt models now refer only to each other.
 
-* **`~` on a filter group returns a negated copy**
+* **`~` on a filter group returns a negated copy** ([#2045](https://github.com/ormar-orm/ormar/pull/2045))
 
     `~group` negated the group in place, so `group` itself excluded its rows afterwards. The original group is left unchanged now.
 
-* **`load_all(exclude=...)` works with excluded own fields that have `nullable=False`**
+* **`load_all(exclude=...)` works with excluded own fields that have `nullable=False`** ([#2027](https://github.com/ormar-orm/ormar/pull/2027))
 
     Excluding such a field of the model raised `ValidationError`, as the reload copied its `None` back with validation. Now the field keeps its current value, including a local change that was not saved yet; other excluded own fields are still set to `None`. Excluded fields of related models behave as before.
 
-* **Several filter groups in one `filter()` keep each other's joins**
+* **Several filter groups in one `filter()` keep each other's joins** ([#2019](https://github.com/ormar-orm/ormar/pull/2019))
 
     `filter(Team.players.score > 7, Team.name == "Red")` kept only the joins of the last group, so a relation filtered in an earlier group was cross joined instead of joined. Every group's joins are kept now.
 
-* **A many to many relation inherited from an abstract model works when the child has no explicit `tablename`** ([#1123](https://github.com/ormar-orm/ormar/issues/1123))
+* **`iexact` no longer treats `%` and `_` as wildcards** ([#2015](https://github.com/ormar-orm/ormar/pull/2015))
+
+    `iexact` is compiled to `ILIKE`, but only `contains`, `startswith` and `endswith` escaped the wildcards in the value, so `filter(name__iexact="a_c")` also matched `"abc"` and `"100%"` matched `"1000"`. The value is now escaped the same way, without the surrounding `%`.
+
+* **A many to many relation inherited from an abstract model works when the child has no explicit `tablename`** ([#1123](https://github.com/ormar-orm/ormar/issues/1123), [#2016](https://github.com/ormar-orm/ormar/pull/2016))
 
     The cloned through table name used the child's `tablename` from its config, which is empty until the default is built, and the class definition raised `TypeError`.
 
-* **Through models are attached to models used before their many to many relation was declared**
+* **Through models are attached to models used before their many to many relation was declared** ([#2047](https://github.com/ormar-orm/ormar/pull/2047))
 
     A model whose relation metadata was read before a many to many relation to it was declared (or, for the owner of a relation to a `ForwardRef`, before `update_forward_refs()`) kept an outdated list of through fields. Its rows loaded through the relation (`target.owners.all()`) then came without the through model. Declaring the relation and `update_forward_refs()` now refresh the cached relation metadata of both models.
 
-* **Transactions on an engine with `isolation_level="AUTOCOMMIT"` really open one**
+* **Transactions on an engine with `isolation_level="AUTOCOMMIT"` really open one** ([#2050](https://github.com/ormar-orm/ormar/pull/2050))
 
     On MySQL and PostgreSQL `database.transaction()` stayed in autocommit, so a rollback undid nothing. It now opens a real transaction.
 
-* **Transaction completion waits for native statements** ([#2054](https://github.com/ormar-orm/ormar/issues/2054))
+* **Transaction completion waits for native statements** ([#2054](https://github.com/ormar-orm/ormar/issues/2054), [#2060](https://github.com/ormar-orm/ormar/pull/2060))
 
     Tasks sharing a transaction (`asyncio.gather()` inside `database.transaction()`) run their statements on its connection one at a time. The final `COMMIT` or `ROLLBACK` did not wait for them, so it could overlap a statement still running: asyncmy failed with `Command Out of Sync`, aiomysql with `readexactly()` errors and asyncpg with `InterfaceError`. On every driver the transaction now ends and gives its connection back only after the running statement. A statement of another task that waits for the connection after that fails instead of running outside of the transaction, where PostgreSQL and SQLite kept its writes.
 
-* **`values_list(flatten=True)` counts the returned fields**
+* **`values_list(flatten=True)` counts the returned fields** ([#2026](https://github.com/ormar-orm/ormar/pull/2026))
 
     Flattening without fields now works when only one field is left (e.g. after `exclude_fields()`). A many to many path like `"tags__name"` without `exclude_through=True` raises `QueryDefinitionError` that suggests it, instead of silently returning the through model ids, and `values_list("tags", flatten=True)` raises `QueryDefinitionError` instead of `IndexError`.
 
-* **`max()`, `min()`, `sum()` and `avg()` work on fields with a custom column name**
+* **`max()`, `min()`, `sum()` and `avg()` work on fields with a custom column name** ([#2028](https://github.com/ormar-orm/ormar/pull/2028))
 
     They take ormar field names like the rest of the API, but did not translate them to the column name in SQL, so `Player.objects.max("score")` on `score = ormar.Integer(name="user_score")` failed with an SQL error, also through relations (`select_related("league").max("league__level")`) and many to many through fields. The field name is now translated to its column.
 
-* **`max()`, `min()`, `sum()` and `avg()` join the relations of related columns**
+* **`max()`, `min()`, `sum()` and `avg()` join the relations of related columns** ([#2029](https://github.com/ormar-orm/ormar/pull/2029))
 
     `Author.objects.max("posts__score")` failed with an SQL error unless the relation was joined with `select_related()` or a filter. The aggregate joins the relations of its columns now, like `values()` and filters do.
 
     A relation whose name starts with the name of another one (`team` and `teams`) no longer hides it: with `select_related("teams")`, `max("team__score")` did not join `team` and failed with an SQL error.
 
-* **`model_copy()`, `copy.copy()` and `copy.deepcopy()` of a model with relations work** ([#2064](https://github.com/ormar-orm/ormar/issues/2064))
+* **`model_copy()`, `copy.copy()` and `copy.deepcopy()` of a model with relations work** ([#2064](https://github.com/ormar-orm/ormar/issues/2064), [#2065](https://github.com/ormar-orm/ormar/pull/2065))
 
     The copy lacked ormar's internal state, so reading a relation, `model_dump()`, `save()`, `update()`, `load()` and `delete()` raised `AttributeError`, and a deep copy of a model holding a related model raised `RecursionError`. A copy now works like the original and keeps its persisted state, so `update()` on a copy of a loaded model writes to the same row.
 
     A shallow copy holds the same related models, and making it does not change them, as the copy is not added to their relations. Relation edits through a shallow copy act on the shared related models; to edit relations independently use `model_copy(deep=True)`, which copies the related models too, each one once, and relates the copies to each other only. The values in `model_copy(update=...)` are assigned like attributes, so they are validated and a related model is set on both sides. A copy keeps the annotations added with `annotate()`. `copy.copy()` and `copy.deepcopy()` of a relation list (`author.books`) return a plain list. See [model_copy()](models/methods.md#model_copy).
 
-* **Changing the key of a copy no longer breaks the relation cache of the original**
+* **Changing the key of a copy no longer breaks the relation cache of the original** ([#2065](https://github.com/ormar-orm/ormar/pull/2065))
 
     Changing the key of one instance of a row moved the relation cache entry of another instance with the same key, which made `book in author.books` false for the book still in the list. Only the entry of the instance in the list moves now.
 
 ### ⚡ Performance
 
-* **Dropped query results and their related models are freed right away** ([#2068](https://github.com/ormar-orm/ormar/issues/2068))
+* **Dropped query results and their related models are freed right away** ([#2068](https://github.com/ormar-orm/ormar/issues/2068), [#2070](https://github.com/ormar-orm/ormar/pull/2070))
 
     The relation bookkeeping of each model held itself in a reference cycle, so a dropped model kept its related models alive until Python's cyclic garbage collector ran: `del author` after `select_related("books")` left all the books in memory until then. The back-references are weak now, and a dropped model, its relations and its related models are freed by reference counting as soon as the last reference to them is gone. Deep copies (`copy.deepcopy()`, `model_copy(deep=True)`) still hold each other strongly and wait for the collector. Pickling a relation list (`author.books`) gives a plain list of its models, like `copy.copy()`. The internal `relation` attribute of a relation list or its queryset proxy (`author.books.relation`) raises `ReferenceError` once the model that owns the relation is gone; the public methods behave as before.
 
-* **Rows of models without relations are built in one tight loop**
+* **Rows of models without relations are built in one tight loop** ([#2053](https://github.com/ormar-orm/ormar/pull/2053))
 
     A query without joins of a model with no relations, excluded fields or JSON snapshot (`partial_updates`) now sets each instance's final state directly, instead of going through the per-row construction steps. Loading 10k such rows takes about 30% less CPU (66 → 47 ms on PostgreSQL, 63 → 44 ms on MySQL in local timings).
 
-* **Less per-row work when saving models**
+* **Less per-row work when saving models** ([#2052](https://github.com/ormar-orm/ormar/pull/2052))
 
     `bulk_create()`, `save()` and `update()` skip row helpers a model does not need (relations, bytes fields, renamed columns) and cache its field layout per class. `bulk_create()` of 1000 rows of a 34 column model takes 30–40% less CPU.
 
-* **Rows of models with many to many relations are built without validation**
+* **Rows of models with many to many relations are built without validation** ([#2047](https://github.com/ormar-orm/ormar/pull/2047))
 
     Rows from the database skip `__init__` and pydantic validation for models whose values the column types already convert, but a model that declares a many to many relation (or is the target of one) was always validated, because of the hidden field that holds the through model. That field is never a column of the row, so these models now take the fast path too, and a through model loaded with a row (`post.tags.all()`) is still attached. Loading 2000 rows of a model with a self referencing foreign key and an unloaded self referencing many to many relation goes from 78k to 143k rows/s on SQLite and from 65k to 107k rows/s on PostgreSQL in local timings, close to the same model without the many to many relation (150k and 117k rows/s).
 
     Models loaded with `fields()` no longer hold a `<through name>: None` key in `__dict__` (it showed in pickled state and `model_copy()`, not in dumps).
 
-* **Queries outside transactions on asyncmy take one round trip**
+* **Queries outside transactions on asyncmy take one round trip** ([#2048](https://github.com/ormar-orm/ormar/pull/2048))
 
     The connection pool rolled back every connection returned to it, and asyncmy sends that `ROLLBACK` to the server even when no transaction is open, so each standalone query (`get()`, `all()`, `create()`, ...) cost two round trips. With asyncmy and native execution a returned connection is now rolled back only when the driver reports an open transaction, autocommit off or a lost connection. 10 concurrent `get()` calls by primary key on MySQL 8.4 run about 1.3× faster and use about a fifth less CPU. Other drivers are unchanged.
 
     Trade-off: session state changed on the raw driver connection (`get_raw_connection().driver_connection`) that asyncmy does not track, a one-shot `SET TRANSACTION READ ONLY` / `SET TRANSACTION ISOLATION LEVEL ...` or `SET autocommit=0`, is no longer rolled back on return. Pass `pool_reset_on_return="rollback"` to `DatabaseConnection` to roll back every returned connection again. See [database connection](models/index.md#database-connection).
 
-* **Transactions on MySQL send four statements instead of seven**
+* **Transactions on MySQL send four statements instead of seven** ([#2050](https://github.com/ormar-orm/ormar/pull/2050))
 
     A transaction now sends `SET autocommit=0`, its statements, `COMMIT`, `SET autocommit=1` instead of going through SQLAlchemy's isolation level switch (asyncmy with native execution; other setups add the pool's `ROLLBACK`, five). A one-insert transaction runs about 1.4× faster; transaction semantics are unchanged.
+
+### 📦 Dependencies
+
+* **cryptography 51 supported** for the `crypto` extra, the range is now `>=44.0.1,<52.0.0`. Thanks to @itzzdev09 ([#2056](https://github.com/ormar-orm/ormar/pull/2056)).
 
 ## 0.30.0
 
