@@ -275,6 +275,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             }
             object.__setattr__(instance, "__dict__", new_kwargs)
             object.__setattr__(instance, "__pydantic_fields_set__", fields_set)
+            object.__setattr__(instance, "__pydantic_extra__", None)
+            object.__setattr__(
+                instance, "__pydantic_private__", instance._private_defaults()
+            )
 
         instance._register_related_models(new_kwargs, deferred_relations)
         return instance
@@ -598,16 +602,23 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: Any
         :rtype: Any
         """
-        # TODO: Check __pydantic_extra__
-        if item == "__pydantic_extra__":
-            return None
         return super().__getattr__(item)  # type: ignore
 
     def __getstate__(self) -> dict[Any, Any]:
         state = super().__getstate__()
         self_dict = self.model_dump()
+        if self.__pk_only__:
+            # a key-only model is pickled as it is dumped: with the relations
+            # of its key only, not the models it was related to in memory
+            related_names = self.extract_related_names()
+            state["__dict__"] = {
+                name: value
+                for name, value in state["__dict__"].items()
+                if name not in related_names or name in self_dict
+            }
         state["__dict__"].update(**self_dict)
         state["__ormar_persisted__"] = (self._orm_persisted, self._orm_persisted_key)
+        state["__ormar_pk_only__"] = self.__pk_only__
         return state
 
     def __setstate__(self, state: dict[Any, Any]) -> None:
@@ -623,8 +634,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         }
         state["__dict__"] = basic_state
         persisted, persisted_key = state.pop("__ormar_persisted__", (False, None))
+        pk_only = state.pop("__ormar_pk_only__", False)
         super().__setstate__(state)
         self._initialize_internal_attributes()
+        object.__setattr__(self, "__pk_only__", pk_only)
         self._restore_persisted_state(persisted=persisted, persisted_key=persisted_key)
         for name, value in relations.items():
             setattr(self, name, value)
@@ -1942,9 +1955,37 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             # cls.__pydantic_post_init__ would exist
             # Since it doesn't, that means that `__pydantic_private__`
             # should be set to None
-            object.__setattr__(model, "__pydantic_private__", None)
+            object.__setattr__(model, "__pydantic_private__", model._private_defaults())
 
         return model
+
+    def _private_defaults(self) -> Optional[builtins.dict[str, Any]]:
+        """
+        Values of the private attributes of a model built without
+        ``model_post_init``, set as pydantic sets them: the defaults of the
+        private attributes that have one (a default factory is called, with the
+        fields and the private attributes collected so far when it takes them),
+        None when the class declares none.
+
+        :return: private attribute values, None without private attributes
+        :rtype: Optional[dict[str, Any]]
+        """
+        attributes = self.__private_attributes__
+        if not attributes:
+            return None
+        collected: builtins.dict[str, Any] = {}
+        for name, attribute in attributes.items():
+            validated_data = (
+                {**self.__dict__, **collected}
+                if attribute.default_factory_takes_validated_data
+                else None
+            )
+            default = attribute.get_default(
+                call_default_factory=True, validated_data=validated_data
+            )
+            if default is not PydanticUndefined:
+                collected[name] = default
+        return collected
 
     @classmethod
     def _construct_relations(cls: type["T"], model: "T", values: builtins.dict) -> None:
