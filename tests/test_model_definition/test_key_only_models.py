@@ -1,3 +1,5 @@
+import pickle
+from collections.abc import Callable
 from typing import Optional
 
 import pytest
@@ -119,3 +121,42 @@ def test_values_for_accepts_key_only_pydantic_model():
 def test_construct_key_only_model_keeps_zero_key():
     field = Track.ormar_config.model_fields["album"]
     assert field.construct_key_only_model(value=0).pk == 0
+
+
+def parent_by_key() -> ormar.Model:
+    album = Track(id=1, title="t", album=8).album
+    assert album is not None
+    return album
+
+
+def child_by_dict() -> ormar.Model:
+    album = Album(id=8, name="a", tracks=[{"id": 2}])
+    return album.tracks[0]
+
+
+def child_by_key() -> ormar.Model:
+    album = Album(id=8, name="a", tracks=[2])
+    return album.tracks[0]
+
+
+def standalone_key_only() -> ormar.Model:
+    return key_only_instance(target=Track, values={"id": 3})
+
+
+@pytest.mark.parametrize(
+    argnames="build",
+    argvalues=[
+        pytest.param(parent_by_key, id="parent-by-key"),
+        pytest.param(child_by_dict, id="child-by-dict"),
+        pytest.param(child_by_key, id="child-by-key"),
+        pytest.param(standalone_key_only, id="standalone"),
+    ],
+)
+def test_key_only_model_pickles_as_key_only(build: Callable[[], ormar.Model]):
+    key_only = build()
+    restored = pickle.loads(pickle.dumps(key_only))
+
+    assert (restored.__pk_only__, restored.model_dump()) == (
+        True,
+        key_only.model_dump(),
+    )
