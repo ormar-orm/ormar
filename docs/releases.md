@@ -231,7 +231,7 @@
 
 * **`bulk_create()` of models given reverse or many to many children**
 
-    `Author.objects.bulk_create([Author(name="a", books=[book])])` raised `KeyError: 'books'`, and so did a many to many relation given in the constructor. The children are now left out of the insert, as in `save()`: only the authors are inserted, and the books are saved by their own side or with `save_related()`.
+    `Author.objects.bulk_create([Author(name="a", books=[book])])` raised `KeyError: 'books'`, and so did a many to many relation given in the constructor. The children are now left out of the insert, as in `save()`: only the authors are inserted, and the books are saved by their own side or with `save_related()`. A reverse one to one relation set on the model no longer takes the place of the model's own primary key: `bulk_create()` kept an explicit primary key out of the insert, and `bulk_update()` of a model loaded with `select_related()` of such a relation updated no row.
 
 ### ⚡ Performance
 

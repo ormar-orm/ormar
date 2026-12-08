@@ -26,11 +26,17 @@ class SaveLayout(NamedTuple):
     :ivar default_fields: ``(name, field)`` of the fields with a python default
     :ivar server_default_fields: names of the fields with a server default
     :ivar base64_fields: names of the bytes fields represented as base64 str
+    :ivar column_relations: names of the relations stored in columns of the
+        model (foreign keys)
+    :ivar columnless_relations: names of the relations without a column of
+        the model (reverse and many to many relations)
     """
 
     default_fields: tuple[tuple[str, "BaseField"], ...]
     server_default_fields: tuple[str, ...]
     base64_fields: frozenset[str]
+    column_relations: tuple[str, ...]
+    columnless_relations: tuple[str, ...]
 
 
 class SavePrepareMixin(RelationMixin, AliasMixin):
@@ -250,17 +256,16 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :return: dictionary of model that is about to be saved
         :rtype: dict
         """
-        related_names = cls.extract_related_names()
-        if not related_names:
+        if not cls.extract_related_names():
             return model_dict
+        layout = cls.save_layout()
+        # reverse and many to many relations have no column, like in save()
+        for field in layout.columnless_relations:
+            model_dict.pop(field, None)
         model_fields = cls.ormar_config.model_fields
         relation_values: dict[str, dict[str, Any]] = {}
-        for field in related_names:
+        for field in layout.column_relations:
             target_field = cast("ForeignKeyField", model_fields[field])
-            if not target_field.kind.holds_columns:
-                # reverse and many to many relations have no column, like in save()
-                model_dict.pop(field, None)
-                continue
             field_value = model_dict.get(field, None)
             if field_value is None and field in model_dict:
                 # a missing foreign key sets all its columns to None (a column
@@ -403,6 +408,16 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
                     field_name
                     for field_name, field in model_fields.items()
                     if field.represent_as_base64_str
+                ),
+                column_relations=tuple(
+                    field_name
+                    for field_name in cls.extract_ordered_related_names()
+                    if model_fields[field_name].kind.holds_columns
+                ),
+                columnless_relations=tuple(
+                    field_name
+                    for field_name in cls.extract_ordered_related_names()
+                    if not model_fields[field_name].kind.holds_columns
                 ),
             )
             type.__setattr__(cls, "_save_layout", layout)

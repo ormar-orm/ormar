@@ -289,8 +289,35 @@ async def test_bulk_create_skips_relations_without_columns_like_save(
             await Owner.objects.bulk_create(
                 objects=[Owner(name="o", **{relation: [related] if many else related})]
             )
-            owner = await Owner.objects.prefetch_related(relation).get(name="o")
+            owner = await Owner.objects.prefetch_related(related=relation).get(name="o")
             assert getattr(owner, relation) == ([] if many else None)
+
+
+@pytest.mark.asyncio
+async def test_bulk_create_keeps_explicit_key_of_model_with_reverse_one_to_one() -> (
+    None
+):
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            passport = await Passport(name="p").save()
+            await Owner.objects.bulk_create(
+                objects=[Owner(id=50, name="o", passport=passport)]
+            )
+            assert [owner.id for owner in await Owner.objects.all()] == [50]
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_of_model_loaded_with_reverse_one_to_one() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            owner = await Owner(name="o").save()
+            await Passport(name="p", holder=owner).save()
+            loaded = await Owner.objects.select_related(related="passport").get(
+                id=owner.id
+            )
+            loaded.name = "changed"
+            await Owner.objects.bulk_update(objects=[loaded])
+            assert (await Owner.objects.get(id=owner.id)).name == "changed"
 
 
 @pytest.mark.asyncio

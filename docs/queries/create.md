@@ -138,7 +138,7 @@ A valid list of `Model` objects, or a list of dictionaries of field values, need
 passed.
 
 As in `save()`, only the rows of the models are inserted: foreign keys are saved by the
-primary key of the related model, reverse and many to many relations are not saved.
+key the foreign key points to, reverse and many to many relations are not saved.
 
 ```python hl_lines="30-37"
 --8<-- "../docs_src/queries/docs004.py"
