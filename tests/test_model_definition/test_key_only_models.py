@@ -54,6 +54,10 @@ class Vault(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     _secret: int = pydantic.PrivateAttr(default=5)
     _note: str = pydantic.PrivateAttr()
+    _cache: dict = pydantic.PrivateAttr(default_factory=dict)
+    _label: str = pydantic.PrivateAttr(
+        default_factory=lambda data: f"vault-{data['id']}-{data['_secret']}"
+    )
 
 
 class Key(ormar.Model):
@@ -207,5 +211,6 @@ def test_key_only_model_has_private_attributes(build: Callable[[], Vault]):
     vault._secret = 9
 
     assert (vault.__pk_only__, default, vault._secret) == (True, 5, 9)
+    assert (vault._cache, vault._label) == ({}, "vault-3-5")
     with pytest.raises(AttributeError):
         vault._note
