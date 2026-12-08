@@ -253,20 +253,20 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         related_names = cls.extract_related_names()
         if not related_names:
             return model_dict
+        model_fields = cls.ormar_config.model_fields
         relation_values: dict[str, dict[str, Any]] = {}
         for field in related_names:
+            target_field = cast("ForeignKeyField", model_fields[field])
+            if not target_field.kind.holds_columns:
+                # reverse and many to many relations have no column, like in save()
+                model_dict.pop(field, None)
+                continue
             field_value = model_dict.get(field, None)
             if field_value is None and field in model_dict:
-                cls._expand_missing_relation(
-                    model_dict=model_dict,
-                    field_name=field,
-                    relation_values=relation_values,
-                )
+                # a missing foreign key sets all its columns to None (a column
+                # it shares with other fields keeps their value)
+                relation_values[field] = target_field.link.values_for(related=None)
             elif field_value is not None:
-                target_field = cast(
-                    "ForeignKeyField", cls.ormar_config.model_fields[field]
-                )
-                target_key = target_field.to.ormar_config.pk
                 if isinstance(field_value, ormar.Model):  # pragma: no cover
                     values = target_field.link.values_for(related=field_value)
                     if None in values.values():
@@ -275,10 +275,6 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
                             f"model without pk set!"
                         )
                     relation_values[field] = values
-                elif isinstance(field_value, list) and field_value:
-                    model_dict[field] = [
-                        target_key.value_from(data=target) for target in field_value
-                    ]
                 elif isinstance(field_value, dict) and field_value:
                     relation_values[field] = target_field.link.values_for(
                         related=field_value
@@ -287,33 +283,6 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
                     model_dict.pop(field, None)
         cls.merge_relation_values(target=model_dict, relation_values=relation_values)
         return model_dict
-
-    @classmethod
-    def _expand_missing_relation(
-        cls,
-        model_dict: dict,
-        field_name: str,
-        relation_values: dict[str, dict[str, Any]],
-    ) -> None:
-        """
-        A missing foreign key sets all its columns to ``None`` (a column it
-        shares with other fields keeps their value), a missing reverse
-        relation (one-to-one) is dropped, as it has no column.
-
-        :param model_dict: dictionary of the model that is about to be saved
-        :type model_dict: dict
-        :param field_name: name of the relation field holding ``None``
-        :type field_name: str
-        :param relation_values: values of the foreign keys by name, filled in
-        :type relation_values: dict[str, dict[str, Any]]
-        """
-        field = cls.ormar_config.model_fields[field_name]
-        if not field.kind.holds_columns:
-            model_dict.pop(field_name)
-            return
-        relation_values[field_name] = cast("ForeignKeyField", field).link.values_for(
-            related=None
-        )
 
     @classmethod
     def reconvert_str_to_bytes(cls, model_dict: dict) -> dict:

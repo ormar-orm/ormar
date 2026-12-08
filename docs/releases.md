@@ -229,6 +229,10 @@
 
     Changing the key of one instance of a row moved the relation cache entry of another instance with the same key, which made `book in author.books` false for the book still in the list. Only the entry of the instance in the list moves now.
 
+* **`bulk_create()` of models given reverse or many to many children**
+
+    `Author.objects.bulk_create([Author(name="a", books=[book])])` raised `KeyError: 'books'`, and so did a many to many relation given in the constructor. The children are now left out of the insert, as in `save()`: only the authors are inserted, and the books are saved by their own side or with `save_related()`.
+
 ### ⚡ Performance
 
 * **Dropped query results and their related models are freed right away** ([#2068](https://github.com/ormar-orm/ormar/issues/2068))

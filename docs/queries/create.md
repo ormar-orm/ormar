@@ -137,6 +137,9 @@ Allows you to create multiple objects at once.
 A valid list of `Model` objects, or a list of dictionaries of field values, needs to be
 passed.
 
+As in `save()`, only the rows of the models are inserted: foreign keys are saved by the
+primary key of the related model, reverse and many to many relations are not saved.
+
 ```python hl_lines="30-37"
 --8<-- "../docs_src/queries/docs004.py"
 ```
