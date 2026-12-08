@@ -2,6 +2,7 @@ import pickle
 from collections.abc import Callable
 from typing import Optional
 
+import pydantic
 import pytest
 
 import ormar
@@ -45,6 +46,21 @@ class Post(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     categories = ormar.ManyToMany(Category)
+
+
+class Vault(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ko_vaults")
+
+    id: int = ormar.Integer(primary_key=True)
+    _secret: int = pydantic.PrivateAttr(default=5)
+    _note: str = pydantic.PrivateAttr()
+
+
+class Key(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ko_keys")
+
+    id: int = ormar.Integer(primary_key=True)
+    vault: Optional[Vault] = ormar.ForeignKey(Vault)
 
 
 def foreign_keys(table) -> set:
@@ -124,22 +140,26 @@ def test_construct_key_only_model_keeps_zero_key():
 
 
 def parent_by_key() -> ormar.Model:
+    """:return: the key-only album a track is given by its key"""
     album = Track(id=1, title="t", album=8).album
     assert album is not None
     return album
 
 
 def child_by_dict() -> ormar.Model:
+    """:return: the key-only track an album is given as a dict of its key"""
     album = Album(id=8, name="a", tracks=[{"id": 2}])
     return album.tracks[0]
 
 
 def child_by_key() -> ormar.Model:
+    """:return: the key-only track an album is given by its key"""
     album = Album(id=8, name="a", tracks=[2])
     return album.tracks[0]
 
 
 def standalone_key_only() -> ormar.Model:
+    """:return: a key-only track built on its own"""
     return key_only_instance(target=Track, values={"id": 3})
 
 
@@ -160,3 +180,32 @@ def test_key_only_model_pickles_as_key_only(build: Callable[[], ormar.Model]):
         True,
         key_only.model_dump(),
     )
+
+
+def vault_by_key() -> Vault:
+    """:return: the key-only vault a key is given by its key"""
+    vault = Key(id=1, vault=3).vault
+    assert vault is not None
+    return vault
+
+
+def pickled_vault_by_key() -> Vault:
+    """:return: the key-only vault of ``vault_by_key``, pickled and loaded"""
+    return pickle.loads(pickle.dumps(vault_by_key()))
+
+
+@pytest.mark.parametrize(
+    argnames="build",
+    argvalues=[
+        pytest.param(vault_by_key, id="key-only"),
+        pytest.param(pickled_vault_by_key, id="pickled"),
+    ],
+)
+def test_key_only_model_has_private_attributes(build: Callable[[], Vault]):
+    vault = build()
+    default = vault._secret
+    vault._secret = 9
+
+    assert (vault.__pk_only__, default, vault._secret) == (True, 5, 9)
+    with pytest.raises(AttributeError):
+        vault._note

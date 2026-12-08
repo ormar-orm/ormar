@@ -276,7 +276,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             object.__setattr__(instance, "__dict__", new_kwargs)
             object.__setattr__(instance, "__pydantic_fields_set__", fields_set)
             object.__setattr__(instance, "__pydantic_extra__", None)
-            object.__setattr__(instance, "__pydantic_private__", None)
+            object.__setattr__(
+                instance, "__pydantic_private__", cls._private_defaults()
+            )
 
         instance._register_related_models(new_kwargs, deferred_relations)
         return instance
@@ -1953,9 +1955,31 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             # cls.__pydantic_post_init__ would exist
             # Since it doesn't, that means that `__pydantic_private__`
             # should be set to None
-            object.__setattr__(model, "__pydantic_private__", None)
+            object.__setattr__(model, "__pydantic_private__", cls._private_defaults())
 
         return model
+
+    @classmethod
+    def _private_defaults(cls) -> Optional[builtins.dict[str, Any]]:
+        """
+        Values of the private attributes of a model built without
+        ``model_post_init``, as pydantic sets them: the defaults of the
+        private attributes that have one, None when the class declares none.
+
+        :return: private attribute values, None without private attributes
+        :rtype: Optional[dict[str, Any]]
+        """
+        if not cls.__private_attributes__:
+            return None
+        defaults = {
+            name: attribute.get_default()
+            for name, attribute in cls.__private_attributes__.items()
+        }
+        return {
+            name: value
+            for name, value in defaults.items()
+            if value is not PydanticUndefined
+        }
 
     @classmethod
     def _construct_relations(cls: type["T"], model: "T", values: builtins.dict) -> None:
