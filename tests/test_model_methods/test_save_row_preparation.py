@@ -51,11 +51,19 @@ class Defaults(ormar.Model):
     note: Optional[str] = ormar.String(max_length=50, nullable=True)
 
 
+class Badge(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="rp_badges")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50)
+
+
 class Owner(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="rp_owners")
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=50)
+    badges: Optional[list[Badge]] = ormar.ManyToMany(Badge, related_name="owners")
 
 
 class Pet(ormar.Model):
@@ -64,6 +72,16 @@ class Pet(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=50)
     owner: Optional[Owner] = ormar.ForeignKey(Owner, name="owner_ref")
+
+
+class Passport(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="rp_passports")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=50)
+    holder: Optional[Owner] = ormar.OneToOne(
+        Owner, related_name="passport", nullable=True
+    )
 
 
 class Keyed(ormar.Model):
@@ -230,6 +248,76 @@ async def test_relations_are_replaced_by_their_keys() -> None:
                 ("b", None),
                 ("c", "o"),
             ]
+
+
+@pytest.mark.parametrize(
+    argnames=("model", "values", "expected"),
+    argvalues=[
+        pytest.param(
+            Owner,
+            {"name": "o", "pets": [{"id": 1}], "badges": [{"id": 2}]},
+            {"name": "o"},
+            id="reverse_and_many_to_many_lists",
+        ),
+        pytest.param(
+            Owner, {"name": "o", "passport": {"id": 3}}, {"name": "o"}, id="reverse_one"
+        ),
+        pytest.param(Pet, {"name": "p", "owner": {}}, {"name": "p"}, id="empty_key"),
+    ],
+)
+def test_relations_without_columns_are_left_out_of_the_row(
+    model: type[ormar.Model], values: dict, expected: dict
+) -> None:
+    assert model.substitute_models_with_pks(model_dict=values) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    argnames=("relation", "related_model", "many"),
+    argvalues=[
+        pytest.param("pets", Pet, True, id="reverse_foreign_key"),
+        pytest.param("badges", Badge, True, id="many_to_many"),
+        pytest.param("passport", Passport, False, id="reverse_one_to_one"),
+    ],
+)
+async def test_bulk_create_skips_relations_without_columns_like_save(
+    relation: str, related_model: type[ormar.Model], many: bool
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            related = await related_model(name="related").save()
+            await Owner.objects.bulk_create(
+                objects=[Owner(name="o", **{relation: [related] if many else related})]
+            )
+            owner = await Owner.objects.prefetch_related(related=relation).get(name="o")
+            assert getattr(owner, relation) == ([] if many else None)
+
+
+@pytest.mark.asyncio
+async def test_bulk_create_keeps_explicit_key_of_model_with_reverse_one_to_one() -> (
+    None
+):
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            passport = await Passport(name="p").save()
+            await Owner.objects.bulk_create(
+                objects=[Owner(id=50, name="o", passport=passport)]
+            )
+            assert [owner.id for owner in await Owner.objects.all()] == [50]
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_of_model_loaded_with_reverse_one_to_one() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            owner = await Owner(name="o").save()
+            await Passport(name="p", holder=owner).save()
+            loaded = await Owner.objects.select_related(related="passport").get(
+                id=owner.id
+            )
+            loaded.name = "changed"
+            await Owner.objects.bulk_update(objects=[loaded])
+            assert (await Owner.objects.get(id=owner.id)).name == "changed"
 
 
 @pytest.mark.asyncio
