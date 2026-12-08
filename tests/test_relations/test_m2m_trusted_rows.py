@@ -195,17 +195,21 @@ def test_through_names_are_not_excluded_row_fields():
 
 
 def test_trusted_build_with_through_value_equals_init_build():
+    # rows are built this way only after the model passed this check
+    assert Tag.trusted_row_construction() is True
     post = Post(id=1, title="p")
     values = {"id": 2, "name": "t", "posttag": PostTag(id=3, sort=4)}
-    trusted = Tag._construct_from_row(frozenset(), dict(values))
-    built = Tag._construct_with_excluded(frozenset(), **dict(values))
+    trusted = Tag._construct_from_row(excluded=frozenset(), values=dict(values))
+    built = Tag._construct_with_excluded(excluded=frozenset(), **dict(values))
     for tag in (trusted, built):
         assert tag.posttag.sort == 4
         assert tag.__pydantic_fields_set__ == {"id", "name"}
         tag.posts.append(post)
     assert trusted.__dict__ == built.__dict__
     assert trusted.model_dump() == built.model_dump()
-    without_through = Tag._construct_from_row(frozenset(), {"id": 5, "name": "n"})
+    without_through = Tag._construct_from_row(
+        excluded=frozenset(), values={"id": 5, "name": "n"}
+    )
     assert without_through.posttag is None
 
 
