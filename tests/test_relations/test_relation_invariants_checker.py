@@ -90,14 +90,24 @@ def test_vanished_exempt_link_is_reported() -> None:
 
 
 def test_lost_foreign_key_is_reported() -> None:
-    parent = Node(id=1)
-    child = Node(id=2)
-    parent.children = [child]
+    # a key of the wrong type cannot build a key-only parent
+    parent = Node.model_construct(id="1", children=[Node(id=2)])
+    child = parent.children[0]
     del parent
     gc.collect()
     assert check_relations(models=[child]) == RelationReport(
         lost_keys={Slot(owner=RowKey(model_name="Node", pk=2), field_name="parent")}
     )
+
+
+def test_foreign_key_restored_after_the_parent_is_dropped_is_kept() -> None:
+    parent = Node(id=1)
+    child = Node(id=2)
+    parent.children = [child]
+    del parent
+    gc.collect()
+    assert check_relations(models=[child]) == RelationReport()
+    assert cast(Node, child.parent).pk == 1
 
 
 def test_instances_without_pk_are_distinct_rows() -> None:

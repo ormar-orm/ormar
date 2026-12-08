@@ -57,10 +57,19 @@ RELATION_TYPE_BY_KIND = {
 """Type of the relation registered for a relation field, by the field's kind."""
 
 
+_UNSET = object()
+"""Marks a key not read yet, as None is a key too."""
+
+
 class Relation(Generic[T]):
     """
     Keeps related Models and handles adding/removing of the children.
     """
+
+    # key of the parent a foreign key relation refers to weakly (see
+    # ``_remember_parent_key``); a class default, so relations holding no weak
+    # parent do not store it
+    _parent_key: Any = None
 
     def __init__(
         self,
@@ -126,6 +135,7 @@ class Relation(Generic[T]):
     def clear(self) -> None:
         if self._type in (RelationType.PRIMARY, RelationType.THROUGH):
             self.related_models = None
+            self._parent_key = None
             self._owner.__dict__[self.field_name] = None
         elif self.related_models is not None:
             related_models = cast("RelationProxy", self.related_models)
@@ -320,6 +330,7 @@ class Relation(Generic[T]):
         if self._type == RelationType.PRIMARY:
             if is_same_model(stored=related, model=child):
                 self.related_models = None
+                self._parent_key = None
                 self._owner.__dict__.pop(self.field_name, None)
             return
         proxy = cast("RelationProxy", related)
@@ -344,6 +355,7 @@ class Relation(Generic[T]):
             field=self._relation_field(),
         )
         self.related_models = None
+        self._parent_key = None
         self._owner.__dict__.pop(self.field_name, None)
 
     def add(self, child: "Model") -> None:
@@ -382,6 +394,11 @@ class Relation(Generic[T]):
                     self._unlink_replaced(previous=previous, new=child)
             self.related_models = child
             self._owner.__dict__[relation_name] = child
+            # ``is_proxy`` inlined for this hot path
+            if type(child) in ProxyTypes:
+                self._remember_parent_key(parent=child)
+            elif self._parent_key is not None:
+                self._parent_key = None
             return
         proxy = self._ensure_proxy()
         reindexed = False
@@ -520,6 +537,7 @@ class Relation(Generic[T]):
         if self._type == RelationType.PRIMARY:
             if self.related_models == child:
                 self.related_models = None
+                self._parent_key = None
                 del self._owner.__dict__[relation_name]
         else:
             position = self._find_existing(child)
@@ -544,8 +562,9 @@ class Relation(Generic[T]):
         if self._type == RelationType.PRIMARY and is_dead_proxy(
             value=self.related_models
         ):
-            self.related_models = None
-            self._owner.__dict__.pop(self.field_name, None)
+            if self._parent_key is None or not self._restore_parent():
+                self.related_models = None
+                self._owner.__dict__.pop(self.field_name, None)
         if self.related_models is None and self._type in (
             RelationType.REVERSE,
             RelationType.MULTIPLE,
@@ -581,6 +600,10 @@ class Relation(Generic[T]):
         )
         related = self.related_models
         if is_dead_proxy(value=related):
+            if self._parent_key is not None:
+                # the copy restores the parent on its first read, as the owner
+                copied.related_models = related
+                copied._parent_key = self._parent_key
             return copied
         if isinstance(related, RelationProxy):
             # the entries waiting to leave are left out without dropping them
@@ -598,8 +621,87 @@ class Relation(Generic[T]):
                 ]
             )
         elif related is not None:
-            copied.related_models = copy_value(related)
+            # the copy holds a parent the owner refers to weakly itself: the
+            # parent does not list the copy, so this is no reference cycle,
+            # and the copy keeps the parent's later key changes
+            copied.related_models = copy_value(referent(value=related))
         return copied
+
+    def _remember_parent_key(self, parent: "Model") -> None:
+        """
+        Keeps the key of ``parent``, held through a weak proxy, when this is a
+        foreign key relation (the side holding the columns): the parent holds
+        the owner and may be dropped first, and the owner keeps its foreign key
+        then (see ``get``). The reverse side of a one-to-one holds no column
+        and keeps no key.
+
+        :param parent: weak proxy to the parent
+        :type parent: Model
+        """
+        field = self._relation_field()
+        if not field.virtual:
+            self._parent_key = field.parent_key(parent=parent)
+
+    def _restore_parent(self) -> bool:
+        """
+        Replaces the weak proxy to a dropped parent with a key-only parent of
+        the remembered key, registered as for a row loaded from the database:
+        the owner holds the parent, and the parent lists the owner weakly::
+
+            author = await Author.objects.select_related("books").get()
+            book = author.books[0]
+            del author
+            book.author  # -> Author(id=1), key-only
+
+        :return: whether the parent was restored
+        :rtype: bool
+        """
+        field = self._relation_field()
+        try:
+            parent = field.construct_key_only_model(value=self._parent_key)
+        except RelationshipInstanceError:
+            # a key of another type, set with ``model_construct()``: read as
+            # None, as the dropped parent was before
+            self._parent_key = None
+            return False
+        field.register_relation(model=parent, child=referent(value=self._owner))
+        return True
+
+    def refresh_children_keys(self, field: "ForeignKeyField") -> None:
+        """
+        Passes the new key of the owner to the children this reverse relation
+        holds, so a child referring to the owner weakly keeps the current key
+        (see ``get``). Many-to-many relations hold no such children.
+
+        :param field: the owner's field of this reverse relation
+        :type field: ForeignKeyField
+        """
+        related = self.related_models
+        if related is None or self._type in (
+            RelationType.MULTIPLE,
+            RelationType.THROUGH,
+        ):
+            return
+        owner = referent(value=self._owner)
+        back_name = field.get_related_name()
+        key: Any = _UNSET
+        entries = (
+            list.__iter__(related) if isinstance(related, RelationProxy) else (related,)
+        )
+        for entry in entries:
+            # weak entries are children holding the owner themselves
+            if type(entry) in ProxyTypes:
+                continue
+            relation = entry._orm._relations.get(back_name)
+            if (
+                relation is not None
+                and type(relation.related_models) in ProxyTypes
+                and referent(value=relation.related_models) is owner
+            ):
+                if key is _UNSET:
+                    # read once, and only when a child refers to the owner
+                    key = relation._relation_field().parent_key(parent=owner)
+                relation._parent_key = key
 
     def __repr__(self) -> str:  # pragma no cover
         if self._pending is not None:

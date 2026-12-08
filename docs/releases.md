@@ -225,6 +225,10 @@
 
     A shallow copy holds the same related models, and making it does not change them, as the copy is not added to their relations. Relation edits through a shallow copy act on the shared related models; to edit relations independently use `model_copy(deep=True)`, which copies the related models too, each one once, and relates the copies to each other only. The values in `model_copy(update=...)` are assigned like attributes, so they are validated and a related model is set on both sides. A copy keeps the annotations added with `annotate()`. `copy.copy()` and `copy.deepcopy()` of a relation list (`author.books`) return a plain list. See [model_copy()](models/methods.md#model_copy).
 
+* **Setting `pk` updates the hash of the model**
+
+    `book.pk = 9` left the model hashed by its previous key, so `Book(id=9) in author.books` was false for the book in the list. Setting `pk` updates the hash and the relation cache like setting the key field itself.
+
 * **Changing the key of a copy no longer breaks the relation cache of the original**
 
     Changing the key of one instance of a row moved the relation cache entry of another instance with the same key, which made `book in author.books` false for the book still in the list. Only the entry of the instance in the list moves now.
@@ -238,6 +242,8 @@
 * **Dropped query results and their related models are freed right away** ([#2068](https://github.com/ormar-orm/ormar/issues/2068))
 
     The relation bookkeeping of each model held itself in a reference cycle, so a dropped model kept its related models alive until Python's cyclic garbage collector ran: `del author` after `select_related("books")` left all the books in memory until then. The back-references are weak now, and a dropped model, its relations and its related models are freed by reference counting as soon as the last reference to them is gone. Deep copies (`copy.deepcopy()`, `model_copy(deep=True)`) still hold each other strongly and wait for the collector. Pickling a relation list (`author.books`) gives a plain list of its models, like `copy.copy()`. The internal `relation` attribute of a relation list or its queryset proxy (`author.books.relation`) raises `ReferenceError` once the model that owns the relation is gone; the public methods behave as before.
+
+    A child the dropped parent held, e.g. `book = author.books[0]; del author`, keeps its foreign key: `book.author` reads a pk-only `Author` with the key the author had last, like a book loaded without `select_related()`, and `update()`, `upsert()`, `bulk_update()`, `model_dump()` and a FastAPI `response_model` keep it instead of writing or showing `None`. Holding a shallow copy of the book (`copy.copy()`, `model_copy()`) keeps its author alive.
 
 * **Rows of models without relations are built in one tight loop**
 

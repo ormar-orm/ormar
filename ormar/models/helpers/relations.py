@@ -102,6 +102,7 @@ def reset_relation_caches(model: type["Model"]) -> None:
     model._ordered_related_names = None
     model._related_fields = None
     model._related_field_map = None
+    model._referenced_fields = None
     model._through_names = None
     model._relation_field_names = None
     model._allowed_kwarg_names = None
