@@ -14,6 +14,7 @@
 * A parent and a child no longer hold each other, which only the cyclic garbage collector freed, when the foreign key is set to the parent that already lists the child (`Album(tracks=[track])` or `select_related("tracks")`, then `track.album = album`), or when a linked child is put into the parent's list by hand (`track.album = album; album.tracks.append(track)`): the list holds the child and `track.album` refers back weakly. Such a child, or one the list already holds, is listed once instead of twice; once the album is dropped, `track.album` reads a pk-only `Album`. `await album.tracks.add(Track(...))` keeps the new track listed.
 * Pickling a child given to its parent by its key, e.g. `Album(id=1, tracks=[{"id": 2}]).tracks[0]`, building a model from its dump and saving it with `bulk_create()` keep the album; it was `None`.
 * `TypeAdapter` and a FastAPI `response_model` give `null` for the `-1` placeholder of a required relation of a pk-only model, instead of dumping the placeholder with its relations.
+* `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, a many to many `tag.posts` no longer lists the post, and a deleted book is marked as not saved.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
 

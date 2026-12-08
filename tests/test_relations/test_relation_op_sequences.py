@@ -1544,14 +1544,6 @@ TWIN_MOVES = (
 )
 """Reason of the moves of a child row that other instance pairs link too."""
 
-CLEAR_KEEPS_LINKS = (
-    "clear() leaves the cleared items holding the owner in memory: reverse"
-    " children their foreign key, which no longer matches their row, many to"
-    " many items their list back; with keep_reversed=False the deleted"
-    " children stay held as saved"
-)
-"""Reason of the ``clear()`` operations."""
-
 OPS = (
     Op(
         name="init_child",
@@ -1719,11 +1711,15 @@ OPS = (
             ),
             (
                 "clear",
-                CLEAR_KEEPS_LINKS,
+                "clear() leaves instances it does not hold in the list linked:"
+                " twins of the owner still list the cleared children, and a child"
+                " put in the list by hand or by another twin is judged by its"
+                " foreign key in memory, not by its row",
             ),
             (
                 "clear_delete",
-                CLEAR_KEEPS_LINKS,
+                "clear(keep_reversed=False), like remove(keep_reversed=False), leaves"
+                " the deleted children holding the owner in their foreign key",
             ),
         )
     ),
@@ -2065,6 +2061,50 @@ REGRESSION_TRAILS = {
                     "students",
                     "remove",
                     Ref(model_name="Student", pk=2, twin=0),
+                ),
+            ),
+        ],
+    ),
+    "clear_unlinks_reverse_children": (
+        DATABASE,
+        [
+            *(
+                Step(
+                    op_name="add",
+                    args=(
+                        Ref(model_name="Album", pk=1, twin=0),
+                        "tracks",
+                        "add",
+                        Ref(model_name="Track", pk=pk, twin=0),
+                    ),
+                )
+                for pk in (1, 2)
+            ),
+            Step(
+                op_name="clear",
+                args=(Ref(model_name="Album", pk=1, twin=0), "tracks", "clear", None),
+            ),
+        ],
+    ),
+    "clear_unlinks_many_to_many_items": (
+        DATABASE,
+        [
+            Step(
+                op_name="add",
+                args=(
+                    Ref(model_name="Course", pk=1, twin=0),
+                    "students",
+                    "add",
+                    Ref(model_name="Student", pk=2, twin=0),
+                ),
+            ),
+            Step(
+                op_name="clear",
+                args=(
+                    Ref(model_name="Course", pk=1, twin=0),
+                    "students",
+                    "clear",
+                    None,
                 ),
             ),
         ],
