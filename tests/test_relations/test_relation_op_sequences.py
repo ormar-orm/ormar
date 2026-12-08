@@ -11,7 +11,9 @@ does not run yet; a fix enables it by deleting its ``disabled=`` line, or for
 the operations listed as ``(name, reason)`` pairs by blanking the reason.
 ``ORMAR_INVARIANT_OPS=reassign_twin_linked,unlink_twin_linked`` runs those
 disabled operations too, ``ORMAR_INVARIANT_OPS=all`` runs every operation,
-and ``ORMAR_INVARIANT_SEEDS=500`` runs more seeds.
+and ``ORMAR_INVARIANT_SEEDS=500`` runs more seeds. The defaults (30 memory and 10
+database seeds) keep the pull request CI short; the nightly
+``relation-invariants`` workflow runs 300 on every backend.
 
 Semantics the invariants encode:
 
@@ -76,8 +78,8 @@ MEMORY = "memory"
 DATABASE = "database"
 
 STEP_COUNT = 40
-MEMORY_SEEDS = int(os.getenv("ORMAR_INVARIANT_SEEDS", "100"))
-DATABASE_SEEDS = int(os.getenv("ORMAR_INVARIANT_SEEDS", "30"))
+MEMORY_SEEDS = int(os.getenv("ORMAR_INVARIANT_SEEDS", "30"))
+DATABASE_SEEDS = int(os.getenv("ORMAR_INVARIANT_SEEDS", "10"))
 REQUESTED_OPS = set(os.getenv("ORMAR_INVARIANT_OPS", "").split(","))
 
 POST_TAG = Post.ormar_config.model_fields["tags"].through
