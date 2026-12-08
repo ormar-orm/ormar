@@ -250,7 +250,7 @@ Highlights:
 
     Changing the key of one instance of a row moved the relation cache entry of another instance with the same key, which made `book in author.books` false for the book still in the list. Only the entry of the instance in the list moves now.
 
-* **Key-only models can be pickled**
+* **Key-only models can be pickled** ([#2084](https://github.com/ormar-orm/ormar/pull/2084))
 
     `pickle.dumps()` of a model holding only its primary key raised `AttributeError: __pydantic_private__`: a parent given by its key (`Track(album=8).album`), or a child given as a key or as a dict of its key (`Album(tracks=[{"id": 2}]).tracks[0]`). Such a model is now pickled as it is dumped, and loads back as a key-only model.
 
