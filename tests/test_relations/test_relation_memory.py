@@ -16,6 +16,7 @@ import weakref
 from typing import Any, Awaitable, Callable, ForwardRef, Optional
 
 import pytest
+from pydantic import TypeAdapter
 
 import ormar
 from ormar.queryset.queries.prefetch_query import Node
@@ -448,6 +449,16 @@ async def model_copy() -> tuple:
     return (author, author.model_copy())
 
 
+async def copy_copy_of_child() -> tuple:
+    author = await Author.objects.select_related("books").get()
+    return (author, copy.copy(author.books[0]))
+
+
+async def model_copy_of_child() -> tuple:
+    author = await Author.objects.select_related("books").get()
+    return (author, author.books[0].model_copy())
+
+
 async def copy_deepcopy() -> tuple:
     author = await Author.objects.select_related("books").get()
     return (author, copy.deepcopy(author))
@@ -515,6 +526,8 @@ async def model_copy_deep() -> tuple:
         pytest.param(model_dump_json, id="model-dump-json"),
         pytest.param(copy_copy, id="copy-copy"),
         pytest.param(model_copy, id="model-copy"),
+        pytest.param(copy_copy_of_child, id="copy-copy-of-child"),
+        pytest.param(model_copy_of_child, id="model-copy-of-child"),
     ],
 )
 async def test_dropped_graph_is_freed_without_the_cyclic_gc(
@@ -537,6 +550,95 @@ async def test_dropped_graph_is_freed_without_the_cyclic_gc(
     assert refs
     assert alive == []
     assert garbage == []
+
+
+async def restored_reverse_fk() -> Any:
+    author = await Author.objects.select_related("books").get()
+    return author.books[0]
+
+
+async def restored_reverse_non_null_fk() -> Any:
+    publisher = await Publisher.objects.select_related("editions").get()
+    return publisher.editions[0]
+
+
+async def restored_one_to_one() -> Any:
+    owner = await Owner.objects.select_related("passport").get()
+    return owner.passport
+
+
+async def restored_self_reference() -> Any:
+    category = await Category.objects.select_related("children").get(id=1)
+    return category.children[0]
+
+
+async def restored_to_field() -> Any:
+    country = await Country.objects.select_related("cities").get()
+    return country.cities[0]
+
+
+async def restored_composite_fk() -> Any:
+    order = await Order.objects.select_related("lines").get()
+    return order.lines[0]
+
+
+async def restored_after_key_change() -> Any:
+    author = await Author.objects.select_related("books").get()
+    author.id = 5
+    return author.books[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(restored_reverse_fk, id="reverse-fk"),
+        pytest.param(restored_reverse_non_null_fk, id="reverse-non-null-fk"),
+        pytest.param(restored_one_to_one, id="one-to-one"),
+        pytest.param(restored_self_reference, id="self-reference"),
+        pytest.param(restored_to_field, id="to-field"),
+        pytest.param(restored_composite_fk, id="composite-fk"),
+        pytest.param(restored_after_key_change, id="key-changed"),
+    ],
+)
+async def test_restored_parent_is_freed_without_the_cyclic_gc(
+    build: Callable[[], Awaitable[Any]],
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await seed_rows()
+            gc.collect()
+            gc.disable()
+            try:
+                child = await build()
+                parent_field = next(
+                    name
+                    for name, field in child.ormar_config.model_fields.items()
+                    if field.is_relation and not field.virtual
+                )
+                restored = getattr(child, parent_field)
+                is_key_only = restored.__pk_only__
+                refs = tracked_refs(roots=(child,))
+                del child, restored
+                alive = alive_type_names(refs=refs)
+                garbage = ormar_garbage_type_names()
+            finally:
+                gc.enable()
+
+    assert is_key_only
+    assert alive == []
+    assert garbage == []
+
+
+# a many-to-many list keeps the weak entry of a dropped model, which the
+# serializer used by pydantic-core and FastAPI cannot read, so it gives None;
+# this changes with the fix that drops dead entries when the list is read
+def test_many_to_many_list_of_a_dropped_model_serializes_as_none() -> None:
+    post = Post(id=1)
+    Tag(id=1, posts=[post])
+    gc.collect()
+
+    assert TypeAdapter(Post).dump_python(post, mode="json") == {"id": 1, "tags": None}
 
 
 # deep copies hold each other strongly on purpose (#2065), so a copied graph
@@ -647,10 +749,14 @@ async def test_relation_proxy_of_dropped_owner_cannot_query(
     [
         pytest.param(len, ROWS, id="len"),
         pytest.param(lambda books: books[0].id, 1, id="item-field"),
-        pytest.param(lambda books: books[0].author, None, id="item-dropped-owner"),
+        pytest.param(
+            lambda books: (books[0].author.id, books[0].author.__pk_only__),
+            (1, True),
+            id="item-dropped-owner",
+        ),
         pytest.param(
             lambda books: books[0].model_dump(),
-            {"id": 1, "title": "book", "author": None},
+            {"id": 1, "title": "book", "author": {"id": 1}},
             id="item-dump",
         ),
     ],

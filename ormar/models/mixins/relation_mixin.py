@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
 from ormar import BaseField, ForeignKeyField
+from ormar.fields.relation_kind import REVERSE_FOREIGN_KEY, REVERSE_ONE_TO_ONE
 from ormar.models.traversal import (
     DEFAULT_FOLLOW_DEPTH,
     NO_ANCESTORS,
@@ -24,6 +25,7 @@ class RelationMixin:
         _deferred_relation_names: Optional[frozenset[str]]
         _related_fields: Optional[list]
         _related_field_map: Optional[dict[str, ForeignKeyField]]
+        _referenced_fields: Optional[frozenset[str]]
         get_name: Callable
 
     @classmethod
@@ -85,6 +87,30 @@ class RelationMixin:
             field_map = {field.name: field for field in cls.extract_related_fields()}
             cls._related_field_map = field_map
         return field_map
+
+    @classmethod
+    def extract_referenced_fields(cls) -> frozenset[str]:
+        """
+        Returns the fields foreign keys pointing at the model store: its
+        primary key fields (and ``pk``) and the fields ``to_field`` foreign
+        keys reference. Setting one passes the new key to the loaded children
+        (see ``RelationsManager.refresh_children_keys``). Cached in
+        cls._referenced_fields and reset together with cls._related_fields::
+
+            Country.extract_referenced_fields()  # -> {"pk", "id", "iso"}
+
+        :return: names of the referenced fields
+        :rtype: frozenset[str]
+        """
+        referenced = cls._referenced_fields
+        if referenced is None:
+            names = {"pk", *cls.ormar_config.pk.fields}
+            for field in cls.extract_related_fields():
+                if field.kind in (REVERSE_FOREIGN_KEY, REVERSE_ONE_TO_ONE):
+                    names.update(field.link.source_fields())
+            referenced = frozenset(names)
+            cls._referenced_fields = referenced
+        return referenced
 
     @classmethod
     def extract_through_names(cls) -> set[str]:

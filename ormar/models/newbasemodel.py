@@ -520,26 +520,74 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: None
         :rtype: None
         """
-        prev_hash = hash(self)
-        if name in self.ormar_config.pk.fields:
-            self.remember_persisted_key()
-
+        # a frozenset with at least ``pk`` in it, so ``or`` skips the call
+        referenced = type(self)._referenced_fields or self.extract_referenced_fields()
+        if name in referenced:
+            self._set_referenced_field(name=name, value=value)
+            return
+        # other fields change the hash only while the key is not set
+        prev_hash = hash(self) if self.pk is None else None
         if hasattr(self, name):
             object.__setattr__(self, name, value)
         else:
             # let pydantic handle errors for unknown fields
             super().__setattr__(name, value)
+        if name in self.ormar_config.model_fields:
+            self.__setattr_fields__.add(name)
+        if prev_hash is not None:
+            self._rehash(prev_hash=prev_hash)
 
+    def _set_referenced_field(self, name: str, value: Any) -> None:
+        """
+        Sets a field foreign keys pointing at the model store (its key or a
+        ``to_field`` target, see ``extract_referenced_fields``): updates the
+        hash, and passes a changed key to the children that refer to this
+        model weakly (see ``Relation.get``).
+
+        :param name: name of the field
+        :type name: str
+        :param value: value of the field
+        :type value: Any
+        """
+        key_fields = self.ormar_config.pk.fields
+        is_key = name in key_fields or name == "pk"
+        if name in key_fields:
+            self.remember_persisted_key()
+        previous = self.__dict__.get(name)
+        # a ``to_field`` target is in the hash only while the key is not set
+        prev_hash = hash(self) if is_key or self.pk is None else None
+
+        # ``pk`` and the fields have descriptors
+        object.__setattr__(self, name, value)
         if name in self.ormar_config.model_fields:
             self.__setattr_fields__.add(name)
 
-        # In this case, the hash could have changed, so update it
-        if name in self.ormar_config.pk.fields or self.pk is None:
-            object.__setattr__(self, "__cached_hash__", None)
-            new_hash = hash(self)
+        # ``__dict__`` is read again, as ``validate_assignment`` replaces it;
+        # ``pk`` itself is not in it, its change shows in the hash
+        current = self.__dict__.get(name)
+        if name != "pk" and current == previous and self.pk is not None:
+            return
+        key_changed = prev_hash is not None and self._rehash(prev_hash=prev_hash)
+        # a model without registered relations holds no children
+        if (key_changed or current != previous) and self._orm._relations:
+            self._orm.refresh_children_keys()
 
-            if prev_hash != new_hash:
-                self._update_relation_cache(prev_hash, new_hash)
+    def _rehash(self, prev_hash: int) -> bool:
+        """
+        Recomputes the hash after a change that may have changed it, and moves
+        the entries of this model in the relation caches when it did.
+
+        :param prev_hash: hash before the change
+        :type prev_hash: int
+        :return: whether the hash changed
+        :rtype: bool
+        """
+        object.__setattr__(self, "__cached_hash__", None)
+        new_hash = hash(self)
+        if prev_hash == new_hash:
+            return False
+        self._update_relation_cache(prev_hash, new_hash)
+        return True
 
     def __getattr__(self, item: str) -> Any:
         """
