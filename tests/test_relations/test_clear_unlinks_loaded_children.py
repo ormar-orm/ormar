@@ -1,4 +1,5 @@
 import gc
+import weakref
 from typing import Any, NamedTuple, Optional
 
 import pytest
@@ -278,3 +279,12 @@ async def test_reload_after_dropped_child_keeps_row_order() -> None:
             loaded = await album.tracks.all()
             assert [track.title for track in loaded] == ["1", "2", "3", "4", "5"]
             assert [track.title for track in album.tracks] == ["1", "2", "3", "4", "5"]
+
+
+def test_position_of_dead_weak_proxy_is_none() -> None:
+    album = Album(id=1, name="a")
+    track = Track(id=1, title="t", album=album)
+    dead = weakref.proxy(track)
+    del track
+    gc.collect()
+    assert album.tracks.position_of(item=dead) is None
