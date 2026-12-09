@@ -8,15 +8,26 @@
 
     After `update_forward_refs()` the pydantic field of a foreign key declared with a `ForwardRef` is the one a foreign key to a concrete model gets: `Union[<key type>, Target, PkOnlyTarget]`, plus `None` when nullable. Its JSON and OpenAPI schema changes from `{"$ref": "Target"}` to `anyOf` of the key, the target and its key-only model, so clients generated from the old schema see the new type. FastAPI responses of such a model now list the related model's back-reference, as they already did for concrete foreign keys.
 
+* **Validators of a model see a foreign key given as a bare key as the key**
+
+    For `Item(box=3)`, the `mode="before"` model validators of `Item` and the field validators of `box` now receive the key itself instead of a key-only `Box`. A dict with only the key (`Item(box={"id": 3})`) still gives them the pydantic key-only model of the field (`PkOnlyBox`), as before. The relation is set after validation in both cases.
+
+    ```python
+    @pydantic.field_validator("box")
+    @classmethod
+    def check_box(cls, value):
+        return value  # Item(box=3): 3 (was a key-only Box)
+    ```
+
 ### 🐛 Fixes
 
-* **A foreign key declared with a `ForwardRef` takes a dict with only the key**
+* **A foreign key declared with a `ForwardRef` takes a dict with only the key** ([#2061](https://github.com/ormar-orm/ormar/issues/2061))
 
-    `Node(parent={"id": 1})`, `model_validate()`, `model_validate_json()`, a FastAPI request and `Node(**node.model_dump())` raised `ValidationError` (`Field required`) when the related model had required fields. They build a key-only related model now, as for a concrete foreign key.
+    `Node(parent={"id": 1})`, `model_validate()`, `model_validate_json()`, a FastAPI request and `Node(**node.model_dump())` raised `ValidationError` (`Field required`) when the related model had required fields. They build a key-only related model now, as for a concrete foreign key. This removes the limitation the 0.31.0 notes left open for a required foreign key to the model itself.
 
 * **A foreign key given as a bare key does not run the related model's validators**
 
-    `Item(box=9)`, `model_validate_json('{"box": 9}')`, dump and init, and unpickling ran the validators of `Box` on the key-only `Box`, so a `model_validator` that needs other fields of `Box` raised `ValidationError`. The key is validated as the key and the key-only `Box` is built after validation, so validators of `Item` see the key itself (`9`) where they saw a key-only `Box` before. A full `Box` passed by you is still validated.
+    `Item(box=9)`, `model_validate_json('{"box": 9}')`, dump and init, and unpickling ran the validators of `Box` on the key-only `Box`, so a `model_validator` that needs other fields of `Box` raised `ValidationError`. The key is validated as the key and the key-only `Box` is built after validation (see the breaking changes for what validators of `Item` see). A full `Box` passed by you is still validated.
 
 ## 0.31.0
 

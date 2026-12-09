@@ -29,6 +29,7 @@ from ormar.fields.link import (
     ColumnPair,
     RelationLink,
     column_value,
+    key_from_json,
     key_parts,
     qualified_fk_reference,
 )
@@ -864,8 +865,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         return [
             self.expand_relationship(  # type: ignore
-                # a key of several columns given as a JSON list
-                value=tuple(val) if val.__class__ is list else val,
+                value=key_from_json(value=val),
                 child=child,
                 to_register=to_register,
             )
@@ -1070,7 +1070,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :rtype: Any
         """
         value_type = self.target_value_type()
-        if value_type == uuid.UUID and isinstance(value, str):  # pragma: nocover
+        if value_type == uuid.UUID and isinstance(value, str):
             value = uuid.UUID(value)
         if not isinstance(value, value_type):
             raise RelationshipInstanceError(
@@ -1129,10 +1129,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             or not self.validates_key(owner=child.__class__)
         ):
             return self.expand_relationship(value=value, child=child, to_register=False)
-        if value_class is list:
-            # a key of several columns given as a JSON list
-            value = tuple(value)
-        return self.checked_key(value=value)
+        return self.checked_key(value=key_from_json(value=value))
 
     def target_value_of(self, related: Any) -> Any:
         """
@@ -1372,9 +1369,8 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             if to_register:
                 self.register_relation(model=value, child=cast("Model", child))
             return value
-        if value.__class__ is list and self.kind.holds_columns:
-            # a key of several columns given as a JSON list
-            value = tuple(value)
+        if self.kind.holds_columns:
+            value = key_from_json(value=value)
         return self._constructor_dispatch.get(
             value.__class__.__name__, self._construct_model_from_pk
         )(value, child, to_register)
