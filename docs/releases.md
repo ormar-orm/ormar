@@ -14,6 +14,10 @@
 
     `Node(parent={"id": 1})`, `model_validate()`, `model_validate_json()`, a FastAPI request and `Node(**node.model_dump())` raised `ValidationError` (`Field required`) when the related model had required fields. They build a key-only related model now, as for a concrete foreign key.
 
+* **A foreign key given as a bare key does not run the related model's validators**
+
+    `Item(box=9)`, `model_validate_json('{"box": 9}')`, dump and init, and unpickling ran the validators of `Box` on the key-only `Box`, so a `model_validator` that needs other fields of `Box` raised `ValidationError`. The key is validated as the key and the key-only `Box` is built after validation, so validators of `Item` see the key itself (`9`) where they saw a key-only `Box` before. A full `Box` passed by you is still validated.
+
 ## 0.31.0
 
 Highlights:

@@ -135,6 +135,30 @@ class Item(ormar.Model):
     box: Box = ormar.ForeignKey(Box, nullable=False, related_name="items")
 
 
+class Parcel(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="backref_parcels")
+
+    id: int = ormar.Integer(primary_key=True)
+    crate = ormar.ForeignKey(
+        ForwardRef("Crate"), nullable=False, related_name="parcels"
+    )
+
+
+class Crate(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="backref_crates")
+
+    id: int = ormar.Integer(primary_key=True)
+
+    @pydantic.model_validator(mode="after")
+    def require_validated_parcels(self) -> "Crate":
+        if not self.__dict__.get("parcels"):
+            raise ValueError("validated crate has no parcels")
+        return self
+
+
+Parcel.update_forward_refs()
+
+
 create_test_database = init_tests(base_ormar_config)
 
 
@@ -324,3 +348,64 @@ def test_reverse_relation_keeps_strong_reference_to_child():
     shelf, (note,) = add_forward_then_reverse()
 
     assert shelf.notes[0] is note
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda: Item(id=2, box=9), id="init-key"),
+        pytest.param(lambda: Item(id=2, box={"id": 9}), id="init-key-dict"),
+        pytest.param(
+            lambda: Item.model_validate_json('{"id": 2, "box": 9}'),
+            id="model-validate-json-key",
+        ),
+        pytest.param(lambda: Item(**Item(id=2, box=9).model_dump()), id="dump-init"),
+        pytest.param(
+            lambda: pickle.loads(pickle.dumps(Item(id=2, box=9))), id="pickle"
+        ),
+    ],
+)
+def test_key_of_validated_model_skips_its_validators(build: Callable[[], Item]):
+    item = build()
+
+    assert (item.box.id, item.box.__pk_only__, item.box.items[0].id) == (9, True, 2)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda: Parcel(id=2, crate=9), id="init-key"),
+        pytest.param(lambda: Parcel(id=2, crate={"id": 9}), id="init-key-dict"),
+        pytest.param(
+            lambda: Parcel.model_validate_json('{"id": 2, "crate": 9}'),
+            id="model-validate-json-key",
+        ),
+        pytest.param(
+            lambda: Parcel(**Parcel(id=2, crate=9).model_dump()), id="dump-init"
+        ),
+    ],
+)
+def test_key_of_validated_forward_ref_model_skips_its_validators(
+    build: Callable[[], Parcel],
+):
+    parcel = build()
+
+    assert (parcel.crate.id, parcel.crate.__pk_only__) == (9, True)
+
+
+def test_validated_forward_ref_model_runs_its_validators():
+    with pytest.raises(
+        pydantic.ValidationError, match="validated crate has no parcels"
+    ):
+        Parcel(id=2, crate=Crate(id=9))
+
+
+def test_validated_forward_ref_model_with_parcels():
+    crate = Crate(id=9, parcels=[{"id": 2}])
+
+    assert [parcel.id for parcel in crate.parcels] == [2]
+
+
+def test_key_of_wrong_type_is_refused():
+    with pytest.raises(ormar.exceptions.RelationshipInstanceError):
+        Item(id=2, box="x")

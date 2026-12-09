@@ -1045,7 +1045,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                     # still counts as set
                     deferred_relations[k] = v
                     v = None
-                v = model_fields[k].expand_relationship(v, self, to_register=False)
+                v = cast(ForeignKeyField, model_fields[k]).value_to_validate(
+                    value=v, child=self
+                )
             if has_json and k in json_fields:
                 v = encode_json(v)
             if has_bytes and k in bytes_fields and v is not None:

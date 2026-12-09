@@ -411,6 +411,29 @@ def test_one_to_one_to_a_composite_key_is_unique():
     assert ("order_tenant_id", "order_order_no") in unique_sets
 
 
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda: OrderLine(qty=1, order=[1, 7]), id="init"),
+        pytest.param(
+            lambda: OrderLine.model_validate_json('{"order": [1, 7]}'), id="json"
+        ),
+        pytest.param(
+            lambda: set_order(line=OrderLine(qty=1), order=[1, 7]), id="setattr"
+        ),
+    ],
+)
+def test_composite_key_given_as_list(build):
+    order = build().order
+
+    assert (order.pk, order.__pk_only__) == ((1, 7), True)
+
+
+def set_order(line: OrderLine, order: list) -> OrderLine:
+    setattr(line, "order", order)
+    return line
+
+
 def test_columns_need_a_foreign_key_to_several_columns():
     with pytest.raises(ModelDefinitionError, match="name="):
 

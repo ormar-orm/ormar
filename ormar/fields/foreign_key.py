@@ -10,6 +10,7 @@ from typing import (
     Optional,
     Union,
     cast,
+    get_args,
     overload,
 )
 
@@ -921,20 +922,18 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :return: (if needed) registered Model
         :rtype: Model
         """
-        key_only_model = None
         if self.is_key_only_dict(value=value):
             key_only_model = self.to_key_only(**value)
-            model = cast(
-                "Model",
-                self.to._internal_construct(_pk_only=True, _excluded=None, **value),
-            )
-        else:
-            model = self.to(
-                **self.with_required_back_reference(value=value, parent=child)
-            )
+            if to_register:
+                model = self.to._internal_construct(
+                    _pk_only=True, _excluded=None, **value
+                )
+                self.register_relation(model=cast("Model", model), child=child)
+            return key_only_model
+        model = self.to(**self.with_required_back_reference(value=value, parent=child))
         if to_register:
             self.register_relation(model=model, child=child)
-        return key_only_model if key_only_model is not None else model
+        return model
 
     def with_required_back_reference(self, value: dict, parent: "Model") -> dict:
         """
@@ -1056,7 +1055,20 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         if isinstance(value, self.to_key_only):
             values = {field: getattr(value, field) for field in self.target_fields()}
-            return key_only_instance(target=self.to, values=values)
+        else:
+            values = self.target_values(value=self.checked_key(value=value))
+        return key_only_instance(target=self.to, values=values)
+
+    def checked_key(self, value: Any) -> Any:
+        """
+        Checks that a raw key matches the type of the referenced field(s).
+
+        :param value: value of a related pk / fk column
+        :type value: Any
+        :raises RelationshipInstanceError: if value does not match the pk type
+        :return: the key, a string converted for a UUID key
+        :rtype: Any
+        """
         value_type = self.target_value_type()
         if value_type == uuid.UUID and isinstance(value, str):  # pragma: nocover
             value = uuid.UUID(value)
@@ -1066,7 +1078,61 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
                 f"is of type {value_type} "
                 f"while {type(value)} passed as a parameter."
             )
-        return key_only_instance(target=self.to, values=self.target_values(value=value))
+        return value
+
+    def validates_key(self, owner: type[Union["Model", "NewBaseModel"]]) -> bool:
+        """
+        Checks if the pydantic field of a foreign key accepts a key of the
+        related model, as fields declared on a model do (their type is the
+        key, the related model or its key-only model). Fields added to a
+        through model of a many to many relation accept only the model.
+
+        :param owner: model that holds the field
+        :type owner: type[Union[Model, NewBaseModel]]
+        :return: whether a key can be validated for the field
+        :rtype: bool
+        """
+        cached = self.__dict__.get("validates_key_cache")
+        if cached is not None and cached[0] is self.to_key_only:
+            return cached[1]
+        validates = self.kind.holds_columns and self.to_key_only in get_args(
+            owner.model_fields[self.name].annotation
+        )
+        self.__dict__["validates_key_cache"] = (self.to_key_only, validates)
+        return validates
+
+    def value_to_validate(
+        self, value: Any, child: Union["Model", "NewBaseModel"]
+    ) -> Any:
+        """
+        Turns a value passed for the relation into the one pydantic validates
+        before the relation is registered. A key of a foreign key is validated
+        as the key itself, so the related model and its validators are not
+        involved; registration builds the key-only related model afterwards.
+        Other values are expanded into related models (a dict holding only
+        the key into the key-only model of the field).
+
+        :param value: value passed for the relation
+        :type value: Any
+        :param child: model the relation is set on
+        :type child: Union[Model, NewBaseModel]
+        :raises RelationshipInstanceError: if a key does not match the pk type
+        :return: value to validate
+        :rtype: Any
+        """
+        value_class = value.__class__
+        if (
+            value is None
+            or value_class is self.to
+            or value_class is dict
+            or value_class is self.to_key_only
+            or not self.validates_key(owner=child.__class__)
+        ):
+            return self.expand_relationship(value=value, child=child, to_register=False)
+        if value_class is list:
+            # a key of several columns given as a JSON list
+            value = tuple(value)
+        return self.checked_key(value=value)
 
     def target_value_of(self, related: Any) -> Any:
         """
