@@ -74,6 +74,10 @@ class RelationsManager:
         ``field`` is the reverse side (``album.tracks = [track]`` lists the
         track in ``album.tracks`` before the track refers to the album).
 
+        A reverse foreign key list that holds ``child`` already (``Album(
+        tracks=[track])`` or ``select_related("tracks")``, then ``track.album =
+        album``) keeps holding it, and ``child`` refers back weakly instead.
+
         :param parent: parent model on which relation should be registered
         :type parent: Model
         :param child: child model to register
@@ -83,10 +87,11 @@ class RelationsManager:
         """
         back_relation = parent._orm._get(field.get_related_name())
         owner_relation = child._orm._get(field.name)
+        held = False
         if back_relation is not None and not field.virtual:
-            back_relation.add(child=child, weak=True)
+            held = back_relation.add(child=child, weak=True) and not field.is_multi
         if owner_relation is not None:
-            owner_relation.add(child=parent)
+            owner_relation.add(child=parent, weak=held)
         if back_relation is not None and field.virtual:
             back_relation.add(child=child, weak=True)
 

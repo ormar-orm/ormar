@@ -22,6 +22,8 @@ else:
 
 # set of the weak proxy types, for a hashed membership check per entry
 WEAK_PROXY_TYPES = frozenset(ProxyTypes)
+# marks a linked child added by hand that the list lists already
+LISTED = object()
 
 
 def unhashable_entry(entry: Any) -> TypeError:
@@ -146,23 +148,28 @@ class RelationProxy(Generic[T], list[T]):
         """
         entry = self._hand_added_entry(entry=item)
         try:
-            self._append_entry(item=entry)
+            self._append_entry(item=entry, by_hand=True)
         except ReferenceError:
             # a dead entry has no key to index; the next read drops it
             list.append(self, entry)
         self._hand_edited(before=None)
 
-    def _append_entry(self, item: Any) -> None:
+    def _append_entry(self, item: Any, by_hand: bool = False) -> None:
         """
         Appends the entry of a child to the list and gives its row a key when
         the row is not listed yet. Used by the relation itself; ``append`` is
-        the same edit made by hand.
+        the same edit made by hand, which appends nothing for a linked child
+        the list lists already (see ``_held_by_hand``).
 
         :param item: model, or weak proxy to one, to list
         :type item: Any
+        :param by_hand: whether the entry is appended by hand
+        :type by_hand: bool
         """
         position = list.__len__(self)
         if self._relation_cache.setdefault(item.__hash__(), position) != position:
+            if by_hand and self._held_by_hand(child=item):
+                return
             self._may_repeat = True
         list.append(self, item)
 
@@ -177,9 +184,10 @@ class RelationProxy(Generic[T], list[T]):
         :raises TypeError: when an entry has no hash, the list stays as it was
         """
         if isinstance(index, slice):
-            value = self._hand_added(entries=value)
+            value = self._hand_added(entries=value, once=False)
         else:
             value = self._hand_added_entry(entry=value)
+            self._held_by_hand(child=value)
         self._edit(change=lambda: list.__setitem__(self, index, value))
 
     def __delitem__(self, index: Any) -> None:
@@ -202,7 +210,8 @@ class RelationProxy(Generic[T], list[T]):
         :raises TypeError: when ``item`` has no hash, the list stays as it was
         """
         entry = self._hand_added_entry(entry=item)
-        self._edit(change=lambda: list.insert(self, index, entry))
+        if not self._held_by_hand(child=entry):
+            self._edit(change=lambda: list.insert(self, index, entry))
 
     def extend(self, items: Iterable["T"]) -> None:
         """
@@ -212,7 +221,7 @@ class RelationProxy(Generic[T], list[T]):
         :type items: Iterable[T]
         :raises TypeError: when an entry has no hash, the list stays as it was
         """
-        entries = self._hand_added(entries=items)
+        entries = self._hand_added(entries=items, once=True)
         self._edit(change=lambda: list.extend(self, entries))
 
     def __iadd__(self, items: Iterable["T"]) -> Self:  # type: ignore[override,misc]
@@ -225,7 +234,7 @@ class RelationProxy(Generic[T], list[T]):
         :return: this list
         :rtype: RelationProxy
         """
-        entries = self._hand_added(entries=items)
+        entries = self._hand_added(entries=items, once=True)
         self._edit(change=lambda: list.extend(self, entries))
         return self
 
@@ -260,7 +269,7 @@ class RelationProxy(Generic[T], list[T]):
         """
         self._edit(change=lambda: list.sort(self, key=key, reverse=reverse))
 
-    def _hand_added(self, entries: Iterable[Any]) -> list:
+    def _hand_added(self, entries: Iterable[Any], once: bool) -> list:
         """
         Takes the entries added to the list by hand. Each must have a hash
         before it is listed, so an entry without one (e.g. a dict) raises and
@@ -272,17 +281,25 @@ class RelationProxy(Generic[T], list[T]):
         too once its model is freed (see ``Relation._weak_entry``); a dead one
         is noted to leave the list on the next read of the relation.
 
+        A child linked to the owner is taken by the list (see
+        ``_held_by_hand``); with ``once`` a child it listed weakly is not
+        added again.
+
         :param entries: entries to list
         :type entries: Iterable[Any]
+        :param once: leave out the children the list listed already
+        :type once: bool
         :raises TypeError: when an entry has no hash
         :return: the entries to list, weak ones of this relation
         :rtype: list
         """
         # inlined ``_hand_added_entry``: a call per entry slows ``extend`` ~20%
         taken = list(entries)
+        cache = self._relation_cache
+        listed = False
         for position, entry in enumerate(taken):
             try:
-                entry.__hash__()
+                key = entry.__hash__()
             except ReferenceError:
                 self._note_dead_entry()
                 continue
@@ -290,6 +307,11 @@ class RelationProxy(Generic[T], list[T]):
                 raise unhashable_entry(entry=entry) from None
             if type(entry) in WEAK_PROXY_TYPES:
                 taken[position] = self._rewrapped(entry=entry)
+            elif key in cache and self._held_by_hand(child=entry) and once:
+                taken[position] = LISTED
+                listed = True
+        if listed:
+            return [entry for entry in taken if entry is not LISTED]
         return taken
 
     def _hand_added_entry(self, entry: Any) -> Any:
@@ -312,6 +334,47 @@ class RelationProxy(Generic[T], list[T]):
         if type(entry) in WEAK_PROXY_TYPES:
             return self._rewrapped(entry=entry)
         return entry
+
+    def _held_by_hand(self, child: Any) -> bool:
+        """
+        Takes ``child``, listed already and added again by hand while its
+        foreign key holds the owner (``track.album = album``, then
+        ``album.tracks.append(track)``), from the list side, as ``_hold``
+        does: the list holds the child and the key refers back weakly, so the
+        two do not hold each other.
+
+        :param child: entry added by hand
+        :type child: Any
+        :return: whether the list listed ``child`` weakly and holds it now, so
+            the edit lists it no more
+        :rtype: bool
+        """
+        if type(child) in WEAK_PROXY_TYPES:
+            return False
+        index = self._relation_cache.get(child.__hash__())
+        if index is None or getattr(child, "__dict__", {}).get(
+            self.related_field_name
+        ) is not referent(value=self._owner):
+            return False
+        listed = list.__getitem__(self, index)
+        self._hold(child=child)
+        return listed is not child and referent(value=listed) is child
+
+    def _hold(self, child: "T") -> None:
+        """
+        Registers the link of ``child`` from the owner's side, as
+        ``album.tracks = [track]`` does: the list holds ``child`` (a weak entry
+        of it becomes strong) and its foreign key refers back weakly.
+
+        :param child: child linked to the owner
+        :type child: T
+        """
+        owner = referent(value=self._owner)
+        owner._orm.add(
+            parent=child,
+            child=owner,
+            field=owner.ormar_config.model_fields[self.field_name],
+        )
 
     def _note_dead_entry(self) -> None:
         """
@@ -993,6 +1056,7 @@ class RelationProxy(Generic[T], list[T]):
             # marks the child as unsaved
             check_exists = not item.saved
             setattr(item, relation_name, self._owner)
+            self._hold(child=item)
             await item.upsert(__force_save__=check_exists)
         await self._owner.signals.post_relation_add.send(
             sender=self._owner.__class__,
