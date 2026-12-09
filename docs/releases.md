@@ -6,7 +6,7 @@
 
 * **A ForwardRef foreign key has the same pydantic annotation and JSON/OpenAPI schema as a concrete one**
 
-    After `update_forward_refs()` the pydantic field of a foreign key declared with a `ForwardRef` is the one a foreign key to a concrete model gets: `Union[<key type>, Target, PkOnlyTarget]`, plus `None` when nullable. Its JSON and OpenAPI schema changes from `{"$ref": "Target"}` to `anyOf` of the key, the target and its key-only model, so clients generated from the old schema see the new type. FastAPI responses of such a model now list the related model's back-reference, as they already did for concrete foreign keys.
+    After `update_forward_refs()` the pydantic field of a foreign key declared with a `ForwardRef` is the one a foreign key to a concrete model gets: `Union[Target, <key type>, PkOnlyTarget]`, plus `None` when nullable. Its JSON and OpenAPI schema changes from `{"$ref": "Target"}` to `anyOf` of the target, the key and its key-only model, so clients generated from the old schema see the new type. FastAPI responses of such a model now list the related model's back-reference, as they already did for concrete foreign keys.
 
 * **Validators of a model see a foreign key given as a bare key as the key**
 
@@ -21,7 +21,7 @@
 
 * **A many to many field and a through model's foreign keys have the same pydantic annotation and JSON/OpenAPI schema as other relations**
 
-    A many to many field (one declared with a `ForwardRef` too) is now `Union[A, list[A]]` with `A = Union[<key type>, Target, PkOnlyTarget]`, as a reverse foreign key already was, so its schema is `anyOf` of the key, the target, its key-only model and an array of those three, instead of separate arrays of `Target` and of `PkOnlyTarget`. The foreign keys ormar adds to a through model are `Optional[Union[<key type>, Target, PkOnlyTarget]]` like any foreign key, instead of `Optional[Target]`. Through models are not part of the schema of the models that use them, so this shows only where a through model is used on its own.
+    A many to many field (one declared with a `ForwardRef` too) is now `Union[A, list[A]]` with `A = Union[Target, <key type>, PkOnlyTarget]`, as a reverse foreign key already was, so its schema is `anyOf` of the target, the key, its key-only model and an array of those three, instead of separate arrays of `Target` and of `PkOnlyTarget`. The foreign keys ormar adds to a through model are `Optional[Union[Target, <key type>, PkOnlyTarget]]` like any foreign key, instead of `Optional[Target]`. Through models are not part of the schema of the models that use them, so this shows only where a through model is used on its own. Every relation now lists the related model first, then the key and the key-only model, in its annotation and in `anyOf` (it was the key first): related models are the most common value and are validated faster when tried first; the order changes no validation result.
 
 * **Validators of a model see keys in a relation list as keys**
 

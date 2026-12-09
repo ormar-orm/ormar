@@ -31,7 +31,7 @@ def populate_m2m_params_based_on_to_model(
     """
     Based on target to model to which relation leads to populates the type of the
     pydantic field to use and type of the target column field. The field takes
-    what a foreign key to the model takes (its key, the model or its key-only
+    what a foreign key to the model takes (the model, its key or its key-only
     model) or a list of those, as a reverse foreign key does.
 
     :param to: target related ormar Model
