@@ -9,7 +9,7 @@ import gc
 import json
 import pickle
 import weakref
-from typing import Any, Callable, NamedTuple, Union
+from typing import Any, Awaitable, Callable, NamedTuple, Union
 
 import pytest
 from asgi_lifespan import LifespanManager
@@ -512,15 +512,6 @@ async def test_list_taken_before_a_child_was_freed_loads_from_the_database() -> 
             assert pks(await tracks.all()) == [1]
 
 
-def test_one_to_one_parent_reads_none_after_its_child_is_freed() -> None:
-    person = Person(id=1)
-    passport = Passport(id=1)
-    passport.holder = person
-    del passport
-    gc.collect()
-    assert person.passport is None
-
-
 def test_one_to_one_parent_changes_pk_after_its_child_is_freed() -> None:
     person = Person(id=1)
     passport = Passport(id=1)
@@ -588,7 +579,7 @@ async def test_fastapi_response_leaves_out_freed_children(
 PASSED: dict[str, ormar.Model] = {}
 
 
-@app.get("/passed", response_model=Union[Album, Post, Tag])
+@app.get("/passed", response_model=Union[Album, Post, Tag, Person])
 async def get_passed() -> ormar.Model:
     return PASSED["parent"]
 
@@ -615,13 +606,47 @@ PASS_PATHS: dict[str, Callable[[Any, str, Any], ormar.Model]] = {
 }
 
 
+async def first_read_attribute(parent: ormar.Model, name: str) -> Any:
+    value = getattr(parent, name)
+    return list(value) if isinstance(value, list) else value
+
+
+async def first_read_model_dump(parent: ormar.Model, name: str) -> Any:
+    return parent.model_dump()[name]
+
+
+async def first_read_type_adapter(parent: ormar.Model, name: str) -> Any:
+    return TypeAdapter(type(parent)).dump_python(parent, mode="json")[name]
+
+
+async def first_read_fastapi(parent: ormar.Model, name: str) -> Any:
+    PASSED["parent"] = parent
+    transport = ASGITransport(app=app)
+    client = AsyncClient(transport=transport, base_url="http://testserver")
+    async with client as client, LifespanManager(app):
+        response = await client.get("/passed")
+    PASSED.clear()
+    return response.json()[name]
+
+
+# each read is the first one after the child is freed: a read of the relation
+# drops the dead entry, which would hide a dump that cannot do it itself
+FIRST_READS: dict[str, Callable[[ormar.Model, str], Awaitable[Any]]] = {
+    "attribute": first_read_attribute,
+    "model_dump": first_read_model_dump,
+    "type_adapter": first_read_type_adapter,
+    "fastapi": first_read_fastapi,
+}
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_name", FIRST_READS)
 @pytest.mark.parametrize("path_name", PASS_PATHS)
 @pytest.mark.parametrize(
     "shape_name", ("reverse_fk", "m2m_declared_side", "m2m_reverse_side")
 )
 async def test_entry_of_another_list_passed_to_a_relation_leaves_it_when_freed(
-    shape_name: str, path_name: str
+    shape_name: str, path_name: str, read_name: str
 ) -> None:
     shape = SHAPES[shape_name]
     source = shape.build_parent()
@@ -631,20 +656,36 @@ async def test_entry_of_another_list_passed_to_a_relation_leaves_it_when_freed(
     parent = PASS_PATHS[path_name](type(source), shape.list_name, entry)
     del child, entry
     gc.collect()
-    PASSED["parent"] = parent
-    transport = ASGITransport(app=app)
-    client = AsyncClient(transport=transport, base_url="http://testserver")
-    async with client as client, LifespanManager(app):
-        response = await client.get("/passed")
-    PASSED.clear()
-    children = getattr(parent, shape.list_name)
-    assert (
-        len(children),
-        pks(children),
-        parent.model_dump()[shape.list_name],
-        TypeAdapter(type(parent)).dump_python(parent, mode="json")[shape.list_name],
-        response.json()[shape.list_name],
-    ) == (0, [], [], [], [])
+    assert await FIRST_READS[read_name](parent, shape.list_name) == []
+
+
+def one_to_one_linked() -> tuple[ormar.Model, ormar.Model]:
+    person = Person(id=1)
+    passport = Passport(id=1)
+    passport.holder = person
+    return person, passport
+
+
+def one_to_one_passed() -> tuple[ormar.Model, ormar.Model]:
+    person, passport = one_to_one_linked()
+    other = Person(id=2)
+    other.passport = person.passport
+    return other, passport
+
+
+ONE_TO_ONE_SOURCES = {"linked": one_to_one_linked, "passed": one_to_one_passed}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_name", FIRST_READS)
+@pytest.mark.parametrize("source_name", ONE_TO_ONE_SOURCES)
+async def test_one_to_one_parent_serializes_none_after_its_child_is_freed(
+    source_name: str, read_name: str
+) -> None:
+    person, passport = ONE_TO_ONE_SOURCES[source_name]()
+    del passport
+    gc.collect()
+    assert await FIRST_READS[read_name](person, "passport") is None
 
 
 @pytest.mark.asyncio

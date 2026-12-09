@@ -3,7 +3,6 @@ import sys
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
-from weakref import ProxyTypes
 
 import pydantic
 import sqlalchemy
@@ -44,12 +43,11 @@ from ormar.models.helpers import (
     populate_default_options_values,
     sqlalchemy_columns_from_model_fields,
 )
+from ormar.models.helpers.relations import serialized_relation_value
 from ormar.models.ormar_config import OrmarConfig
 from ormar.models.quick_access_views import quick_access_set
 from ormar.queryset import FieldAccessor, QuerySet
 from ormar.queryset.field_accessor import key_accessor
-from ormar.relations.relation_proxy import RelationProxy
-from ormar.relations.utils import referent
 from ormar.signals import Signal
 
 if TYPE_CHECKING:  # pragma no cover
@@ -659,18 +657,13 @@ def get_serializer(field_name: str) -> Callable:
         handler: SerializerFunctionWrapHandler,
     ) -> Any:
         """
-        Serialize a value if it's not expired weak reference. A weak reference
-        to a dropped parent is read through the relation, which gives the
-        key-only parent it restores (see ``Relation.get``), and so is a list
-        with entries waiting to leave it, such as dead weak entries.
+        Serialize the value resolved by ``serialized_relation_value``: a weak
+        reference to a dropped parent gives the key-only parent the relation
+        restores (see ``Relation.get``).
         """
-        value_type = type(value)
-        # ``is_dead_proxy`` inlined for this hot path
-        if (value_type in ProxyTypes and referent(value=value) is None) or (
-            value_type is RelationProxy
-            and cast(RelationProxy, value).relation.has_pending()
-        ):
-            value = cast(Optional["Model"], self._orm.get(field_name))
+        value = serialized_relation_value(
+            model=self, field_name=field_name, value=value
+        )
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings(
