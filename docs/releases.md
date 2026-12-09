@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.32.0
+
+### 🐛 Fixes
+
+* **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
+
+    Any query in the loop body (with or without a transaction), a nested `iterate()` or a savepoint ran on the connection `iterate()` was still reading, and MySQL dropped the unread rows, so the loop ended early with only a driver warning. The iterator now raises `IterateInterruptedError` at its next row; the query that cut it has already run. Results of up to 100 rows now read every row, and loops left with `break` work as before. A result of exactly 200, 300, … rows can still raise although no row was lost. See [iterate](queries/read.md#iterate).
+
+    Behaviour change: outside a transaction the error rolls back the transaction `iterate()` opened, so the queries of the loop body are undone; before, the updates made until the loop stopped were committed.
+
 ## 0.31.0
 
 Highlights:
