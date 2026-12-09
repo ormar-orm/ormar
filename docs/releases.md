@@ -19,6 +19,14 @@
         return value  # Item(box=3): 3 (was a key-only Box)
     ```
 
+* **A many to many field and a through model's foreign keys have the same pydantic annotation and JSON/OpenAPI schema as other relations**
+
+    A many to many field (one declared with a `ForwardRef` too) is now `Union[A, list[A]]` with `A = Union[<key type>, Target, PkOnlyTarget]`, as a reverse foreign key already was, so its schema is `anyOf` of the key, the target, its key-only model and an array of those three, instead of separate arrays of `Target` and of `PkOnlyTarget`. The foreign keys ormar adds to a through model are `Optional[Union[<key type>, Target, PkOnlyTarget]]` like any foreign key, instead of `Optional[Target]`. Through models are not part of the schema of the models that use them, so this shows only where a through model is used on its own.
+
+* **Validators of a model see keys in a relation list as keys**
+
+    For `Post(tags=[1, 2])`, `Box(items=[1, 2])` and `PostTag(tag=1)` the `mode="before"` model validators and the field validators of the relation now receive the keys instead of key-only models, as for a foreign key above.
+
 ### 🐛 Fixes
 
 * **A foreign key declared with a `ForwardRef` takes a dict with only the key** ([#2061](https://github.com/ormar-orm/ormar/issues/2061))
@@ -28,6 +36,10 @@
 * **A foreign key given as a bare key does not run the related model's validators**
 
     `Item(box=9)`, `model_validate_json('{"box": 9}')`, dump and init, and unpickling ran the validators of `Box` on the key-only `Box`, so a `model_validator` that needs other fields of `Box` raised `ValidationError`. The key is validated as the key and the key-only `Box` is built after validation (see the breaking changes for what validators of `Item` see). A full `Box` passed by you is still validated.
+
+* **Keys in relation lists and through models do not run the related model's validators**
+
+    `Post(tags=[1, 2])` (many to many), `Box(items=[1, 2])` (reverse foreign key), `PostTag(tag=1)` (through model), with `model_validate()`, `model_validate_json()`, dump and init, unpickling, `copy.deepcopy()` and FastAPI requests, ran the validators of the related model on the key-only models, so a validator that needs other fields raised `ValidationError`. A through model also refused a dict with only the key (`PostTag(tag={"id": 1})`). The keys are validated as keys now and the key-only models are built after validation.
 
 ## 0.31.0
 

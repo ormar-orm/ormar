@@ -10,7 +10,6 @@ from typing import (
     Optional,
     Union,
     cast,
-    get_args,
     overload,
 )
 
@@ -1080,39 +1079,40 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             )
         return value
 
-    def validates_key(self, owner: type[Union["Model", "NewBaseModel"]]) -> bool:
-        """
-        Checks if the pydantic field of a foreign key accepts a key of the
-        related model, as fields declared on a model do (their type is the
-        key, the related model or its key-only model). Fields added to a
-        through model of a many to many relation accept only the model.
-
-        :param owner: model that holds the field
-        :type owner: type[Union[Model, NewBaseModel]]
-        :return: whether a key can be validated for the field
-        :rtype: bool
-        """
-        cached = self.__dict__.get("validates_key_cache")
-        if cached is not None and cached[0] is self.to_key_only:
-            return cached[1]
-        validates = self.kind.holds_columns and self.to_key_only in get_args(
-            owner.model_fields[self.name].annotation
-        )
-        self.__dict__["validates_key_cache"] = (self.to_key_only, validates)
-        return validates
-
     def value_to_validate(
         self, value: Any, child: Union["Model", "NewBaseModel"]
     ) -> Any:
         """
         Turns a value passed for the relation into the one pydantic validates
-        before the relation is registered. A key of a foreign key is validated
-        as the key itself, so the related model and its validators are not
-        involved; registration builds the key-only related model afterwards.
-        Other values are expanded into related models (a dict holding only
-        the key into the key-only model of the field).
+        before the relation is registered. A key of the related model is
+        validated as the key itself (each key of a list for a relation to many
+        models), so the related model and its validators are not involved;
+        registration builds the key-only related models afterwards. Models,
+        dicts and relation lists are expanded into related models (a dict
+        holding only the key into the key-only model of the field).
 
         :param value: value passed for the relation
+        :type value: Any
+        :param child: model the relation is set on
+        :type child: Union[Model, NewBaseModel]
+        :raises RelationshipInstanceError: if a key does not match the pk type
+        :return: value to validate
+        :rtype: Any
+        """
+        if value.__class__ is list and self.kind.many:
+            return [self.item_to_validate(value=item, child=child) for item in value]
+        return self.item_to_validate(value=value, child=child)
+
+    def item_to_validate(
+        self, value: Any, child: Union["Model", "NewBaseModel"]
+    ) -> Any:
+        """
+        The value pydantic validates for one related model (see
+        ``value_to_validate``): the checked key for a key, the expanded value
+        otherwise.
+
+        :param value: a related model as passed: a key, a dict, a model or
+            a relation list
         :type value: Any
         :param child: model the relation is set on
         :type child: Union[Model, NewBaseModel]
@@ -1126,7 +1126,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             or value_class is self.to
             or value_class is dict
             or value_class is self.to_key_only
-            or not self.validates_key(owner=child.__class__)
+            or value_class.__name__ == "RelationProxy"
         ):
             return self.expand_relationship(value=value, child=child, to_register=False)
         return self.checked_key(value=key_from_json(value=value))
