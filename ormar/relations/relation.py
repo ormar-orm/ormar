@@ -57,7 +57,7 @@ RELATION_TYPE_BY_KIND = {
 """Type of the relation registered for a relation field, by the field's kind."""
 
 
-SINGLE_MODEL_TYPES = frozenset((RelationType.PRIMARY, RelationType.THROUGH))
+SINGLE_MODEL_TYPES = (RelationType.PRIMARY, RelationType.THROUGH)
 """Types of the relations holding one model, not a list."""
 
 _UNSET = object()
@@ -169,7 +169,7 @@ class Relation(Generic[T]):
         return proxy
 
     def clear(self) -> None:
-        if self._type in (RelationType.PRIMARY, RelationType.THROUGH):
+        if self._type in SINGLE_MODEL_TYPES:
             self.related_models = None
             self._parent_key = None
             self._owner.__dict__[self.field_name] = None
@@ -431,7 +431,7 @@ class Relation(Generic[T]):
         :type weak: bool
         """
         relation_name = self.field_name
-        if self._type in (RelationType.PRIMARY, RelationType.THROUGH):
+        if self._type in SINGLE_MODEL_TYPES:
             if weak:
                 child = self._weak_entry(model=child)
             previous: "Model" = self.related_models  # type: ignore[assignment]

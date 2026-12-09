@@ -68,8 +68,11 @@ class RelationsManager:
         ``child``, the model declaring ``field``, holds ``parent``, and
         ``parent`` refers back to ``child`` weakly (see
         ``Relation._weak_entry``), so the two do not form a reference cycle.
-        The reverse side of the field (a list for a foreign key) is registered
-        first.
+        The weak side, on ``parent``, is registered first when ``field`` is
+        declared on ``child`` (``track.album = album`` lists the track in
+        ``album.tracks`` before the track holds the album), and last when
+        ``field`` is the reverse side (``album.tracks = [track]`` lists the
+        track in ``album.tracks`` before the track refers to the album).
 
         :param parent: parent model on which relation should be registered
         :type parent: Model

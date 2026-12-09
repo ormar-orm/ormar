@@ -65,7 +65,7 @@ del category
 post.categories  # -> []
 ```
 
-As for a foreign key, a list object taken before the category was freed (`categories = post.categories`) keeps its entry; read `post.categories` again instead.
+As for a foreign key, a list object taken before the category was freed (`categories = post.categories`) keeps its entry, and once `post.categories` is read again it is a detached copy whose later edits do not reach `post.categories`; read `post.categories` again instead of keeping the list.
 
 ### related_name
 

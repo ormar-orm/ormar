@@ -2,6 +2,10 @@
 
 ## 0.32.0
 
+### ✨ Breaking changes
+
+* `get_relations_sides_and_names` is removed from `ormar.relations`; it was an internal helper of relation registration.
+
 ### 🐛 Fixes
 
 * Lists of related models no longer show children that were freed: `track.album = album; del track` left a dead entry in `album.tracks` (and in many to many lists), so reading the list raised `ReferenceError`, `len()` counted it, `save_related()` failed and `TypeAdapter` / a FastAPI `response_model` dumped junk.
