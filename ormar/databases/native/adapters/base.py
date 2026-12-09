@@ -150,11 +150,11 @@ class DriverAdapter(abc.ABC):
     @abc.abstractmethod
     def stream(
         self, raw: Any, bound: BoundStatement, batch_size: int
-    ) -> AsyncGenerator[Dict[str, Any], None]:
+    ) -> AsyncGenerator[List[Dict[str, Any]], None]:
         """
-        Yield the rows of a statement one by one while fetching ``batch_size``
-        rows per round trip, so ``QuerySet.iterate()`` never holds the whole
-        result in memory.
+        Yield the rows of a statement in batches of ``batch_size`` rows, one
+        batch per round trip, so ``QuerySet.iterate()`` never holds the whole
+        result in memory. A batch shorter than ``batch_size`` is the last one.
 
         :param raw: pooled raw connection
         :type raw: Any
@@ -162,8 +162,8 @@ class DriverAdapter(abc.ABC):
         :type bound: BoundStatement
         :param batch_size: rows fetched per round trip
         :type batch_size: int
-        :return: rows keyed by result label
-        :rtype: AsyncGenerator[Dict[str, Any], None]
+        :return: batches of rows keyed by result label
+        :rtype: AsyncGenerator[List[Dict[str, Any]], None]
         """
 
     async def start_transaction(self, sa_connection: AsyncConnection) -> None:

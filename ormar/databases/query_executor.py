@@ -242,13 +242,14 @@ class QueryExecutor:
         if bound is not None:
             assert self._native is not None
             raw = await self._raw_connection()
-            rows = self._native.adapter.stream(
+            batches = self._native.adapter.stream(
                 raw=raw, bound=bound, batch_size=ITERATE_BATCH_SIZE
             )
-            async with contextlib.aclosing(rows):
+            async with contextlib.aclosing(batches):
                 try:
-                    async for row in rows:
-                        yield row
+                    async for batch in batches:
+                        for row in batch:
+                            yield row
                 except self._native.adapter.driver_errors as error:
                     await self._translate(error=error, sql=bound.sql, args=bound.args)
                 except GeneratorExit:
