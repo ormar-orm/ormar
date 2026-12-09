@@ -8,9 +8,24 @@
 * A book deleted by `await author.books.remove(book, keep_reversed=False)` or `clear(keep_reversed=False)` no longer holds the author: `book.author` reads `None` and the book is marked as not saved. A later `book.save()` inserts the row without the author when the foreign key is nullable, and raises `ModelPersistenceError` when it is required; before, the book could keep the author and re-create its row with it.
 * A child given to its parent by its key, e.g. `Album(id=1, name="a", tracks=[{"id": 2}]).tracks[0]` or `tracks=[2]`, dumps its parent: `model_dump()` and `model_dump_json()` give `{"id": 2, "album": {"id": 1, "name": "a"}}` instead of `{"id": 2}`. The parent is nested as a full child dumps it, without its list of children, and a pk-only model dumps any foreign key it holds a model for, also after `load()`.
 
+* **A ForwardRef foreign key has the same pydantic annotation and JSON/OpenAPI schema as a concrete one**
+
+    After `update_forward_refs()` the pydantic field of a foreign key declared with a `ForwardRef` is the one a foreign key to a concrete model gets: `Union[Target, <key type>, PkOnlyTarget]`, plus `None` when nullable. Its JSON and OpenAPI schema changes from `{"$ref": "Target"}` to `anyOf` of the target, the key and its key-only model, so clients generated from the old schema see the new type. FastAPI responses of such a model now list the related model's back-reference, as they already did for concrete foreign keys.
+
+* **Validators of a model see a foreign key given as a bare key as the key**
+
+    For `Item(box=3)`, the `mode="before"` model validators of `Item` and the field validators of `box` now receive the key itself instead of a key-only `Box`. A dict with only the key (`Item(box={"id": 3})`) still gives them the pydantic key-only model of the field (`PkOnlyBox`), as before. The relation is set after validation in both cases.
+
+    ```python
+    @pydantic.field_validator("box")
+    @classmethod
+    def check_box(cls, value):
+        return value  # Item(box=3): 3 (was a key-only Box)
+    ```
+
 * **A many to many field and a through model's foreign keys have the same pydantic annotation and JSON/OpenAPI schema as other relations**
 
-    A many to many field (one declared with a `ForwardRef` too) is now `Union[A, list[A]]` with `A = Union[<key type>, Target, PkOnlyTarget]`, as a reverse foreign key already was, so its schema is `anyOf` of the key, the target, its key-only model and an array of those three, instead of separate arrays of `Target` and of `PkOnlyTarget`. The foreign keys ormar adds to a through model are `Optional[Union[<key type>, Target, PkOnlyTarget]]` like any foreign key, instead of `Optional[Target]`. Through models are not part of the schema of the models that use them, so this shows only where a through model is used on its own.
+    A many to many field (one declared with a `ForwardRef` too) is now `Union[A, list[A]]` with `A = Union[Target, <key type>, PkOnlyTarget]`, as a reverse foreign key already was, so its schema is `anyOf` of the target, the key, its key-only model and an array of those three, instead of separate arrays of `Target` and of `PkOnlyTarget`. The foreign keys ormar adds to a through model are `Optional[Union[Target, <key type>, PkOnlyTarget]]` like any foreign key, instead of `Optional[Target]`. Through models are not part of the schema of the models that use them, so this shows only where a through model is used on its own. Every relation now lists the related model first, then the key and the key-only model, in its annotation and in `anyOf` (it was the key first): related models are the most common value and are validated faster when tried first; the order changes no validation result.
 
 * **Validators of a model see keys in a relation list as keys**
 
@@ -36,13 +51,17 @@
 
     Behaviour change: outside a transaction the queries of the loop body run on other connections and commit at once; before, they ran in the transaction of `iterate()` and were committed together when the loop read every row. Wrap the loop in `database.transaction()` to keep them together. Outside a transaction `iterate()` reads from a pool of its own (new `iterate_pool_size` option, default 5, with as many overflow connections), so the queries of the loop body never wait for connections the loops hold; a nested `iterate()` in a loop body raises `TimeoutError` after `pool_timeout` when loops hold that whole pool. A process can now open up to `pool_size + max_overflow + 2 * iterate_pool_size` connections (30 with the defaults, before 20); keep that times the number of workers below the database's `max_connections`, or pass `iterate_pool_size=0` to read on the main pool. The pool has its own engine, `database.iterate_engine`: event listeners and instrumentation of `database.engine` (connect hooks such as `SET search_path`, logging, OpenTelemetry) have to be attached to it too, or `iterate()` runs without them. On SQLite `iterate()` outside a transaction reads all rows of the query before the first model, so writes in the loop body are not blocked by the open read.
 
+* **A foreign key declared with a `ForwardRef` takes a dict with only the key** ([#2061](https://github.com/ormar-orm/ormar/issues/2061))
+
+    `Node(parent={"id": 1})`, `model_validate()`, `model_validate_json()`, a FastAPI request and `Node(**node.model_dump())` raised `ValidationError` (`Field required`) when the related model had required fields. They build a key-only related model now, as for a concrete foreign key. This removes the limitation the 0.31.0 notes left open for a required foreign key to the model itself.
+
 * **A foreign key given as a bare key does not run the related model's validators**
 
-    `Item(box=9)`, `model_validate_json('{"box": 9}')`, dump and init, and unpickling ran the validators of `Box` on the key-only `Box`, so a `model_validator` that needs other fields of `Box` raised `ValidationError`. The key is validated as the key and the key-only `Box` is built after validation, so validators of `Item` see the key itself (`9`) where they saw a key-only `Box` before. A full `Box` passed by you is still validated.
+    `Item(box=9)`, `model_validate_json('{"box": 9}')`, dump and init, and unpickling ran the validators of `Box` on the key-only `Box`, so a `model_validator` that needs other fields of `Box` raised `ValidationError`. The key is validated as the key and the key-only `Box` is built after validation (see the breaking changes for what validators of `Item` see). A full `Box` passed by you is still validated.
 
 * **Keys in relation lists and through models do not run the related model's validators**
 
-    `Post(tags=[1, 2])` (many to many), `Box(items=[1, 2])` (reverse foreign key), `PostTag(tag=1)` (through model), with `model_validate()`, `model_validate_json()`, dump and init, unpickling, `copy.deepcopy()` and FastAPI requests, ran the validators of the related model on the key-only models, so a validator that needs other fields raised `ValidationError`. A through model also refused a dict with only the key (`PostTag(tag={"id": 1})`). The keys are validated as keys now and the key-only models are built after validation.
+    `Post(tags=[1, 2])` (many to many), `Box(items=[1, 2])` (reverse foreign key), `PostTag(tag=1)` (through model), with `model_validate()`, `model_validate_json()`, dump and init, unpickling, `copy.deepcopy()` and FastAPI requests, ran the validators of the related model on the key-only models, so a validator that needs other fields raised `ValidationError`. A through model also refused a dict with only the key (`PostTag(tag={"id": 1})`). The keys are validated as keys now and the key-only models are built after validation. For the same reason `post.tags.add(tag)` and `post.tags.create(...)` on a many to many no longer raise `ValidationError` when the related model has a validator that needs fields other than the key.
 
 ## 0.31.0
 
