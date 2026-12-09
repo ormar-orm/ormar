@@ -351,28 +351,141 @@ def test_list_taken_before_a_child_was_freed_keeps_its_entry() -> None:
     assert len(album.tracks) == 0
 
 
-def test_entry_moved_to_another_list_by_hand_is_not_watched_there() -> None:
-    album, other = Album(id=1), Album(id=2)
-    track, kept = Track(id=1), Track(id=2)
+class HandEdit(NamedTuple):
+    """
+    A hand edit putting an entry of another list into a list that holds two
+    linked children.
+
+    :param apply: puts the entry into the list
+    :param kept: positions of the linked children left once the moved
+        entry's model is freed
+    """
+
+    apply: Callable[[list, Any], None]
+    kept: tuple[int, ...]
+
+
+def hand_setitem(children: list, entry: Any) -> None:
+    children[0] = entry
+
+
+def hand_slice_assign(children: list, entry: Any) -> None:
+    children[1:1] = [entry]
+
+
+def hand_iadd(children: list, entry: Any) -> None:
+    children += [entry]
+
+
+HAND_EDITS = {
+    "append": HandEdit(
+        apply=lambda children, entry: children.append(entry), kept=(0, 1)
+    ),
+    "insert": HandEdit(
+        apply=lambda children, entry: children.insert(0, entry), kept=(0, 1)
+    ),
+    "extend": HandEdit(
+        apply=lambda children, entry: children.extend([entry]), kept=(0, 1)
+    ),
+    "iadd": HandEdit(apply=hand_iadd, kept=(0, 1)),
+    "setitem": HandEdit(apply=hand_setitem, kept=(1,)),
+    "slice_assign": HandEdit(apply=hand_slice_assign, kept=(0, 1)),
+}
+
+MOVE_SHAPES = ("reverse_fk", "m2m_declared_side")
+
+LINKED_PARENTS: dict[str, Callable[[Any], list]] = {
+    "reverse_fk": lambda child: [child.album],
+    "m2m_declared_side": lambda child: list(child.posts),
+}
+
+
+@pytest.mark.parametrize("edit_name", HAND_EDITS)
+@pytest.mark.parametrize("shape_name", MOVE_SHAPES)
+def test_entry_moved_to_another_list_by_hand_leaves_it_when_freed(
+    shape_name: str, edit_name: str
+) -> None:
+    shape = SHAPES[shape_name]
+    edit = HAND_EDITS[edit_name]
+    source, target = shape.build_parent(), shape.build_parent()
+    moved = shape.build_child(1)
+    shape.link(moved, source)
+    kept = [shape.build_child(pk) for pk in (2, 3)]
+    for child in kept:
+        shape.link(child, target)
+    children = getattr(target, shape.list_name)
+    edit.apply(children, list.__getitem__(getattr(source, shape.list_name), 0))
+    del moved
+    gc.collect()
+    alive = [kept[position].pk for position in edit.kept]
+    dumped = TypeAdapter(type(target)).dump_python(target, mode="json")
+    assert (
+        pks(getattr(target, shape.list_name)),
+        dumped_pks(dumped[shape.list_name]),
+    ) == (
+        alive,
+        alive,
+    )
+
+
+@pytest.mark.parametrize("edit_name", ("insert", "extend"))
+@pytest.mark.parametrize("shape_name", MOVE_SHAPES)
+def test_dead_entry_added_by_hand_is_listed_as_given(
+    shape_name: str, edit_name: str
+) -> None:
+    # a weak entry whose model is already gone is listed as it is, as it was
+    # before hand-added entries were watched, so the list does not serialize
+    shape = SHAPES[shape_name]
+    source, target = shape.build_parent(), shape.build_parent()
+    child = shape.build_child(1)
+    shape.link(child, source)
+    entry = list.__getitem__(getattr(source, shape.list_name), 0)
+    kept = shape.build_child(2)
+    shape.link(kept, target)
+    del child
+    gc.collect()
+    children = getattr(target, shape.list_name)
+    HAND_EDITS[edit_name].apply(children, entry)
+    dumped = TypeAdapter(type(target)).dump_python(target, mode="json")
+    assert (
+        any(listed is entry for listed in list.__iter__(children)),
+        dumped[shape.list_name],
+    ) == (
+        True,
+        None,
+    )
+
+
+def test_entry_added_by_hand_to_a_list_of_a_freed_owner_stays_as_given() -> None:
+    album = Album(id=1)
+    track = Track(id=1)
     track.album = album
-    kept.album = other
-    other.tracks.append(album.tracks[0])
-    del track
+    entry = list.__getitem__(album.tracks, 0)
+    gone = Album(id=2)
+    children = gone.tracks
+    del gone
     gc.collect()
-    assert len(album.tracks) == 0
-    assert TypeAdapter(Album).dump_python(other, mode="json")["tracks"] is None
+    children.append(entry)
+    assert list.__getitem__(children, 0) is entry
 
 
-def test_m2m_entry_moved_to_another_list_by_hand_is_not_watched_there() -> None:
-    post, other = Post(id=1), Post(id=2)
-    tag, kept = Tag(id=1), Tag(id=2)
-    tag.posts = [post]
-    kept.posts = [other]
-    other.tags.append(post.tags[0])
-    del tag
+@pytest.mark.parametrize("shape_name", MOVE_SHAPES)
+def test_rows_listed_through_one_instance_leave_with_it(shape_name: str) -> None:
+    # documented limitation: the parent lists the row through its first
+    # instance only, so freeing it leaves the second instance's link
+    # one-sided
+    shape = SHAPES[shape_name]
+    parent = shape.build_parent()
+    child = shape.build_child(1)
+    shape.link(child, parent)
+    same_row = shape.build_child(1)
+    shape.link(same_row, parent)
+    del child
     gc.collect()
-    assert len(post.tags) == 0
-    assert TypeAdapter(Post).dump_python(other, mode="json")["tags"] is None
+    assert (
+        list(getattr(parent, shape.list_name)),
+        [listed is parent for listed in LINKED_PARENTS[shape_name](same_row)],
+    ) == ([], [True])
 
 
 @pytest.mark.asyncio

@@ -1069,8 +1069,11 @@ def drop_candidates(world: World, linked: bool) -> list[tuple]:
     :type world: World
     :param linked: pick instances that hold or are held by a relation; a
         linked instance is left out when another held instance of its row
-        exists (the parent lists the row through one instance only, as with
-        ``change_pk_twin``), and in the database world when it holds a one to
+        exists (the parent lists the row through one instance only, so
+        freeing it empties the parent's list while the twin still links the
+        parent: the known limitation in ``docs/relations/foreign-key.md``,
+        pinned by ``test_rows_listed_through_one_instance_leave_with_it``),
+        and in the database world when it holds a one to
         one key (its row keeps the parent taken, which the world no longer
         sees)
     :type linked: bool

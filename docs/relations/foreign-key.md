@@ -46,6 +46,12 @@ department.courses  # -> []
 
 A list object taken before the course was freed, e.g. `courses = department.courses`, keeps its entry, which raises `ReferenceError` when read, as it keeps a course that moved out. Once `department.courses` is read again, that list is a detached copy, as for a moved course: later edits to it, e.g. `courses.append(other_course)`, do not reach `department.courses`. Read `department.courses` again instead of keeping the list.
 
+A course put into another department's list by hand, e.g. `other.courses.append(department.courses[0])`, leaves that list too once it is freed.
+
+!!!note "Known limitation"
+    The department lists a row through one instance only. After `course.department = department` and `same_row.department = department` for two instances with the same primary key, `department.courses` lists `course`, so once `course` is freed `department.courses` is empty while `same_row.department` is still `department`.
+    Link one instance per row, or load the relation again, e.g. with `await department.courses.all()`.
+
 A course the department lists, e.g. after `Department(courses=[course])` or `select_related("courses")`, refers back to the department weakly, so holding only the course does not keep the department alive. Once the department is gone, `course.department` reads a pk-only `Department` with the key the department had last, like a course loaded without `select_related()`, and `update()` keeps the foreign key. A copy of the course made with `copy.copy()` or `model_copy()` holds the department itself.
 
 ### Skipping reverse relation

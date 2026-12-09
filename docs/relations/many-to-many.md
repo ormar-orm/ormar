@@ -67,6 +67,11 @@ post.categories  # -> []
 
 As for a foreign key, a list object taken before the category was freed (`categories = post.categories`) keeps its entry, and once `post.categories` is read again it is a detached copy whose later edits do not reach `post.categories`; read `post.categories` again instead of keeping the list.
 
+A category put into another post's list by hand leaves that list too once it is freed.
+
+!!!note "Known limitation"
+    As for a foreign key, `post.categories` lists a row through one instance only: after linking two instances of the same category row, freeing the listed one leaves `post.categories` without the row while the other instance still lists `post`.
+
 ### related_name
 
 By default, the related_name is generated in the same way as for the `ForeignKey` relation (class.name.lower()+'s'), 
