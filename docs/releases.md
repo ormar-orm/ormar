@@ -28,6 +28,10 @@
 
     Behaviour change: outside a transaction the queries of the loop body run on other connections and commit at once; before, they ran in the transaction of `iterate()` and were committed together when the loop read every row. Wrap the loop in `database.transaction()` to keep them together. Outside a transaction `iterate()` reads from a pool of its own (new `iterate_pool_size` option, default 5, with as many overflow connections), so the queries of the loop body never wait for connections the loops hold; a nested `iterate()` in a loop body raises `TimeoutError` after `pool_timeout` when loops hold that whole pool. A process can now open up to `pool_size + max_overflow + 2 * iterate_pool_size` connections (30 with the defaults, before 20); keep that times the number of workers below the database's `max_connections`, or pass `iterate_pool_size=0` to read on the main pool. The pool has its own engine, `database.iterate_engine`: event listeners and instrumentation of `database.engine` (connect hooks such as `SET search_path`, logging, OpenTelemetry) have to be attached to it too, or `iterate()` runs without them. On SQLite `iterate()` outside a transaction reads all rows of the query before the first model, so writes in the loop body are not blocked by the open read.
 
+* **A foreign key given as a bare key does not run the related model's validators**
+
+    `Item(box=9)`, `model_validate_json('{"box": 9}')`, dump and init, and unpickling ran the validators of `Box` on the key-only `Box`, so a `model_validator` that needs other fields of `Box` raised `ValidationError`. The key is validated as the key and the key-only `Box` is built after validation, so validators of `Item` see the key itself (`9`) where they saw a key-only `Box` before. A full `Box` passed by you is still validated.
+
 ## 0.31.0
 
 Highlights:
