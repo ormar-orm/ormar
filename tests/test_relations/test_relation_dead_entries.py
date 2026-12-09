@@ -400,22 +400,28 @@ LINKED_PARENTS: dict[str, Callable[[Any], list]] = {
 }
 
 
+@pytest.mark.parametrize("freed_before_edit", (False, True), ids=("live", "dead"))
 @pytest.mark.parametrize("edit_name", HAND_EDITS)
 @pytest.mark.parametrize("shape_name", MOVE_SHAPES)
 def test_entry_moved_to_another_list_by_hand_leaves_it_when_freed(
-    shape_name: str, edit_name: str
+    shape_name: str, edit_name: str, freed_before_edit: bool
 ) -> None:
     shape = SHAPES[shape_name]
     edit = HAND_EDITS[edit_name]
     source, target = shape.build_parent(), shape.build_parent()
     moved = shape.build_child(1)
     shape.link(moved, source)
+    entry = list.__getitem__(getattr(source, shape.list_name), 0)
     kept = [shape.build_child(pk) for pk in (2, 3)]
     for child in kept:
         shape.link(child, target)
-    children = getattr(target, shape.list_name)
-    edit.apply(children, list.__getitem__(getattr(source, shape.list_name), 0))
-    del moved
+    if freed_before_edit:
+        del moved
+        gc.collect()
+    edit.apply(getattr(target, shape.list_name), entry)
+    del entry
+    if not freed_before_edit:
+        del moved
     gc.collect()
     alive = [kept[position].pk for position in edit.kept]
     dumped = TypeAdapter(type(target)).dump_python(target, mode="json")
@@ -428,32 +434,23 @@ def test_entry_moved_to_another_list_by_hand_leaves_it_when_freed(
     )
 
 
-@pytest.mark.parametrize("edit_name", ("insert", "extend"))
-@pytest.mark.parametrize("shape_name", MOVE_SHAPES)
-def test_dead_entry_added_by_hand_is_listed_as_given(
-    shape_name: str, edit_name: str
-) -> None:
-    # a weak entry whose model is already gone is listed as it is, as it was
-    # before hand-added entries were watched, so the list does not serialize
-    shape = SHAPES[shape_name]
-    source, target = shape.build_parent(), shape.build_parent()
-    child = shape.build_child(1)
-    shape.link(child, source)
-    entry = list.__getitem__(getattr(source, shape.list_name), 0)
-    kept = shape.build_child(2)
-    shape.link(kept, target)
-    del child
+def test_dead_entry_added_by_hand_to_a_detached_list_leaves_the_relation_alone() -> (
+    None
+):
+    album, other = Album(id=1), Album(id=2)
+    track = Track(id=1)
+    track.album = album
+    entry = list.__getitem__(album.tracks, 0)
+    leaving, kept = Track(id=2), Track(id=3)
+    leaving.album = other
+    kept.album = other
+    held = other.tracks
+    leaving.album = None
+    current = other.tracks
+    del track
     gc.collect()
-    children = getattr(target, shape.list_name)
-    HAND_EDITS[edit_name].apply(children, entry)
-    dumped = TypeAdapter(type(target)).dump_python(target, mode="json")
-    assert (
-        any(listed is entry for listed in list.__iter__(children)),
-        dumped[shape.list_name],
-    ) == (
-        True,
-        None,
-    )
+    held.append(entry)
+    assert (other.tracks is current, pks(current)) == (True, [3])
 
 
 def test_entry_added_by_hand_to_a_list_of_a_freed_owner_stays_as_given() -> None:
@@ -464,6 +461,19 @@ def test_entry_added_by_hand_to_a_list_of_a_freed_owner_stays_as_given() -> None
     gone = Album(id=2)
     children = gone.tracks
     del gone
+    gc.collect()
+    children.append(entry)
+    assert list.__getitem__(children, 0) is entry
+
+
+def test_dead_entry_added_by_hand_to_a_list_of_a_freed_owner_stays_as_given() -> None:
+    album = Album(id=1)
+    track = Track(id=1)
+    track.album = album
+    entry = list.__getitem__(album.tracks, 0)
+    gone = Album(id=2)
+    children = gone.tracks
+    del gone, track
     gc.collect()
     children.append(entry)
     assert list.__getitem__(children, 0) is entry

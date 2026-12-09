@@ -10,6 +10,16 @@ from ormar.exceptions import NoMatch, RelationshipInstanceError
 from ormar.relations.querysetproxy import QuerysetProxy
 from ormar.relations.utils import is_dead_proxy, is_same_model, referent
 
+if TYPE_CHECKING:  # pragma no cover
+    from ormar import Model, RelationType
+    from ormar.models import T
+    from ormar.queryset import QuerySet
+    from ormar.relations import Relation
+    from ormar.relations.pending_entries import PendingEntries
+else:
+    T = TypeVar("T", bound="Model")
+
+
 # set of the weak proxy types, for a hashed membership check per entry
 WEAK_PROXY_TYPES = frozenset(ProxyTypes)
 
@@ -24,16 +34,6 @@ def unhashable_entry(entry: Any) -> TypeError:
     return TypeError(
         f"Relation lists only hold models, got unhashable '{type(entry).__name__}'"
     )
-
-
-if TYPE_CHECKING:  # pragma no cover
-    from ormar import Model, RelationType
-    from ormar.models import T
-    from ormar.queryset import QuerySet
-    from ormar.relations import Relation
-    from ormar.relations.pending_entries import PendingEntries
-else:
-    T = TypeVar("T", bound="Model")
 
 
 class RelationProxy(Generic[T], list[T]):
@@ -144,7 +144,12 @@ class RelationProxy(Generic[T], list[T]):
         :type item: T
         :raises TypeError: when ``item`` has no hash, the list stays as it was
         """
-        self._append_entry(item=self._hand_added_entry(entry=item))
+        entry = self._hand_added_entry(entry=item)
+        try:
+            self._append_entry(item=entry)
+        except ReferenceError:
+            # a dead entry has no key to index; the next read drops it
+            list.append(self, entry)
         self._hand_edited(before=None)
 
     def _append_entry(self, item: Any) -> None:
@@ -264,7 +269,8 @@ class RelationProxy(Generic[T], list[T]):
 
         A weak proxy, e.g. ``other.tracks.append(album.tracks[0])``, is
         listed as a weak entry of this list's relation, so this list drops it
-        too once its model is freed (see ``Relation._weak_entry``).
+        too once its model is freed (see ``Relation._weak_entry``); a dead one
+        is noted to leave the list on the next read of the relation.
 
         :param entries: entries to list
         :type entries: Iterable[Any]
@@ -272,11 +278,13 @@ class RelationProxy(Generic[T], list[T]):
         :return: the entries to list, weak ones of this relation
         :rtype: list
         """
+        # inlined ``_hand_added_entry``: a call per entry slows ``extend`` ~20%
         taken = list(entries)
         for position, entry in enumerate(taken):
             try:
                 entry.__hash__()
             except ReferenceError:
+                self._note_dead_entry()
                 continue
             except TypeError:
                 raise unhashable_entry(entry=entry) from None
@@ -297,12 +305,26 @@ class RelationProxy(Generic[T], list[T]):
         try:
             entry.__hash__()
         except ReferenceError:
+            self._note_dead_entry()
             return entry
         except TypeError:
             raise unhashable_entry(entry=entry) from None
         if type(entry) in WEAK_PROXY_TYPES:
             return self._rewrapped(entry=entry)
         return entry
+
+    def _note_dead_entry(self) -> None:
+        """
+        Notes a dead weak proxy added by hand, so the next read of the
+        relation drops it, as it drops its own dead weak entries; nothing is
+        noted for a list the relation no longer uses, or once it is gone.
+        """
+        try:
+            relation = self.relation
+            if relation.related_models is self:
+                relation._pending_entries().add_dead()
+        except ReferenceError:
+            pass
 
     def _rewrapped(self, entry: Any) -> Any:
         """

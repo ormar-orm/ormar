@@ -672,26 +672,23 @@ def get_serializer(field_name: str) -> Callable:
         ):
             value = cast(Optional["Model"], self._orm.get(field_name))
         try:
-            try:
-                with warnings.catch_warnings():
-                    warnings.filterwarnings(
-                        "ignore", message="Pydantic serializer warnings"
-                    )
-                    return handler(value)
-            except ValueError as exc:
-                if not str(exc).startswith("Circular reference"):
-                    raise exc
-                # Pydantic >= 2.13 dispatches the wrap serializer with
-                # broader value types (e.g. QuerysetProxy for M2M reverse
-                # accessors) where 2.12 unwrapped to Model first. Earlier
-                # pydantic versions never reach this branch with a non-
-                # Model value, so the None return is uncovered on the
-                # 2.11 floor pinned in CI.
-                if value is None or not hasattr(value, "ormar_config"):
-                    return None  # pragma: no cover
-                return value.reference_dict()
-        except ReferenceError:
-            return None
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message="Pydantic serializer warnings"
+                )
+                return handler(value)
+        except ValueError as exc:
+            if not str(exc).startswith("Circular reference"):
+                raise exc
+            # Pydantic >= 2.13 dispatches the wrap serializer with
+            # broader value types (e.g. QuerysetProxy for M2M reverse
+            # accessors) where 2.12 unwrapped to Model first. Earlier
+            # pydantic versions never reach this branch with a non-
+            # Model value, so the None return is uncovered on the
+            # 2.11 floor pinned in CI.
+            if value is None or not hasattr(value, "ormar_config"):
+                return None  # pragma: no cover
+            return value.reference_dict()
 
     return serialize
 

@@ -300,30 +300,24 @@ def add_field_serializer_for_reverse_relations(
         if type(children) is RelationProxy and children.relation.has_pending():
             children = children.relation.get()  # type: ignore[assignment]
         try:
-            try:
-                with warnings.catch_warnings():
-                    warnings.filterwarnings(
-                        "ignore", message="Pydantic serializer warnings"
-                    )
-                    return handler(children)
-            except ValueError as exc:  # pragma: no cover
-                if not str(exc).startswith("Circular reference"):
-                    raise exc
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message="Pydantic serializer warnings"
+                )
+                return handler(children)
+        except ValueError as exc:  # pragma: no cover
+            if not str(exc).startswith("Circular reference"):
+                raise exc
 
-                if hasattr(children, "ormar_config"):
-                    return cast("Model", children).reference_dict()
-                result = []
-                for child in children:
-                    if not hasattr(child, "ormar_config"):
-                        continue
-                    # If there is one circular ref dump all children as pk only
-                    result.append(child.reference_dict())
-                return result
-        except ReferenceError:
-            # Pydantic >= 2.13 may invoke this serializer with weakref
-            # children whose referent is already gone (e.g. when ormar's
-            # late metaclass rebuild changed dispatch ordering).
-            return None
+            if hasattr(children, "ormar_config"):
+                return cast("Model", children).reference_dict()
+            result = []
+            for child in children:
+                if not hasattr(child, "ormar_config"):
+                    continue
+                # If there is one circular ref dump all children as pk only
+                result.append(child.reference_dict())
+            return result
 
     decorator = field_serializer(related_name, mode="wrap", check_fields=False)(
         serialize
