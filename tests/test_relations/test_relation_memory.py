@@ -13,7 +13,8 @@ import copy
 import gc
 import pickle
 import weakref
-from typing import Any, Awaitable, Callable, ForwardRef, Optional
+from functools import partial
+from typing import Any, Awaitable, Callable, ForwardRef, NamedTuple, Optional
 
 import pytest
 from pydantic import TypeAdapter
@@ -469,6 +470,256 @@ async def model_copy_deep() -> tuple:
     return (author, author.model_copy(deep=True))
 
 
+def reassign_listed_parent(children: list, field_name: str, parent: Any) -> None:
+    """
+    Sets ``field_name`` of every child to ``parent``, which already lists it.
+
+    :param children: children listed by ``parent``
+    :type children: list
+    :param field_name: name of the foreign key on the children
+    :type field_name: str
+    :param parent: the parent the children already have
+    :type parent: Any
+    """
+    for child in list(children):
+        setattr(child, field_name, parent)
+
+
+async def reassign_same_parent_models() -> tuple:
+    author = Author(id=1, books=[Book(id=row_id) for row_id in range(ROWS)])
+    reassign_listed_parent(children=author.books, field_name="author", parent=author)
+    return (author,)
+
+
+async def reassign_same_parent_dicts() -> tuple:
+    author = Author(id=1, books=[{"id": row_id} for row_id in range(ROWS)])
+    reassign_listed_parent(children=author.books, field_name="author", parent=author)
+    return (author,)
+
+
+async def reassign_same_parent_selected() -> tuple:
+    author = await Author.objects.select_related("books").get()
+    reassign_listed_parent(children=author.books, field_name="author", parent=author)
+    return (author,)
+
+
+async def reassign_same_parent_twice() -> tuple:
+    author = Author(id=1, books=[Book(id=1)])
+    reassign_listed_parent(children=author.books, field_name="author", parent=author)
+    reassign_listed_parent(children=author.books, field_name="author", parent=author)
+    return (author,)
+
+
+async def reassign_same_parent_proxy() -> tuple:
+    author = Author(id=1, books=[Book(id=1)])
+    book = author.books[0]
+    book.author = book.author
+    return (author,)
+
+
+async def detach_then_reassign_same_parent() -> tuple:
+    author = Author(id=1, books=[Book(id=1)])
+    book = author.books[0]
+    book.author = None
+    book.author = author
+    return (author,)
+
+
+async def move_away_and_back() -> tuple:
+    author = Author(id=1, books=[Book(id=1)])
+    book = author.books[0]
+    book.author = Author(id=2)
+    book.author = author
+    return (author,)
+
+
+async def update_from_dict_same_parent() -> tuple:
+    author = Author(id=1, books=[Book(id=1)])
+    author.books[0].update_from_dict({"author": author})
+    return (author,)
+
+
+async def reassign_same_parent_self_reference() -> tuple:
+    root = Category(id=1, children=[Category(id=row_id + 2) for row_id in range(ROWS)])
+    reassign_listed_parent(children=root.children, field_name="parent", parent=root)
+    return (root,)
+
+
+async def reassign_same_parent_to_field() -> tuple:
+    country = Country(
+        id=1, iso="PL", cities=[City(id=row_id) for row_id in range(ROWS)]
+    )
+    reassign_listed_parent(
+        children=country.cities, field_name="country", parent=country
+    )
+    return (country,)
+
+
+async def reassign_same_parent_composite_fk() -> tuple:
+    order = Order(
+        tenant_id=1, number=1, lines=[Line(id=row_id) for row_id in range(ROWS)]
+    )
+    reassign_listed_parent(children=order.lines, field_name="order", parent=order)
+    return (order,)
+
+
+async def reassign_m2m_reverse_side() -> tuple:
+    post = Post(id=1, tags=[Tag(id=row_id) for row_id in range(ROWS)])
+    for tag in list(post.tags):
+        tag.posts = [post]
+    return (post,)
+
+
+async def reassign_m2m_reverse_side_selected() -> tuple:
+    post = await Post.objects.select_related("tags").get()
+    for tag in list(post.tags):
+        tag.posts = [post]
+    return (post,)
+
+
+async def reassign_one_to_one_reverse_first() -> tuple:
+    owner = Owner(id=1, passport=Passport(id=1))
+    owner.passport.owner = owner
+    return (owner,)
+
+
+async def reassign_one_to_one_selected() -> tuple:
+    owner = await Owner.objects.select_related("passport").get()
+    owner.passport.owner = owner
+    return (owner,)
+
+
+async def reassign_one_to_one_forward_first() -> tuple:
+    owner = Owner(id=1)
+    passport = Passport(id=1, owner=owner)
+    owner.passport = passport
+    passport.owner = owner
+    return (owner,)
+
+
+async def reassign_same_parent_prefetched() -> tuple:
+    author = await Author.objects.prefetch_related("books").get()
+    reassign_listed_parent(children=author.books, field_name="author", parent=author)
+    return (author,)
+
+
+async def queryset_add_from_m2m_reverse_side() -> tuple:
+    tag = await Tag.objects.create(id=ROWS + 1)
+    post = Post(id=2, tags=[tag])
+    await post.save()
+    await tag.posts.add(item=post)
+    return (post,)
+
+
+async def queryset_add_of_listed_m2m_item() -> tuple:
+    post = await Post.objects.select_related("tags").get()
+    await post.tags[0].posts.add(item=post)
+    return (post,)
+
+
+async def assign_new_listing_parent() -> tuple:
+    book = Book(id=1)
+    book.author = Author(id=9, books=[book])
+    return (book,)
+
+
+async def queryset_add_new_child() -> tuple:
+    author = await Author.objects.get()
+    await author.books.add(item=Book(id=ROWS + 1))
+    return (author,)
+
+
+class LinkedChild(NamedTuple):
+    """
+    A parent, a child linked to it from the child side, and the name of the
+    parent's list.
+    """
+
+    parent: Any
+    child: Any
+    list_name: str
+
+
+def linked_book() -> LinkedChild:
+    author = Author(id=1)
+    book = Book(id=1)
+    book.author = author
+    return LinkedChild(parent=author, child=book, list_name="books")
+
+
+def linked_category() -> LinkedChild:
+    root = Category(id=1)
+    category = Category(id=2)
+    category.parent = root
+    return LinkedChild(parent=root, child=category, list_name="children")
+
+
+def linked_city() -> LinkedChild:
+    country = Country(id=1, iso="PL")
+    city = City(id=1)
+    city.country = country
+    return LinkedChild(parent=country, child=city, list_name="cities")
+
+
+def linked_line() -> LinkedChild:
+    order = Order(tenant_id=1, number=1)
+    line = Line(id=1)
+    line.order = order
+    return LinkedChild(parent=order, child=line, list_name="lines")
+
+
+LINKED_CHILDREN: dict[str, Callable[[], LinkedChild]] = {
+    "fk": linked_book,
+    "self-reference": linked_category,
+    "to-field": linked_city,
+    "composite-fk": linked_line,
+}
+
+
+def set_first(items: Any, child: Any) -> None:
+    items[0] = child
+
+
+def set_all(items: Any, child: Any) -> None:
+    items[:] = [child]
+
+
+def add_in_place(items: Any, child: Any) -> None:
+    items += [child]
+
+
+HAND_EDITS: dict[str, Callable[[Any, Any], None]] = {
+    "append": lambda items, child: items.append(child),
+    "insert": lambda items, child: items.insert(0, child),
+    "extend": lambda items, child: items.extend([child]),
+    "iadd": add_in_place,
+    "setitem": set_first,
+    "setslice": set_all,
+}
+
+
+def hand_listed_linked_child(kind: str, edit: str) -> LinkedChild:
+    """
+    Links a child to its parent from the child side, then puts it into the
+    parent's list by hand.
+
+    :param kind: key of ``LINKED_CHILDREN``
+    :type kind: str
+    :param edit: key of ``HAND_EDITS``
+    :type edit: str
+    :return: the parent, the child and the name of the list
+    :rtype: LinkedChild
+    """
+    linked = LINKED_CHILDREN[kind]()
+    HAND_EDITS[edit](getattr(linked.parent, linked.list_name), linked.child)
+    return linked
+
+
+async def hand_listed_linked_child_graph(kind: str, edit: str) -> tuple:
+    linked = hand_listed_linked_child(kind=kind, edit=edit)
+    return (linked.parent, linked.child)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "build",
@@ -528,6 +779,44 @@ async def model_copy_deep() -> tuple:
         pytest.param(model_copy, id="model-copy"),
         pytest.param(copy_copy_of_child, id="copy-copy-of-child"),
         pytest.param(model_copy_of_child, id="model-copy-of-child"),
+        pytest.param(reassign_same_parent_models, id="reassign-same-parent-models"),
+        pytest.param(reassign_same_parent_dicts, id="reassign-same-parent-dicts"),
+        pytest.param(reassign_same_parent_selected, id="reassign-same-parent-selected"),
+        pytest.param(reassign_same_parent_twice, id="reassign-same-parent-twice"),
+        pytest.param(reassign_same_parent_proxy, id="reassign-same-parent-proxy"),
+        pytest.param(
+            detach_then_reassign_same_parent, id="detach-then-reassign-same-parent"
+        ),
+        pytest.param(move_away_and_back, id="move-away-and-back"),
+        pytest.param(update_from_dict_same_parent, id="update-from-dict-same-parent"),
+        pytest.param(
+            reassign_same_parent_self_reference,
+            id="reassign-same-parent-self-reference",
+        ),
+        pytest.param(reassign_same_parent_to_field, id="reassign-same-parent-to-field"),
+        pytest.param(
+            reassign_same_parent_composite_fk, id="reassign-same-parent-composite-fk"
+        ),
+        pytest.param(
+            reassign_one_to_one_reverse_first, id="reassign-one-to-one-reverse-first"
+        ),
+        pytest.param(reassign_one_to_one_selected, id="reassign-one-to-one-selected"),
+        pytest.param(
+            reassign_one_to_one_forward_first, id="reassign-one-to-one-forward-first"
+        ),
+        pytest.param(
+            reassign_same_parent_prefetched, id="reassign-same-parent-prefetched"
+        ),
+        pytest.param(assign_new_listing_parent, id="assign-new-listing-parent"),
+        pytest.param(queryset_add_new_child, id="queryset-add-new-child"),
+        *(
+            pytest.param(
+                partial(hand_listed_linked_child_graph, kind=kind, edit=edit),
+                id=f"hand-{edit}-of-linked-child-{kind}",
+            )
+            for kind in LINKED_CHILDREN
+            for edit in HAND_EDITS
+        ),
     ],
 )
 async def test_dropped_graph_is_freed_without_the_cyclic_gc(
@@ -550,6 +839,48 @@ async def test_dropped_graph_is_freed_without_the_cyclic_gc(
     assert refs
     assert alive == []
     assert garbage == []
+
+
+async def tag_appended_to_its_post_by_hand() -> tuple:
+    tag = Tag(id=1)
+    post = Post(id=1, tags=[tag])
+    tag.posts.append(post)
+    return (post,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(reassign_m2m_reverse_side, id="reassign-reverse-side"),
+        pytest.param(
+            reassign_m2m_reverse_side_selected, id="reassign-reverse-side-selected"
+        ),
+        pytest.param(
+            queryset_add_from_m2m_reverse_side, id="queryset-add-from-reverse-side"
+        ),
+        pytest.param(queryset_add_of_listed_m2m_item, id="queryset-add-of-listed"),
+        pytest.param(tag_appended_to_its_post_by_hand, id="appended-by-hand"),
+    ],
+)
+async def test_many_to_many_linked_from_both_sides_is_freed_by_the_cyclic_gc(
+    build: Callable[[], Awaitable[tuple]],
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await seed_rows()
+            gc.collect()
+            gc.disable()
+            try:
+                graph = await build()
+                refs = tracked_refs(roots=graph)
+                del graph
+                alive_before_collect = alive_type_names(refs=refs)
+            finally:
+                gc.enable()
+            gc.collect()
+
+    assert (alive_before_collect != [], alive_type_names(refs=refs)) == (True, [])
 
 
 async def restored_reverse_fk() -> Any:
@@ -869,3 +1200,374 @@ async def test_pickled_relation_proxy_unpickles_as_a_plain_list() -> None:
                 for restored_book, book in zip(restored, author.books)
             )
             assert [book.id for book in author.books] == [1, 2, 3]
+
+
+class RelatedPair(NamedTuple):
+    """
+    A parent and one of its children, with the names of the relation on each
+    side.
+    """
+
+    parent: Any
+    child: Any
+    parent_field: str
+    child_field: str
+
+
+async def listed_children_reassigned() -> RelatedPair:
+    author = Author(id=1, books=[Book(id=row_id) for row_id in range(ROWS)])
+    reassign_listed_parent(children=author.books, field_name="author", parent=author)
+    return RelatedPair(
+        parent=author, child=author.books[0], parent_field="books", child_field="author"
+    )
+
+
+async def selected_children_reassigned() -> RelatedPair:
+    author = await Author.objects.select_related("books").get()
+    reassign_listed_parent(children=author.books, field_name="author", parent=author)
+    return RelatedPair(
+        parent=author, child=author.books[0], parent_field="books", child_field="author"
+    )
+
+
+async def prefetched_children_reassigned() -> RelatedPair:
+    author = await Author.objects.prefetch_related("books").get()
+    reassign_listed_parent(children=author.books, field_name="author", parent=author)
+    return RelatedPair(
+        parent=author, child=author.books[0], parent_field="books", child_field="author"
+    )
+
+
+async def m2m_items_reassigned_from_reverse_side() -> RelatedPair:
+    post = Post(id=1, tags=[Tag(id=row_id) for row_id in range(ROWS)])
+    for tag in list(post.tags):
+        tag.posts = [post]
+    return RelatedPair(
+        parent=post, child=post.tags[0], parent_field="tags", child_field="posts"
+    )
+
+
+async def m2m_item_added_by_queryset_from_reverse_side() -> RelatedPair:
+    tag = await Tag.objects.create(id=ROWS + 1)
+    post = Post(id=2, tags=[tag])
+    await post.save()
+    await tag.posts.add(item=post)
+    return RelatedPair(parent=post, child=tag, parent_field="tags", child_field="posts")
+
+
+async def one_to_one_reassigned_from_forward_side() -> RelatedPair:
+    owner = Owner(id=1, passport=Passport(id=1))
+    passport = owner.passport
+    passport.owner = owner
+    return RelatedPair(
+        parent=owner, child=passport, parent_field="passport", child_field="owner"
+    )
+
+
+async def child_side_then_parent_side() -> RelatedPair:
+    author = Author(id=1)
+    book = Book(id=1, author=author)
+    author.books = [book]
+    return RelatedPair(
+        parent=author, child=book, parent_field="books", child_field="author"
+    )
+
+
+async def child_side_then_parent_side_then_child_side() -> RelatedPair:
+    author = Author(id=1)
+    book = Book(id=1, author=author)
+    author.books = [book]
+    book.author = author
+    return RelatedPair(
+        parent=author, child=book, parent_field="books", child_field="author"
+    )
+
+
+async def one_to_one_forward_then_reverse_side() -> RelatedPair:
+    owner = Owner(id=1)
+    passport = Passport(id=1, owner=owner)
+    owner.passport = passport
+    return RelatedPair(
+        parent=owner, child=passport, parent_field="passport", child_field="owner"
+    )
+
+
+async def one_to_one_forward_then_reverse_then_forward_side() -> RelatedPair:
+    owner = Owner(id=1)
+    passport = Passport(id=1, owner=owner)
+    owner.passport = passport
+    passport.owner = owner
+    return RelatedPair(
+        parent=owner, child=passport, parent_field="passport", child_field="owner"
+    )
+
+
+async def child_side_reassigned() -> RelatedPair:
+    author = Author(id=1)
+    book = Book(id=1, author=author)
+    book.author = author
+    return RelatedPair(
+        parent=author, child=book, parent_field="books", child_field="author"
+    )
+
+
+async def selected_back_to_children() -> RelatedPair:
+    book = await Book.objects.select_related("author__books").get(id=1)
+    return RelatedPair(
+        parent=book.author, child=book, parent_field="books", child_field="author"
+    )
+
+
+def related_ids(value: Any) -> Any:
+    """
+    :param value: value of a relation: a model, a list of models or None
+    :type value: Any
+    :return: id of the model, ids of the listed models, or None
+    :rtype: Any
+    """
+    if isinstance(value, list):
+        return [model.id for model in value]
+    return None if value is None else value.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build, parent_lists",
+    [
+        pytest.param(listed_children_reassigned, [0, 1, 2], id="fk-reassigned"),
+        pytest.param(selected_children_reassigned, [1, 2, 3], id="fk-selected"),
+        pytest.param(prefetched_children_reassigned, [1, 2, 3], id="fk-prefetched"),
+        pytest.param(m2m_items_reassigned_from_reverse_side, [0, 1, 2], id="m2m"),
+        pytest.param(
+            m2m_item_added_by_queryset_from_reverse_side,
+            [ROWS + 1],
+            id="m2m-queryset-add",
+        ),
+        pytest.param(one_to_one_reassigned_from_forward_side, None, id="one-to-one"),
+        pytest.param(child_side_then_parent_side, [1], id="fk-child-then-parent"),
+        pytest.param(
+            child_side_then_parent_side_then_child_side,
+            [1],
+            id="fk-child-then-parent-then-child",
+        ),
+        pytest.param(
+            one_to_one_forward_then_reverse_side,
+            1,
+            id="one-to-one-forward-then-reverse",
+        ),
+        pytest.param(
+            one_to_one_forward_then_reverse_then_forward_side,
+            None,
+            id="one-to-one-forward-then-reverse-then-forward",
+        ),
+    ],
+)
+async def test_parent_alone_keeps_children_it_held(
+    build: Callable[[], Awaitable[RelatedPair]], parent_lists: Any
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await seed_rows()
+            parent, child, parent_field, _ = await build()
+            del child
+            gc.collect()
+
+            assert related_ids(value=getattr(parent, parent_field)) == parent_lists
+
+
+def read_back(model: Any, field_name: str) -> Any:
+    """
+    Reads a relation of ``model`` as the user sees it. A many-to-many list
+    keeps no key of a dropped model, so it is read through a dump, which
+    skips the dropped model.
+
+    :param model: model to read the relation of
+    :type model: Any
+    :param field_name: name of the relation
+    :type field_name: str
+    :return: the dumped list of a many-to-many relation, else the pk of the
+        related model and whether it is a key-only model
+    :rtype: Any
+    """
+    value = getattr(model, field_name)
+    if isinstance(value, list):
+        return model.model_dump()[field_name]
+    return value.pk, value.__pk_only__
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build, child_reads, parent_kept",
+    [
+        pytest.param(listed_children_reassigned, (1, True), False, id="fk-reassigned"),
+        pytest.param(selected_children_reassigned, (1, True), False, id="fk-selected"),
+        pytest.param(
+            prefetched_children_reassigned, (1, True), False, id="fk-prefetched"
+        ),
+        pytest.param(
+            m2m_items_reassigned_from_reverse_side, [{"id": 1}], True, id="m2m"
+        ),
+        pytest.param(
+            m2m_item_added_by_queryset_from_reverse_side,
+            [{"id": 2}],
+            True,
+            id="m2m-queryset-add",
+        ),
+        pytest.param(
+            one_to_one_reassigned_from_forward_side, (1, False), True, id="one-to-one"
+        ),
+        pytest.param(
+            child_side_then_parent_side_then_child_side,
+            (1, True),
+            False,
+            id="fk-child-then-parent-then-child",
+        ),
+        pytest.param(
+            one_to_one_forward_then_reverse_then_forward_side,
+            (1, False),
+            True,
+            id="one-to-one-forward-then-reverse-then-forward",
+        ),
+        pytest.param(
+            child_side_reassigned, (1, False), True, id="fk-child-side-reassigned"
+        ),
+        pytest.param(
+            selected_back_to_children, (1, False), True, id="fk-selected-back"
+        ),
+    ],
+)
+async def test_child_alone_reads_parent_it_held(
+    build: Callable[[], Awaitable[RelatedPair]], child_reads: Any, parent_kept: bool
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await seed_rows()
+            parent, child, _, child_field = await build()
+            parent_ref = weakref.ref(parent)
+            del parent
+            gc.collect()
+
+            assert (
+                read_back(model=child, field_name=child_field),
+                parent_ref() is not None,
+            ) == (child_reads, parent_kept)
+
+
+async def saved_book_reassigned_to_listing_author() -> Any:
+    author = await Author.objects.get()
+    book = await Book.objects.create(id=ROWS + 1)
+    author.books = [book]
+    book.author = author
+    return book
+
+
+async def saved_passport_reassigned_to_holding_owner() -> Any:
+    owner = await Owner.objects.create(id=2)
+    passport = await Passport.objects.create(id=2)
+    owner.passport = passport
+    passport.owner = owner
+    return passport
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build, model, fk_name, fk_value",
+    [
+        pytest.param(
+            saved_book_reassigned_to_listing_author, Book, "author", 1, id="fk"
+        ),
+        pytest.param(
+            saved_passport_reassigned_to_holding_owner,
+            Passport,
+            "owner",
+            2,
+            id="one-to-one",
+        ),
+    ],
+)
+async def test_child_alone_saves_key_of_parent_it_held(
+    build: Callable[[], Awaitable[Any]], model: Any, fk_name: str, fk_value: int
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await seed_rows()
+            child = await build()
+            gc.collect()
+            await child.update()
+
+            saved = await model.objects.get(id=child.id)
+            assert getattr(saved, fk_name).id == fk_value
+
+
+def key_changed_then_reassigned(author: Author, book: Book) -> None:
+    author.id = 5
+    book.author = author
+
+
+def reassigned_then_key_changed(author: Author, book: Book) -> None:
+    book.author = author
+    author.id = 5
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(key_changed_then_reassigned, id="key-changed-then-reassigned"),
+        pytest.param(reassigned_then_key_changed, id="reassigned-then-key-changed"),
+    ],
+)
+def test_reassigned_child_keeps_current_key_of_dropped_parent(
+    change: Callable[[Author, Book], None],
+) -> None:
+    author = Author(id=1, books=[Book(id=1)])
+    book = author.books[0]
+    book.author = author
+    change(author, book)
+    del author
+    gc.collect()
+
+    assert read_back(model=book, field_name="author") == (5, True)
+
+
+@pytest.mark.parametrize("edit", HAND_EDITS)
+@pytest.mark.parametrize("kind", LINKED_CHILDREN)
+def test_linked_child_put_in_by_hand_is_held_by_the_list_once(
+    kind: str, edit: str
+) -> None:
+    parent, child, list_name = hand_listed_linked_child(kind=kind, edit=edit)
+    entries = list(list.__iter__(getattr(parent, list_name)))
+    back_name = parent.ormar_config.model_fields[list_name].get_related_name()
+
+    assert (
+        len(entries),
+        entries[0] is child,
+        child.__dict__[back_name] is parent,
+    ) == (1, True, False)
+
+
+def test_listed_child_put_in_by_hand_again_is_listed_twice() -> None:
+    book = Book(id=1)
+    author = Author(id=1, books=[book])
+    author.books.append(book)
+
+    assert [entry is book for entry in list.__iter__(author.books)] == [True, True]
+
+
+def test_child_set_to_new_parent_listing_it_reads_key_only_parent() -> None:
+    book = Book(id=1)
+    book.author = Author(id=9, name="new", books=[book])
+    gc.collect()
+
+    assert read_back(model=book, field_name="author") == (9, True)
+
+
+@pytest.mark.asyncio
+async def test_queryset_add_keeps_new_child_listed() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await seed_rows()
+            author = await Author.objects.get(id=1)
+            await author.books.add(item=Book(id=ROWS + 1))
+            gc.collect()
+
+            assert [book.id for book in author.books] == [ROWS + 1]

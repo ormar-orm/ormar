@@ -6,7 +6,7 @@ reports nothing, and the database comparison sees a changed row.
 
 import gc
 import weakref
-from typing import cast
+from typing import Callable, cast
 
 import pytest
 
@@ -30,6 +30,7 @@ from tests.relation_invariants import (
     reachable_models,
     row_key,
     stored_key_mismatches,
+    strong_links_both_ways,
 )
 
 create_test_database = init_tests(zoo_config)
@@ -163,6 +164,54 @@ def test_unsynced_list_slot_is_reported() -> None:
     assert check_relations(models=[album]) == RelationReport(
         unsynced_slots={Slot(owner=ALBUM, field_name="tracks")}
     )
+
+
+def track_held_both_ways() -> tuple[Album, Track]:
+    """
+    :return: an album and a track holding each other strongly: the list holds
+        the track itself in place of the weak proxy it was given
+    :rtype: tuple[Album, Track]
+    """
+    album = Album(id=1)
+    track = Track(id=1, album=album)
+    list.__setitem__(album.tracks, 0, track)
+    return album, track
+
+
+def test_strong_link_both_ways_is_reported() -> None:
+    album, track = track_held_both_ways()
+    link = Edge(
+        source=FIRST_TRACK, field_name="album", back_name="tracks", target=ALBUM
+    )
+    assert strong_links_both_ways(models=[album, track]) == {link, link.reversed()}
+
+
+def linked_graph() -> list:
+    album, tracks = linked_album()
+    return [album, *tracks]
+
+
+def own_parent() -> list:
+    node = Node(id=1)
+    node.parent = node
+    return [node]
+
+
+def one_side_of_strong_link() -> list:
+    album, track = track_held_both_ways()
+    return [track]
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(linked_graph, id="linked-graph"),
+        pytest.param(own_parent, id="own-parent"),
+        pytest.param(one_side_of_strong_link, id="one-side-only"),
+    ],
+)
+def test_strong_link_both_ways_is_not_reported(build: Callable[[], list]) -> None:
+    assert strong_links_both_ways(models=build()) == set()
 
 
 @pytest.mark.asyncio
