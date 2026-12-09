@@ -41,6 +41,7 @@ from ormar.models.excludable import (
     resolve_flatten_map,
     skip_ellipsis,
 )
+from ormar.models.helpers.pydantic import update_resolved_relation_field
 from ormar.models.helpers.rebuild import (
     building_schemas_var,
     rebuild_model,
@@ -1295,6 +1296,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 if field.is_multi and not field.through:
                     field = cast(ormar.ManyToManyField, field)
                     field.create_default_through_model()
+                elif not field.is_multi:
+                    update_resolved_relation_field(
+                        model=cast(type["Model"], cls), field=field
+                    )
                 verify_deferred_related_names(model_field=field)
                 expand_reverse_relationship(model_field=field)
                 update_column_definition(model=cls, field=field)

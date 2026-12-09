@@ -157,7 +157,8 @@ def test_proper_field_init():
     assert Person.ormar_config.model_fields["supervisor"].to == Person
 
     assert "supervisor" in Person.model_fields
-    assert Person.model_fields["supervisor"].annotation == Optional[Person]
+    supervisor = Person.ormar_config.model_fields["supervisor"]
+    assert Person.model_fields["supervisor"].annotation == Optional[supervisor.__type__]
 
     assert "supervisor" in Person.ormar_config.table.columns
     assert isinstance(

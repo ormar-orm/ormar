@@ -68,6 +68,19 @@ Person.update_forward_refs()
 
 ```
 
+After `update_forward_refs()` the foreign key works like one declared with the model itself.
+It takes the key of the related model, a dict with only the key, or the model.
+Its pydantic annotation and its JSON (OpenAPI) schema are the same as for a concrete foreign key.
+
+```python
+ann = Person(name="Ann", supervisor=1)
+ann.supervisor.pk  # 1, a Person with only its key set
+ann = Person(name="Ann", supervisor={"id": 1})
+ann.supervisor.pk  # 1, the same key-only Person
+ann = Person.model_validate_json('{"name": "Ann", "supervisor": {"id": 1}}')
+ann.supervisor.pk  # 1
+```
+
 Of course the same can be done with ManyToMany relations in exactly same way, both for to
 and through parameters.
 

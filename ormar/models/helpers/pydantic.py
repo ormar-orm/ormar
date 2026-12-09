@@ -69,6 +69,23 @@ def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
     return attrs, model_fields
 
 
+def update_resolved_relation_field(model: type["Model"], field: BaseField) -> None:
+    """
+    Replaces the pydantic field of a foreign key whose ForwardRef was just
+    evaluated with the one the model gets for a foreign key to a concrete
+    model: the field validates a key, a dict of the key, a key-only model or
+    the related model, and has the same JSON schema.
+
+    :param model: model that holds the foreign key
+    :type model: Model class
+    :param field: foreign key with its target evaluated
+    :type field: BaseField
+    """
+    model.model_fields[field.name] = FieldInfo.from_annotated_attribute(
+        annotation=get_field_annotation(field=field), default=field
+    )
+
+
 def get_field_annotation(field: BaseField) -> Any:
     """
     Returns the pydantic annotation of an ormar field: the overwritten pydantic

@@ -1,5 +1,19 @@
 # Release notes
 
+## 0.32.0
+
+### ✨ Breaking changes
+
+* **A ForwardRef foreign key has the same pydantic annotation and JSON/OpenAPI schema as a concrete one**
+
+    After `update_forward_refs()` the pydantic field of a foreign key declared with a `ForwardRef` is the one a foreign key to a concrete model gets: `Union[<key type>, Target, PkOnlyTarget]`, plus `None` when nullable. Its JSON and OpenAPI schema changes from `{"$ref": "Target"}` to `anyOf` of the key, the target and its key-only model, so clients generated from the old schema see the new type. FastAPI responses of such a model now list the related model's back-reference, as they already did for concrete foreign keys.
+
+### 🐛 Fixes
+
+* **A foreign key declared with a `ForwardRef` takes a dict with only the key**
+
+    `Node(parent={"id": 1})`, `model_validate()`, `model_validate_json()`, a FastAPI request and `Node(**node.model_dump())` raised `ValidationError` (`Field required`) when the related model had required fields. They build a key-only related model now, as for a concrete foreign key.
+
 ## 0.31.0
 
 Highlights:
