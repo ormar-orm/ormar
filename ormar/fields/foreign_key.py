@@ -99,7 +99,10 @@ def populate_fk_params_based_on_to_model(
 ) -> FkParams:
     """
     Based on target to model to which relation leads to populates the type of the
-    pydantic field to use and the type of the referencing column.
+    pydantic field to use and the type of the referencing column. The field takes
+    the related model, its key or its key-only model, in this order: pydantic
+    tries the arms in order until one matches exactly, and related models are
+    the most common value.
 
     :param to: target related ormar Model
     :type to: Model class
@@ -128,9 +131,9 @@ def populate_fk_params_based_on_to_model(
     target_field = to.ormar_config.model_fields[target_fields[0]]
     key_only_model = key_only_model_type(target=to, fields=target_fields)
     annotation = (
-        Union[value_type, to, key_only_model]
+        Union[to, value_type, key_only_model]
         if not nullable
-        else Optional[Union[value_type, to, key_only_model]]
+        else Optional[Union[to, value_type, key_only_model]]
     )
     return FkParams(
         annotation=annotation,

@@ -205,8 +205,47 @@ def test_declared_through_foreign_key_is_kept():
 
 def test_many_to_many_annotation_is_a_list_of_foreign_key_values():
     field = Post.ormar_config.model_fields["tags"]
-    related = Union[int, Tag, field.to_key_only]
+    related = Union[Tag, int, field.to_key_only]
 
     assert (
         Post.model_fields["tags"].annotation == Optional[Union[related, list[related]]]
     )
+
+
+def schema_arms(schema: dict) -> list:
+    arms: list = []
+    for arm in schema["anyOf"]:
+        ref = arm.get("$ref", "").rsplit("/", 1)[-1]
+        if arm.get("type") == "array":
+            arms.append(schema_arms(arm["items"]))
+        elif ref.startswith("PkOnly"):
+            arms.append("key-only")
+        else:
+            arms.append(ref or arm["type"])
+    return arms
+
+
+@pytest.mark.parametrize(
+    "model, field, expected",
+    [
+        (Item, "box", ["Box", "integer", "key-only", "null"]),
+        (
+            Post,
+            "tags",
+            [
+                "Tag",
+                "integer",
+                "key-only",
+                ["Tag", "integer", "key-only"],
+                "null",
+            ],
+        ),
+    ],
+    ids=["foreign_key", "many_to_many"],
+)
+def test_relation_schema_lists_the_related_model_first(
+    model: type[ormar.Model], field: str, expected: list
+):
+    schema = model.model_json_schema()["properties"][field]
+
+    assert schema_arms(schema) == expected
