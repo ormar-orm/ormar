@@ -9,7 +9,7 @@ import gc
 import json
 import pickle
 import weakref
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, Union
 
 import pytest
 from asgi_lifespan import LifespanManager
@@ -583,6 +583,68 @@ async def test_fastapi_response_leaves_out_freed_children(
     HELD.clear()
     dumped = response.json()[shape.list_name]
     assert dumped_pks(dumped=dumped) == pks(linked.alive)
+
+
+PASSED: dict[str, ormar.Model] = {}
+
+
+@app.get("/passed", response_model=Union[Album, Post, Tag])
+async def get_passed() -> ormar.Model:
+    return PASSED["parent"]
+
+
+def passed_to_setattr(cls: Any, name: str, entry: Any) -> ormar.Model:
+    parent = cls(id=2)
+    setattr(parent, name, [entry])
+    return parent
+
+
+PASS_PATHS: dict[str, Callable[[Any, str, Any], ormar.Model]] = {
+    "init": lambda cls, name, entry: cls(id=2, **{name: [entry]}),
+    "setattr": passed_to_setattr,
+    "model_construct": lambda cls, name, entry: cls.model_construct(
+        id=2, **{name: [entry]}
+    ),
+    "model_validate": lambda cls, name, entry: cls.model_validate(
+        {"id": 2, name: [entry]}
+    ),
+    "update_from_dict": lambda cls, name, entry: cls(id=2).update_from_dict(
+        {name: [entry]}
+    ),
+    "model_copy": lambda cls, name, entry: cls(id=2).model_copy(update={name: [entry]}),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_name", PASS_PATHS)
+@pytest.mark.parametrize(
+    "shape_name", ("reverse_fk", "m2m_declared_side", "m2m_reverse_side")
+)
+async def test_entry_of_another_list_passed_to_a_relation_leaves_it_when_freed(
+    shape_name: str, path_name: str
+) -> None:
+    shape = SHAPES[shape_name]
+    source = shape.build_parent()
+    child = shape.build_child(1)
+    shape.link(child, source)
+    entry = list.__getitem__(getattr(source, shape.list_name), 0)
+    parent = PASS_PATHS[path_name](type(source), shape.list_name, entry)
+    del child, entry
+    gc.collect()
+    PASSED["parent"] = parent
+    transport = ASGITransport(app=app)
+    client = AsyncClient(transport=transport, base_url="http://testserver")
+    async with client as client, LifespanManager(app):
+        response = await client.get("/passed")
+    PASSED.clear()
+    children = getattr(parent, shape.list_name)
+    assert (
+        len(children),
+        pks(children),
+        parent.model_dump()[shape.list_name],
+        TypeAdapter(type(parent)).dump_python(parent, mode="json")[shape.list_name],
+        response.json()[shape.list_name],
+    ) == (0, [], [], [], [])
 
 
 @pytest.mark.asyncio

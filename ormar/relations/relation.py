@@ -460,6 +460,10 @@ class Relation(Generic[T]):
             elif self._parent_key is not None:
                 self._parent_key = None
             return
+        if type(child) in ProxyTypes:
+            # a weak entry taken from another list: the list never held its
+            # model, so it lists it weakly, watched for its death
+            child, weak = referent(value=child), True
         proxy = self._ensure_proxy()
         reindexed = False
         while True:
