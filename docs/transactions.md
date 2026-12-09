@@ -105,6 +105,10 @@ async def create_multiple_authors_with_books():
             # book1 was rolled back
 ```
 
+!!!note
+    On MySQL any query inside an `iterate()` loop, with or without a transaction, runs on the connection the loop is still reading, and the loop raises `IterateInterruptedError`.
+    See [iterate](queries/read.md#iterate).
+
 ## Force Rollback for Testing
 
 Transactions can be extremely useful during testing when you can apply force rollback

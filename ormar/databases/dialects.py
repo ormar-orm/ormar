@@ -336,6 +336,9 @@ class DialectRules:
     #: the subquery is evaluated row by row (aggregates may not read the
     #: columns the update sets from other rows of the written table)
     subquery_reads_updated_rows: ClassVar[bool] = False
+    #: a streamed result is read off the connection as it is fetched, so any
+    #: other statement on the connection drops its unread rows
+    unbuffered_streams: ClassVar[bool] = False
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -536,6 +539,7 @@ class MysqlRules(DialectRules):
     execute_many_with_trailing_binds = False
     random_order = "rand()"
     subquery_reads_written_table = False
+    unbuffered_streams = True
 
     def conflict_insert(
         self,

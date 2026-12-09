@@ -11,6 +11,11 @@
 * Lists of related models no longer show children that were freed: `track.album = album; del track` left a dead entry in `album.tracks` (and in many to many lists), so reading the list raised `ReferenceError`, `len()` counted it, `save_related()` failed and `TypeAdapter` / a FastAPI `response_model` dumped junk. A child taken from another list and put into a list by hand, e.g. `other.tracks.append(album.tracks[0])`, or passed to a relation, e.g. `Album(tracks=[album.tracks[0]])`, leaves that list too once it is freed, and one freed before it was put there leaves on the next read instead of breaking the list (`append()` raised `ReferenceError`).
 * Changing the primary key of a model whose one to one child set with `passport.holder = person` was freed no longer raises `ReferenceError`.
 * A parent and a child no longer hold each other, which only the cyclic garbage collector freed, when the foreign key is set to the parent that already lists the child (`Album(tracks=[track])` or `select_related("tracks")`, then `track.album = album`), or when a linked child is put into the parent's list by hand (`track.album = album; album.tracks.append(track)`): the list holds the child and `track.album` refers back weakly. Such a child, or one the list already holds, is listed once instead of twice; once the album is dropped, `track.album` reads a pk-only `Album`. `await album.tracks.add(Track(...))` keeps the new track listed.
+* **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
+
+    Any query in the loop body (with or without a transaction), a nested `iterate()` or a savepoint ran on the connection `iterate()` was still reading, and MySQL dropped the unread rows, so the loop ended early with only a driver warning. The iterator now raises `IterateInterruptedError` at its next row; the query that cut it has already run. Results of up to 100 rows now read every row, and loops left with `break` work as before. A result of exactly 200, 300, … rows can still raise although no row was lost. See [iterate](queries/read.md#iterate).
+
+    Behaviour change: outside a transaction the error rolls back the transaction `iterate()` opened, so the queries of the loop body are undone; before, the updates made until the loop stopped were committed.
 
 ## 0.31.0
 

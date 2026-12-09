@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Optional, Type
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncTransaction
 
+from ormar.databases.query_executor import cut_stream
+
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.databases.connection import DatabaseConnection
 
@@ -62,6 +64,7 @@ class Transaction:
             # Nested transaction - use savepoint
             self._connection = self._database.get_transaction_connection()
             assert self._connection is not None
+            cut_stream(connection=self._connection)
             self._transaction = await self._connection.begin_nested()
 
         _transaction_depth.set(self._depth + 1)
@@ -79,6 +82,7 @@ class Transaction:
         _transaction_depth.set(self._depth)
         commit = exc_type is None and not self._force_rollback
         if self._depth > 0:
+            cut_stream(connection=self._connection)
             if commit:
                 await self._transaction.commit()
             else:

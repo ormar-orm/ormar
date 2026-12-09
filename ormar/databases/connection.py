@@ -533,19 +533,31 @@ class DatabaseConnection:
         trans_conn = self.get_transaction_connection()
         if trans_conn is not None:
             # Inside a transaction - reuse the transaction's connection
-            yield QueryExecutor(connection=trans_conn, native=self.native_backend)
+            yield QueryExecutor(
+                connection=trans_conn,
+                native=self.native_backend,
+                unbuffered_streams=self.rules.unbuffered_streams,
+            )
         elif transactional:
             async with self.transaction():
                 conn = self.get_transaction_connection()
                 assert conn is not None
-                yield QueryExecutor(connection=conn, native=self.native_backend)
+                yield QueryExecutor(
+                    connection=conn,
+                    native=self.native_backend,
+                    unbuffered_streams=self.rules.unbuffered_streams,
+                )
         else:
             # Outside transaction: use AUTOCOMMIT view so each statement
             # commits at the driver level with no extra BEGIN/COMMIT
             # round-trip.
             assert self._autocommit_engine is not None
             async with self._autocommit_engine.connect() as conn:
-                yield QueryExecutor(connection=conn, native=self.native_backend)
+                yield QueryExecutor(
+                    connection=conn,
+                    native=self.native_backend,
+                    unbuffered_streams=self.rules.unbuffered_streams,
+                )
 
     @property
     def atomic_execute_many(self) -> bool:
