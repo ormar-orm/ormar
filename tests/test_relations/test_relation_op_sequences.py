@@ -550,6 +550,86 @@ async def init_child(
     return []
 
 
+def key_child_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(child model name, field name, parent, as_dict)`` for a new
+        child given the key of a parent with its whole key set, as a value or
+        as a dict
+    :rtype: list[tuple]
+    """
+    return [
+        (model_name, field_name, parent, as_dict)
+        for model_name, field_name, parent in new_child_candidates(world=world)
+        if parent is not None
+        and has_whole_key(parent=parent, field_name=field_name, model_name=model_name)
+        for as_dict in (False, True)
+    ]
+
+
+def has_whole_key(parent: ormar.Model, field_name: str, model_name: str) -> bool:
+    """
+    :param parent: parent to link
+    :type parent: ormar.Model
+    :param field_name: name of the foreign key
+    :type field_name: str
+    :param model_name: name of the model holding the foreign key
+    :type model_name: str
+    :return: whether every field of the parent the foreign key references is set
+    :rtype: bool
+    """
+    key = parent_key(parent=parent, field_name=field_name, model_name=model_name)
+    return None not in key.values()
+
+
+def parent_key(parent: ormar.Model, field_name: str, model_name: str) -> dict:
+    """
+    :param parent: parent to link
+    :type parent: ormar.Model
+    :param field_name: name of the foreign key
+    :type field_name: str
+    :param model_name: name of the model holding the foreign key
+    :type model_name: str
+    :return: the fields of the parent the foreign key references
+    :rtype: dict
+    """
+    field = MODELS_BY_NAME[model_name].ormar_config.model_fields[field_name]
+    return {name: getattr(parent, name) for name in field.target_fields()}
+
+
+async def init_child_by_key(
+    world: World, model_name: str, field_name: str, parent: ormar.Model, as_dict: bool
+) -> list[ormar.Model]:
+    """
+    Build a new child in memory with its foreign key given at init as the key
+    of the parent, so it gets a key-only parent.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model_name: name of the model of the new child
+    :type model_name: str
+    :param field_name: name of the foreign key
+    :type field_name: str
+    :param parent: parent whose key is given
+    :type parent: ormar.Model
+    :param as_dict: give the key as a dict instead of a value
+    :type as_dict: bool
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    model_cls = MODELS_BY_NAME[model_name]
+    key = parent_key(parent=parent, field_name=field_name, model_name=model_name)
+    values = tuple(key.values())
+    value = key if as_dict else values[0] if len(values) == 1 else values
+    world.hold(
+        models=[
+            model_cls(**{"id": world.fresh_pk(model_cls=model_cls), field_name: value})
+        ]
+    )
+    return []
+
+
 async def create_child(
     world: World, model_name: str, field_name: str, parent: Optional[ormar.Model]
 ) -> list[ormar.Model]:
@@ -1444,6 +1524,12 @@ OPS = (
         name="init_child",
         candidates=new_child_candidates,
         run=init_child,
+        worlds=(MEMORY,),
+    ),
+    Op(
+        name="init_child_by_key",
+        candidates=key_child_candidates,
+        run=init_child_by_key,
         worlds=(MEMORY,),
     ),
     Op(

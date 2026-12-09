@@ -14,30 +14,6 @@ from ormar.warnings import OrmarDefaultChangeSince031
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model
-    from ormar.fields import ManyToManyField
-
-
-def create_pydantic_field(
-    field_name: str, model: type["Model"], model_field: "ManyToManyField"
-) -> None:
-    """
-    Registers pydantic field on through model that leads to passed model
-    and is registered as field_name passed.
-
-    Through model is fetched from through attributed on passed model_field.
-
-    :param field_name: field name to register
-    :type field_name: str
-    :param model: type of field to register
-    :type model: Model class
-    :param model_field: relation field from which through model is extracted
-    :type model_field: ManyToManyField class
-    """
-    model_field.through.model_fields[field_name] = FieldInfo.from_annotated_attribute(
-        annotation=Optional[model],  # type: ignore
-        default=None,
-    )
-    mark_for_rebuild(model=model_field.through)
 
 
 def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
@@ -67,6 +43,26 @@ def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
         model_fields[field_name] = field
         attrs["__annotations__"][field_name] = get_field_annotation(field=field)
     return attrs, model_fields
+
+
+def set_relation_pydantic_field(model: type["Model"], field: BaseField) -> None:
+    """
+    Sets the pydantic field of a relation built after the model itself: a
+    foreign key or many to many whose ForwardRef was just evaluated, or a
+    foreign key added to a through model. The field gets what the model
+    gets for a relation declared with a concrete model, so it validates a
+    key, a dict of the key, a key-only model or the related model (a list of
+    them for a many to many), with the same JSON schema.
+
+    :param model: model that holds the relation
+    :type model: Model class
+    :param field: relation with its target evaluated
+    :type field: BaseField
+    """
+    model.model_fields[field.name] = FieldInfo.from_annotated_attribute(
+        annotation=get_field_annotation(field=field), default=field
+    )
+    mark_for_rebuild(model=model)
 
 
 def get_field_annotation(field: BaseField) -> Any:

@@ -8,7 +8,7 @@ import ormar  # noqa: I100, I202
 from ormar.databases.dialects import rules_for
 from ormar.fields.link import qualified_fk_reference
 from ormar.models.descriptors import PkDescriptor, RelationDescriptor
-from ormar.models.helpers.pydantic import create_pydantic_field
+from ormar.models.helpers.pydantic import set_relation_pydantic_field
 from ormar.models.helpers.related_names_validation import (
     validate_related_names_in_relations,
 )
@@ -101,8 +101,8 @@ def adjust_through_many_to_many_model(model_field: "ManyToManyField") -> None:
             foreign_key_name=foreign_key_name,
             nullable=nullable,
         )
-        create_pydantic_field(
-            field_name=field_name, model=target, model_field=model_field
+        set_relation_pydantic_field(
+            model=model_field.through, field=model_fields[field_name]
         )
         setattr(model_field.through, field_name, RelationDescriptor(name=field_name))
 

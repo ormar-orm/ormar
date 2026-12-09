@@ -25,6 +25,19 @@ class Node(ormar.Model):
 
 Node.update_forward_refs()
 
+TwigRef = ForwardRef("Twig")
+
+
+class Twig(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="nullable_self_twigs")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=100)
+    parent = ormar.ForeignKey(TwigRef, nullable=True, related_name="twigs")
+
+
+Twig.update_forward_refs()
+
 EggRef = ForwardRef("Egg")
 
 
@@ -68,6 +81,20 @@ def leaf_by_key() -> Node:
             lambda: Node.model_validate_json('{"name": "leaf", "parent": 1}'),
             id="model-validate-json",
         ),
+        pytest.param(lambda: Node(name="leaf", parent={"id": 1}), id="init-dict"),
+        pytest.param(
+            lambda: Node(name="leaf", parent={"id": 1, "children": []}),
+            id="init-dict-empty-back-reference",
+        ),
+        pytest.param(
+            lambda: Node.model_validate({"name": "leaf", "parent": {"id": 1}}),
+            id="model-validate-dict",
+        ),
+        pytest.param(
+            lambda: Node.model_validate_json('{"name": "leaf", "parent": {"id": 1}}'),
+            id="model-validate-json-dict",
+        ),
+        pytest.param(lambda: Node(**leaf_by_key().model_dump()), id="dump-init"),
         pytest.param(lambda: pickle.loads(pickle.dumps(leaf_by_key())), id="pickle"),
         pytest.param(lambda: copy.copy(leaf_by_key()), id="copy"),
         pytest.param(lambda: copy.deepcopy(leaf_by_key()), id="deepcopy"),
@@ -101,6 +128,26 @@ def test_required_self_reference_by_key_dump(
     assert dump(leaf_by_key()) == expected
 
 
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda: Twig(name="leaf", parent=1), id="init"),
+        pytest.param(lambda: Twig(name="leaf", parent={"id": 1}), id="init-dict"),
+        pytest.param(
+            lambda: Twig.model_validate_json('{"name": "leaf", "parent": {"id": 1}}'),
+            id="model-validate-json-dict",
+        ),
+        pytest.param(
+            lambda: Twig(**Twig(name="leaf", parent=1).model_dump()), id="dump-init"
+        ),
+    ],
+)
+def test_nullable_self_reference_by_key(build: Callable[[], Twig]):
+    twig = build()
+
+    assert (twig.parent.pk, twig.parent.parent) == (1, None)
+
+
 def test_required_self_reference_nested_model_by_key():
     node = Node(name="leaf", parent=Node(id=1, name="root", parent=2))
 
@@ -122,6 +169,12 @@ def test_required_self_reference_nested_model_by_key():
             ("egg", "chicken", "egg"),
             None,
             id="chicken-egg-placeholder-unset",
+        ),
+        pytest.param(
+            lambda: Chicken(egg={"id": 1}),
+            ("egg", "chicken", "id"),
+            -1,
+            id="chicken-egg-dict-placeholder",
         ),
         pytest.param(lambda: Egg(chicken=2), ("chicken", "id"), 2, id="egg-chicken"),
         pytest.param(
