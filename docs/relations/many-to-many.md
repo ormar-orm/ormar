@@ -57,6 +57,16 @@ assert category_check.posts[0] == post
 
 Reverse relation exposes API to manage related objects also from parent side.
 
+After `category.posts = [post]`, `category` holds `post`, and `post.categories` lists `category` weakly, so it does not keep `category` alive. Once `category` is freed, `post.categories` and the serialized `post` leave it out.
+
+```python
+category.posts = [post]
+del category
+post.categories  # -> []
+```
+
+As for a foreign key, a list object taken before the category was freed (`categories = post.categories`) keeps its entry; read `post.categories` again instead.
+
 ### related_name
 
 By default, the related_name is generated in the same way as for the `ForeignKey` relation (class.name.lower()+'s'), 

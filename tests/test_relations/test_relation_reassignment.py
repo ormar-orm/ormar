@@ -829,7 +829,7 @@ def test_popping_before_a_collected_track_keeps_the_cache_of_the_others():
 
     album.tracks.pop(0)
 
-    assert album.tracks.index(tracks[2]) == 2
+    assert album.tracks.index(tracks[2]) == 1
 
 
 def test_moving_a_track_out_and_back_does_not_grow_the_list():
@@ -1168,17 +1168,17 @@ def popping_before_a_collected_track_then_adding_its_row():
 COLLECTED_EDGE_CASES = [
     pytest.param(
         collected_track_listed_last_then_moved_back_by_hand,
-        [2, 3, 9, 1],
+        [2, 3, 1, 9],
         id="dead_only_mid",
     ),
     pytest.param(
         collected_tracks_listed_after_one_moved_back_by_hand,
-        [2, 3, 1],
+        [1, 2, 3],
         id="dead_prev_then_add",
     ),
     pytest.param(
         popping_before_a_collected_track_then_adding_its_row,
-        [2, 3],
+        [3, 2],
         id="dead_plain_pop",
     ),
 ]

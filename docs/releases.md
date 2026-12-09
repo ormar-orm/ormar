@@ -1,5 +1,12 @@
 # Release notes
 
+## 0.32.0
+
+### 🐛 Fixes
+
+* Lists of related models no longer show children that were freed: `track.album = album; del track` left a dead entry in `album.tracks` (and in many to many lists), so reading the list raised `ReferenceError`, `len()` counted it, `save_related()` failed and `TypeAdapter` / a FastAPI `response_model` dumped junk.
+* Changing the primary key of a model whose one to one child set with `passport.holder = person` was freed no longer raises `ReferenceError`.
+
 ## 0.31.0
 
 Highlights:

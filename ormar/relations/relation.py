@@ -57,8 +57,40 @@ RELATION_TYPE_BY_KIND = {
 """Type of the relation registered for a relation field, by the field's kind."""
 
 
+SINGLE_MODEL_TYPES = frozenset((RelationType.PRIMARY, RelationType.THROUGH))
+"""Types of the relations holding one model, not a list."""
+
 _UNSET = object()
 """Marks a key not read yet, as None is a key too."""
+
+
+def entry_died_callback(relation: "Relation") -> Callable[[Any], None]:
+    """
+    Builds the callback of the weak entries of a list (see
+    ``Relation._weak_entry``). It refers to the relation only through
+    ``relation``, a weak handle, so the relation and its callback form no
+    reference cycle.
+
+    :param relation: weak handle to the relation owning the list
+    :type relation: Relation
+    :return: callback noting a dead entry in the list of ``relation``
+    :rtype: Callable[[Any], None]
+    """
+
+    def entry_died(entry: Any) -> None:
+        """
+        Notes that the list holds a dead entry, so its next read drops it.
+        Nothing is left to note when the relation is gone first.
+
+        :param entry: the dead weak entry
+        :type entry: Any
+        """
+        try:
+            relation._pending_entries().add_dead()
+        except ReferenceError:
+            pass
+
+    return entry_died
 
 
 class Relation(Generic[T]):
@@ -70,6 +102,10 @@ class Relation(Generic[T]):
     # ``_remember_parent_key``); a class default, so relations holding no weak
     # parent do not store it
     _parent_key: Any = None
+    # called when the model of a weak entry of the list dies (see
+    # ``_weak_entry``); a class default, so relations with no weak entry in
+    # a list do not store it
+    _entry_died: Optional[Callable[[Any], None]] = None
 
     def __init__(
         self,
@@ -149,6 +185,42 @@ class Relation(Generic[T]):
             raise RelationshipInstanceError("Relation does not have through model!")
         return self._through
 
+    def _weak_handle(self) -> "Relation[T]":
+        """
+        :return: weak handle to this relation, shared by its proxies and by
+            the callback of its weak entries, built on first use
+        :rtype: Relation
+        """
+        weak_self = self._weak_self
+        if weak_self is None:
+            weak_self = self._weak_self = weak_proxy(self)
+        return weak_self
+
+    def _weak_entry(self, model: "Model") -> "Model":
+        """
+        Builds the weak proxy to ``model`` that this relation holds, the only
+        place weak entries are made. A weak entry of a list notes the list
+        when its model dies, so the next read of the relation drops the dead
+        entry (see ``_drop_pending``)::
+
+            track.album = album  # album.tracks lists a weak proxy to track
+            del track
+            album.tracks  # -> []
+
+        :param model: model to refer to weakly
+        :type model: Model
+        :return: weak proxy to ``model``
+        :rtype: Model
+        """
+        entry_died = self._entry_died
+        if entry_died is None:
+            if self._type in SINGLE_MODEL_TYPES:
+                return weak_proxy(model)
+            entry_died = self._entry_died = entry_died_callback(
+                relation=self._weak_handle()
+            )
+        return weak_proxy(model, entry_died)
+
     def _new_proxy(self, data: Optional[list["Model"]]) -> RelationProxy:
         """
         Builds a ``RelationProxy`` of this relation.
@@ -162,11 +234,8 @@ class Relation(Generic[T]):
         :return: a ``RelationProxy`` of this relation holding ``data``
         :rtype: RelationProxy
         """
-        weak_self = self._weak_self
-        if weak_self is None:
-            weak_self = self._weak_self = weak_proxy(self)
         return RelationProxy(
-            relation=weak_self,
+            relation=self._weak_handle(),
             type_=self._type,
             to=self.to,
             field_name=self.field_name,
@@ -193,10 +262,12 @@ class Relation(Generic[T]):
         """
         proxy = cast("RelationProxy", self.related_models)
         pending = cast(PendingEntries, self._pending)
+        # cleared first: a model dying while the list is rebuilt notes a new
+        # dead entry (see ``_weak_entry``)
+        self._pending = None
         proxy = self._new_proxy(data=proxy.entries_without(pending=pending))
         self.related_models = proxy
         self._owner.__dict__[self.field_name] = proxy
-        self._pending = None
 
     def pending_of(self, proxy: RelationProxy) -> Optional[PendingEntries]:
         """
@@ -226,21 +297,6 @@ class Relation(Generic[T]):
             self._pending = PendingEntries()
         return self._pending
 
-    def _note_dead_first(self, proxy: RelationProxy) -> None:
-        """
-        Notes a dead weak reference first in the non-empty ``proxy``, so the
-        next read drops the dead ones. It assumes that if some of the related
-        models went out of scope, then they all did, so only the first entry
-        is checked.
-
-        :param proxy: the relation's proxy
-        :type proxy: RelationProxy
-        """
-        first = list.__getitem__(proxy, 0)
-        # ``is_dead_proxy`` inlined for this hot path
-        if type(first) in ProxyTypes and referent(value=first) is None:
-            self._pending_entries().add_dead()
-
     def _find_existing(
         self, child: Union["NewBaseModel", type["NewBaseModel"]]
     ) -> Optional[int]:
@@ -255,11 +311,7 @@ class Relation(Generic[T]):
         if not isinstance(self.related_models, RelationProxy):  # pragma nocover
             raise ValueError("Cannot find existing models in parent relation type")
 
-        proxy = self.related_models
-        position = proxy.position_of(item=child)
-        if position is not None:
-            self._note_dead_first(proxy=proxy)
-        return position
+        return self.related_models.position_of(item=child)
 
     def _relation_field(self) -> "ForeignKeyField":
         """
@@ -358,10 +410,14 @@ class Relation(Generic[T]):
         self._parent_key = None
         self._owner.__dict__.pop(self.field_name, None)
 
-    def add(self, child: "Model") -> None:
+    def add(self, child: "Model", weak: bool = False) -> None:
         """
         Adds child Model to relation, either sets child as related model or adds
         it to the list in RelationProxy depending on relation type.
+
+        With ``weak`` the relation refers to ``child`` through a weak entry (see
+        ``_weak_entry``), built only when the child is not listed yet, so
+        registering a listed child again allocates nothing.
 
         For reverse / many-to-many relations the ``RelationProxy`` itself is
         stored under ``_owner.__dict__[relation_name]``, so a single O(1)
@@ -371,9 +427,13 @@ class Relation(Generic[T]):
 
         :param child: model to add to relation
         :type child: Model
+        :param weak: refer to ``child`` weakly
+        :type weak: bool
         """
         relation_name = self.field_name
         if self._type in (RelationType.PRIMARY, RelationType.THROUGH):
+            if weak:
+                child = self._weak_entry(model=child)
             previous: "Model" = self.related_models  # type: ignore[assignment]
             if (
                 previous is not None
@@ -404,10 +464,6 @@ class Relation(Generic[T]):
         reindexed = False
         while True:
             try:
-                # ``_find_existing`` is the membership check *plus* a
-                # dead-weakref probe — when a hash collision lands on a stale
-                # entry we need that probe to note it in ``_pending`` so the
-                # next ``get()`` triggers ``_drop_pending``.
                 existing_index = self._find_existing(child)
                 if self._pending is not None:
                     existing_index = self._keep_pending(
@@ -422,7 +478,9 @@ class Relation(Generic[T]):
                         # would otherwise grow the list without bound
                         self._drop_pending()
                         proxy = cast("RelationProxy", self.related_models)
-                    proxy._append_entry(item=child)
+                    proxy._append_entry(
+                        item=self._weak_entry(model=child) if weak else child
+                    )
                     self._owner.__dict__[relation_name] = proxy
                     return
                 index: int = existing_index
@@ -441,12 +499,16 @@ class Relation(Generic[T]):
         if entry is child:
             return
         # ``type(...) in ProxyTypes`` is ``is_proxy`` inlined for this hot path
-        if type(entry) in ProxyTypes and is_replaceable_entry(entry=entry, child=child):
+        if type(entry) in ProxyTypes and is_replaceable_entry(
+            entry=entry, child=child, weak=weak
+        ):
             # A weak proxy to the same child is listed when its forward relation
             # was registered first (it was built with the owner as its parent):
             # the strong reference keeps it alive. A dead proxy's slot goes to
             # the new child instead of being cleaned up with it.
-            list.__setitem__(proxy, index, child)
+            list.__setitem__(
+                proxy, index, self._weak_entry(model=child) if weak else child
+            )
 
     def _keep_pending(
         self, proxy: RelationProxy, child: "Model", existing_index: Optional[int]
@@ -471,7 +533,6 @@ class Relation(Generic[T]):
             not listed
         :rtype: Optional[int]
         """
-        listed_dead = False
         if existing_index is not None:
             listed_model = referent(value=list.__getitem__(proxy, existing_index))
             if listed_model is referent(value=child):
@@ -480,17 +541,12 @@ class Relation(Generic[T]):
                 )
             if listed_model is not None:
                 return existing_index
-            listed_dead = True
         pending = cast(PendingEntries, self._pending)
         record = pending.take(model=referent(value=child))
         if record is None:
             return existing_index
         entry, position = record
         kept_index = proxy.relist(item=child, entry=entry, position=position)
-        if kept_index is not None:
-            if listed_dead:
-                pending.add_dead()
-            self._note_dead_first(proxy=proxy)
         if not pending:
             self._pending = None
         return existing_index if kept_index is None else kept_index
@@ -500,8 +556,7 @@ class Relation(Generic[T]):
         Keeps ``model`` listed once, at ``index``, when it comes back after it
         was appended to the list again by hand (``tracks.append(track)``)
         while its previous entry waited to leave: the record is cancelled and
-        that previous entry is removed from the list now. A dead weak reference
-        first in the list is noted, as in ``_keep_pending``.
+        that previous entry is removed from the list now.
 
         :param proxy: the relation's proxy
         :type proxy: RelationProxy
@@ -520,7 +575,6 @@ class Relation(Generic[T]):
             if previous is not None and previous != index:
                 proxy._pop_entry(index=previous)
                 index -= previous < index
-                self._note_dead_first(proxy=proxy)
         if not pending:
             self._pending = None
         return index
@@ -615,7 +669,7 @@ class Relation(Generic[T]):
             )
             copied.related_models = copied._new_proxy(
                 data=[
-                    copy_value(model)
+                    copied._copied_entry(entry=copy_value(model))
                     for model in entries
                     if not is_dead_proxy(value=model)
                 ]
@@ -626,6 +680,18 @@ class Relation(Generic[T]):
             # and the copy keeps the parent's later key changes
             copied.related_models = copy_value(referent(value=related))
         return copied
+
+    def _copied_entry(self, entry: Any) -> Any:
+        """
+        :param entry: entry of another relation's list copied into this one
+        :type entry: Any
+        :return: ``entry``, or for a weak entry a weak entry of this relation,
+            so the list of this relation is noted when its model dies
+        :rtype: Any
+        """
+        if type(entry) in ProxyTypes:
+            return self._weak_entry(model=referent(value=entry))
+        return entry
 
     def _remember_parent_key(self, parent: "Model") -> None:
         """
@@ -677,9 +743,11 @@ class Relation(Generic[T]):
         :type field: ForeignKeyField
         """
         related = self.related_models
-        if related is None or self._type in (
-            RelationType.MULTIPLE,
-            RelationType.THROUGH,
+        # a weak one to one child holds the owner itself, and may be dead
+        if (
+            related is None
+            or type(related) in ProxyTypes
+            or self._type in (RelationType.MULTIPLE, RelationType.THROUGH)
         ):
             return
         owner = referent(value=self._owner)

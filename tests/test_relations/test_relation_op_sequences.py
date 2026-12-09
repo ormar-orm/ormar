@@ -72,6 +72,7 @@ from tests.relation_invariants import (
     reachable_models,
     row_key,
     stored_key_mismatches,
+    surviving_edges,
 )
 
 MEMORY = "memory"
@@ -229,7 +230,10 @@ class World:
         self.exempt_links: list[ExemptLink] = []
         self.next_pk: dict[type[ormar.Model], int] = {}
         self.dropped: Callable[[], Optional[ormar.Model]] = lambda: None
-        self.listed_in_memory: set[int] = set()
+        # instances a growing in-memory list change linked, by id; a weak
+        # reference tells a live instance from a new one reusing its id, as an
+        # instance released but still reached keeps the mark
+        self.listed_in_memory: dict[int, weakref.ref] = {}
 
     def hold(self, models: list[ormar.Model]) -> None:
         """
@@ -256,7 +260,16 @@ class World:
             held for held in self.held_by_class[type(model)] if held is not model
         ]
         self.held_ids.discard(id(model))
-        self.listed_in_memory.discard(id(model))
+
+    def is_listed_in_memory(self, model: ormar.Model) -> bool:
+        """
+        :param model: instance
+        :type model: ormar.Model
+        :return: whether a growing in-memory list change linked the instance
+        :rtype: bool
+        """
+        listed = self.listed_in_memory.get(id(model))
+        return listed is not None and listed() is model
 
     def instances(self, model_cls: type[ormar.Model]) -> list[ormar.Model]:
         """
@@ -869,7 +882,7 @@ async def mutate_list(
     )
     after = listed_by_row(owner=owner, list_name=list_name)
     world.listed_in_memory.update(
-        id(model)
+        (id(model), weakref.ref(model))
         for row in after.keys() - before.keys()
         for model in (owner, after[row])
     )
@@ -968,7 +981,7 @@ def pk_change_candidates(world: World, kind: str) -> list[tuple]:
         for (model,) in own_pk_candidates(world=world)
         if (
             "listed_in_memory"
-            if id(model) in world.listed_in_memory
+            if world.is_listed_in_memory(model=model)
             else "twin"
             if has_twin(world=world, model=model)
             else "plain"
@@ -1054,7 +1067,12 @@ def drop_candidates(world: World, linked: bool) -> list[tuple]:
     """
     :param world: world of the sequence
     :type world: World
-    :param linked: pick instances that hold or are held by a relation
+    :param linked: pick instances that hold or are held by a relation; a
+        linked instance is left out when another held instance of its row
+        exists (the parent lists the row through one instance only, as with
+        ``change_pk_twin``), and in the database world when it holds a one to
+        one key (its row keeps the parent taken, which the world no longer
+        sees)
     :type linked: bool
     :return: ``(instance,)`` to stop holding
     :rtype: list[tuple]
@@ -1066,13 +1084,38 @@ def drop_candidates(world: World, linked: bool) -> list[tuple]:
         (model,)
         for (model,) in row_candidates(world=world)
         if (id(model) in referenced or bool(related_ids(model=model))) is linked
+        and not (
+            linked
+            and (
+                has_twin(world=world, model=model)
+                or (world.kind == DATABASE and holds_one_to_one(model=model))
+            )
+        )
     ]
+
+
+def holds_one_to_one(model: ormar.Model) -> bool:
+    """
+    :param model: held instance
+    :type model: ormar.Model
+    :return: whether the instance holds the parent of a one to one key
+    :rtype: bool
+    """
+    fields = model.ormar_config.model_fields
+    return any(
+        fields[relation_name].kind == FORWARD_ONE_TO_ONE
+        and bool(held_models(model=model, relation_name=relation_name))
+        for relation_name in forward_keys(model=model)
+    )
 
 
 async def drop(world: World, model: ormar.Model) -> list[ormar.Model]:
     """
     Stop holding an instance; ``run_step`` then collects the garbage and
-    checks that the instance lives exactly when the held graph reaches it.
+    checks that the instance lives exactly when the held graph reaches it,
+    and that the links the other held instances keep through strong
+    references stay (a parent lists a child weakly, so the child is freed and
+    leaves the list).
 
     :param world: world of the sequence
     :type world: World
@@ -1405,6 +1448,8 @@ class Op:
     :param disabled: why the operation does not run yet, empty when it runs
     :param collects: collect the garbage after the operation and check that
         the graph held by the world stayed alive and unchanged
+    :param kept_edges: links of the graph the other held instances keep
+        through the operation, for ``collects``
     """
 
     name: str
@@ -1413,6 +1458,7 @@ class Op:
     worlds: tuple[str, ...] = (MEMORY, DATABASE)
     disabled: str = ""
     collects: bool = False
+    kept_edges: Callable[..., frozenset[Edge]] = graph_edges
 
 
 TWIN_LINKS = (
@@ -1564,14 +1610,14 @@ OPS = (
         candidates=partial(drop_candidates, linked=False),
         run=drop,
         collects=True,
+        kept_edges=surviving_edges,
     ),
     Op(
         name="drop_linked",
         candidates=partial(drop_candidates, linked=True),
         run=drop,
-        disabled="a model held only through weak references dies: its parent"
-        " shows a dead entry",
         collects=True,
+        kept_edges=surviving_edges,
     ),
     Op(
         name="drop_parent",
@@ -1843,6 +1889,43 @@ REGRESSION_TRAILS = {
             ),
         ],
     ),
+    # a freed child stayed in its parent's list as a dead weak entry
+    "attach_then_drop_child": (
+        MEMORY,
+        [
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+            Step(op_name="drop_linked", args=(Ref(model_name="Track", pk=1, twin=0),)),
+        ],
+    ),
+    # changing the pk of a parent whose one to one child was freed raised
+    # ReferenceError
+    "attach_one_to_one_then_drop_child_and_change_parent_pk": (
+        MEMORY,
+        [
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Passport", pk=1, twin=0),
+                    "holder",
+                    Ref(model_name="Person", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="drop_linked", args=(Ref(model_name="Passport", pk=1, twin=0),)
+            ),
+            Step(
+                op_name="change_pk_plain",
+                args=(Ref(model_name="Person", pk=1, twin=0),),
+            ),
+        ],
+    ),
     "add_then_remove_through_model": (
         DATABASE,
         [
@@ -1931,7 +2014,7 @@ async def run_step(world: World, step: Step) -> None:
     op = OPS_BY_NAME[step.op_name]
     touched = world.touched_ids(args=step.args)
     kept = (
-        graph_edges(roots=[model for model in world.held if id(model) not in touched])
+        op.kept_edges(roots=[model for model in world.held if id(model) not in touched])
         if op.collects
         else frozenset()
     )
@@ -1942,6 +2025,9 @@ async def run_step(world: World, step: Step) -> None:
         dropped = world.dropped()
         reached = reachable_models(roots=world.held)
         assert dropped is None or any(model is dropped for model in reached)
+        if dropped is not None:
+            # the held graph keeps it alive, so the world holds it again
+            world.hold(models=[dropped])
     world.expire_exemptions(touched=touched)
     assert (
         check_relations(models=world.held, exempt_edges=world.exempt_edges())
