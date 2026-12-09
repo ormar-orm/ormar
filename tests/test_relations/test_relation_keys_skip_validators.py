@@ -249,3 +249,23 @@ def test_relation_schema_lists_the_related_model_first(
     schema = model.model_json_schema()["properties"][field]
 
     assert schema_arms(schema) == expected
+
+
+async def add_saved_tag(post: Post) -> None:
+    await post.tags.add(await Tag(name="saved").save())
+
+
+async def create_tag(post: Post) -> None:
+    await post.tags.create(name="saved")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("link", [add_saved_tag, create_tag], ids=["add", "create"])
+async def test_linking_a_many_to_many_target_skips_its_validators(link: Callable):
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            post = await Post(id=1).save()
+
+            await link(post)
+
+            assert [tag.name for tag in await post.tags.all()] == ["saved"]

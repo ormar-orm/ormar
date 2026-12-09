@@ -39,7 +39,7 @@
 
 * **Keys in relation lists and through models do not run the related model's validators**
 
-    `Post(tags=[1, 2])` (many to many), `Box(items=[1, 2])` (reverse foreign key), `PostTag(tag=1)` (through model), with `model_validate()`, `model_validate_json()`, dump and init, unpickling, `copy.deepcopy()` and FastAPI requests, ran the validators of the related model on the key-only models, so a validator that needs other fields raised `ValidationError`. A through model also refused a dict with only the key (`PostTag(tag={"id": 1})`). The keys are validated as keys now and the key-only models are built after validation.
+    `Post(tags=[1, 2])` (many to many), `Box(items=[1, 2])` (reverse foreign key), `PostTag(tag=1)` (through model), with `model_validate()`, `model_validate_json()`, dump and init, unpickling, `copy.deepcopy()` and FastAPI requests, ran the validators of the related model on the key-only models, so a validator that needs other fields raised `ValidationError`. A through model also refused a dict with only the key (`PostTag(tag={"id": 1})`). The keys are validated as keys now and the key-only models are built after validation. For the same reason `post.tags.add(tag)` and `post.tags.create(...)` on a many to many no longer raise `ValidationError` when the related model has a validator that needs fields other than the key.
 
 ## 0.31.0
 
