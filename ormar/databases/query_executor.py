@@ -239,7 +239,7 @@ class QueryExecutor:
 
     async def iterate(
         self, query: Executable, params: Optional[Mapping[str, Any]] = None
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncGenerator[Any, None]:
         """
         Execute a query and iterate over results.
 

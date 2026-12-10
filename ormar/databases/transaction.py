@@ -2,18 +2,15 @@
 Transaction module - provides transaction management with savepoint support.
 """
 
-from contextvars import ContextVar
 from types import TracebackType
 from typing import TYPE_CHECKING, Optional, Type
 
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncTransaction
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncTransaction
 
 from ormar.databases.query_executor import cut_stream
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.databases.connection import DatabaseConnection
-
-_transaction_depth: ContextVar[int] = ContextVar("_transaction_depth", default=0)
 
 
 class Transaction:
@@ -25,28 +22,47 @@ class Transaction:
         self,
         database: "DatabaseConnection",
         force_rollback: bool = False,
+        engine: Optional[AsyncEngine] = None,
     ) -> None:
         """
         Initialize transaction.
 
         :param database: DatabaseConnection instance
         :param force_rollback: If True, always rollback (used for testing)
+        :param engine: engine of a transaction only its opener uses, on a
+            connection of its own: queries of the task do not join it and a
+            transaction opened in the task is not its savepoint. Without it
+            the transaction is the task's, on the main engine, or a savepoint
+            of the task's transaction
         """
         self._database = database
         self._force_rollback = force_rollback
+        self._engine = engine
         self._connection: Optional[AsyncConnection] = None
         self._transaction: Optional[AsyncTransaction] = None
-        self._depth: int = 0
+        self._nested = False
+
+    @property
+    def connection(self) -> AsyncConnection:
+        """Connection of the entered transaction."""
+        assert self._connection is not None
+        return self._connection
 
     async def __aenter__(self) -> "Transaction":
         """Enter transaction context."""
-        self._depth = _transaction_depth.get()
+        outer = (
+            None
+            if self._engine is not None
+            else self._database.get_transaction_connection()
+        )
+        self._nested = outer is not None
 
         # If this is the outermost transaction, get a new connection from the
         # main engine, so ``connection.begin()`` and the nested
         # ``begin_nested()`` savepoints below both work.
-        if self._depth == 0:
-            connection = await self._database.engine.connect().__aenter__()
+        if outer is None:
+            engine = self._engine or self._database.engine
+            connection = await engine.connect().__aenter__()
             try:
                 transaction = await self._database.begin_transaction(connection)
             except BaseException:
@@ -59,15 +75,13 @@ class Transaction:
                 raise
             self._connection = connection
             self._transaction = transaction
-            self._database.set_transaction_connection(connection)
+            if self._engine is None:
+                self._database.set_transaction_connection(connection)
         else:
             # Nested transaction - use savepoint
-            self._connection = self._database.get_transaction_connection()
-            assert self._connection is not None
-            cut_stream(connection=self._connection)
-            self._transaction = await self._connection.begin_nested()
-
-        _transaction_depth.set(self._depth + 1)
+            self._connection = outer
+            cut_stream(connection=outer)
+            self._transaction = await outer.begin_nested()
 
         return self
 
@@ -79,9 +93,8 @@ class Transaction:
     ) -> None:
         """Exit transaction context."""
         assert self._connection is not None and self._transaction is not None
-        _transaction_depth.set(self._depth)
         commit = exc_type is None and not self._force_rollback
-        if self._depth > 0:
+        if self._nested:
             cut_stream(connection=self._connection)
             if commit:
                 await self._transaction.commit()
@@ -96,4 +109,5 @@ class Transaction:
                 raise_errors=exc_type is None,
             )
         finally:
-            self._database.set_transaction_connection(None)
+            if self._engine is None:
+                self._database.set_transaction_connection(None)
