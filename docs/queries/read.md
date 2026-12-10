@@ -291,9 +291,11 @@ Wrap the loop in `database.transaction()` to commit its queries together.
 Inside a transaction the loop body runs on the transaction's connection, the one `iterate()` reads from.
 
 A loop with queries in its body holds two pooled connections, one for `iterate()` and one for the queries.
-Many such loops at once can use up the pool (`pool_size` plus `max_overflow`) and wait for a free connection.
+When running loops hold every connection of the pool (`pool_size` plus `max_overflow`), the queries in their bodies raise `TimeoutError` after `pool_timeout`.
+Wrap the loop in `database.transaction()` to run it on one connection; on MySQL read the rows with `all()` or in pages then (see the warning below).
 
-On SQLite an open read blocks writes of other connections, so `iterate()` reads all rows of the query first and builds the models one at a time as you loop.
+On SQLite an open read blocks writes of other connections, so outside a transaction `iterate()` reads all rows of the query first and builds the models one at a time as you loop.
+A large result is then held in memory; read it in pages with `limit()` and `offset()`.
 
 !!!warning
     On MySQL and MariaDB `iterate()` reads its rows from the connection while you loop over them.

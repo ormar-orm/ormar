@@ -218,14 +218,21 @@ IN_TRANSACTION["mysql", "sqlalchemy"] = IN_TRANSACTION["mysql", "native"]
 
 
 async def run_isolated(scenario: Callable[[], Any], in_transaction: bool) -> Any:
-    async def run() -> Any:
-        if not in_transaction:
-            return await scenario()
-        async with database.transaction(force_rollback=True):
-            return await scenario()
+    async def outcome() -> Any:
+        results = await asyncio.gather(scenario(), return_exceptions=True)
+        return named(results[0])
 
-    results = await asyncio.gather(asyncio.create_task(run()), return_exceptions=True)
-    return named(results[0])
+    async def run() -> Any:
+        if in_transaction:
+            async with database.transaction(force_rollback=True):
+                return await outcome()
+        result = await outcome()
+        await settle()
+        # nothing of the loop is left in the task
+        assert database.get_transaction_connection() is None
+        return result
+
+    return await asyncio.create_task(run())
 
 
 @pytest.fixture(params=["native", "sqlalchemy"])
@@ -244,7 +251,7 @@ async def songs() -> AsyncIterator[None]:
     async with database:
         await Song.objects.delete(each=True)
         await Song.objects.bulk_create(
-            [Song(id=i, name="song") for i in range(1, ROWS + 1)]
+            [Song(id=song_id, name="song") for song_id in range(1, ROWS + 1)]
         )
         yield
 
@@ -263,8 +270,6 @@ async def test_iterate_connection(
         inside = IN_TRANSACTION.get((BACKEND, execution_path), {}).get(name, inside)
     result = await run_isolated(scenario=scenario, in_transaction=in_transaction)
     assert result == (inside if in_transaction else outside)
-    await settle()
-    assert database.get_transaction_connection() is None
 
 
 @pytest.mark.usefixtures("songs")
@@ -291,5 +296,3 @@ async def test_buffered_iterate_on_any_backend(
     monkeypatch.setattr(database.rules, "buffered_iterate", True)
     scenario, outside, _ = SCENARIOS[name]
     assert await run_isolated(scenario=scenario, in_transaction=False) == outside
-    # rows read up front: a statement in the loop cannot cut them on MySQL
-    assert await run_isolated(scenario=scenario, in_transaction=True) == outside

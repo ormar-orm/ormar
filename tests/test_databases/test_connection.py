@@ -68,13 +68,16 @@ async def test_getting_raw_connection():
 async def test_getting_commit_in_transaction():
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True) as tran:
-            assert tran._nested is False
+            assert (
+                tran.connection
+                is base_ormar_config.database.get_transaction_connection()
+            )
             async with base_ormar_config.database.transaction() as tran2:
-                assert tran2._nested is True
+                assert tran2.connection is tran.connection
                 await Team.objects.create(name="Red Team")
                 await Team.objects.create(name="Blue Team")
                 async with base_ormar_config.database.transaction() as tran3:
-                    assert tran3._nested is True
+                    assert tran3.connection is tran.connection
                     await Team.objects.create(name="Yellow Team")
                 yellow = await Team.objects.get(name="Yellow Team")
                 yellow.name = "Green Team"
@@ -98,7 +101,10 @@ async def test_exception_in_transaction_rollbacks():
                 await Team.objects.create(name="Blue Team")
                 try:
                     async with base_ormar_config.database.transaction() as tran2:
-                        assert tran2._nested is True
+                        assert (
+                            tran2.connection
+                            is base_ormar_config.database.get_transaction_connection()
+                        )
                         await Team.objects.create(name="Yellow Team")
                         raise ValueError("test")
                 except ValueError:
@@ -118,19 +124,22 @@ async def test_parent_rollback_cascades_to_children():
     async with base_ormar_config.database:
         try:
             async with base_ormar_config.database.transaction() as parent:
-                assert parent._nested is False
+                assert (
+                    parent.connection
+                    is base_ormar_config.database.get_transaction_connection()
+                )
                 await Team.objects.create(name="Parent Team")
 
                 async with base_ormar_config.database.transaction() as child1:
-                    assert child1._nested is True
+                    assert child1.connection is parent.connection
                     await Team.objects.create(name="Child Team 1")
 
                 async with base_ormar_config.database.transaction() as child2:
-                    assert child2._nested is True
+                    assert child2.connection is parent.connection
                     await Team.objects.create(name="Child Team 2")
 
                     async with base_ormar_config.database.transaction() as grandchild:
-                        assert grandchild._nested is True
+                        assert grandchild.connection is parent.connection
                         await Team.objects.create(name="Grandchild Team")
 
                 raise ValueError("rollback parent")
@@ -148,11 +157,14 @@ async def test_force_rollback_cascades():
         async with base_ormar_config.database.transaction(
             force_rollback=True
         ) as parent:
-            assert parent._nested is False
+            assert (
+                parent.connection
+                is base_ormar_config.database.get_transaction_connection()
+            )
             await Team.objects.create(name="Parent Team")
 
             async with base_ormar_config.database.transaction() as child:
-                assert child._nested is True
+                assert child.connection is parent.connection
                 await Team.objects.create(name="Child Team")
 
         teams = await Team.objects.all()
