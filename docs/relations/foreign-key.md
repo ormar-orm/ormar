@@ -193,6 +193,8 @@ But if you want to clear the relation and delete the child at the same time you 
 # this will not only clear the relation 
 # but also delete related course from db
 await department.courses.remove(course, keep_reversed=False)
+course.department  # None
+course.saved  # False
 ```
 
 ### clear
@@ -218,6 +220,8 @@ If you want to remove the children altogether from the database, set `keep_rever
 ```python
 # deletes from db all courses related to this department 
 await department.courses.clear(keep_reversed=False)
+course.department  # None
+course.saved  # False
 ```
 
 ### Editing the list by hand

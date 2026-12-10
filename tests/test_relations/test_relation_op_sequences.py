@@ -1296,6 +1296,11 @@ LIST_CHANGES = {
         apply=lambda items, item: items.add(item), pick="moving_twin"
     ),
     "remove": ListChange(apply=lambda items, item: items.remove(item), pick="listed"),
+    "remove_delete": ListChange(
+        apply=lambda items, item: items.remove(item, keep_reversed=False),
+        pick="listed",
+        writes=False,
+    ),
     "remove_twin_linked": ListChange(
         apply=lambda items, item: items.remove(item), pick="listed_twin"
     ),
@@ -1544,6 +1549,17 @@ TWIN_MOVES = (
 )
 """Reason of the moves of a child row that other instance pairs link too."""
 
+CLEAR_SKIPS_TWINS = (
+    "clear() leaves instances it does not hold in the list linked: twins of the"
+    " owner still list the cleared children, and a child put in the list by hand"
+    " or by another twin is judged by its foreign key in memory, not by its row"
+)
+DELETES_ROWS = (
+    "the world keeps the deleted rows, so later steps write to rows that are"
+    " gone or delete parents of other rows"
+)
+
+
 OPS = (
     Op(
         name="init_child",
@@ -1700,6 +1716,7 @@ OPS = (
         for change_name, disabled in (
             ("add", ""),
             ("remove", ""),
+            ("remove_delete", DELETES_ROWS),
             ("add_twin", ""),
             ("remove_twin_linked", TWIN_LINKS),
             ("add_move", ""),
@@ -1709,18 +1726,8 @@ OPS = (
                 "remove() of another instance of the row leaves the held instance"
                 " linked (ValueError for many to many)",
             ),
-            (
-                "clear",
-                "clear() leaves instances it does not hold in the list linked:"
-                " twins of the owner still list the cleared children, and a child"
-                " put in the list by hand or by another twin is judged by its"
-                " foreign key in memory, not by its row",
-            ),
-            (
-                "clear_delete",
-                "clear(keep_reversed=False) leaves the deleted children holding the"
-                " owner in their foreign key in memory",
-            ),
+            ("clear", CLEAR_SKIPS_TWINS),
+            ("clear_delete", f"{CLEAR_SKIPS_TWINS}; {DELETES_ROWS}"),
         )
     ),
     Op(name="load", candidates=load_candidates, run=load, worlds=(DATABASE,)),
@@ -2083,6 +2090,56 @@ REGRESSION_TRAILS = {
             Step(
                 op_name="clear",
                 args=(Ref(model_name="Album", pk=1, twin=0), "tracks", "clear", None),
+            ),
+        ],
+    ),
+    # remove(keep_reversed=False) of a child given its parent on its own side
+    # left the deleted child holding the parent
+    "remove_delete_unlinks_the_child": (
+        DATABASE,
+        [
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="remove_delete",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "remove_delete",
+                    Ref(model_name="Track", pk=1, twin=0),
+                ),
+            ),
+        ],
+    ),
+    "clear_delete_unlinks_reverse_children": (
+        DATABASE,
+        [
+            *(
+                Step(
+                    op_name="add",
+                    args=(
+                        Ref(model_name="Album", pk=1, twin=0),
+                        "tracks",
+                        "add",
+                        Ref(model_name="Track", pk=pk, twin=0),
+                    ),
+                )
+                for pk in (1, 2)
+            ),
+            Step(
+                op_name="clear_delete",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "clear_delete",
+                    None,
+                ),
             ),
         ],
     ),

@@ -336,8 +336,8 @@ class QuerysetProxy(Generic[T]):
         changed their rows: none is listed by the owner any more and a many to
         many item no longer lists the owner back. A reverse child whose foreign
         key holds the owner row (the rows ``clear()`` changed) no longer points
-        at the owner when it was kept, and is marked as not saved when it was
-        deleted; a deleted child keeps its foreign key in memory.
+        at the owner, and is marked as not saved when it was deleted, as after
+        ``remove()``.
 
         :param keep_reversed: whether reverse children were kept, not deleted
         :type keep_reversed: bool
@@ -359,9 +359,8 @@ class QuerysetProxy(Generic[T]):
             for item in items:
                 if link.values_for(related=getattr(item, back_name)) != owner_key:
                     continue
-                if keep_reversed:
-                    item._orm.detach(name=back_name)
-                else:
+                item._orm.detach(name=back_name)
+                if not keep_reversed:
                     item.set_save_status(status=False)
                     item.set_persisted(persisted=False)
         self._clean_items_on_load()
