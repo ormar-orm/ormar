@@ -19,6 +19,7 @@ from ormar.exceptions import ModelError
 from ormar.fields import BaseField
 from ormar.fields.constraints import CheckColumns, IndexColumns, UniqueColumns
 from ormar.fields.foreign_key import ForeignKeyField
+from ormar.fields.key_only import is_placeholder
 from ormar.fields.many_to_many import ManyToManyField
 from ormar.models.descriptors import (
     JsonDescriptor,
@@ -659,11 +660,15 @@ def get_serializer(field_name: str) -> Callable:
         """
         Serialize the value resolved by ``serialized_relation_value``: a weak
         reference to a dropped parent gives the key-only parent the relation
-        restores (see ``Relation.get``).
+        restores (see ``Relation.get``). The placeholder of a required relation
+        of a key-only model is serialized as ``None``, as ``model_dump`` leaves
+        it out.
         """
         value = serialized_relation_value(
             model=self, field_name=field_name, value=value
         )
+        if self.__pk_only__ and is_placeholder(model=value):
+            return None
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings(

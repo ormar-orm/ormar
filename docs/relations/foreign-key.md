@@ -54,6 +54,18 @@ A course put into another department's list by hand, e.g. `other.courses.append(
 
 A course the department lists, e.g. after `Department(courses=[course])` or `select_related("courses")`, refers back to the department weakly, so holding only the course does not keep the department alive. Once the department is gone, `course.department` reads a pk-only `Department` with the key the department had last, like a course loaded without `select_related()`, and `update()` keeps the foreign key. A copy of the course made with `copy.copy()` or `model_copy()` holds the department itself.
 
+A course given to the department by its key, e.g. `Department(courses=[{"id": 2}])` or `Department(courses=[2])`, is a pk-only `Course` that refers to the department. While the department is alive, dumping and pickling the course keep it, nested as a full course dumps it:
+
+```python
+department = Department(id=1, name="Science", courses=[{"id": 2}])
+department.courses[0].model_dump()
+# {"id": 2, "department": {"id": 1, "name": "Science"}}
+```
+
+Once the department is freed, only its key is kept: `{"id": 2, "department": {"id": 1}}`.
+
+A required relation of a pk-only model that was not given holds a placeholder keyed with `-1`. The placeholder is left out of `model_dump()`, `model_dump_json()` and pickling, and is `null` in `TypeAdapter` and a FastAPI `response_model`.
+
 ### Skipping reverse relation
 
 If you are sure you don't want the reverse relation you can use `skip_reverse=True`
