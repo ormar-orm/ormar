@@ -3,8 +3,8 @@
 (``iterate_pool_size`` connections plus as many overflow ones), so queries in
 the loop body, on the main pool, never wait for connections the loops hold. A
 nested ``iterate()`` in a loop body takes a second connection of that pool and
-times out when the loops hold all of it. SQLite reads the rows at once outside
-a transaction and holds no connection during the loop.
+times out when the loops hold all of it. SQLite, which reads the rows at once
+outside a transaction, streams here too.
 """
 
 import asyncio
@@ -103,7 +103,9 @@ def execution_path(request: pytest.FixtureRequest) -> Any:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", list(CASES))
-async def test_iterate_pool(execution_path: str, name: str) -> None:
+async def test_iterate_pool(
+    execution_path: str, name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     (pool_size, iterate_pool_size, loops, nested), expected = CASES[name]
     options: Dict[str, Any] = dict(
         pool_size=pool_size, max_overflow=0, pool_timeout=2, min_connections=0
@@ -111,6 +113,7 @@ async def test_iterate_pool(execution_path: str, name: str) -> None:
     if iterate_pool_size is not None:
         options["iterate_pool_size"] = iterate_pool_size
     database = DatabaseConnection(ASYNC_DATABASE_URL, **options)
+    monkeypatch.setattr(database.rules, "buffered_iterate", False)
     model = tunes_on(database=database)
     async with base_ormar_config.database:
         await Tune.objects.delete(each=True)
@@ -125,6 +128,4 @@ async def test_iterate_pool(execution_path: str, name: str) -> None:
         )
         with context:
             result = await run_loops(model=model, loops=loops, nested=nested)
-    # SQLite reads the rows at once: every loop enters its body, nothing waits
-    buffered = (loops, {"ok": loops})
-    assert result == (buffered if database.rules.buffered_iterate else expected)
+    assert result == expected
