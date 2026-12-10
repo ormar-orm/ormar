@@ -56,7 +56,7 @@ A course the department lists, e.g. after `Department(courses=[course])` or `sel
 
 Setting `course.department = department` again for a course the department lists keeps it that way: the department holds the course, and `course.department` refers back weakly. Only a different department makes the course hold its department.
 
-A course set with `course.department = department` and then put into `department.courses` by hand (`append()`, `insert()`, `extend()`, `+=`, item assignment), or added with `await department.courses.add(course)`, is held by the department from then on, listed once, and `course.department` refers back weakly.
+A course set with `course.department = department` and then put into `department.courses` by hand (`append()`, `insert()`, `extend()`, `+=`, item assignment), or added with `await department.courses.add(course)`, is held by the department from then on, and `course.department` refers back weakly. A course the department lists already is not listed twice by `append()`, `insert()`, `extend()` or `+=`.
 
 ```python
 course.department = department
@@ -64,6 +64,15 @@ department.courses.append(course)
 len(department.courses)  # -> 1
 del course
 len(department.courses)  # -> 1, the department holds the course
+```
+
+Dropping the department instead turns `course.department` into a pk-only `Department`, as for a course the department lists from the start.
+
+```python
+course.department = department
+department.courses.append(course)
+del department
+course.department  # -> Department(id=1), pk-only
 ```
 
 ### Skipping reverse relation

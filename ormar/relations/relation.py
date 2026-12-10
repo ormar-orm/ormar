@@ -430,7 +430,8 @@ class Relation(Generic[T]):
         :type child: Model
         :param weak: refer to ``child`` weakly
         :type weak: bool
-        :return: whether the list held ``child`` itself already and keeps it
+        :return: whether a reverse foreign key list held ``child`` itself
+            already and keeps holding it
         :rtype: bool
         """
         relation_name = self.field_name
@@ -512,7 +513,8 @@ class Relation(Generic[T]):
                 reindexed = True
                 proxy._reindex(before=list.copy(proxy))
         if entry is child:
-            return True
+            # many to many lists keep both sides strong
+            return self._type is RelationType.REVERSE
         # ``type(...) in ProxyTypes`` is ``is_proxy`` inlined for this hot path
         if type(entry) in ProxyTypes and is_replaceable_entry(
             entry=entry, child=child, weak=weak

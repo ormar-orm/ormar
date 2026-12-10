@@ -89,7 +89,7 @@ class RelationsManager:
         owner_relation = child._orm._get(field.name)
         held = False
         if back_relation is not None and not field.virtual:
-            held = back_relation.add(child=child, weak=True) and not field.is_multi
+            held = back_relation.add(child=child, weak=True)
         if owner_relation is not None:
             owner_relation.add(child=parent, weak=held)
         if back_relation is not None and field.virtual:

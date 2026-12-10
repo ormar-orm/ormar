@@ -1531,26 +1531,66 @@ def test_reassigned_child_keeps_current_key_of_dropped_parent(
 
 @pytest.mark.parametrize("edit", HAND_EDITS)
 @pytest.mark.parametrize("kind", LINKED_CHILDREN)
-def test_linked_child_put_in_by_hand_is_held_by_the_list_once(
+def test_parent_alone_keeps_linked_child_put_in_by_hand_once(
     kind: str, edit: str
 ) -> None:
     parent, child, list_name = hand_listed_linked_child(kind=kind, edit=edit)
-    entries = list(list.__iter__(getattr(parent, list_name)))
+    del child
+    gc.collect()
+
+    assert len(getattr(parent, list_name)) == 1
+
+
+@pytest.mark.parametrize("edit", HAND_EDITS)
+@pytest.mark.parametrize("kind", LINKED_CHILDREN)
+def test_child_put_in_by_hand_reads_key_only_parent_once_parent_dropped(
+    kind: str, edit: str
+) -> None:
+    parent, child, list_name = hand_listed_linked_child(kind=kind, edit=edit)
     back_name = parent.ormar_config.model_fields[list_name].get_related_name()
+    del parent
+    gc.collect()
 
-    assert (
-        len(entries),
-        entries[0] is child,
-        child.__dict__[back_name] is parent,
-    ) == (1, True, False)
+    assert getattr(child, back_name).__pk_only__ is True
 
 
-def test_listed_child_put_in_by_hand_again_is_listed_twice() -> None:
+@pytest.mark.parametrize(
+    "edit", [edit for edit in HAND_EDITS if edit not in ("setitem", "setslice")]
+)
+def test_listed_child_put_in_by_hand_again_is_listed_once(edit: str) -> None:
     book = Book(id=1)
     author = Author(id=1, books=[book])
-    author.books.append(book)
+    HAND_EDITS[edit](author.books, book)
 
-    assert [entry is book for entry in list.__iter__(author.books)] == [True, True]
+    assert len(author.books) == 1
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["name-read", "name-unread"])
+@pytest.mark.parametrize(
+    "edit, listed",
+    [
+        pytest.param("append", 2, id="append"),
+        pytest.param("insert", 2, id="insert"),
+        pytest.param("extend", 2, id="extend"),
+        pytest.param("iadd", 2, id="iadd"),
+        pytest.param("setitem", 1, id="setitem"),
+        pytest.param("setslice", 1, id="setslice"),
+    ],
+)
+def test_list_taken_before_its_owner_was_dropped_takes_hand_edits(
+    edit: str, listed: int, named: bool
+) -> None:
+    author = Author(id=1)
+    book = Book(id=1)
+    books = author.books
+    books.append(book)
+    if named:
+        books.related_field_name
+    del author
+    gc.collect()
+    HAND_EDITS[edit](books, book)
+
+    assert list.__len__(books) == listed
 
 
 def test_child_set_to_new_parent_listing_it_reads_key_only_parent() -> None:
