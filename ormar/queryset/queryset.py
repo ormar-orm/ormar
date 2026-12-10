@@ -1,5 +1,6 @@
 import asyncio
 import functools
+from contextlib import aclosing
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -2163,12 +2164,12 @@ class QuerySet(Generic[T]):
         # (the common iterate case) still amortize the plan build.
         plan_cache: dict = {}
 
-        # Server-side cursor (asyncpg/aiomysql) requires an open transaction,
-        # which AUTOCOMMIT does not provide.
-        async with self.model_config.database.get_query_executor(
-            transactional=True
-        ) as executor:
-            async for row in executor.iterate(template.statement, template.params):
+        database = self.model_config.database
+        # closed with this iterator, so its connection is freed right away
+        async with aclosing(
+            database.iterate(query=template.statement, params=template.params)
+        ) as database_rows:
+            async for row in database_rows:
                 current_primary_key = read_pk(row)
                 if last_primary_key == current_primary_key or last_primary_key is None:
                     last_primary_key = current_primary_key
@@ -2179,8 +2180,8 @@ class QuerySet(Generic[T]):
                 last_primary_key = current_primary_key
                 rows = [row]
 
-            if rows:
-                yield (await self._process_query_result_rows(rows, plan_cache))[0]
+        if rows:
+            yield (await self._process_query_result_rows(rows, plan_cache))[0]
 
     @overload
     async def create(

@@ -1,8 +1,9 @@
 """
 MySQL streams an ``iterate()`` result off the connection as it is read. Another
-statement on the same connection makes the driver drop the unread rows, so the
-iterator raises ``IterateInterruptedError`` at its next row instead of ending
-early. Other backends read every row in the same scenarios.
+statement on the same connection (inside a transaction, where the loop body
+shares it) makes the driver drop the unread rows, so the iterator raises
+``IterateInterruptedError`` at its next row instead of ending early. Outside a
+transaction, and on other backends, every row is read in the same scenarios.
 """
 
 import asyncio
@@ -22,7 +23,6 @@ from tests.test_databases.test_native_execution import sqlalchemy_path
 
 base_ormar_config = create_config()
 IS_MYSQL = DATABASE_URL.startswith("mysql")
-IS_SQLITE = DATABASE_URL.startswith("sqlite")
 BACKEND = DATABASE_URL.split(":")[0]
 ROWS = 2 * ITERATE_BATCH_SIZE + 50
 
@@ -158,12 +158,7 @@ async def cancel_in_loop_then_count() -> int:
 
 
 INTERRUPTED = IterateInterruptedError.__name__
-CLOSED = "OperationalError"
-# outside a transaction, statements after a loop left with break or an
-# exception still run on the connection of iterate(); aiosqlite through
-# SQLAlchemy finds it closed (as before the stream guard)
-LEFT_LOOP = {"break-then-count", "exception-then-count", "update-then-break"}
-# scenario -> (result on MySQL, result on other backends)
+# scenario -> (result on MySQL in a transaction, result otherwise)
 SCENARIOS = {
     "update-in-loop": (update_each, INTERRUPTED, ROWS),
     "update-short-result": (update_short_result, 50, 50),
@@ -197,8 +192,6 @@ async def run_isolated(scenario: Callable[[], Any], in_transaction: bool) -> Any
         async with database.transaction(force_rollback=True):
             return await outcome(scenario)
 
-    # a task of its own: statements after a ``break`` outside a transaction
-    # still run on the iterator's connection until it is closed
     return await asyncio.create_task(run())
 
 
@@ -232,15 +225,8 @@ async def test_statement_during_iterate(
     execution_path: str, in_transaction: bool, name: str
 ) -> None:
     scenario, on_mysql, elsewhere = SCENARIOS[name]
-    leaves_closed_connection = (
-        IS_SQLITE
-        and execution_path == "sqlalchemy"
-        and not in_transaction
-        and name in LEFT_LOOP
-    )
-    elsewhere = CLOSED if leaves_closed_connection else elsewhere
     result = await run_isolated(scenario=scenario, in_transaction=in_transaction)
-    assert result == (on_mysql if IS_MYSQL else elsewhere)
+    assert result == (on_mysql if IS_MYSQL and in_transaction else elsewhere)
     assert not OPEN_STREAMS
 
 
@@ -261,12 +247,18 @@ async def test_concurrent_count_on_the_iterate_connection(
     assert not OPEN_STREAMS
 
 
+async def update_then_fail() -> None:
+    async for track in Track.objects.iterate():
+        await track.update(name="updated")
+        raise ValueError("loop body")
+
+
 @pytest.mark.usefixtures("tracks")
 @pytest.mark.asyncio
-async def test_interrupted_loop_rolls_back_its_implicit_transaction() -> None:
-    result = await run_isolated(scenario=update_each, in_transaction=False)
+async def test_loop_writes_outside_a_transaction_commit_at_once() -> None:
+    result = await run_isolated(scenario=update_then_fail, in_transaction=False)
     updated = await Track.objects.filter(name="updated").count()
-    assert (result, updated) == ((INTERRUPTED, 0) if IS_MYSQL else (ROWS, ROWS))
+    assert (result, updated) == ("ValueError", 1)
 
 
 async def iterate_across_savepoint() -> int:
@@ -298,7 +290,9 @@ FORCED = {
 async def test_guard_forced_on_any_backend(
     execution_path: str, name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(base_ormar_config.database.rules, "unbuffered_streams", True)
+    rules = base_ormar_config.database.rules
+    monkeypatch.setattr(rules, "unbuffered_streams", True)
+    monkeypatch.setattr(rules, "buffered_iterate", False)
     scenario, expected = FORCED[name]
     assert await run_isolated(scenario=scenario, in_transaction=True) == expected
     assert not OPEN_STREAMS
@@ -309,7 +303,9 @@ async def test_guard_forced_on_any_backend(
 async def test_without_the_guard_every_row_is_read(
     execution_path: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(base_ormar_config.database.rules, "unbuffered_streams", False)
+    rules = base_ormar_config.database.rules
+    monkeypatch.setattr(rules, "unbuffered_streams", False)
+    monkeypatch.setattr(rules, "buffered_iterate", False)
     result = await run_isolated(scenario=read_to_end_then_count, in_transaction=True)
     assert result == [ROWS, ROWS]
 

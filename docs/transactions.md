@@ -106,7 +106,9 @@ async def create_multiple_authors_with_books():
 ```
 
 !!!note
-    On MySQL any query inside an `iterate()` loop, with or without a transaction, runs on the connection the loop is still reading, and the loop raises `IterateInterruptedError`.
+    Inside a transaction the queries of an `iterate()` loop run on the transaction's connection, the one the loop is still reading.
+    On MySQL that makes the loop raise `IterateInterruptedError`.
+    Outside a transaction they run on other connections and commit at once.
     See [iterate](queries/read.md#iterate).
 
 ## Force Rollback for Testing

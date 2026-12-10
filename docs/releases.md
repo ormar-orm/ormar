@@ -6,9 +6,13 @@
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
 
-    Any query in the loop body (with or without a transaction), a nested `iterate()` or a savepoint ran on the connection `iterate()` was still reading, and MySQL dropped the unread rows, so the loop ended early with only a driver warning. The iterator now raises `IterateInterruptedError` at its next row; the query that cut it has already run. Results of up to 100 rows now read every row, and loops left with `break` work as before. A result of exactly 200, 300, … rows can still raise although no row was lost. See [iterate](queries/read.md#iterate).
+    Inside a transaction any query in the loop body, a nested `iterate()` or a savepoint ran on the connection `iterate()` was still reading, and MySQL dropped the unread rows, so the loop ended early with only a driver warning. The iterator now raises `IterateInterruptedError` at its next row; the query that cut it has already run. Results of up to 100 rows now read every row, and loops left with `break` work as before. A result of exactly 200, 300, … rows can still raise although no row was lost. See [iterate](queries/read.md#iterate).
 
-    Behaviour change: outside a transaction the error rolls back the transaction `iterate()` opened, so the queries of the loop body are undone; before, the updates made until the loop stopped were committed.
+* **A loop over `iterate()` left early no longer breaks later queries of the task**
+
+    `iterate()` opened its transaction as the task's transaction. After a `break`, an exception in the loop body or an iterator dropped unclosed, later queries of the task ran on its closed connection and failed with `ResourceClosedError` (SQLite through SQLAlchemy: `OperationalError`), and a later `database.transaction()` became a savepoint on it. The writes of the loop body before the `break` were rolled back. Outside a transaction `iterate()` now reads on a connection only it uses. On MySQL queries in the loop body outside a transaction no longer cut the stream, so they read every row. See [iterate](queries/read.md#iterate).
+
+    Behaviour change: outside a transaction the queries of the loop body run on other connections and commit at once; before, they ran in the transaction of `iterate()` and were committed together when the loop read every row. Wrap the loop in `database.transaction()` to keep them together. A loop with queries in its body now holds two pooled connections. On SQLite `iterate()` reads all rows of the query before the first model, so writes in the loop body are not blocked by the open read.
 
 ## 0.31.0
 
