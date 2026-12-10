@@ -73,6 +73,8 @@ class DatabaseConnection:
             ``pool_size``) opens that many pooled connections on
             ``connect()`` (at most ``pool_size``), so the first concurrent
             queries do not wait for new connections; 0 keeps the pool lazy.
+            ``iterate_pool_size`` (default 5) sizes the pool ``iterate()``
+            reads from outside a transaction, and its overflow.
             ``json_serializer`` and ``json_deserializer`` of JSON columns
             default to orjson.
         """
@@ -87,9 +89,11 @@ class DatabaseConnection:
         options.setdefault("json_serializer", serialize_json_column)
         options.setdefault("json_deserializer", deserialize_json_column)
         self._min_connections = options.pop("min_connections", options["pool_size"])
+        self._iterate_pool_size = options.pop("iterate_pool_size", 5)
         self._options = options
         self._engine: Optional[AsyncEngine] = None
         self._autocommit_engine: Optional[AsyncEngine] = None
+        self._iterate_engine: Optional[AsyncEngine] = None
         self.rules: DialectRules = rules_for(
             backend_name=make_url(url).get_backend_name()
         )
@@ -133,10 +137,17 @@ class DatabaseConnection:
             if self._lazy_reset_adapter is not None:
                 engine_options["pool_reset_on_return"] = None
             self._engine = create_async_engine(self._url, **engine_options)
+            # iterate() outside a transaction holds its connection for the
+            # whole loop: a pool of its own keeps the queries of the loop
+            # body from waiting for connections loops hold
+            engine_options["pool_size"] = self._iterate_pool_size
+            engine_options["max_overflow"] = self._iterate_pool_size
+            self._iterate_engine = create_async_engine(self._url, **engine_options)
             if self._lazy_reset_adapter is not None:
-                event.listen(
-                    self._engine.sync_engine, "reset", self._reset_returned_connection
-                )
+                for engine in (self._engine, self._iterate_engine):
+                    event.listen(
+                        engine.sync_engine, "reset", self._reset_returned_connection
+                    )
             # Engine (or a view of the same engine/pool) in AUTOCOMMIT mode.
             # Standalone queries use this to avoid a BEGIN/COMMIT round-trip
             # per call, matching legacy `databases`-library semantics. Explicit
@@ -228,8 +239,11 @@ class DatabaseConnection:
                 await self._global_transaction.__aexit__()
                 self._global_transaction = None
 
+            assert self._iterate_engine is not None
             await self._engine.dispose()
+            await self._iterate_engine.dispose()
             self._engine = None
+            self._iterate_engine = None
             self._autocommit_engine = None
             self.native_backend = None
 
@@ -516,7 +530,10 @@ class DatabaseConnection:
             raise
 
     def transaction(
-        self, force_rollback: bool = False, publish: bool = True
+        self,
+        force_rollback: bool = False,
+        publish: bool = True,
+        engine: Optional[AsyncEngine] = None,
     ) -> Transaction:
         """
         Create a transaction context manager.
@@ -525,12 +542,16 @@ class DatabaseConnection:
         :param publish: queries of the task run in the transaction; False
             keeps it to the executor it is opened for (see
             ``get_query_executor``)
+        :param engine: engine of an outermost transaction's connection,
+            default the main one
         """
-        return Transaction(self, force_rollback=force_rollback, publish=publish)
+        return Transaction(
+            self, force_rollback=force_rollback, publish=publish, engine=engine
+        )
 
     @asynccontextmanager
     async def get_query_executor(
-        self, *, transactional: bool = False
+        self, *, transactional: bool = False, engine: Optional[AsyncEngine] = None
     ) -> AsyncIterator[QueryExecutor]:
         """
         Get connection, reusing transaction connection if in transaction.
@@ -544,6 +565,9 @@ class DatabaseConnection:
             it: an ``iterate()`` loop left early would otherwise leave them
             on its connection once the transaction ended.
         :type transactional: bool
+        :param engine: engine the connection of that transaction comes from,
+            default the main one
+        :type engine: Optional[AsyncEngine]
         :return: QueryExecutor wrapping a connection
         :rtype: QueryExecutor
         """
@@ -556,7 +580,7 @@ class DatabaseConnection:
                 unbuffered_streams=self.rules.unbuffered_streams,
             )
         elif transactional:
-            async with self.transaction(publish=False) as transaction:
+            async with self.transaction(publish=False, engine=engine) as transaction:
                 yield QueryExecutor(
                     connection=transaction.connection,
                     native=self.native_backend,
@@ -581,9 +605,10 @@ class DatabaseConnection:
         Yield the rows of a query as the caller asks for them.
 
         Inside a transaction the rows stream on its connection. Outside one
-        they stream in a transaction of their own that other queries of the
-        task do not join; on SQLite, where an open read blocks writes of other
-        connections, they are read at once instead.
+        they stream in a transaction of their own, on a connection of the
+        iterate pool, that other queries of the task do not join; on SQLite,
+        where an open read blocks writes of other connections, they are read
+        at once instead.
 
         :param query: SQLAlchemy query expression
         :type query: Executable
@@ -599,7 +624,9 @@ class DatabaseConnection:
                 yield row
             return
         async with (
-            self.get_query_executor(transactional=True) as executor,
+            self.get_query_executor(
+                transactional=True, engine=self._iterate_engine
+            ) as executor,
             aclosing(executor.iterate(query=query, params=params)) as stream,
         ):
             # closed before its transaction ends, not later by the garbage

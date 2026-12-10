@@ -255,6 +255,10 @@ on first use:
 database = DatabaseConnection(DATABASE_URL, pool_size=20, min_connections=5)
 ```
 
+`iterate()` outside a transaction reads from a separate pool that opens connections
+on first use; `iterate_pool_size` (default 5) sets its size and its overflow, see
+[iterate](../queries/read.md#iterate).
+
 With asyncmy and native execution (the default for `mysql+asyncmy://` urls), a
 connection returned to the pool is rolled back only when the driver reports an open
 transaction, autocommit off or a lost connection, so a standalone query costs one

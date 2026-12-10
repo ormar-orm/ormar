@@ -5,7 +5,7 @@ Transaction module - provides transaction management with savepoint support.
 from types import TracebackType
 from typing import TYPE_CHECKING, Optional, Type
 
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncTransaction
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncTransaction
 
 from ormar.databases.query_executor import cut_stream
 
@@ -23,6 +23,7 @@ class Transaction:
         database: "DatabaseConnection",
         force_rollback: bool = False,
         publish: bool = True,
+        engine: Optional[AsyncEngine] = None,
     ) -> None:
         """
         Initialize transaction.
@@ -32,10 +33,13 @@ class Transaction:
         :param publish: queries of the task run in the transaction and a
             transaction opened in it is a savepoint; without it the transaction
             only serves the executor it is opened for, on its own connection
+        :param engine: engine of the connection of an outermost transaction,
+            default the main engine of the database
         """
         self._database = database
         self._force_rollback = force_rollback
         self._publish = publish
+        self._engine = engine
         self._connection: Optional[AsyncConnection] = None
         self._transaction: Optional[AsyncTransaction] = None
         self._nested = False
@@ -55,7 +59,8 @@ class Transaction:
         # main engine, so ``connection.begin()`` and the nested
         # ``begin_nested()`` savepoints below both work.
         if outer is None:
-            connection = await self._database.engine.connect().__aenter__()
+            engine = self._engine or self._database.engine
+            connection = await engine.connect().__aenter__()
             try:
                 transaction = await self._database.begin_transaction(connection)
             except BaseException:
