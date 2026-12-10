@@ -15,6 +15,7 @@
 * Pickling a child given to its parent by its key, e.g. `Album(id=1, tracks=[{"id": 2}]).tracks[0]`, building a model from its dump and saving it with `bulk_create()` keep the album; it was `None`.
 * `TypeAdapter` and a FastAPI `response_model` give `null` for the `-1` placeholder of a required relation of a pk-only model, instead of dumping the placeholder with its relations.
 * `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, a many to many `tag.posts` no longer lists the post, and a deleted book is marked as not saved.
+* `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, and a many to many `tag.posts` no longer lists the post. A book deleted by `clear(keep_reversed=False)` or by `remove(book, keep_reversed=False)` reads `book.author` as `None` and is marked as not saved, so a later `book.save()` inserts it without the author.
 * `post.tags.append(tag)` followed by `await post.tags.remove(tag)` no longer raises `ValueError` when `tag.posts` was never read.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**

@@ -26,6 +26,23 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
 
 
+class Label(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="clear_labels")
+
+    id: int = ormar.Integer(primary_key=True)
+    code: str = ormar.String(max_length=10, unique=True)
+
+
+class Sticker(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="clear_stickers")
+
+    id: int = ormar.Integer(primary_key=True)
+    title: str = ormar.String(max_length=100)
+    label: Optional[Label] = ormar.ForeignKey(
+        Label, to_field="code", name="label_code", related_name="stickers"
+    )
+
+
 class Tag(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="clear_tags")
 
@@ -96,12 +113,6 @@ async def cleared(owner: ormar.Model, relation: str, keep_reversed: bool) -> Non
     await getattr(owner, relation).clear(keep_reversed=keep_reversed)
 
 
-async def album_with_loaded_tracks() -> tuple[Album, list[Track]]:
-    album, _ = await album_with_tracks()
-    album = await Album.objects.select_related(related="tracks").get(pk=album.pk)
-    return album, list(album.tracks)
-
-
 async def post_with_loaded_tags() -> tuple[Post, list[Tag]]:
     post, _ = await post_with_tags()
     post = await Post.objects.select_related(related="tags").get(pk=post.pk)
@@ -110,50 +121,142 @@ async def post_with_loaded_tags() -> tuple[Post, list[Tag]]:
 
 UNLINKED = ChildState(owner_lists=False, child_links=False, saved=True)
 """A child kept in the database, no longer linked to its former owner."""
-DELETED = ChildState(owner_lists=False, child_links=True, saved=False)
-"""A deleted child: out of the list, marked not saved, still holding its key."""
+DELETED = ChildState(owner_lists=False, child_links=False, saved=False)
+"""A deleted child: out of the list, no longer linked, marked not saved."""
+
+
+class Reverse(NamedTuple):
+    """A reverse foreign key relation: the parent, the child and their names."""
+
+    parent: type[ormar.Model]
+    child: type[ormar.Model]
+    relation: str
+    back_name: str
+    parent_values: dict[str, Any]
+
+
+TRACKS = Reverse(
+    parent=Album,
+    child=Track,
+    relation="tracks",
+    back_name="album",
+    parent_values={"name": "a"},
+)
+STICKERS = Reverse(
+    parent=Label,
+    child=Sticker,
+    relation="stickers",
+    back_name="label",
+    parent_values={"code": "a"},
+)
+
+
+async def parent_with_children(
+    reverse: Reverse, loaded: bool
+) -> tuple[ormar.Model, list[Any]]:
+    parent = await reverse.parent.objects.create(**reverse.parent_values)
+    children = [
+        await reverse.child.objects.create(title=title, **{reverse.back_name: parent})
+        for title in ("1", "2")
+    ]
+    if loaded:
+        parent = await reverse.parent.objects.select_related(
+            related=reverse.relation
+        ).get(pk=parent.pk)
+        children = list(getattr(parent, reverse.relation))
+    return parent, children
+
+
+def child_state(
+    reverse: Reverse, parent: ormar.Model, child: ormar.Model
+) -> ChildState:
+    held = getattr(child, reverse.back_name)
+    return ChildState(
+        owner_lists=child in getattr(parent, reverse.relation),
+        child_links=held is not None and held.pk == parent.pk,
+        saved=child.saved,
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    argnames=("build", "relation", "state", "keep_reversed", "expected"),
+    argnames="reverse",
     argvalues=[
-        pytest.param(
-            album_with_tracks, "tracks", track_state, True, UNLINKED, id="fk-keep"
-        ),
-        pytest.param(
-            album_with_tracks, "tracks", track_state, False, DELETED, id="fk-delete"
-        ),
-        pytest.param(
-            album_with_loaded_tracks,
-            "tracks",
-            track_state,
-            True,
-            UNLINKED,
-            id="fk-loaded-keep",
-        ),
-        pytest.param(
-            album_with_loaded_tracks,
-            "tracks",
-            track_state,
-            False,
-            DELETED,
-            id="fk-loaded-delete",
-        ),
-        pytest.param(post_with_tags, "tags", tag_state, True, UNLINKED, id="m2m"),
-        pytest.param(
-            post_with_loaded_tags, "tags", tag_state, True, UNLINKED, id="m2m-loaded"
-        ),
+        pytest.param(TRACKS, id="fk"),
+        pytest.param(STICKERS, id="to_field"),
     ],
 )
-async def test_clear_unlinks_children_in_memory(
-    build: Any, relation: str, state: Any, keep_reversed: bool, expected: ChildState
+@pytest.mark.parametrize(
+    argnames="loaded",
+    argvalues=[pytest.param(False, id="created"), pytest.param(True, id="loaded")],
+)
+@pytest.mark.parametrize(
+    argnames="change",
+    argvalues=[
+        pytest.param(removed_one_by_one, id="remove"),
+        pytest.param(cleared, id="clear"),
+    ],
+)
+@pytest.mark.parametrize(
+    argnames=("keep_reversed", "expected"),
+    argvalues=[
+        pytest.param(True, UNLINKED, id="keep"),
+        pytest.param(False, DELETED, id="delete"),
+    ],
+)
+async def test_removed_children_are_unlinked_in_memory(
+    reverse: Reverse,
+    loaded: bool,
+    change: Any,
+    keep_reversed: bool,
+    expected: ChildState,
 ) -> None:
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
-            owner, children = await build()
-            await cleared(owner=owner, relation=relation, keep_reversed=keep_reversed)
-            assert [state(owner, child) for child in children] == [expected] * 2
+            parent, children = await parent_with_children(
+                reverse=reverse, loaded=loaded
+            )
+            await change(
+                owner=parent, relation=reverse.relation, keep_reversed=keep_reversed
+            )
+            assert [
+                child_state(reverse=reverse, parent=parent, child=child)
+                for child in children
+            ] == [expected] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    argnames="change",
+    argvalues=[
+        pytest.param(removed_one_by_one, id="remove"),
+        pytest.param(cleared, id="clear"),
+    ],
+)
+async def test_deleted_child_saved_again_has_no_parent(change: Any) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            album, tracks = await album_with_tracks()
+            await change(owner=album, relation="tracks", keep_reversed=False)
+            await tracks[0].save()
+            row = await Track.objects.get(pk=tracks[0].pk)
+            assert (row.title, row.album) == ("1", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    argnames="build",
+    argvalues=[
+        pytest.param(post_with_tags, id="created"),
+        pytest.param(post_with_loaded_tags, id="loaded"),
+    ],
+)
+async def test_clear_unlinks_many_to_many_items_in_memory(build: Any) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            post, tags = await build()
+            await cleared(owner=post, relation="tags", keep_reversed=True)
+            assert [tag_state(post, tag) for tag in tags] == [UNLINKED] * 2
 
 
 @pytest.mark.asyncio

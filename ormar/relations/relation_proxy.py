@@ -1053,7 +1053,7 @@ class RelationProxy(Generic[T], list[T]):
         #         f"{self._owner.get_name()} does not have relation {relation_name}"
         #     )
         if relation:
-            relation.remove(self._owner)
+            relation.remove(referent(value=self._owner))
         self.relation.remove(item)
         if self.type_ != ormar.RelationType.MULTIPLE:
             if keep_reversed:

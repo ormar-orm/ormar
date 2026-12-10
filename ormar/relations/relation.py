@@ -174,9 +174,7 @@ class Relation(Generic[T]):
             self._parent_key = None
             self._owner.__dict__[self.field_name] = None
         elif self.related_models is not None:
-            related_models = cast("RelationProxy", self.related_models)
-            related_models._clear()
-            self._pending = None
+            self.remove_all()
             self._owner.__dict__[self.field_name] = None
 
     @property
