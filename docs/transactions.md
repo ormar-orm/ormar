@@ -335,6 +335,11 @@ async with database.transaction():
     transaction's connection: the commit holds the connection, so the listener's statement
     would wait for it forever.
 
+!!!note
+    `iterate()` outside a transaction runs on `database.iterate_engine`, a second engine
+    with its own pool, not on `database.engine`.
+    Attach engine event listeners to both, see [Database Connection](models/index.md#database-connection).
+
 ## Transaction Context Management
 
 Ormar manages transactions using context variables, which means:

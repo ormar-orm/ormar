@@ -74,8 +74,8 @@ class DatabaseConnection:
             ``connect()`` (at most ``pool_size``), so the first concurrent
             queries do not wait for new connections; 0 keeps the pool lazy.
             ``iterate_pool_size`` (default 5) sizes the pool ``iterate()``
-            reads from outside a transaction, and its overflow; with a
-            ``pool`` instance ``iterate()`` reads from that pool too.
+            reads from outside a transaction, and its overflow; 0, or a
+            ``pool`` instance, makes ``iterate()`` read on the main pool.
             ``json_serializer`` and ``json_deserializer`` of JSON columns
             default to orjson.
         """
@@ -141,8 +141,13 @@ class DatabaseConnection:
             # iterate() outside a transaction holds its connection for the
             # whole loop: a pool of its own keeps the queries of the loop
             # body from waiting for connections loops hold
-            # (SQLite reads its rows at once, a given ``pool`` serves both)
-            if not self.rules.buffered_iterate and "pool" not in engine_options:
+            # (SQLite reads its rows at once, a given ``pool`` serves both,
+            # ``iterate_pool_size=0`` reads on the main pool)
+            if (
+                self._iterate_pool_size
+                and not self.rules.buffered_iterate
+                and "pool" not in engine_options
+            ):
                 engine_options["pool_size"] = self._iterate_pool_size
                 engine_options["max_overflow"] = self._iterate_pool_size
                 self._iterate_engine = create_async_engine(self._url, **engine_options)
@@ -260,6 +265,16 @@ class DatabaseConnection:
         """Get the async engine."""
         assert self._engine is not None, "DatabaseConnection not connected"
         return self._engine
+
+    @property
+    def iterate_engine(self) -> Optional[AsyncEngine]:
+        """
+        Engine of the pool ``iterate()`` reads from outside a transaction, or
+        None when it reads on ``engine`` (SQLite, a given ``pool``,
+        ``iterate_pool_size=0``, not connected). Event listeners of ``engine``
+        do not apply to it, attach them to both.
+        """
+        return self._iterate_engine
 
     @property
     def dialect(self) -> Any:
