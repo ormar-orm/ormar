@@ -74,7 +74,8 @@ class DatabaseConnection:
             ``connect()`` (at most ``pool_size``), so the first concurrent
             queries do not wait for new connections; 0 keeps the pool lazy.
             ``iterate_pool_size`` (default 5) sizes the pool ``iterate()``
-            reads from outside a transaction, and its overflow.
+            reads from outside a transaction, and its overflow; with a
+            ``pool`` instance ``iterate()`` reads from that pool too.
             ``json_serializer`` and ``json_deserializer`` of JSON columns
             default to orjson.
         """
@@ -140,11 +141,13 @@ class DatabaseConnection:
             # iterate() outside a transaction holds its connection for the
             # whole loop: a pool of its own keeps the queries of the loop
             # body from waiting for connections loops hold
-            engine_options["pool_size"] = self._iterate_pool_size
-            engine_options["max_overflow"] = self._iterate_pool_size
-            self._iterate_engine = create_async_engine(self._url, **engine_options)
+            # (SQLite reads its rows at once, a given ``pool`` serves both)
+            if not self.rules.buffered_iterate and "pool" not in engine_options:
+                engine_options["pool_size"] = self._iterate_pool_size
+                engine_options["max_overflow"] = self._iterate_pool_size
+                self._iterate_engine = create_async_engine(self._url, **engine_options)
             if self._lazy_reset_adapter is not None:
-                for engine in (self._engine, self._iterate_engine):
+                for engine in filter(None, (self._engine, self._iterate_engine)):
                     event.listen(
                         engine.sync_engine, "reset", self._reset_returned_connection
                     )
@@ -239,9 +242,9 @@ class DatabaseConnection:
                 await self._global_transaction.__aexit__()
                 self._global_transaction = None
 
-            assert self._iterate_engine is not None
             await self._engine.dispose()
-            await self._iterate_engine.dispose()
+            if self._iterate_engine is not None:
+                await self._iterate_engine.dispose()
             self._engine = None
             self._iterate_engine = None
             self._autocommit_engine = None
@@ -529,45 +532,25 @@ class DatabaseConnection:
             await connection.invalidate()
             raise
 
-    def transaction(
-        self,
-        force_rollback: bool = False,
-        publish: bool = True,
-        engine: Optional[AsyncEngine] = None,
-    ) -> Transaction:
+    def transaction(self, force_rollback: bool = False) -> Transaction:
         """
         Create a transaction context manager.
 
         :param force_rollback: If True, always rollback (used for testing)
-        :param publish: queries of the task run in the transaction; False
-            keeps it to the executor it is opened for (see
-            ``get_query_executor``)
-        :param engine: engine of an outermost transaction's connection,
-            default the main one
         """
-        return Transaction(
-            self, force_rollback=force_rollback, publish=publish, engine=engine
-        )
+        return Transaction(self, force_rollback=force_rollback)
 
     @asynccontextmanager
     async def get_query_executor(
-        self, *, transactional: bool = False, engine: Optional[AsyncEngine] = None
+        self, *, transactional: bool = False
     ) -> AsyncIterator[QueryExecutor]:
         """
         Get connection, reusing transaction connection if in transaction.
 
         :param transactional: If True, open an explicit transaction for the
-            scope of the executor. Use for server-side cursors (``iterate``)
-            and multi-row ``execute_many`` batches, which need a real
-            transaction either because AUTOCOMMIT would commit each row
-            separately or because the driver (asyncpg) requires a
-            transaction for streaming. Other queries of the task do not join
-            it: an ``iterate()`` loop left early would otherwise leave them
-            on its connection once the transaction ended.
+            scope of the executor. Use for multi-row ``execute_many``
+            batches, which AUTOCOMMIT would commit row by row.
         :type transactional: bool
-        :param engine: engine the connection of that transaction comes from,
-            default the main one
-        :type engine: Optional[AsyncEngine]
         :return: QueryExecutor wrapping a connection
         :rtype: QueryExecutor
         """
@@ -580,9 +563,11 @@ class DatabaseConnection:
                 unbuffered_streams=self.rules.unbuffered_streams,
             )
         elif transactional:
-            async with self.transaction(publish=False, engine=engine) as transaction:
+            async with self.transaction():
+                conn = self.get_transaction_connection()
+                assert conn is not None
                 yield QueryExecutor(
-                    connection=transaction.connection,
+                    connection=conn,
                     native=self.native_backend,
                     unbuffered_streams=self.rules.unbuffered_streams,
                 )
@@ -617,20 +602,30 @@ class DatabaseConnection:
         :return: rows keyed by result label
         :rtype: AsyncGenerator[Any, None]
         """
-        if self.rules.buffered_iterate and self.get_transaction_connection() is None:
-            async with self.get_query_executor() as executor:
-                rows = await executor.fetch_all(query=query, params=params)
-            for row in rows:
-                yield row
-            return
-        async with (
-            self.get_query_executor(
-                transactional=True, engine=self._iterate_engine
-            ) as executor,
-            aclosing(executor.iterate(query=query, params=params)) as stream,
-        ):
+        async with AsyncExitStack() as stack:
+            connection = self.get_transaction_connection()
+            if connection is None:
+                if self.rules.buffered_iterate:
+                    async with self.get_query_executor() as executor:
+                        rows = await executor.fetch_all(query=query, params=params)
+                    for row in rows:
+                        yield row
+                    return
+                # a transaction the queries of the loop body do not join
+                transaction = await stack.enter_async_context(
+                    Transaction(self, engine=self._iterate_engine or self.engine)
+                )
+                connection = transaction.connection
+            executor = QueryExecutor(
+                connection=connection,
+                native=self.native_backend,
+                unbuffered_streams=self.rules.unbuffered_streams,
+            )
             # closed before its transaction ends, not later by the garbage
             # collector on a connection back in the pool
+            stream = await stack.enter_async_context(
+                aclosing(executor.iterate(query=query, params=params))
+            )
             async for row in stream:
                 yield row
 

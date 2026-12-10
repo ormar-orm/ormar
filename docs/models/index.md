@@ -257,7 +257,9 @@ database = DatabaseConnection(DATABASE_URL, pool_size=20, min_connections=5)
 
 `iterate()` outside a transaction reads from a separate pool that opens connections
 on first use; `iterate_pool_size` (default 5) sets its size and its overflow, see
-[iterate](../queries/read.md#iterate).
+[iterate](../queries/read.md#iterate). One process can so open up to
+`pool_size + max_overflow + 2 * iterate_pool_size` connections (30 with the
+defaults); keep that times the number of workers below `max_connections`.
 
 With asyncmy and native execution (the default for `mysql+asyncmy://` urls), a
 connection returned to the pool is rolled back only when the driver reports an open

@@ -22,7 +22,6 @@ class Transaction:
         self,
         database: "DatabaseConnection",
         force_rollback: bool = False,
-        publish: bool = True,
         engine: Optional[AsyncEngine] = None,
     ) -> None:
         """
@@ -30,15 +29,14 @@ class Transaction:
 
         :param database: DatabaseConnection instance
         :param force_rollback: If True, always rollback (used for testing)
-        :param publish: queries of the task run in the transaction and a
-            transaction opened in it is a savepoint; without it the transaction
-            only serves the executor it is opened for, on its own connection
-        :param engine: engine of the connection of an outermost transaction,
-            default the main engine of the database
+        :param engine: engine of a transaction only its opener uses, on a
+            connection of its own: queries of the task do not join it and a
+            transaction opened in the task is not its savepoint. Without it
+            the transaction is the task's, on the main engine, or a savepoint
+            of the task's transaction
         """
         self._database = database
         self._force_rollback = force_rollback
-        self._publish = publish
         self._engine = engine
         self._connection: Optional[AsyncConnection] = None
         self._transaction: Optional[AsyncTransaction] = None
@@ -52,7 +50,11 @@ class Transaction:
 
     async def __aenter__(self) -> "Transaction":
         """Enter transaction context."""
-        outer = self._database.get_transaction_connection() if self._publish else None
+        outer = (
+            None
+            if self._engine is not None
+            else self._database.get_transaction_connection()
+        )
         self._nested = outer is not None
 
         # If this is the outermost transaction, get a new connection from the
@@ -73,7 +75,7 @@ class Transaction:
                 raise
             self._connection = connection
             self._transaction = transaction
-            if self._publish:
+            if self._engine is None:
                 self._database.set_transaction_connection(connection)
         else:
             # Nested transaction - use savepoint
@@ -107,5 +109,5 @@ class Transaction:
                 raise_errors=exc_type is None,
             )
         finally:
-            if self._publish:
+            if self._engine is None:
                 self._database.set_transaction_connection(None)

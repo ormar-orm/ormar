@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 
 import ormar
+from ormar.databases.transaction import Transaction
 from tests.lifespan import init_tests
 from tests.settings import DATABASE_URL, create_config
 from tests.test_databases.test_native_execution import sqlalchemy_path
@@ -275,7 +276,7 @@ async def test_iterate_connection(
 @pytest.mark.usefixtures("songs")
 @pytest.mark.asyncio
 async def test_private_transaction_leaves_the_task_alone() -> None:
-    transaction = database.transaction(publish=False)
+    transaction = Transaction(database, engine=database.engine)
     async with transaction:
         assert database.get_transaction_connection() is None
         async with database.transaction() as outer:
