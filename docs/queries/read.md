@@ -299,6 +299,7 @@ database = DatabaseConnection(DATABASE_URL, iterate_pool_size=10)
 
 A nested `iterate()` in a loop body takes a second connection of that pool.
 When running loops hold all of it, the nested `iterate()` raises `TimeoutError` after `pool_timeout`.
+`iterate_pool_size=0` reads on the main pool instead, where the loop body's queries wait for connections the loops hold and time out when loops hold all of it.
 Raise `iterate_pool_size`, or wrap the loop in `database.transaction()` to run it on one connection (on MySQL then read the outer rows with `all()`, see the warning below).
 
 On SQLite an open read blocks writes of other connections, so outside a transaction `iterate()` reads all rows of the query first and builds the models one at a time as you loop.

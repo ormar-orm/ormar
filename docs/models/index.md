@@ -257,13 +257,15 @@ database = DatabaseConnection(DATABASE_URL, pool_size=20, min_connections=5)
 
 `iterate()` outside a transaction reads from a separate pool that opens connections
 on first use; `iterate_pool_size` (default 5) sets its size and its overflow, see
-[iterate](../queries/read.md#iterate). One process can so open up to
+[iterate](../queries/read.md#iterate). One process can open up to
 `pool_size + max_overflow + 2 * iterate_pool_size` connections (30 with the
 defaults); keep that times the number of workers below `max_connections`.
-`iterate_pool_size=0` makes `iterate()` read on the main pool instead.
+`iterate_pool_size=0` makes `iterate()` read on the main pool instead; the queries
+in loop bodies then raise `TimeoutError` after `pool_timeout` when loops hold the
+whole main pool.
 
-The separate pool has its own engine, `database.iterate_engine` (`None` on SQLite,
-with `iterate_pool_size=0` or a `pool` you pass in). Event listeners and
+The separate pool has its own engine, `database.iterate_engine` (`None` on SQLite
+and with `iterate_pool_size=0`). Event listeners and
 instrumentation added to `database.engine` (connect hooks such as `SET search_path`
 or `SET ROLE`, statement logging, OpenTelemetry) do not apply to it: attach them to
 both engines after `connect()`. A per-tenant connect hook missing on the iterate
