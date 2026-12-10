@@ -12,13 +12,12 @@ import weakref
 from typing import Any, Awaitable, Callable, NamedTuple, Union
 
 import pytest
-from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import TypeAdapter
 
 import ormar
-from tests.lifespan import init_tests, lifespan
+from tests.lifespan import init_tests
 from tests.model_zoo import (
     Album,
     Label,
@@ -542,7 +541,9 @@ def test_freed_children_need_no_gc() -> None:
         gc.enable()
 
 
-app = FastAPI(lifespan=lifespan(zoo_config))
+# the routes only serialize models held by the test and never query the
+# database, so the app has no lifespan connecting to it
+app = FastAPI()
 HELD: dict[str, Linked] = {}
 
 
@@ -569,7 +570,7 @@ async def test_fastapi_response_leaves_out_freed_children(
     HELD["linked"] = linked
     transport = ASGITransport(app=app)
     client = AsyncClient(transport=transport, base_url="http://testserver")
-    async with client as client, LifespanManager(app):
+    async with client:
         response = await client.get(path)
     HELD.clear()
     dumped = response.json()[shape.list_name]
@@ -623,7 +624,7 @@ async def first_read_fastapi(parent: ormar.Model, name: str) -> Any:
     PASSED["parent"] = parent
     transport = ASGITransport(app=app)
     client = AsyncClient(transport=transport, base_url="http://testserver")
-    async with client as client, LifespanManager(app):
+    async with client:
         response = await client.get("/passed")
     PASSED.clear()
     return response.json()[name]
