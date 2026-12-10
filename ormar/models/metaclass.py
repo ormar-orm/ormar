@@ -3,7 +3,6 @@ import sys
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
-from weakref import ProxyTypes
 
 import pydantic
 import sqlalchemy
@@ -44,11 +43,11 @@ from ormar.models.helpers import (
     populate_default_options_values,
     sqlalchemy_columns_from_model_fields,
 )
+from ormar.models.helpers.relations import serialized_relation_value
 from ormar.models.ormar_config import OrmarConfig
 from ormar.models.quick_access_views import quick_access_set
 from ormar.queryset import FieldAccessor, QuerySet
 from ormar.queryset.field_accessor import key_accessor
-from ormar.relations.utils import referent
 from ormar.signals import Signal
 
 if TYPE_CHECKING:  # pragma no cover
@@ -658,34 +657,31 @@ def get_serializer(field_name: str) -> Callable:
         handler: SerializerFunctionWrapHandler,
     ) -> Any:
         """
-        Serialize a value if it's not expired weak reference. A weak reference
-        to a dropped parent is read through the relation, which gives the
-        key-only parent it restores (see ``Relation.get``).
+        Serialize the value resolved by ``serialized_relation_value``: a weak
+        reference to a dropped parent gives the key-only parent the relation
+        restores (see ``Relation.get``).
         """
-        # ``is_dead_proxy`` inlined for this hot path
-        if type(value) in ProxyTypes and referent(value=value) is None:
-            value = cast(Optional["Model"], self._orm.get(field_name))
+        value = serialized_relation_value(
+            model=self, field_name=field_name, value=value
+        )
         try:
-            try:
-                with warnings.catch_warnings():
-                    warnings.filterwarnings(
-                        "ignore", message="Pydantic serializer warnings"
-                    )
-                    return handler(value)
-            except ValueError as exc:
-                if not str(exc).startswith("Circular reference"):
-                    raise exc
-                # Pydantic >= 2.13 dispatches the wrap serializer with
-                # broader value types (e.g. QuerysetProxy for M2M reverse
-                # accessors) where 2.12 unwrapped to Model first. Earlier
-                # pydantic versions never reach this branch with a non-
-                # Model value, so the None return is uncovered on the
-                # 2.11 floor pinned in CI.
-                if value is None or not hasattr(value, "ormar_config"):
-                    return None  # pragma: no cover
-                return value.reference_dict()
-        except ReferenceError:
-            return None
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message="Pydantic serializer warnings"
+                )
+                return handler(value)
+        except ValueError as exc:
+            if not str(exc).startswith("Circular reference"):
+                raise exc
+            # Pydantic >= 2.13 dispatches the wrap serializer with
+            # broader value types (e.g. QuerysetProxy for M2M reverse
+            # accessors) where 2.12 unwrapped to Model first. Earlier
+            # pydantic versions never reach this branch with a non-
+            # Model value, so the None return is uncovered on the
+            # 2.11 floor pinned in CI.
+            if value is None or not hasattr(value, "ormar_config"):
+                return None  # pragma: no cover
+            return value.reference_dict()
 
     return serialize
 

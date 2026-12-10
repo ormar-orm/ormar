@@ -82,8 +82,8 @@ async def test_related_name():
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             album = await Album.objects.create(name="Vanilla")
-            await Cover.objects.create(album=album, title="The cover file")
-            assert len(album.cover_pictures) == 1
+            cover = await Cover.objects.create(album=album, title="The cover file")
+            assert album.cover_pictures == [cover]
 
 
 @pytest.mark.asyncio

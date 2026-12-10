@@ -630,15 +630,14 @@ async def test_restored_parent_is_freed_without_the_cyclic_gc(
     assert garbage == []
 
 
-# a many-to-many list keeps the weak entry of a dropped model, which the
-# serializer used by pydantic-core and FastAPI cannot read, so it gives None;
-# this changes with the fix that drops dead entries when the list is read
-def test_many_to_many_list_of_a_dropped_model_serializes_as_none() -> None:
+# the weak entry of a dropped model leaves the many-to-many list before the
+# serializer used by pydantic-core and FastAPI reads it
+def test_many_to_many_list_of_a_dropped_model_serializes_as_empty() -> None:
     post = Post(id=1)
     Tag(id=1, posts=[post])
     gc.collect()
 
-    assert TypeAdapter(Post).dump_python(post, mode="json") == {"id": 1, "tags": None}
+    assert TypeAdapter(Post).dump_python(post, mode="json") == {"id": 1, "tags": []}
 
 
 # deep copies hold each other strongly on purpose (#2065), so a copied graph

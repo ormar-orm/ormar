@@ -36,6 +36,35 @@ The list object taken before, e.g. `courses = department.courses` or the list in
 
 Serializing or pickling the department (`model_dump()`, `model_dump_json()`, `TypeAdapter`, a FastAPI `response_model`, `pickle.dumps(department)`) counts as a read of `department.courses` too, so a list taken before a course moved is a detached copy afterwards.
 
+A course set with `course.department = department` is listed by the department weakly, so the department does not keep the course alive. Once the course is freed, reading `department.courses` or serializing the department leaves it out.
+
+```python
+course.department = department
+del course
+department.courses  # -> []
+```
+
+A list object taken before the course was freed, e.g. `courses = department.courses`, keeps its entry, which raises `ReferenceError` when read, as it keeps a course that moved out. Once `department.courses` is read again, that list is a detached copy, as for a moved course: later edits to it, e.g. `courses.append(other_course)`, do not reach `department.courses`. Read `department.courses` again instead of keeping the list.
+
+A course put into another department's list by hand, e.g. `other.courses.append(department.courses[0])`, leaves that list too once it is freed.
+
+!!!note "Known limitation"
+    `department.courses` lists each course row once, by primary key. If two separate objects
+    stand for the same course row and both are linked to the department, the list keeps only
+    the first one. Once that object is freed, the course is gone from `department.courses`,
+    although the other object still points at the department:
+
+    ```python
+    course = await Course.objects.get(id=1)
+    same_course = await Course.objects.get(id=1)  # a second object for the same row
+    course.department = department
+    same_course.department = department
+    del course
+    department.courses  # [] - same_course.department is still department
+    ```
+
+    Link one object per row, or load the list again with `await department.courses.all()`.
+
 A course the department lists, e.g. after `Department(courses=[course])` or `select_related("courses")`, refers back to the department weakly, so holding only the course does not keep the department alive. Once the department is gone, `course.department` reads a pk-only `Department` with the key the department had last, like a course loaded without `select_related()`, and `update()` keeps the foreign key. A copy of the course made with `copy.copy()` or `model_copy()` holds the department itself.
 
 ### Skipping reverse relation

@@ -34,7 +34,7 @@ from typing import Any, Iterable, NamedTuple, cast
 import ormar
 from ormar.fields import ForeignKeyField
 from ormar.relations.relation_proxy import RelationProxy
-from ormar.relations.utils import is_dead_proxy, referent
+from ormar.relations.utils import is_dead_proxy, is_proxy, referent
 
 
 class RowKey(NamedTuple):
@@ -187,6 +187,59 @@ def graph_edges(roots: Iterable[ormar.Model]) -> frozenset[Edge]:
         edge
         for model in reachable_models(roots=roots)
         for edge in model_edges(model=model)
+    )
+
+
+def strongly_held_models(model: ormar.Model, relation_name: str) -> list[ormar.Model]:
+    """
+    :param model: model instance
+    :type model: ormar.Model
+    :param relation_name: name of the relation
+    :type relation_name: str
+    :return: models one relation of an instance holds by strong references,
+        which keep them alive; weak proxies are left out
+    :rtype: list[ormar.Model]
+    """
+    stored = stored_value(model=model, relation_name=relation_name)
+    if stored is None or is_proxy(stored):
+        return []
+    entries = list(list.__iter__(stored)) if isinstance(stored, list) else [stored]
+    return [entry for entry in entries if not is_proxy(entry)]
+
+
+def surviving_edges(roots: Iterable[ormar.Model]) -> frozenset[Edge]:
+    """
+    Links left once the garbage is collected while only the roots are held:
+    the links between the instances the roots reach through strong
+    references, as a model listed only through weak proxies is freed.
+
+    :param roots: instances to start from
+    :type roots: Iterable[ormar.Model]
+    :return: links that survive between the instances kept alive
+    :rtype: frozenset[Edge]
+    """
+    alive: dict[int, ormar.Model] = {}
+    pending = list(roots)
+    while pending:
+        model = pending.pop()
+        if id(model) not in alive:
+            alive[id(model)] = model
+            pending.extend(
+                related
+                for relation_name in model._orm._relations
+                for related in strongly_held_models(
+                    model=model, relation_name=relation_name
+                )
+            )
+    return frozenset(
+        edge
+        for model in alive.values()
+        for edge in model_edges(model=model)
+        if any(
+            row_key(model=related) == edge.target
+            for related in held_models(model=model, relation_name=edge.field_name)
+            if id(related) in alive
+        )
     )
 
 
