@@ -9,10 +9,11 @@ outside a transaction, streams here too.
 
 import asyncio
 import contextlib
-from typing import Any, Dict, Tuple, Type
+from typing import Any, Dict, List, Tuple, Type
 
 import pytest
 import sqlalchemy
+from sqlalchemy import event
 
 import ormar
 from ormar import DatabaseConnection
@@ -31,6 +32,14 @@ class Tune(ormar.Model):
 
 
 create_test_database = init_tests(base_ormar_config)
+
+
+async def seed() -> None:
+    async with base_ormar_config.database:
+        await Tune.objects.delete(each=True)
+        await Tune.objects.bulk_create(
+            [Tune(id=tune_id) for tune_id in range(1, ROWS + 1)]
+        )
 
 
 def tunes_on(database: DatabaseConnection) -> Type[ormar.Model]:
@@ -93,6 +102,9 @@ CASES = {
     "default-iterate-pool-holds-ten": ((2, None, 12, False), (10, {"ok": 12})),
     "nested-with-room": ((1, 1, 1, True), (1, {"ok": 1})),
     "nested-iterate-pool-full": ((1, 1, 2, True), (2, {"TimeoutError": 2})),
+    # iterate_pool_size=0: iterate() reads on the main pool
+    "no-iterate-pool-pool-1-one-loop": ((1, 0, 1, False), (1, {"TimeoutError": 1})),
+    "no-iterate-pool-pool-2-one-loop": ((2, 0, 1, False), (1, {"ok": 1})),
 }
 
 
@@ -115,12 +127,9 @@ async def test_iterate_pool(
     database = DatabaseConnection(ASYNC_DATABASE_URL, **options)
     monkeypatch.setattr(database.rules, "buffered_iterate", False)
     model = tunes_on(database=database)
-    async with base_ormar_config.database:
-        await Tune.objects.delete(each=True)
-        await Tune.objects.bulk_create(
-            [Tune(id=tune_id) for tune_id in range(1, ROWS + 1)]
-        )
+    await seed()
     async with database:
+        assert (database.iterate_engine is None) == (iterate_pool_size == 0)
         context = (
             sqlalchemy_path(database)
             if execution_path == "sqlalchemy"
@@ -129,3 +138,35 @@ async def test_iterate_pool(
         with context:
             result = await run_loops(model=model, loops=loops, nested=nested)
     assert result == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listened, sees_iterate",
+    [("iterate_engine", True), ("engine", False)],
+    ids=["iterate-engine", "main-engine"],
+)
+async def test_iterate_runs_on_the_iterate_engine(
+    listened: str, sees_iterate: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = DatabaseConnection(ASYNC_DATABASE_URL, native_execution=False)
+    monkeypatch.setattr(database.rules, "buffered_iterate", False)
+    model = tunes_on(database=database)
+    statements: List[str] = []
+
+    def record(
+        connection: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        statements.append(statement.split()[0].upper())
+
+    await seed()
+    async with database:
+        engine = getattr(database, listened)
+        event.listen(engine.sync_engine, "before_cursor_execute", record)
+        assert len([tune async for tune in model.objects.iterate()]) == ROWS
+    assert ("SELECT" in statements) is sees_iterate

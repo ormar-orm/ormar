@@ -260,6 +260,20 @@ on first use; `iterate_pool_size` (default 5) sets its size and its overflow, se
 [iterate](../queries/read.md#iterate). One process can so open up to
 `pool_size + max_overflow + 2 * iterate_pool_size` connections (30 with the
 defaults); keep that times the number of workers below `max_connections`.
+`iterate_pool_size=0` makes `iterate()` read on the main pool instead.
+
+The separate pool has its own engine, `database.iterate_engine` (`None` on SQLite,
+with `iterate_pool_size=0` or a `pool` you pass in). Event listeners and
+instrumentation added to `database.engine` (connect hooks such as `SET search_path`
+or `SET ROLE`, statement logging, OpenTelemetry) do not apply to it: attach them to
+both engines after `connect()`. A per-tenant connect hook missing on the iterate
+engine makes `iterate()` silently read another schema.
+
+```python
+for engine in (database.engine, database.iterate_engine):
+    if engine is not None:
+        event.listen(engine.sync_engine, "connect", set_search_path)
+```
 
 With asyncmy and native execution (the default for `mysql+asyncmy://` urls), a
 connection returned to the pool is rolled back only when the driver reports an open
