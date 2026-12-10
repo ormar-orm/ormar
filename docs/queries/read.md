@@ -276,19 +276,37 @@ async for album in Album.objects.iterate():
 
 ```
 
+Outside a transaction `iterate()` reads its rows on a connection of its own.
+Queries in the loop body run on other connections and commit at once, like any query outside a transaction.
+
+```python
+async for album in Album.objects.iterate():
+    await album.update(name=album.name.upper())
+    if album.name == "THE CAT":
+        break
+# "THE CAT" is saved, also after the break
+```
+
+Wrap the loop in `database.transaction()` to commit its queries together.
+Inside a transaction the loop body runs on the transaction's connection, the one `iterate()` reads from.
+
+A loop with queries in its body holds two pooled connections, one for `iterate()` and one for the queries.
+Many such loops at once can use up the pool (`pool_size` plus `max_overflow`) and wait for a free connection.
+
+On SQLite an open read blocks writes of other connections, so `iterate()` reads all rows of the query first and builds the models one at a time as you loop.
+
 !!!warning
     On MySQL and MariaDB `iterate()` reads its rows from the connection while you loop over them.
     Another query on the same connection makes MySQL drop the rows that were not read yet.
-    Every query in the loop body runs on that connection, with or without a transaction.
+    Inside a transaction every query in the loop body runs on that connection.
 
     Instead of ending early, the iterator raises `ormar.exceptions.IterateInterruptedError` when you ask for the next row.
-    The query that cut the stream has already run.
-    Outside a transaction the error rolls back the transaction `iterate()` opened, which undoes that query.
-    Inside your own transaction, your transaction decides.
+    The query that cut the stream has already run, and your transaction decides whether it stays.
 
     ```python
-    async for album in Album.objects.iterate():
-        await album.update(name=album.name.upper())
+    async with database.transaction():
+        async for album in Album.objects.iterate():
+            await album.update(name=album.name.upper())
     # IterateInterruptedError when the loop asks for the next album
     ```
 

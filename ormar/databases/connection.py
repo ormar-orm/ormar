@@ -4,9 +4,18 @@ DatabaseConnection module - provides async database connection management.
 
 import asyncio
 import logging
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext
 from contextvars import ContextVar
-from typing import Any, AsyncContextManager, AsyncIterator, Optional, Set, Type
+from typing import (
+    Any,
+    AsyncContextManager,
+    AsyncGenerator,
+    AsyncIterator,
+    Mapping,
+    Optional,
+    Set,
+    Type,
+)
 
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
@@ -18,6 +27,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import PoolResetState
+from sqlalchemy.sql import Executable
 from sqlalchemy.util import greenlet_spawn
 
 from ormar.databases.dialects import DialectRules, rules_for
@@ -505,13 +515,18 @@ class DatabaseConnection:
             await connection.invalidate()
             raise
 
-    def transaction(self, force_rollback: bool = False) -> Transaction:
+    def transaction(
+        self, force_rollback: bool = False, publish: bool = True
+    ) -> Transaction:
         """
         Create a transaction context manager.
 
         :param force_rollback: If True, always rollback (used for testing)
+        :param publish: queries of the task run in the transaction; False
+            keeps it to the executor it is opened for (see
+            ``get_query_executor``)
         """
-        return Transaction(self, force_rollback=force_rollback)
+        return Transaction(self, force_rollback=force_rollback, publish=publish)
 
     @asynccontextmanager
     async def get_query_executor(
@@ -525,7 +540,9 @@ class DatabaseConnection:
             and multi-row ``execute_many`` batches, which need a real
             transaction either because AUTOCOMMIT would commit each row
             separately or because the driver (asyncpg) requires a
-            transaction for streaming.
+            transaction for streaming. Other queries of the task do not join
+            it: an ``iterate()`` loop left early would otherwise leave them
+            on its connection once the transaction ended.
         :type transactional: bool
         :return: QueryExecutor wrapping a connection
         :rtype: QueryExecutor
@@ -539,11 +556,9 @@ class DatabaseConnection:
                 unbuffered_streams=self.rules.unbuffered_streams,
             )
         elif transactional:
-            async with self.transaction():
-                conn = self.get_transaction_connection()
-                assert conn is not None
+            async with self.transaction(publish=False) as transaction:
                 yield QueryExecutor(
-                    connection=conn,
+                    connection=transaction.connection,
                     native=self.native_backend,
                     unbuffered_streams=self.rules.unbuffered_streams,
                 )
@@ -558,6 +573,48 @@ class DatabaseConnection:
                     native=self.native_backend,
                     unbuffered_streams=self.rules.unbuffered_streams,
                 )
+
+    async def iterate(
+        self, query: Executable, params: Optional[Mapping[str, Any]] = None
+    ) -> AsyncGenerator[Any, None]:
+        """
+        Yield the rows of a query as the caller asks for them.
+
+        Outside a transaction the rows stream on a connection of their own,
+        in a transaction only this iterator uses (asyncpg and aiomysql stream
+        only in a transaction). Queries run in the loop take other
+        connections and commit at once::
+
+            async for album in Album.objects.iterate():
+                await album.update(name="x")  # own connection, committed now
+
+        Inside a transaction the rows stream on its connection.
+
+        On SQLite an open read blocks writes of other connections, so the rows
+        are read at once, in a transaction too, and outside one the connection
+        is released before the first row is yielded.
+
+        :param query: SQLAlchemy query expression
+        :type query: Executable
+        :param params: values for named bind parameters of the query, by name
+        :type params: Optional[Mapping[str, Any]]
+        :return: rows keyed by result label
+        :rtype: AsyncGenerator[Any, None]
+        """
+        if self.rules.buffered_iterate:
+            async with self.get_query_executor() as executor:
+                rows = await executor.fetch_all(query=query, params=params)
+            for row in rows:
+                yield row
+            return
+        async with (
+            self.get_query_executor(transactional=True) as executor,
+            aclosing(executor.iterate(query=query, params=params)) as stream,
+        ):
+            # closed before its transaction ends, not later by the garbage
+            # collector on a connection back in the pool
+            async for row in stream:
+                yield row
 
     @property
     def atomic_execute_many(self) -> bool:
