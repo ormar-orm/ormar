@@ -193,6 +193,8 @@ But if you want to clear the relation and delete the child at the same time you 
 # this will not only clear the relation 
 # but also delete related course from db
 await department.courses.remove(course, keep_reversed=False)
+course.department  # None
+course.saved  # False
 ```
 
 ### clear
@@ -206,11 +208,20 @@ Like with remove, by default, `clear()` nulls the ForeigKey column on child mode
 await department.courses.clear()
 ```
 
+The courses already loaded in `department.courses` no longer point at the department.
+
+```python
+await department.courses.clear()
+course.department  # None
+```
+
 If you want to remove the children altogether from the database, set `keep_reversed=False`
 
 ```python
 # deletes from db all courses related to this department 
 await department.courses.clear(keep_reversed=False)
+course.department  # None
+course.saved  # False
 ```
 
 ### Editing the list by hand
