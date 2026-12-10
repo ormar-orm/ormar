@@ -49,8 +49,21 @@ A list object taken before the course was freed, e.g. `courses = department.cour
 A course put into another department's list by hand, e.g. `other.courses.append(department.courses[0])`, leaves that list too once it is freed.
 
 !!!note "Known limitation"
-    The department lists a row through one instance only. After `course.department = department` and `same_row.department = department` for two instances with the same primary key, `department.courses` lists `course`, so once `course` is freed `department.courses` is empty while `same_row.department` is still `department`.
-    Link one instance per row, or load the relation again, e.g. with `await department.courses.all()`.
+    `department.courses` lists each course row once, by primary key. If two separate objects
+    stand for the same course row and both are linked to the department, the list keeps only
+    the first one. Once that object is freed, the course is gone from `department.courses`,
+    although the other object still points at the department:
+
+    ```python
+    course = await Course.objects.get(id=1)
+    same_course = await Course.objects.get(id=1)  # a second object for the same row
+    course.department = department
+    same_course.department = department
+    del course
+    department.courses  # [] - same_course.department is still department
+    ```
+
+    Link one object per row, or load the list again with `await department.courses.all()`.
 
 A course the department lists, e.g. after `Department(courses=[course])` or `select_related("courses")`, refers back to the department weakly, so holding only the course does not keep the department alive. Once the department is gone, `course.department` reads a pk-only `Department` with the key the department had last, like a course loaded without `select_related()`, and `update()` keeps the foreign key. A copy of the course made with `copy.copy()` or `model_copy()` holds the department itself.
 

@@ -70,7 +70,9 @@ As for a foreign key, a list object taken before the category was freed (`catego
 A category put into another post's list by hand leaves that list too once it is freed.
 
 !!!note "Known limitation"
-    As for a foreign key, `post.categories` lists a row through one instance only: after linking two instances of the same category row, freeing the listed one leaves `post.categories` without the row while the other instance still lists `post`.
+    As for a foreign key, `post.categories` lists each category row once. If two separate
+    objects for the same category row are both linked to the post, freeing the listed one
+    removes the category from `post.categories`, although the other object still lists `post`.
 
 ### related_name
 
