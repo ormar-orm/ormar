@@ -32,8 +32,6 @@ else:
 
 # set of the weak proxy types, for a hashed membership check per entry
 WEAK_PROXY_TYPES = frozenset(ProxyTypes)
-# marks a linked child added by hand that the list lists already
-LISTED = object()
 
 
 def unhashable_entry(entry: Any) -> TypeError:
@@ -194,7 +192,7 @@ class RelationProxy(Generic[T], list[T]):
         :raises TypeError: when an entry has no hash, the list stays as it was
         """
         if isinstance(index, slice):
-            value = self._hand_added(entries=value, once=False)
+            value = self._hand_added(entries=value, take_linked=True)
         else:
             value = self._hand_added_entry(entry=value)
             self._take_linked(child=value)
@@ -231,8 +229,11 @@ class RelationProxy(Generic[T], list[T]):
         :type items: Iterable[T]
         :raises TypeError: when an entry has no hash, the list stays as it was
         """
-        entries = self._hand_added(entries=items, once=True)
+        entries = self._hand_added(entries=items, take_linked=False)
+        start = list.__len__(self)
         self._edit(change=lambda: list.extend(self, entries))
+        if self._may_repeat:
+            self._take_relisted(start=start)
 
     def __iadd__(self, items: Iterable["T"]) -> Self:  # type: ignore[override,misc]
         """
@@ -244,8 +245,11 @@ class RelationProxy(Generic[T], list[T]):
         :return: this list
         :rtype: RelationProxy
         """
-        entries = self._hand_added(entries=items, once=True)
+        entries = self._hand_added(entries=items, take_linked=False)
+        start = list.__len__(self)
         self._edit(change=lambda: list.extend(self, entries))
+        if self._may_repeat:
+            self._take_relisted(start=start)
         return self
 
     def __imul__(self, times: SupportsIndex) -> Self:
@@ -279,7 +283,7 @@ class RelationProxy(Generic[T], list[T]):
         """
         self._edit(change=lambda: list.sort(self, key=key, reverse=reverse))
 
-    def _hand_added(self, entries: Iterable[Any], once: bool) -> list:
+    def _hand_added(self, entries: Iterable[Any], take_linked: bool) -> list:
         """
         Takes the entries added to the list by hand. Each must have a hash
         before it is listed, so an entry without one (e.g. a dict) raises and
@@ -291,13 +295,14 @@ class RelationProxy(Generic[T], list[T]):
         too once its model is freed (see ``Relation._weak_entry``); a dead one
         is noted to leave the list on the next read of the relation.
 
-        A linked child the list lists already is taken by the list (see
-        ``_take_linked``), and with ``once`` not added again.
+        With ``take_linked`` a linked child the list lists already is taken
+        by the list (see ``_take_linked``), as slice assignment needs; other
+        edits take them after the change (see ``_take_relisted``).
 
         :param entries: entries to list
         :type entries: Iterable[Any]
-        :param once: leave out the children the list listed already
-        :type once: bool
+        :param take_linked: take the linked children the list lists already
+        :type take_linked: bool
         :raises TypeError: when an entry has no hash
         :return: the entries to list, weak ones of this relation
         :rtype: list
@@ -306,8 +311,7 @@ class RelationProxy(Generic[T], list[T]):
         taken = list(entries)
         cache = self._relation_cache
         # an empty list lists none of the entries
-        check = bool(cache)
-        listed = False
+        check = take_linked and bool(cache)
         for position, entry in enumerate(taken):
             try:
                 key = entry.__hash__()
@@ -318,12 +322,34 @@ class RelationProxy(Generic[T], list[T]):
                 raise unhashable_entry(entry=entry) from None
             if type(entry) in WEAK_PROXY_TYPES:
                 taken[position] = self._rewrapped(entry=entry)
-            elif check and key in cache and self._take_linked(child=entry) and once:
-                taken[position] = LISTED
-                listed = True
-        if listed:
-            return [entry for entry in taken if entry is not LISTED]
+            elif check and key in cache:
+                self._take_linked(child=entry)
         return taken
+
+    def _take_relisted(self, start: int) -> None:
+        """
+        Takes the linked children the list listed already and that an edit
+        by hand appended again from ``start`` on (see ``_take_linked``), and
+        removes their appended entries, so each is listed once.
+
+        :param start: position of the first appended entry
+        :type start: int
+        """
+        cache = self._relation_cache
+        relisted = []
+        for position in range(start, list.__len__(self)):
+            entry = list.__getitem__(self, position)
+            if type(entry) in WEAK_PROXY_TYPES:
+                continue
+            if cache.get(entry.__hash__()) != position and self._take_linked(
+                child=entry
+            ):
+                relisted.append(position)
+        if relisted:
+            before = list.copy(self)
+            for position in reversed(relisted):
+                list.__delitem__(self, position)
+            self._reindex(before=before)
 
     def _hand_added_entry(self, entry: Any) -> Any:
         """

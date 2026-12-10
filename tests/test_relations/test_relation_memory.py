@@ -1611,3 +1611,20 @@ async def test_queryset_add_keeps_new_child_listed() -> None:
             gc.collect()
 
             assert [book.id for book in author.books] == [ROWS + 1]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda items, entry: items.extend([entry]), id="extend"),
+        pytest.param(add_in_place, id="iadd"),
+    ],
+)
+def test_weak_entry_of_listed_child_put_in_by_hand_is_listed_too(
+    edit: Callable[[Any, Any], None],
+) -> None:
+    book = Book(id=1)
+    author = Author(id=1, books=[book])
+    edit(author.books, weakref.proxy(book))
+
+    assert len(author.books) == 2
