@@ -121,8 +121,11 @@ async def check_stream_yields_all_rows_in_order(
         await adapter.start_transaction(conn)
         raw = await conn.get_raw_connection()
         stmt = table.select().where(table.c.name.like("s%")).order_by(table.c.name)
-        streamed = [row async for row in adapter.stream(raw, compiler.bind(stmt), 10)]
-    assert [row["name"] for row in streamed] == [f"s{i:02d}" for i in range(25)]
+        batches = [b async for b in adapter.stream(raw, compiler.bind(stmt), 10)]
+    assert [[row["name"] for row in batch] for batch in batches] == [
+        [f"s{i:02d}" for i in range(start, min(start + 10, 25))]
+        for start in (0, 10, 20)
+    ]
 
 
 async def check_concurrent_statements_on_transaction_connection(

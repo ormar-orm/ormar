@@ -144,7 +144,7 @@ class AsyncmyAdapter(DriverAdapter):
 
     async def stream(
         self, raw: Any, bound: BoundStatement, batch_size: int
-    ) -> AsyncGenerator[Dict[str, Any], None]:
+    ) -> AsyncGenerator[List[Dict[str, Any]], None]:
         """
         Stream rows through an unbuffered cursor (``SSCursor``), which reads
         rows from the network as they are fetched instead of loading the whole
@@ -159,8 +159,8 @@ class AsyncmyAdapter(DriverAdapter):
         :type bound: BoundStatement
         :param batch_size: rows fetched per round trip
         :type batch_size: int
-        :return: rows keyed by result label
-        :rtype: AsyncGenerator[Dict[str, Any], None]
+        :return: batches of rows keyed by result label
+        :rtype: AsyncGenerator[List[Dict[str, Any]], None]
         """
         cursor = raw.driver_connection.cursor(cursor=self.unbuffered_cursor)
         try:
@@ -174,8 +174,7 @@ class AsyncmyAdapter(DriverAdapter):
                     rows = await cursor.fetchmany(size=batch_size)
                 if not rows:
                     return
-                for row in rows:
-                    yield row_to_dict(plan=bound.plan, values=row)
+                yield [row_to_dict(plan=bound.plan, values=row) for row in rows]
         finally:
             async with execute_mutex(raw=raw):
                 await cursor.close()

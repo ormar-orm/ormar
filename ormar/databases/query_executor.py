@@ -7,9 +7,11 @@ import contextlib
 import functools
 from typing import (
     Any,
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
+    Dict,
     List,
     Mapping,
     NoReturn,
@@ -38,9 +40,19 @@ from ormar.databases.native.compiler import (
     pk_param_key,
 )
 from ormar.databases.native.errors import raise_translated
+from ormar.exceptions import IterateInterruptedError
 
 Payload = TypeVar("Payload", BoundStatement, BoundBatch)
 Result = TypeVar("Result")
+
+# MySQL connections with an iterate() result still being read, each with the
+# token of the iterator reading it (see ``QueryExecutor._yield_rows``)
+OPEN_STREAMS: Dict[AsyncConnection, object] = {}
+
+
+def cut_stream(connection: AsyncConnection) -> None:
+    """Cut the iterate() stream open on a connection a statement runs on."""
+    OPEN_STREAMS.pop(connection, None)
 
 
 class QueryExecutor:
@@ -52,16 +64,22 @@ class QueryExecutor:
     """
 
     def __init__(
-        self, connection: AsyncConnection, native: Optional[NativeBackend] = None
+        self,
+        connection: AsyncConnection,
+        native: Optional[NativeBackend] = None,
+        unbuffered_streams: bool = False,
     ) -> None:
         """
         Initialize query executor.
 
         :param connection: SQLAlchemy async connection
         :param native: native backend of the database, if the driver has one
+        :param unbuffered_streams: other statements on the connection drop the
+            unread rows of an ``iterate()`` result (MySQL)
         """
         self._connection = connection
         self._native = native
+        self._unbuffered_streams = unbuffered_streams
         self._raw: Any = None
 
     async def fetch_all(
@@ -95,9 +113,7 @@ class QueryExecutor:
         bound = self._bind(query=query, params=params)
         if bound is not None:
             return await self._fetch_native(bound=bound, as_tuples=as_tuples)
-        result: CursorResult[Any] = await self._connection.execute(
-            statement=query, parameters=params
-        )
+        result = await self._execute(statement=query, parameters=params)
         if as_tuples:
             return [tuple(row) for row in result.all()]
         return list(result.mappings().all())
@@ -126,9 +142,7 @@ class QueryExecutor:
         if bound is not None:
             rows = await self._fetch_native(bound=bound, as_tuples=as_tuples)
             return rows[0] if rows else None
-        result: CursorResult[Any] = await self._connection.execute(
-            statement=query, parameters=params
-        )
+        result = await self._execute(statement=query, parameters=params)
         if as_tuples:
             row = result.first()
             return tuple(row) if row is not None else None
@@ -172,9 +186,7 @@ class QueryExecutor:
                 method=self._native.adapter.execute, payload=bound, args=bound.args
             )
 
-        result: CursorResult[Any] = await self._connection.execute(
-            statement=query, parameters=params
-        )
+        result = await self._execute(statement=query, parameters=params)
 
         # For INSERT queries, try to get the inserted primary key via the
         # dialect's best-available mechanism (RETURNING on PostgreSQL / SQLite
@@ -223,9 +235,7 @@ class QueryExecutor:
                 return
         exec_query = text(text=query) if isinstance(query, str) else query
         # an empty list is deprecated in SQLAlchemy 2.1, None runs it once too
-        await self._connection.execute(
-            statement=exec_query, parameters=list(values) or None
-        )
+        await self._execute(statement=exec_query, parameters=list(values) or None)
 
     async def iterate(
         self, query: Executable, params: Optional[Mapping[str, Any]] = None
@@ -239,13 +249,38 @@ class QueryExecutor:
         :return: Async iterator of rows, accessible by result label
         """
         bound = self._bind(query=query, params=params)
-        if bound is not None:
+        token = object()
+        if self._unbuffered_streams:
+            # held before the statement runs, so a statement that runs after
+            # it on another task always cuts it
+            OPEN_STREAMS[self._connection] = token
+        try:
+            if bound is None:
+                async with self._connection.stream(
+                    statement=query, parameters=params
+                ) as result:
+                    if not self._unbuffered_streams:
+                        # SQLAlchemy grows its fetch size up to 1000 rows
+                        async for row in result.mappings():
+                            yield row
+                        return
+                    # an async generator, typed as an iterator by SQLAlchemy
+                    batches = cast(
+                        AsyncGenerator[Sequence[Any], None],
+                        result.mappings().partitions(ITERATE_BATCH_SIZE),
+                    )
+                    rows = self._yield_rows(batches=batches, token=token)
+                    async with contextlib.aclosing(batches), contextlib.aclosing(rows):
+                        async for row in rows:
+                            yield row
+                return
             assert self._native is not None
             raw = await self._raw_connection()
-            rows = self._native.adapter.stream(
+            stream = self._native.adapter.stream(
                 raw=raw, bound=bound, batch_size=ITERATE_BATCH_SIZE
             )
-            async with contextlib.aclosing(rows):
+            rows = self._yield_rows(batches=stream, token=token)
+            async with contextlib.aclosing(stream), contextlib.aclosing(rows):
                 try:
                     async for row in rows:
                         yield row
@@ -255,12 +290,72 @@ class QueryExecutor:
                     raise
                 except BaseException as error:
                     await self._reraise_interrupted(error=error)
+        finally:
+            self._release_stream(token=token)
+
+    async def _yield_rows(
+        self, batches: AsyncIterator[Sequence[Any]], token: object
+    ) -> AsyncGenerator[Any, None]:
+        """
+        Yield the rows of streamed batches.
+
+        On MySQL any other statement on the connection drops the unread rows of
+        the stream and removes its token from ``OPEN_STREAMS``; the iterator then
+        raises ``IterateInterruptedError`` at its next row. The next batch is read
+        before a full one is yielded, so the stream is released, and statements
+        are safe, as soon as a short batch shows the end of the result was read.
+
+        :param batches: batches of rows, one per round trip
+        :type batches: AsyncIterator[Sequence[Any]]
+        :param token: token the stream is held with on MySQL
+        :type token: object
+        :return: rows of the batches
+        :rtype: AsyncGenerator[Any, None]
+        """
+        if not self._unbuffered_streams:
+            async for batch in batches:
+                for row in batch:
+                    yield row
             return
-        async with self._connection.stream(
-            statement=query, parameters=params
-        ) as result:
-            async for mapping in result.mappings():
-                yield mapping
+        batch = await anext(batches, [])
+        while True:
+            following = (
+                await anext(batches, []) if len(batch) == ITERATE_BATCH_SIZE else []
+            )
+            self._raise_if_cut(token=token)
+            if len(following) < ITERATE_BATCH_SIZE:
+                break
+            for row in batch:
+                yield row
+                self._raise_if_cut(token=token)
+            batch = following
+        self._release_stream(token=token)
+        for row in (*batch, *following):
+            yield row
+
+    def _raise_if_cut(self, token: object) -> None:
+        """Raise when a statement cut the stream of the token."""
+        if OPEN_STREAMS.get(self._connection) is not token:
+            raise IterateInterruptedError(
+                "Another statement ran on this MySQL connection while iterate() "
+                "was reading its rows, so MySQL dropped the rest of the result. "
+                "That statement has already run. Read the rows with all() (or in "
+                "pages with limit/offset) before running queries for them."
+            )
+
+    def _release_stream(self, token: object) -> None:
+        """Forget the stream of the token, if the connection still holds it."""
+        if OPEN_STREAMS.get(self._connection) is token:
+            del OPEN_STREAMS[self._connection]
+
+    async def _execute(
+        self, statement: Executable, parameters: Any
+    ) -> CursorResult[Any]:
+        """Run a statement through SQLAlchemy."""
+        cut_stream(connection=self._connection)
+        return await self._connection.execute(
+            statement=statement, parameters=parameters
+        )
 
     async def _fetch_native(
         self, bound: BoundStatement, as_tuples: bool = False
@@ -328,6 +423,7 @@ class QueryExecutor:
         """
         assert self._native is not None
         raw = await self._raw_connection()
+        cut_stream(connection=self._connection)
         try:
             return await method(raw, payload)
         except self._native.adapter.driver_errors as error:
