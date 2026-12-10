@@ -5,13 +5,14 @@
 ### ✨ Breaking changes
 
 * `get_relations_sides_and_names` is removed from `ormar.relations`; it was an internal helper of relation registration.
+* A book deleted by `await author.books.remove(book, keep_reversed=False)` or `clear(keep_reversed=False)` no longer holds the author: `book.author` reads `None` and the book is marked as not saved. A later `book.save()` inserts the row without the author when the foreign key is nullable, and raises `ModelPersistenceError` when it is required; before, the book could keep the author and re-create its row with it.
 
 ### 🐛 Fixes
 
 * Lists of related models no longer show children that were freed: `track.album = album; del track` left a dead entry in `album.tracks` (and in many to many lists), so reading the list raised `ReferenceError`, `len()` counted it, `save_related()` failed and `TypeAdapter` / a FastAPI `response_model` dumped junk. A child taken from another list and put into a list by hand, e.g. `other.tracks.append(album.tracks[0])`, or passed to a relation, e.g. `Album(tracks=[album.tracks[0]])`, leaves that list too once it is freed, and one freed before it was put there leaves on the next read instead of breaking the list (`append()` raised `ReferenceError`).
 * Changing the primary key of a model whose one to one child set with `passport.holder = person` was freed no longer raises `ReferenceError`.
 * A parent and a child no longer hold each other, which only the cyclic garbage collector freed, when the foreign key is set to the parent that already lists the child (`Album(tracks=[track])` or `select_related("tracks")`, then `track.album = album`), or when a linked child is put into the parent's list by hand (`track.album = album; album.tracks.append(track)`): the list holds the child and `track.album` refers back weakly. Such a child, or one the list already holds, is listed once instead of twice; once the album is dropped, `track.album` reads a pk-only `Album`. `await album.tracks.add(Track(...))` keeps the new track listed.
-* `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, and a many to many `tag.posts` no longer lists the post. A book deleted by `clear(keep_reversed=False)` or by `remove(book, keep_reversed=False)` reads `book.author` as `None` and is marked as not saved, so a later `book.save()` inserts it without the author.
+* `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, and a many to many `tag.posts` no longer lists the post.
 * `post.tags.append(tag)` followed by `await post.tags.remove(tag)` no longer raises `ValueError` when `tag.posts` was never read.
 
 ## 0.31.0
@@ -275,10 +276,6 @@ Highlights:
 * **Key-only models can be pickled** ([#2084](https://github.com/ormar-orm/ormar/pull/2084))
 
     `pickle.dumps()` of a model holding only its primary key raised `AttributeError: __pydantic_private__`: a parent given by its key (`Track(album=8).album`), or a child given as a key or as a dict of its key (`Album(tracks=[{"id": 2}]).tracks[0]`). Such a model is now pickled as it is dumped, and loads back as a key-only model.
-
-* **`remove()` of a many to many item put in the list by hand**
-
-    `post.tags.append(tag)` followed by `await post.tags.remove(tag)` raised `ValueError: Cannot find existing models in parent relation type` when `tag.posts` was never read. The item is now removed.
 
 ### ⚡ Performance
 

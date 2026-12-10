@@ -1554,10 +1554,12 @@ CLEAR_SKIPS_TWINS = (
     " owner still list the cleared children, and a child put in the list by hand"
     " or by another twin is judged by its foreign key in memory, not by its row"
 )
+"""Reason of ``clear()``, which unlinks only the instances the list holds."""
 DELETES_ROWS = (
     "the world keeps the deleted rows, so later steps write to rows that are"
     " gone or delete parents of other rows"
 )
+"""Reason of the list changes that delete the rows of their items."""
 
 
 OPS = (

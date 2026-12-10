@@ -1204,6 +1204,14 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(self, "_orm_persisted", persisted)
         object.__setattr__(self, "_orm_persisted_key", None)
 
+    def _mark_deleted(self) -> None:
+        """
+        Marks a model whose row was deleted: it matches no database row, so a
+        later ``save()`` inserts it again.
+        """
+        self.set_save_status(status=False)
+        self.set_persisted(persisted=False)
+
     def remember_persisted_key(self) -> None:
         """
         Called before a key field changes: keeps the key the database row is

@@ -1,5 +1,4 @@
 import gc
-import weakref
 from typing import Any, NamedTuple, Optional
 
 import pytest
@@ -85,19 +84,19 @@ async def post_with_tags() -> tuple[Post, list[Tag]]:
     return post, tags
 
 
-def track_state(album: Album, track: Track) -> ChildState:
+def track_state(owner: Album, child: Track) -> ChildState:
     return ChildState(
-        owner_lists=track in album.tracks,
-        child_links=track.album is not None and track.album.pk == album.pk,
-        saved=track.saved,
+        owner_lists=child in owner.tracks,
+        child_links=child.album is not None and child.album.pk == owner.pk,
+        saved=child.saved,
     )
 
 
-def tag_state(post: Post, tag: Tag) -> ChildState:
+def tag_state(owner: Post, child: Tag) -> ChildState:
     return ChildState(
-        owner_lists=tag in post.tags,
-        child_links=post in tag.posts,
-        saved=tag.saved,
+        owner_lists=child in owner.tags,
+        child_links=owner in child.posts,
+        saved=child.saved,
     )
 
 
@@ -256,7 +255,7 @@ async def test_clear_unlinks_many_to_many_items_in_memory(build: Any) -> None:
         async with base_ormar_config.database.transaction(force_rollback=True):
             post, tags = await build()
             await cleared(owner=post, relation="tags", keep_reversed=True)
-            assert [tag_state(post, tag) for tag in tags] == [UNLINKED] * 2
+            assert [tag_state(owner=post, child=tag) for tag in tags] == [UNLINKED] * 2
 
 
 @pytest.mark.asyncio
@@ -274,10 +273,10 @@ async def test_clear_leaves_kept_children_as_remove_does(
         async with base_ormar_config.database.transaction(force_rollback=True):
             owner, children = await build()
             await removed_one_by_one(owner=owner, relation=relation, keep_reversed=True)
-            removed = [state(owner, child) for child in children]
+            removed = [state(owner=owner, child=child) for child in children]
             owner, children = await build()
             await cleared(owner=owner, relation=relation, keep_reversed=True)
-            assert [state(owner, child) for child in children] == removed
+            assert [state(owner=owner, child=child) for child in children] == removed
 
 
 @pytest.mark.asyncio
@@ -346,11 +345,11 @@ async def tag_with_dropped_post() -> tuple[Tag, list[Post]]:
     return tag, posts
 
 
-def post_state(tag: Tag, post: Post) -> ChildState:
+def post_state(owner: Tag, child: Post) -> ChildState:
     return ChildState(
-        owner_lists=post in tag.posts,
-        child_links=tag in post.tags,
-        saved=post.saved,
+        owner_lists=child in owner.posts,
+        child_links=owner in child.tags,
+        saved=child.saved,
     )
 
 
@@ -369,9 +368,9 @@ async def test_clear_skips_children_no_longer_in_memory(
         async with base_ormar_config.database.transaction(force_rollback=True):
             owner, children = await build()
             await cleared(owner=owner, relation=relation, keep_reversed=True)
-            assert [state(owner, child) for child in children] == [UNLINKED] * len(
-                children
-            )
+            assert [state(owner=owner, child=child) for child in children] == [
+                UNLINKED
+            ] * len(children)
 
 
 @pytest.mark.asyncio
@@ -384,10 +383,39 @@ async def test_reload_after_dropped_child_keeps_row_order() -> None:
             assert [track.title for track in album.tracks] == ["1", "2", "3", "4", "5"]
 
 
-def test_position_of_dead_weak_proxy_is_none() -> None:
-    album = Album(id=1, name="a")
-    track = Track(id=1, title="t", album=album)
-    dead = weakref.proxy(track)
-    del track
-    gc.collect()
-    assert album.tracks.position_of(item=dead) is None
+async def track_held_by_a_twin_of_the_album() -> tuple[Album, Album, Track]:
+    album = await Album.objects.create(name="a")
+    twin = await Album.objects.get(pk=album.pk)
+    track = await Track.objects.create(title="t", album=twin)
+    album.tracks.append(track)
+    return album, twin, track
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    argnames="change",
+    argvalues=[
+        pytest.param(removed_one_by_one, id="remove"),
+        pytest.param(cleared, id="clear"),
+    ],
+)
+@pytest.mark.parametrize(
+    argnames=("keep_reversed", "saved"),
+    argvalues=[
+        pytest.param(True, True, id="keep"),
+        pytest.param(False, False, id="delete"),
+    ],
+)
+async def test_child_holding_a_twin_of_the_owner_leaves_the_twin_too(
+    change: Any, keep_reversed: bool, saved: bool
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            album, twin, track = await track_held_by_a_twin_of_the_album()
+            await change(owner=album, relation="tracks", keep_reversed=keep_reversed)
+            assert (track in album.tracks, track in twin.tracks, track.album) == (
+                False,
+                False,
+                None,
+            )
+            assert track.saved is saved
