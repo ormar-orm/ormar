@@ -305,7 +305,7 @@ class QuerysetProxy(Generic[T]):
         will be deleted, and not only removed from relation).
 
         The related models loaded in the relation are unlinked from the owner in
-        memory too (see ``_unlink_cleared``).
+        memory too, as after ``remove()``.
 
         :param keep_reversed: flag if reverse models in reverse FK should be deleted
         or not, keep_reversed=False deletes them from database.
@@ -349,6 +349,8 @@ class QuerysetProxy(Generic[T]):
             if isinstance(related, MutableSequence)
             else []
         )
+        # emptied first, so unlinking each item finds nothing left to drop
+        self._clean_items_on_load()
         back_name = self.related_field_name
         if self.type_ == ormar.RelationType.MULTIPLE:
             for item in items:
@@ -361,9 +363,7 @@ class QuerysetProxy(Generic[T]):
                     continue
                 item._orm.detach(name=back_name)
                 if not keep_reversed:
-                    item.set_save_status(status=False)
-                    item.set_persisted(persisted=False)
-        self._clean_items_on_load()
+                    item._mark_deleted()
 
     async def values(
         self,
