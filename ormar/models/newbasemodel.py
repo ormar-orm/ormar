@@ -32,6 +32,7 @@ from ormar.exceptions import (
     ReadOnlyModelError,
 )
 from ormar.fields.foreign_key import ForeignKeyField
+from ormar.fields.key_only import is_placeholder
 from ormar.fields.parsers import decode_bytes, encode_json
 from ormar.models.excludable import (
     FlattenMap,
@@ -609,7 +610,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         self_dict = self.model_dump()
         if self.__pk_only__:
             # a key-only model is pickled as it is dumped: with the relations
-            # of its key only, not the models it was related to in memory
+            # it dumps only, not its reverse relations or placeholders
             related_names = self.extract_related_names()
             state["__dict__"] = {
                 name: value
@@ -1758,13 +1759,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             relation_map if relation_map is not None else self._default_relation_map()
         )
         if relation_map and getattr(self, "__pk_only__", False):
-            # a key-only model holds no relations besides the ones in its key
-            key_relations = self.ormar_config.pk.relation_parts
-            relation_map = {
-                name: nested
-                for name, nested in relation_map.items()
-                if name in key_relations
-            }
+            relation_map = self._key_only_relation_map(relation_map=relation_map)
         if relation_map:
             dict_instance = self._extract_nested_models(
                 relation_map=relation_map,
@@ -1786,6 +1781,34 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             )
 
         return dict_instance
+
+    def _key_only_relation_map(
+        self, relation_map: builtins.dict
+    ) -> builtins.dict[str, Any]:
+        """
+        Narrow the relation map of a key-only model to the relations it holds:
+        the relations of its key and its foreign keys set to a related model,
+        such as the parent of a child given to it as a key
+        (``Author(id=1, books=[{"id": 2}]).books[0]``). Reverse relations and
+        the placeholders of required relations are left out.
+
+        :param relation_map: map of the relations to follow
+        :type relation_map: dict
+        :return: the relations of the map the key-only model dumps
+        :rtype: dict
+        """
+        key_relations = self.ormar_config.pk.relation_parts
+        model_fields = self.ormar_config.model_fields
+        return {
+            name: nested
+            for name, nested in relation_map.items()
+            if name in key_relations
+            or (
+                model_fields[name].is_valid_uni_relation()
+                and (related := getattr(self, name)) is not None
+                and not is_placeholder(model=related)
+            )
+        }
 
     def _resolve_flatten_map(
         self,
