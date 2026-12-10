@@ -54,6 +54,27 @@ A course put into another department's list by hand, e.g. `other.courses.append(
 
 A course the department lists, e.g. after `Department(courses=[course])` or `select_related("courses")`, refers back to the department weakly, so holding only the course does not keep the department alive. Once the department is gone, `course.department` reads a pk-only `Department` with the key the department had last, like a course loaded without `select_related()`, and `update()` keeps the foreign key. A copy of the course made with `copy.copy()` or `model_copy()` holds the department itself.
 
+Setting `course.department = department` again for a course the department lists keeps it that way: the department holds the course, and `course.department` refers back weakly. Only a different department makes the course hold its department.
+
+A course set with `course.department = department` and then put into `department.courses` by hand (`append()`, `insert()`, `extend()`, `+=`, item assignment), or added with `await department.courses.add(course)`, is held by the department from then on, and `course.department` refers back weakly. A course the department lists already is not listed twice by `append()`, `insert()`, `extend()` or `+=`.
+
+```python
+course.department = department
+department.courses.append(course)
+len(department.courses)  # -> 1
+del course
+len(department.courses)  # -> 1, the department holds the course
+```
+
+Dropping the department instead turns `course.department` into a pk-only `Department`, as for a course the department lists from the start.
+
+```python
+course.department = department
+department.courses.append(course)
+del department
+course.department  # -> Department(id=1), pk-only
+```
+
 ### Skipping reverse relation
 
 If you are sure you don't want the reverse relation you can use `skip_reverse=True`

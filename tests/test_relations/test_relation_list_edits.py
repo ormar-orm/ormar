@@ -142,6 +142,23 @@ class World:
         return entries(owner=self.album)
 
 
+def append_unlinked_twice(world: World) -> None:
+    """
+    Puts the unlinked track 9 first, then appends it again: a hand edit lists
+    a row it does not link twice.
+    """
+    world.edited.insert(0, world.unlinked)
+    world.edited.append(world.unlinked)
+
+
+def insert_unlinked_twice(world: World) -> None:
+    """
+    Appends the unlinked track 9, then inserts it first again.
+    """
+    world.edited.append(world.unlinked)
+    world.edited.insert(0, world.unlinked)
+
+
 EDITS: dict[str, Callable[[World], Any]] = {
     "del_index": lambda world: world.edited.__delitem__(0),
     "del_slice": lambda world: world.edited.__delitem__(slice(0, 2)),
@@ -168,6 +185,8 @@ EDITS: dict[str, Callable[[World], Any]] = {
         slice(None, None, 2), [world.unlinked, world.tracks[1]]
     ),
     "append_listed": lambda world: world.edited.append(world.tracks[0]),
+    "append_unlinked_twice": append_unlinked_twice,
+    "insert_unlinked_twice": insert_unlinked_twice,
     "pop_first": lambda world: world.edited.pop(0),
     "pop_negative": lambda world: world.edited.pop(-1),
 }
@@ -176,7 +195,7 @@ AFTER_EDIT = {
     "del_index": [2, 3],
     "del_slice": [3],
     "insert_unlinked": [9, 1, 2, 3],
-    "insert_listed": [3, 1, 2, 3],
+    "insert_listed": [1, 2, 3],
     "reverse": [3, 2, 1],
     "sort": [3, 2, 1],
     "set_unlinked": [9, 2, 3],
@@ -191,7 +210,9 @@ AFTER_EDIT = {
     "sort_reverse": [3, 2, 1],
     "del_extended_slice": [2],
     "set_extended_slice": [9, 2, 2],
-    "append_listed": [1, 2, 3, 1],
+    "append_listed": [1, 2, 3],
+    "append_unlinked_twice": [9, 1, 2, 3, 9],
+    "insert_unlinked_twice": [9, 1, 2, 3, 9],
     "pop_first": [2, 3],
     "pop_negative": [1, 2],
 }
@@ -344,8 +365,8 @@ def test_key_change_to_a_listed_row_keeps_its_first_entry_found():
     "edit, expected",
     [
         pytest.param("imul", [2, 3, 1, 2, 3], id="imul"),
-        pytest.param("append_listed", [2, 3, 1], id="append_listed"),
-        pytest.param("insert_listed", [1, 2, 3], id="insert_listed"),
+        pytest.param("append_unlinked_twice", [1, 2, 3, 9], id="append_unlinked"),
+        pytest.param("insert_unlinked_twice", [1, 2, 3, 9], id="insert_unlinked"),
         pytest.param("set_listed", [2, 3], id="set_listed"),
     ],
 )
