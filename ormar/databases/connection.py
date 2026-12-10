@@ -580,19 +580,10 @@ class DatabaseConnection:
         """
         Yield the rows of a query as the caller asks for them.
 
-        Outside a transaction the rows stream on a connection of their own,
-        in a transaction only this iterator uses (asyncpg and aiomysql stream
-        only in a transaction). Queries run in the loop take other
-        connections and commit at once::
-
-            async for album in Album.objects.iterate():
-                await album.update(name="x")  # own connection, committed now
-
-        Inside a transaction the rows stream on its connection.
-
-        On SQLite an open read blocks writes of other connections, so the rows
-        are read at once, in a transaction too, and outside one the connection
-        is released before the first row is yielded.
+        Inside a transaction the rows stream on its connection. Outside one
+        they stream in a transaction of their own that other queries of the
+        task do not join; on SQLite, where an open read blocks writes of other
+        connections, they are read at once instead.
 
         :param query: SQLAlchemy query expression
         :type query: Executable
@@ -601,7 +592,7 @@ class DatabaseConnection:
         :return: rows keyed by result label
         :rtype: AsyncGenerator[Any, None]
         """
-        if self.rules.buffered_iterate:
+        if self.rules.buffered_iterate and self.get_transaction_connection() is None:
             async with self.get_query_executor() as executor:
                 rows = await executor.fetch_all(query=query, params=params)
             for row in rows:

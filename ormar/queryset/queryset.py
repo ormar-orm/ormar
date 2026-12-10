@@ -2149,8 +2149,9 @@ class QuerySet(Generic[T]):
             )
 
         if kwargs or args:
-            async for result in self.filter(*args, **kwargs).iterate():
-                yield result
+            async with aclosing(self.filter(*args, **kwargs).iterate()) as results:
+                async for result in results:
+                    yield result
             return
 
         template = self.build_select_template()

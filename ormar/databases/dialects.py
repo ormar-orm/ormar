@@ -340,7 +340,7 @@ class DialectRules:
     #: other statement on the connection drops its unread rows
     unbuffered_streams: ClassVar[bool] = False
     #: an open read blocks writes of other connections, so ``iterate()``
-    #: reads all rows before it yields the first one
+    #: outside a transaction reads all rows before it yields the first one
     buffered_iterate: ClassVar[bool] = False
 
     def __init__(self, *, backend_name: str) -> None:
