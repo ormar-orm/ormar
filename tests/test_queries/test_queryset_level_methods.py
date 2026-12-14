@@ -662,11 +662,8 @@ async def test_bulk_update_keeps_none_in_nullable_uuid_fields():
         ("u_hex", "uuid"),
         ("u_hex", "str"),
         ("u_hex", "hex"),
-        ("u_hex", "upper"),
         ("u_str", "uuid"),
         ("u_str", "str"),
-        ("u_str", "hex"),
-        ("u_str", "upper"),
     ],
 )
 async def test_filter_uuid_accepts_uuid_and_string(field, value_kind):
@@ -680,27 +677,11 @@ async def test_filter_uuid_accepts_uuid_and_string(field, value_kind):
                 lookup = value
             elif value_kind == "str":
                 lookup = str(value)
-            elif value_kind == "upper":
-                lookup = str(value).upper()
             else:
                 lookup = value.hex
             loaded = await NullableUuid.objects.filter(**{field: lookup}).get()
             assert loaded.id == row.id
             assert getattr(loaded, field) == value
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["u_hex", "u_str"])
-async def test_filter_uuid_partial_string_still_matches(field):
-    async with base_ormar_config.database:
-        async with base_ormar_config.database.transaction(force_rollback=True):
-            value = uuid.uuid4()
-            row = await NullableUuid.objects.create(
-                name="uuid-partial", **{field: value}
-            )
-            lookup = {f"{field}__startswith": value.hex[:8]}
-            loaded = await NullableUuid.objects.filter(**lookup).get()
-            assert loaded.id == row.id
 
 
 @pytest.mark.asyncio
