@@ -37,8 +37,11 @@ class UUID(TypeDecorator):
     def process_bind_param(self, value: Any, dialect: Dialect) -> Optional[str]:
         if value is None:
             return value
-        if self.uuid_format == "hex" and isinstance(value, str):
-            value = uuid.UUID(value)
+        if isinstance(value, str):
+            try:
+                value = uuid.UUID(value)
+            except ValueError:  # not a full uuid, e.g. a LIKE pattern
+                return value
         return str(value) if self.uuid_format == "string" else "%.32x" % value.int
 
     def process_result_value(
