@@ -656,6 +656,35 @@ async def test_bulk_update_keeps_none_in_nullable_uuid_fields():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,value_kind",
+    [
+        ("u_hex", "uuid"),
+        ("u_hex", "str"),
+        ("u_hex", "hex"),
+        ("u_str", "uuid"),
+        ("u_str", "str"),
+    ],
+)
+async def test_filter_uuid_accepts_uuid_and_string(field, value_kind):
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            value = uuid.uuid4()
+            row = await NullableUuid.objects.create(
+                name="uuid-filter", **{field: value}
+            )
+            if value_kind == "uuid":
+                lookup = value
+            elif value_kind == "str":
+                lookup = str(value)
+            else:
+                lookup = value.hex
+            loaded = await NullableUuid.objects.filter(**{field: lookup}).get()
+            assert loaded.id == row.id
+            assert getattr(loaded, field) == value
+
+
+@pytest.mark.asyncio
 async def test_custom_queryset_cls():
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
