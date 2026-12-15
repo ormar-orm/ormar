@@ -4,9 +4,18 @@ DatabaseConnection module - provides async database connection management.
 
 import asyncio
 import logging
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext
 from contextvars import ContextVar
-from typing import Any, AsyncContextManager, AsyncIterator, Optional, Set, Type
+from typing import (
+    Any,
+    AsyncContextManager,
+    AsyncGenerator,
+    AsyncIterator,
+    Mapping,
+    Optional,
+    Set,
+    Type,
+)
 
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
@@ -18,6 +27,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import PoolResetState
+from sqlalchemy.sql import Executable
 from sqlalchemy.util import greenlet_spawn
 
 from ormar.databases.dialects import DialectRules, rules_for
@@ -63,6 +73,9 @@ class DatabaseConnection:
             ``pool_size``) opens that many pooled connections on
             ``connect()`` (at most ``pool_size``), so the first concurrent
             queries do not wait for new connections; 0 keeps the pool lazy.
+            ``iterate_pool_size`` (default 5) sizes the pool ``iterate()``
+            reads from outside a transaction, and its overflow; 0 makes
+            ``iterate()`` read on the main pool.
             ``json_serializer`` and ``json_deserializer`` of JSON columns
             default to orjson.
         """
@@ -77,9 +90,11 @@ class DatabaseConnection:
         options.setdefault("json_serializer", serialize_json_column)
         options.setdefault("json_deserializer", deserialize_json_column)
         self._min_connections = options.pop("min_connections", options["pool_size"])
+        self._iterate_pool_size = options.pop("iterate_pool_size", 5)
         self._options = options
         self._engine: Optional[AsyncEngine] = None
         self._autocommit_engine: Optional[AsyncEngine] = None
+        self._iterate_engine: Optional[AsyncEngine] = None
         self.rules: DialectRules = rules_for(
             backend_name=make_url(url).get_backend_name()
         )
@@ -123,10 +138,20 @@ class DatabaseConnection:
             if self._lazy_reset_adapter is not None:
                 engine_options["pool_reset_on_return"] = None
             self._engine = create_async_engine(self._url, **engine_options)
+            # iterate() outside a transaction holds its connection for the
+            # whole loop: a pool of its own keeps the queries of the loop
+            # body from waiting for connections loops hold
+            # (SQLite reads its rows at once, ``iterate_pool_size=0`` reads on
+            # the main pool)
+            if self._iterate_pool_size and not self.rules.buffered_iterate:
+                engine_options["pool_size"] = self._iterate_pool_size
+                engine_options["max_overflow"] = self._iterate_pool_size
+                self._iterate_engine = create_async_engine(self._url, **engine_options)
             if self._lazy_reset_adapter is not None:
-                event.listen(
-                    self._engine.sync_engine, "reset", self._reset_returned_connection
-                )
+                for engine in filter(None, (self._engine, self._iterate_engine)):
+                    event.listen(
+                        engine.sync_engine, "reset", self._reset_returned_connection
+                    )
             # Engine (or a view of the same engine/pool) in AUTOCOMMIT mode.
             # Standalone queries use this to avoid a BEGIN/COMMIT round-trip
             # per call, matching legacy `databases`-library semantics. Explicit
@@ -219,7 +244,10 @@ class DatabaseConnection:
                 self._global_transaction = None
 
             await self._engine.dispose()
+            if self._iterate_engine is not None:
+                await self._iterate_engine.dispose()
             self._engine = None
+            self._iterate_engine = None
             self._autocommit_engine = None
             self.native_backend = None
 
@@ -233,6 +261,16 @@ class DatabaseConnection:
         """Get the async engine."""
         assert self._engine is not None, "DatabaseConnection not connected"
         return self._engine
+
+    @property
+    def iterate_engine(self) -> Optional[AsyncEngine]:
+        """
+        Engine of the pool ``iterate()`` reads from outside a transaction, or
+        None when it reads on ``engine`` (SQLite, ``iterate_pool_size=0``, not
+        connected). Event listeners of ``engine``
+        do not apply to it, attach them to both.
+        """
+        return self._iterate_engine
 
     @property
     def dialect(self) -> Any:
@@ -521,11 +559,8 @@ class DatabaseConnection:
         Get connection, reusing transaction connection if in transaction.
 
         :param transactional: If True, open an explicit transaction for the
-            scope of the executor. Use for server-side cursors (``iterate``)
-            and multi-row ``execute_many`` batches, which need a real
-            transaction either because AUTOCOMMIT would commit each row
-            separately or because the driver (asyncpg) requires a
-            transaction for streaming.
+            scope of the executor. Use for multi-row ``execute_many``
+            batches, which AUTOCOMMIT would commit row by row.
         :type transactional: bool
         :return: QueryExecutor wrapping a connection
         :rtype: QueryExecutor
@@ -558,6 +593,52 @@ class DatabaseConnection:
                     native=self.native_backend,
                     unbuffered_streams=self.rules.unbuffered_streams,
                 )
+
+    async def iterate(
+        self, query: Executable, params: Optional[Mapping[str, Any]] = None
+    ) -> AsyncGenerator[Any, None]:
+        """
+        Yield the rows of a query as the caller asks for them.
+
+        Inside a transaction the rows stream on its connection. Outside one
+        they stream in a transaction of their own, on a connection of the
+        iterate pool, that other queries of the task do not join; on SQLite,
+        where an open read blocks writes of other connections, they are read
+        at once instead.
+
+        :param query: SQLAlchemy query expression
+        :type query: Executable
+        :param params: values for named bind parameters of the query, by name
+        :type params: Optional[Mapping[str, Any]]
+        :return: rows keyed by result label
+        :rtype: AsyncGenerator[Any, None]
+        """
+        async with AsyncExitStack() as stack:
+            connection = self.get_transaction_connection()
+            if connection is None:
+                if self.rules.buffered_iterate:
+                    async with self.get_query_executor() as executor:
+                        rows = await executor.fetch_all(query=query, params=params)
+                    for row in rows:
+                        yield row
+                    return
+                # a transaction the queries of the loop body do not join
+                transaction = await stack.enter_async_context(
+                    Transaction(self, engine=self._iterate_engine or self.engine)
+                )
+                connection = transaction.connection
+            executor = QueryExecutor(
+                connection=connection,
+                native=self.native_backend,
+                unbuffered_streams=self.rules.unbuffered_streams,
+            )
+            # closed before its transaction ends, not later by the garbage
+            # collector on a connection back in the pool
+            stream = await stack.enter_async_context(
+                aclosing(executor.iterate(query=query, params=params))
+            )
+            async for row in stream:
+                yield row
 
     @property
     def atomic_execute_many(self) -> bool:
