@@ -410,14 +410,15 @@ class Relation(Generic[T]):
         self._parent_key = None
         self._owner.__dict__.pop(self.field_name, None)
 
-    def add(self, child: "Model", weak: bool = False) -> None:
+    def add(self, child: "Model", weak: bool = False) -> bool:
         """
         Adds child Model to relation, either sets child as related model or adds
         it to the list in RelationProxy depending on relation type.
 
         With ``weak`` the relation refers to ``child`` through a weak entry (see
         ``_weak_entry``), built only when the child is not listed yet, so
-        registering a listed child again allocates nothing.
+        registering a listed child again allocates nothing, and a list that
+        holds the child keeps holding it.
 
         For reverse / many-to-many relations the ``RelationProxy`` itself is
         stored under ``_owner.__dict__[relation_name]``, so a single O(1)
@@ -429,12 +430,23 @@ class Relation(Generic[T]):
         :type child: Model
         :param weak: refer to ``child`` weakly
         :type weak: bool
+        :return: whether a reverse foreign key list held ``child`` itself
+            already and keeps holding it
+        :rtype: bool
         """
         relation_name = self.field_name
         if self._type in SINGLE_MODEL_TYPES:
-            if weak:
-                child = self._weak_entry(model=child)
             previous: "Model" = self.related_models  # type: ignore[assignment]
+            if weak and type(child) not in ProxyTypes:
+                if (
+                    type(previous) in ProxyTypes
+                    and self._parent_key is not None
+                    and referent(value=previous) is child
+                ):
+                    # the same parent, referred to weakly already: its key is
+                    # kept current (see ``refresh_children_keys``)
+                    return False
+                child = self._weak_entry(model=child)
             if (
                 previous is not None
                 and previous is not child
@@ -459,7 +471,7 @@ class Relation(Generic[T]):
                 self._remember_parent_key(parent=child)
             elif self._parent_key is not None:
                 self._parent_key = None
-            return
+            return False
         if type(child) in ProxyTypes:
             # a weak entry taken from another list: the list never held its
             # model, so it lists it weakly, watched for its death
@@ -486,7 +498,7 @@ class Relation(Generic[T]):
                         item=self._weak_entry(model=child) if weak else child
                     )
                     self._owner.__dict__[relation_name] = proxy
-                    return
+                    return False
                 index: int = existing_index
                 entry = list.__getitem__(proxy, index)
                 break
@@ -501,7 +513,8 @@ class Relation(Generic[T]):
                 reindexed = True
                 proxy._reindex(before=list.copy(proxy))
         if entry is child:
-            return
+            # many to many lists keep both sides strong
+            return self._type is RelationType.REVERSE
         # ``type(...) in ProxyTypes`` is ``is_proxy`` inlined for this hot path
         if type(entry) in ProxyTypes and is_replaceable_entry(
             entry=entry, child=child, weak=weak
@@ -513,6 +526,7 @@ class Relation(Generic[T]):
             list.__setitem__(
                 proxy, index, self._weak_entry(model=child) if weak else child
             )
+        return False
 
     def _keep_pending(
         self, proxy: RelationProxy, child: "Model", existing_index: Optional[int]

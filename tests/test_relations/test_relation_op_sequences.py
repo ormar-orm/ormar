@@ -25,6 +25,13 @@ Semantics the invariants encode:
   an operation changes the instance holding them; while exempt they must last
 - the graph held by the world stays alive and unchanged through a full
   garbage collection, so a child keeps its parent and a parent its children
+- an operation leaves no two of the instances it was given holding each other
+  strongly through one link, so they are freed without the cyclic garbage
+  collector once dropped. Not checked yet: links through a many to many field
+  (both sides hold the other one), and a child a growing list method put in a
+  list that did not list that very instance (a twin of a listed row, or a
+  child taken out by hand): it may hold the owner itself, and the list holds
+  it too
 """
 
 import gc
@@ -72,6 +79,7 @@ from tests.relation_invariants import (
     reachable_models,
     row_key,
     stored_key_mismatches,
+    strong_links_both_ways,
     surviving_edges,
 )
 
@@ -234,6 +242,9 @@ class World:
         # reference tells a live instance from a new one reusing its id, as an
         # instance released but still reached keeps the mark
         self.listed_in_memory: dict[int, weakref.ref] = {}
+        # owner and item of each growing in-memory list change that put in an
+        # instance the list did not list
+        self.put_in_unlisted: list[tuple[weakref.ref, weakref.ref]] = []
 
     def hold(self, models: list[ormar.Model]) -> None:
         """
@@ -270,6 +281,21 @@ class World:
         """
         listed = self.listed_in_memory.get(id(model))
         return listed is not None and listed() is model
+
+    def put_in_unlisted_rows(self) -> set[frozenset]:
+        """
+        :return: the rows of each owner and item in ``put_in_unlisted``, while
+            both instances live
+        :rtype: set[frozenset]
+        """
+        pairs = (
+            (owner_ref(), item_ref()) for owner_ref, item_ref in self.put_in_unlisted
+        )
+        return {
+            frozenset((row_key(model=owner), row_key(model=item)))
+            for owner, item in pairs
+            if owner is not None and item is not None
+        }
 
     def instances(self, model_cls: type[ormar.Model]) -> list[ormar.Model]:
         """
@@ -328,12 +354,21 @@ class World:
         :return: ids of the instances in the arguments
         :rtype: set[int]
         """
-        return {
-            id(item)
+        return {id(model) for model in self.given_models(args=args)}
+
+    def given_models(self, args: tuple) -> list[ormar.Model]:
+        """
+        :param args: step arguments, instances given as ``Ref``
+        :type args: tuple
+        :return: the instances in the arguments
+        :rtype: list[ormar.Model]
+        """
+        return [
+            item
             for value in self.resolve(value=args)
             for item in (value if isinstance(value, tuple) else (value,))
             if isinstance(item, ormar.Model)
-        }
+        ]
 
     def ref(self, value: Any) -> Any:
         """
@@ -659,6 +694,31 @@ def twin_attach_candidates(world: World) -> list[tuple]:
     return candidates
 
 
+def reattach_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(child, field name, parent)`` to set a foreign key to the very
+        parent instance it already holds, as ``track.album = album`` after
+        ``Album(tracks=[track])``; the parent is one the world holds, not a
+        key-only parent restored after a dropped one
+    :rtype: list[tuple]
+    """
+    candidates: list[tuple] = []
+    for child_cls, field_name in FOREIGN_KEYS:
+        parents = world.instances(
+            model_cls=child_cls.ormar_config.model_fields[field_name].to
+        )
+        candidates.extend(
+            (child, field_name, parent)
+            for child in world.instances(model_cls=child_cls)
+            for held in held_models(model=child, relation_name=field_name)
+            for parent in parents
+            if parent is held
+        )
+    return candidates
+
+
 async def set_foreign_key(
     world: World, child: ormar.Model, field_name: str, parent: Optional[ormar.Model]
 ) -> list[ormar.Model]:
@@ -877,9 +937,13 @@ async def mutate_list(
         for target in held_models(model=item, relation_name=back_name)
         if row_key(model=target) == row_key(model=owner)
     ]
-    LIST_MUTATIONS[mutation_name].apply(
-        owner, list_name, getattr(owner, list_name), extra
-    )
+    mutation = LIST_MUTATIONS[mutation_name]
+    if mutation.grows and all(
+        model is not extra
+        for model in held_models(model=owner, relation_name=list_name)
+    ):
+        world.put_in_unlisted.append((weakref.ref(owner), weakref.ref(extra)))
+    mutation.apply(owner, list_name, getattr(owner, list_name), extra)
     after = listed_by_row(owner=owner, list_name=list_name)
     world.listed_in_memory.update(
         (id(model), weakref.ref(model))
@@ -1525,6 +1589,11 @@ OPS = (
         disabled=TWIN_MOVES,
     ),
     Op(
+        name="reattach_same",
+        candidates=reattach_candidates,
+        run=set_foreign_key,
+    ),
+    Op(
         name="unlink",
         candidates=partial(foreign_key_candidates, linked=True, to_none=True),
         run=set_foreign_key,
@@ -1670,6 +1739,53 @@ ENABLED_OPS = tuple(
 )
 
 REGRESSION_TRAILS = {
+    # a child listed by its parent and then given that parent again held it
+    # strongly, as the list held the child: a cycle
+    "reattach_listed_child_to_its_parent": (
+        MEMORY,
+        [
+            Step(
+                op_name="assign_list",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    (Ref(model_name="Track", pk=1, twin=0),),
+                ),
+            ),
+            Step(
+                op_name="reattach_same",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+        ],
+    ),
+    # a child linked to its parent and then appended to the parent's list by
+    # hand was listed twice, and the two held each other strongly: a cycle
+    "append_linked_child_by_hand": (
+        MEMORY,
+        [
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="append",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "append",
+                    Ref(model_name="Track", pk=1, twin=0),
+                ),
+            ),
+        ],
+    ),
     # a harness regression trail: it runs the disabled change_pk_twin, and
     # guards the per-row symmetry check against a false report found while
     # writing the harness, not a fix of ormar
@@ -2021,6 +2137,7 @@ async def run_step(world: World, step: Step) -> None:
         if op.collects
         else frozenset()
     )
+    given = [weakref.ref(model) for model in world.given_models(args=step.args)]
     written = await op.run(world, *world.resolve(value=step.args))
     if op.collects:
         gc.collect()
@@ -2037,6 +2154,25 @@ async def run_step(world: World, step: Step) -> None:
         == RelationReport()
     )
     assert await stored_key_mismatches(models=written) == {}
+    checked = [model for model in (ref() for ref in given) if model is not None]
+    put_in_unlisted = world.put_in_unlisted_rows()
+    assert {
+        link
+        for link in strong_links_both_ways(models=checked)
+        if not is_many_to_many(link=link)
+        and frozenset((link.source, link.target)) not in put_in_unlisted
+    } == set()
+
+
+def is_many_to_many(link: Edge) -> bool:
+    """
+    :param link: link between two instances
+    :type link: Edge
+    :return: whether the link goes through a many to many field
+    :rtype: bool
+    """
+    model = MODELS_BY_NAME[link.source.model_name]
+    return bool(model.ormar_config.model_fields[link.field_name].is_multi)
 
 
 def next_step(world: World, ops: list[Op]) -> Step:

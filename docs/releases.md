@@ -10,6 +10,7 @@
 
 * Lists of related models no longer show children that were freed: `track.album = album; del track` left a dead entry in `album.tracks` (and in many to many lists), so reading the list raised `ReferenceError`, `len()` counted it, `save_related()` failed and `TypeAdapter` / a FastAPI `response_model` dumped junk. A child taken from another list and put into a list by hand, e.g. `other.tracks.append(album.tracks[0])`, or passed to a relation, e.g. `Album(tracks=[album.tracks[0]])`, leaves that list too once it is freed, and one freed before it was put there leaves on the next read instead of breaking the list (`append()` raised `ReferenceError`).
 * Changing the primary key of a model whose one to one child set with `passport.holder = person` was freed no longer raises `ReferenceError`.
+* A parent and a child no longer hold each other, which only the cyclic garbage collector freed, when the foreign key is set to the parent that already lists the child (`Album(tracks=[track])` or `select_related("tracks")`, then `track.album = album`), or when a linked child is put into the parent's list by hand (`track.album = album; album.tracks.append(track)`): the list holds the child and `track.album` refers back weakly. Such a child, or one the list already holds, is listed once instead of twice; once the album is dropped, `track.album` reads a pk-only `Album`. `await album.tracks.add(Track(...))` keeps the new track listed.
 
 ## 0.31.0
 

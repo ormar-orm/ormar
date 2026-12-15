@@ -21,6 +21,10 @@ The checks:
   never raises ``ReferenceError``
 - an exempt one-sided link (see ``check_relations``) still exists
 
+``strong_links_both_ways`` finds two instances holding each other strongly
+through the two sides of one link, which only the cyclic garbage collector
+frees once they are dropped.
+
 ``stored_key_mismatches`` compares the foreign keys of saved instances with
 their database rows.
 
@@ -148,6 +152,46 @@ def held_models(model: ormar.Model, relation_name: str) -> list[ormar.Model]:
     entries = list(list.__iter__(stored)) if isinstance(stored, list) else [stored]
     live = (referent(value=entry) for entry in entries)
     return [related for related in live if related is not None]
+
+
+def strong_links_both_ways(models: Iterable[ormar.Model]) -> set[Edge]:
+    """
+    Links between two of the given instances that each holds strongly, so the
+    pair is a reference cycle. An instance linked to itself (a node that is
+    its own parent) is a cycle of the data and is not reported.
+
+    :param models: instances to check
+    :type models: Iterable[ormar.Model]
+    :return: the links, once from each side
+    :rtype: set[Edge]
+    """
+    checked = list(models)
+    checked_ids = {id(model) for model in checked}
+    links: set[Edge] = set()
+    for model in checked:
+        fields = model.ormar_config.model_fields
+        for relation_name in model.extract_related_names():
+            back_name = fields[relation_name].get_related_name()
+            links.update(
+                Edge(
+                    source=row_key(model=model),
+                    field_name=relation_name,
+                    back_name=back_name,
+                    target=row_key(model=related),
+                )
+                for related in strongly_held_models(
+                    model=model, relation_name=relation_name
+                )
+                if related is not model
+                and id(related) in checked_ids
+                and any(
+                    held is model
+                    for held in strongly_held_models(
+                        model=related, relation_name=back_name
+                    )
+                )
+            )
+    return links
 
 
 def reachable_models(roots: Iterable[ormar.Model]) -> list[ormar.Model]:
