@@ -270,9 +270,18 @@ class QueryExecutor:
                         result.mappings().partitions(ITERATE_BATCH_SIZE),
                     )
                     rows = self._yield_rows(batches=batches, token=token)
-                    async with contextlib.aclosing(batches), contextlib.aclosing(rows):
-                        async for row in rows:
-                            yield row
+                    # SQLAlchemy closes the result only on a clean exit or
+                    # GeneratorExit; an error raised here would leave the
+                    # cursor (and a SQLite read lock) open until gc
+                    try:
+                        async with (
+                            contextlib.aclosing(batches),
+                            contextlib.aclosing(rows),
+                        ):
+                            async for row in rows:
+                                yield row
+                    finally:
+                        await result.close()
                 return
             assert self._native is not None
             raw = await self._raw_connection()
