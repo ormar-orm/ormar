@@ -111,7 +111,7 @@ class AiosqliteAdapter(DriverAdapter):
 
     async def stream(
         self, raw: Any, bound: BoundStatement, batch_size: int
-    ) -> AsyncGenerator[Dict[str, Any], None]:
+    ) -> AsyncGenerator[List[Dict[str, Any]], None]:
         """
         Stream rows of a statement, fetching ``batch_size`` rows at a time.
         No execution lock is taken, aiosqlite runs every call in order on its
@@ -123,8 +123,8 @@ class AiosqliteAdapter(DriverAdapter):
         :type bound: BoundStatement
         :param batch_size: rows fetched per round trip
         :type batch_size: int
-        :return: rows keyed by result label
-        :rtype: AsyncGenerator[Dict[str, Any], None]
+        :return: batches of rows keyed by result label
+        :rtype: AsyncGenerator[List[Dict[str, Any]], None]
         """
         self.resolve_processors(
             bound=bound, coltypes=[None] * len(bound.plan.result_keys)
@@ -133,5 +133,4 @@ class AiosqliteAdapter(DriverAdapter):
             sql=bound.sql, parameters=bound.args
         ) as cursor:
             while rows := await cursor.fetchmany(size=batch_size):
-                for row in rows:
-                    yield row_to_dict(bound.plan, row)
+                yield [row_to_dict(plan=bound.plan, values=row) for row in rows]

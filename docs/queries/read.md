@@ -276,6 +276,57 @@ async for album in Album.objects.iterate():
 
 ```
 
+Outside a transaction `iterate()` reads its rows on a connection of its own.
+Queries in the loop body run on other connections and commit at once, like any query outside a transaction.
+
+```python
+async for album in Album.objects.iterate():
+    await album.update(name=album.name.upper())
+    if album.name == "THE CAT":
+        break
+# "THE CAT" is saved, also after the break
+```
+
+Wrap the loop in `database.transaction()` to commit its queries together.
+Inside a transaction the loop body runs on the transaction's connection, the one `iterate()` reads from.
+
+Outside a transaction `iterate()` reads from a small pool of its own, so the queries in the loop body, which use the main pool, never wait for connections the loops hold.
+`iterate_pool_size` sets its size and its overflow (default 5 each):
+
+```python
+database = DatabaseConnection(DATABASE_URL, iterate_pool_size=10)
+```
+
+A nested `iterate()` in a loop body takes a second connection of that pool.
+When running loops hold all of it, the nested `iterate()` raises `TimeoutError` after `pool_timeout`.
+`iterate_pool_size=0` reads on the main pool instead, where the loop body's queries wait for connections the loops hold and time out when loops hold all of it.
+Raise `iterate_pool_size`, or wrap the loop in `database.transaction()` to run it on one connection (on MySQL then read the outer rows with `all()`, see the warning below).
+
+On SQLite an open read blocks writes of other connections, so outside a transaction `iterate()` reads all rows of the query first and builds the models one at a time as you loop.
+A large result is then held in memory; read it in pages with `limit()` and `offset()`.
+
+!!!warning
+    On MySQL and MariaDB `iterate()` reads its rows from the connection while you loop over them.
+    Another query on the same connection makes MySQL drop the rows that were not read yet.
+    Inside a transaction every query in the loop body runs on that connection.
+
+    Instead of ending early, the iterator raises `ormar.exceptions.IterateInterruptedError` when you ask for the next row.
+    The query that cut the stream has already run, and your transaction decides whether it stays.
+
+    ```python
+    async with database.transaction():
+        async for album in Album.objects.iterate():
+            await album.update(name=album.name.upper())
+    # IterateInterruptedError when the loop asks for the next album
+    ```
+
+    The rows are read 100 at a time, and the iterator reads one batch ahead.
+    A query in the loop is safe once the end of the result has been read, so results of up to 100 rows never raise.
+    A result of exactly 200, 300, … rows can still raise, although no row was lost.
+
+    Read the rows with `all()` (or in pages with `limit()` and `offset()`) before running queries for them.
+    A loop left with `break` does not raise; close the iterator with `contextlib.aclosing` to free the connection right away.
+
 !!!warning
     Use of `iterate()` causes previous `prefetch_related()` calls to be ignored;
     since these two optimizations do not make sense together.

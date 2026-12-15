@@ -336,6 +336,12 @@ class DialectRules:
     #: the subquery is evaluated row by row (aggregates may not read the
     #: columns the update sets from other rows of the written table)
     subquery_reads_updated_rows: ClassVar[bool] = False
+    #: a streamed result is read off the connection as it is fetched, so any
+    #: other statement on the connection drops its unread rows
+    unbuffered_streams: ClassVar[bool] = False
+    #: an open read blocks writes of other connections, so ``iterate()``
+    #: outside a transaction reads all rows before it yields the first one
+    buffered_iterate: ClassVar[bool] = False
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -472,7 +478,8 @@ class DialectRules:
 class SqliteRules(DialectRules):
     """
     SQLite: ``ON CONFLICT`` inserts, foreign keys switched on per connection,
-    an explicit ``BEGIN`` in transactions and no cross-schema foreign keys.
+    an explicit ``BEGIN`` in transactions, no cross-schema foreign keys and
+    ``iterate()`` rows read at once.
     """
 
     autocommit_engine = True
@@ -480,6 +487,7 @@ class SqliteRules(DialectRules):
     foreign_keys_pragma = True
     explicit_begin = True
     subquery_reads_updated_rows = True
+    buffered_iterate = True
     # RETURNING came with SQLite 3.35, aiosqlite runs the stdlib sqlite3
     update_returning = sqlite3.sqlite_version_info >= (3, 35)
 
@@ -536,6 +544,7 @@ class MysqlRules(DialectRules):
     execute_many_with_trailing_binds = False
     random_order = "rand()"
     subquery_reads_written_table = False
+    unbuffered_streams = True
 
     def conflict_insert(
         self,
