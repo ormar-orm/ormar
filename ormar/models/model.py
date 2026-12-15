@@ -741,8 +741,7 @@ class Model(ModelRow):
         result = await self._execute_query(
             expr=template.statement, params=template.params
         )
-        self.set_save_status(False)
-        self.set_persisted(persisted=False)
+        self._mark_deleted()
         await self._emit_signal("post_delete", instance=self)
         return result
 

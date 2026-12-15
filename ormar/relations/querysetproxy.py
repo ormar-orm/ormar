@@ -16,9 +16,11 @@ from typing import (  # noqa: I100, I201
 
 import ormar  # noqa: I100, I202
 from ormar.exceptions import ModelPersistenceError, NoMatch, QueryDefinitionError
+from ormar.relations.utils import is_dead_proxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import (
+        ForeignKeyField,
         ManyToManyField,
         OrderAction,
         Random,
@@ -130,9 +132,7 @@ class QuerysetProxy(Generic[T]):
         """
         Cleans the current list of the related models.
         """
-        if isinstance(self.relation.related_models, MutableSequence):
-            for item in self.relation.related_models[:]:
-                self.relation.remove(item)
+        self.relation.remove_all()
 
     def _get_through_columns(self) -> tuple[str, str]:
         """
@@ -304,6 +304,9 @@ class QuerysetProxy(Generic[T]):
         should be kept or deleted from the database too (False means that models
         will be deleted, and not only removed from relation).
 
+        The related models loaded in the relation are unlinked from the owner in
+        memory too, as after ``remove()``.
+
         :param keep_reversed: flag if reverse models in reverse FK should be deleted
         or not, keep_reversed=False deletes them from database.
         :type keep_reversed: bool
@@ -324,8 +327,43 @@ class QuerysetProxy(Generic[T]):
             )
         else:
             result = await queryset.delete(**kwargs)  # type: ignore
-        self._clean_items_on_load()
+        self._unlink_cleared(keep_reversed=keep_reversed)
         return result
+
+    def _unlink_cleared(self, keep_reversed: bool) -> None:
+        """
+        Unlinks the related models loaded in the relation, after ``clear()``
+        changed their rows: none is listed by the owner any more and a many to
+        many item no longer lists the owner back. A reverse child whose foreign
+        key holds the owner row (the rows ``clear()`` changed) no longer points
+        at the owner, and is marked as not saved when it was deleted, as after
+        ``remove()``.
+
+        :param keep_reversed: whether reverse children were kept, not deleted
+        :type keep_reversed: bool
+        """
+        related = self.relation.related_models
+        # a list never read holds no loaded models
+        items = (
+            [item for item in related if not is_dead_proxy(value=item)]
+            if isinstance(related, MutableSequence)
+            else []
+        )
+        # emptied first, so unlinking each item finds nothing left to drop
+        self._clean_items_on_load()
+        back_name = self.related_field_name
+        if self.type_ == ormar.RelationType.MULTIPLE:
+            for item in items:
+                item._orm.remove(name=back_name, child=self._owner)
+        else:
+            link = cast("ForeignKeyField", self.related_field).link
+            owner_key = link.values_for(related=self._owner)
+            for item in items:
+                if link.values_for(related=getattr(item, back_name)) != owner_key:
+                    continue
+                item._orm.detach(name=back_name)
+                if not keep_reversed:
+                    item._mark_deleted()
 
     async def values(
         self,

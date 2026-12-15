@@ -733,16 +733,13 @@ class RelationProxy(Generic[T], list[T]):
         Looks up the position of the entry listed under the key of ``item`` in
         the index cache, in O(1).
 
-        :param item: model, or weak proxy to one, to look for
+        :param item: model, or live weak proxy to one, to look for
         :type item: Any
         :return: position of the entry of the row of ``item``, or None when
-            the row is not listed (or ``item`` is a dead weak proxy)
+            the row is not listed
         :rtype: Optional[int]
         """
-        try:
-            return self._relation_cache.get(item.__hash__())
-        except ReferenceError:
-            return None
+        return self._relation_cache.get(item.__hash__())
 
     def index(self, item: T, *args: Any) -> int:
         """
@@ -932,7 +929,11 @@ class RelationProxy(Generic[T], list[T]):
         return list, (self.__copy__(),)
 
     def _clear(self) -> None:
+        """
+        Empties the list and its index; an empty list lists no row twice.
+        """
         self._relation_cache.clear()
+        self._may_repeat = False
         super().clear()
 
     def _initialize_queryset(self) -> None:
@@ -1043,14 +1044,12 @@ class RelationProxy(Generic[T], list[T]):
         self._pop_entry(index=self._relation_cache[item.__hash__()])
 
         relation_name = self.related_field_name
-        relation = item._orm._get(relation_name)
-        # if relation is None:  # pragma nocover
-        #     raise ValueError(
-        #         f"{self._owner.get_name()} does not have relation {relation_name}"
-        #     )
-        if relation:
-            relation.remove(self._owner)
-        self.relation.remove(item)
+        if self.type_ == ormar.RelationType.MULTIPLE:
+            item._orm.remove(name=relation_name, child=self._owner)
+        else:
+            # the foreign key may hold another instance of the owner row
+            item._orm.detach(name=relation_name)
+        self.relation.remove(child=item)
         if self.type_ != ormar.RelationType.MULTIPLE:
             if keep_reversed:
                 setattr(item, relation_name, None)
