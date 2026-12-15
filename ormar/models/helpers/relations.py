@@ -7,6 +7,7 @@ from typing import (
     Union,
     cast,
 )
+from weakref import ProxyTypes
 
 from pydantic import field_serializer
 from pydantic._internal._decorators import DecoratorInfos
@@ -27,6 +28,7 @@ from ormar.models.helpers.rebuild import mark_for_rebuild
 from ormar.models.helpers.sqlalchemy import adjust_through_many_to_many_model
 from ormar.models.relation_graph import RelationGraph
 from ormar.relations.relation_proxy import RelationProxy
+from ormar.relations.utils import referent
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model
@@ -283,6 +285,32 @@ def register_reverse_model_fields(model_field: "ForeignKeyField") -> None:
         setattr(model_field.to, related_name, RelationDescriptor(name=related_name))
 
 
+def serialized_relation_value(model: "Model", field_name: str, value: Any) -> Any:
+    """
+    Resolves the value of a relation field to serialize. Pydantic passes the
+    value from the owner's ``__dict__``, which may be a dead weak proxy or a
+    list still showing entries waiting to leave it (children that moved to
+    another parent, dead weak entries); those are read through the relation,
+    which gives what reading the field would give (see ``Relation.get``).
+
+    :param model: owner of the relation
+    :type model: Model
+    :param field_name: name of the relation field
+    :type field_name: str
+    :param value: value pydantic passes to the serializer
+    :type value: Any
+    :return: the value to serialize
+    :rtype: Any
+    """
+    value_type = type(value)
+    # ``is_dead_proxy`` inlined for this hot path
+    if (value_type in ProxyTypes and referent(value=value) is None) or (
+        value_type is RelationProxy and value.relation.has_pending()
+    ):
+        return model._orm.get(field_name)
+    return value
+
+
 def add_field_serializer_for_reverse_relations(
     to_model: type["Model"], related_name: str
 ) -> None:
@@ -293,37 +321,30 @@ def add_field_serializer_for_reverse_relations(
         Serialize a list of nodes, handling circular references
         by excluding the children.
 
-        Pydantic passes the list from the owner's ``__dict__``, which still
-        holds the children that moved to another parent until the relation is
-        read, so it is read through the relation then.
+        The value is resolved by ``serialized_relation_value`` first.
         """
-        if type(children) is RelationProxy and children.relation.has_pending():
-            children = children.relation.get()  # type: ignore[assignment]
+        children = serialized_relation_value(
+            model=self, field_name=related_name, value=children
+        )
         try:
-            try:
-                with warnings.catch_warnings():
-                    warnings.filterwarnings(
-                        "ignore", message="Pydantic serializer warnings"
-                    )
-                    return handler(children)
-            except ValueError as exc:  # pragma: no cover
-                if not str(exc).startswith("Circular reference"):
-                    raise exc
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message="Pydantic serializer warnings"
+                )
+                return handler(children)
+        except ValueError as exc:  # pragma: no cover
+            if not str(exc).startswith("Circular reference"):
+                raise exc
 
-                if hasattr(children, "ormar_config"):
-                    return cast("Model", children).reference_dict()
-                result = []
-                for child in children:
-                    if not hasattr(child, "ormar_config"):
-                        continue
-                    # If there is one circular ref dump all children as pk only
-                    result.append(child.reference_dict())
-                return result
-        except ReferenceError:
-            # Pydantic >= 2.13 may invoke this serializer with weakref
-            # children whose referent is already gone (e.g. when ormar's
-            # late metaclass rebuild changed dispatch ordering).
-            return None
+            if hasattr(children, "ormar_config"):
+                return cast("Model", children).reference_dict()
+            result = []
+            for child in children:
+                if not hasattr(child, "ormar_config"):
+                    continue
+                # If there is one circular ref dump all children as pk only
+                result.append(child.reference_dict())
+            return result
 
     decorator = field_serializer(related_name, mode="wrap", check_fields=False)(
         serialize

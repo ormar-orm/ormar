@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.32.0
+
+### ✨ Breaking changes
+
+* `get_relations_sides_and_names` is removed from `ormar.relations`; it was an internal helper of relation registration.
+
+### 🐛 Fixes
+
+* Lists of related models no longer show children that were freed: `track.album = album; del track` left a dead entry in `album.tracks` (and in many to many lists), so reading the list raised `ReferenceError`, `len()` counted it, `save_related()` failed and `TypeAdapter` / a FastAPI `response_model` dumped junk. A child taken from another list and put into a list by hand, e.g. `other.tracks.append(album.tracks[0])`, or passed to a relation, e.g. `Album(tracks=[album.tracks[0]])`, leaves that list too once it is freed, and one freed before it was put there leaves on the next read instead of breaking the list (`append()` raised `ReferenceError`).
+* Changing the primary key of a model whose one to one child set with `passport.holder = person` was freed no longer raises `ReferenceError`.
+
 ## 0.31.0
 
 Highlights:

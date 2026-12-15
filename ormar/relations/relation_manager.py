@@ -2,7 +2,6 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union, cast
 from weakref import proxy
 
 from ormar.relations.relation import RELATION_TYPE_BY_KIND, Relation
-from ormar.relations.utils import get_relations_sides_and_names
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.fields import ForeignKeyField
@@ -65,11 +64,15 @@ class RelationsManager:
     def add(parent: "Model", child: "Model", field: "ForeignKeyField") -> None:
         """
         Adds relation on both sides -> meaning on both child and parent models.
-        One side of the relation is always weakref proxy to avoid circular refs.
 
-        Based on the side from which relation is added and relation name actual names
-        of parent and child relations are established. The related models are registered
-        on both ends.
+        ``child``, the model declaring ``field``, holds ``parent``, and
+        ``parent`` refers back to ``child`` weakly (see
+        ``Relation._weak_entry``), so the two do not form a reference cycle.
+        The weak side, on ``parent``, is registered first when ``field`` is
+        declared on ``child`` (``track.album = album`` lists the track in
+        ``album.tracks`` before the track holds the album), and last when
+        ``field`` is the reverse side (``album.tracks = [track]`` lists the
+        track in ``album.tracks`` before the track refers to the album).
 
         :param parent: parent model on which relation should be registered
         :type parent: Model
@@ -78,17 +81,14 @@ class RelationsManager:
         :param field: field with relation definition
         :type field: ForeignKeyField
         """
-        parent, child, child_name, to_name = get_relations_sides_and_names(
-            field, parent, child
-        )
-
-        parent_relation = parent._orm._get(child_name)
-        if parent_relation:
-            parent_relation.add(child)  # type: ignore
-
-        child_relation = child._orm._get(to_name)
-        if child_relation:
-            child_relation.add(parent)
+        back_relation = parent._orm._get(field.get_related_name())
+        owner_relation = child._orm._get(field.name)
+        if back_relation is not None and not field.virtual:
+            back_relation.add(child=child, weak=True)
+        if owner_relation is not None:
+            owner_relation.add(child=parent)
+        if back_relation is not None and field.virtual:
+            back_relation.add(child=child, weak=True)
 
     def detach(self, name: str) -> None:
         """

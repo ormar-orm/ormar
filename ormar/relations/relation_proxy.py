@@ -1,6 +1,7 @@
 import copy
 import operator
 from typing import TYPE_CHECKING, Any, Callable, Generic, Iterable, Optional, TypeVar
+from weakref import ProxyTypes
 
 from typing_extensions import Self, SupportsIndex
 
@@ -17,6 +18,22 @@ if TYPE_CHECKING:  # pragma no cover
     from ormar.relations.pending_entries import PendingEntries
 else:
     T = TypeVar("T", bound="Model")
+
+
+# set of the weak proxy types, for a hashed membership check per entry
+WEAK_PROXY_TYPES = frozenset(ProxyTypes)
+
+
+def unhashable_entry(entry: Any) -> TypeError:
+    """
+    :param entry: entry without a hash added to a relation list
+    :type entry: Any
+    :return: the error to raise for it
+    :rtype: TypeError
+    """
+    return TypeError(
+        f"Relation lists only hold models, got unhashable '{type(entry).__name__}'"
+    )
 
 
 class RelationProxy(Generic[T], list[T]):
@@ -127,8 +144,12 @@ class RelationProxy(Generic[T], list[T]):
         :type item: T
         :raises TypeError: when ``item`` has no hash, the list stays as it was
         """
-        self._check_hashable(entries=(item,))
-        self._append_entry(item=item)
+        entry = self._hand_added_entry(entry=item)
+        try:
+            self._append_entry(item=entry)
+        except ReferenceError:
+            # a dead entry has no key to index; the next read drops it
+            list.append(self, entry)
         self._hand_edited(before=None)
 
     def _append_entry(self, item: Any) -> None:
@@ -156,9 +177,9 @@ class RelationProxy(Generic[T], list[T]):
         :raises TypeError: when an entry has no hash, the list stays as it was
         """
         if isinstance(index, slice):
-            value = self._check_hashable(entries=value)
+            value = self._hand_added(entries=value)
         else:
-            self._check_hashable(entries=(value,))
+            value = self._hand_added_entry(entry=value)
         self._edit(change=lambda: list.__setitem__(self, index, value))
 
     def __delitem__(self, index: Any) -> None:
@@ -180,8 +201,8 @@ class RelationProxy(Generic[T], list[T]):
         :type item: T
         :raises TypeError: when ``item`` has no hash, the list stays as it was
         """
-        self._check_hashable(entries=(item,))
-        self._edit(change=lambda: list.insert(self, index, item))
+        entry = self._hand_added_entry(entry=item)
+        self._edit(change=lambda: list.insert(self, index, entry))
 
     def extend(self, items: Iterable["T"]) -> None:
         """
@@ -191,7 +212,7 @@ class RelationProxy(Generic[T], list[T]):
         :type items: Iterable[T]
         :raises TypeError: when an entry has no hash, the list stays as it was
         """
-        entries = self._check_hashable(entries=items)
+        entries = self._hand_added(entries=items)
         self._edit(change=lambda: list.extend(self, entries))
 
     def __iadd__(self, items: Iterable["T"]) -> Self:  # type: ignore[override,misc]
@@ -204,7 +225,7 @@ class RelationProxy(Generic[T], list[T]):
         :return: this list
         :rtype: RelationProxy
         """
-        entries = self._check_hashable(entries=items)
+        entries = self._hand_added(entries=items)
         self._edit(change=lambda: list.extend(self, entries))
         return self
 
@@ -239,31 +260,84 @@ class RelationProxy(Generic[T], list[T]):
         """
         self._edit(change=lambda: list.sort(self, key=key, reverse=reverse))
 
-    @staticmethod
-    def _check_hashable(entries: Iterable[Any]) -> list:
+    def _hand_added(self, entries: Iterable[Any]) -> list:
         """
-        Checks that new entries can be indexed before they are listed, so an
-        entry without a hash (e.g. a dict) raises and leaves the list as it
-        was, instead of failing the re-index of an already changed list.
+        Takes the entries added to the list by hand. Each must have a hash
+        before it is listed, so an entry without one (e.g. a dict) raises and
+        leaves the list as it was, instead of failing the re-index of an
+        already changed list.
+
+        A weak proxy, e.g. ``other.tracks.append(album.tracks[0])``, is
+        listed as a weak entry of this list's relation, so this list drops it
+        too once its model is freed (see ``Relation._weak_entry``); a dead one
+        is noted to leave the list on the next read of the relation.
 
         :param entries: entries to list
         :type entries: Iterable[Any]
         :raises TypeError: when an entry has no hash
-        :return: the entries, taken all
+        :return: the entries to list, weak ones of this relation
         :rtype: list
         """
+        # inlined ``_hand_added_entry``: a call per entry slows ``extend`` ~20%
         taken = list(entries)
-        for entry in taken:
+        for position, entry in enumerate(taken):
             try:
                 entry.__hash__()
             except ReferenceError:
+                self._note_dead_entry()
                 continue
             except TypeError:
-                raise TypeError(
-                    "Relation lists only hold models, got unhashable "
-                    f"'{type(entry).__name__}'"
-                ) from None
+                raise unhashable_entry(entry=entry) from None
+            if type(entry) in WEAK_PROXY_TYPES:
+                taken[position] = self._rewrapped(entry=entry)
         return taken
+
+    def _hand_added_entry(self, entry: Any) -> Any:
+        """
+        Takes one entry added to the list by hand, as ``_hand_added`` does.
+
+        :param entry: entry to list
+        :type entry: Any
+        :raises TypeError: when the entry has no hash
+        :return: the entry to list, a weak one of this relation
+        :rtype: Any
+        """
+        try:
+            entry.__hash__()
+        except ReferenceError:
+            self._note_dead_entry()
+            return entry
+        except TypeError:
+            raise unhashable_entry(entry=entry) from None
+        if type(entry) in WEAK_PROXY_TYPES:
+            return self._rewrapped(entry=entry)
+        return entry
+
+    def _note_dead_entry(self) -> None:
+        """
+        Notes a dead weak proxy added by hand, so the next read of the
+        relation drops it, as it drops its own dead weak entries; nothing is
+        noted for a list the relation no longer uses, or once it is gone.
+        """
+        try:
+            relation = self.relation
+            if relation.related_models is self:
+                relation._pending_entries().add_dead()
+        except ReferenceError:
+            pass
+
+    def _rewrapped(self, entry: Any) -> Any:
+        """
+        :param entry: live weak proxy added by hand
+        :type entry: Any
+        :return: a weak entry of this list's relation for the model of
+            ``entry``, or ``entry`` when the relation is gone
+        :rtype: Any
+        """
+        try:
+            return self.relation._weak_entry(model=referent(value=entry))
+        except ReferenceError:
+            return entry
 
     def _edit(self, change: Callable[[], Any]) -> None:
         """
