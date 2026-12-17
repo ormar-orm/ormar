@@ -7,6 +7,7 @@
 * `get_relations_sides_and_names` is removed from `ormar.relations`; it was an internal helper of relation registration.
 * A book deleted by `await author.books.remove(book, keep_reversed=False)` or `clear(keep_reversed=False)` no longer holds the author: `book.author` reads `None` and the book is marked as not saved. A later `book.save()` inserts the row without the author when the foreign key is nullable, and raises `ModelPersistenceError` when it is required; before, the book could keep the author and re-create its row with it.
 * A child given to its parent by its key, e.g. `Album(id=1, name="a", tracks=[{"id": 2}]).tracks[0]` or `tracks=[2]`, dumps its parent: `model_dump()` and `model_dump_json()` give `{"id": 2, "album": {"id": 1, "name": "a"}}` instead of `{"id": 2}`. The parent is nested as a full child dumps it, without its list of children, and a pk-only model dumps any foreign key it holds a model for, also after `load()`.
+* A filter on a `UUID` field with `uuid_format="string"` given a string that is no UUID, e.g. `filter(ref="nope")`, raises `ValueError`, as the default hex format does; it returned no rows.
 
 * **A ForwardRef foreign key has the same pydantic annotation and JSON/OpenAPI schema as a concrete one**
 
@@ -40,6 +41,7 @@
 * `TypeAdapter` and a FastAPI `response_model` give `null` for the `-1` placeholder of a required relation of a pk-only model, instead of dumping the placeholder with its relations.
 * `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, and a many to many `tag.posts` no longer lists the post.
 * `post.tags.append(tag)` followed by `await post.tags.remove(tag)` no longer raises `ValueError` when `tag.posts` was never read.
+* A `UUID` field takes the UUID as a string in any form (dashed, hex, uppercase, `{...}`, `urn:uuid:`) in `filter()`, `exclude()`, `__in`, `get()` and `update()`: the default hex format raised `AttributeError`, the string format found no rows and `update()` stored the string as given. `contains()` and `startswith()` (and their `i` variants) match the stored form, so `ref__contains="5678-9abc"` finds the row in both formats; on the hex format they raised.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
 

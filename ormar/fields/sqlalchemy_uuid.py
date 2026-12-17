@@ -37,7 +37,12 @@ class UUID(TypeDecorator):
     def process_bind_param(self, value: Any, dialect: Dialect) -> Optional[str]:
         if value is None:
             return value
-        if self.uuid_format == "hex" and isinstance(value, str):
+        if isinstance(value, str):
+            if "%" in value:
+                # a like pattern of contains() or startswith(): match the
+                # stored form, lowercase, without dashes in the hex format
+                value = value.lower()
+                return value if self.uuid_format == "string" else value.replace("-", "")
             value = uuid.UUID(value)
         return str(value) if self.uuid_format == "string" else "%.32x" % value.int
 

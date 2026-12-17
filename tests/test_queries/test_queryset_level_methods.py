@@ -655,33 +655,66 @@ async def test_bulk_update_keeps_none_in_nullable_uuid_fields():
             assert loaded.u_str is None
 
 
+UUID_STRING_FORMS = {
+    "uuid": lambda u: u,
+    "str": str,
+    "hex": lambda u: u.hex,
+    "upper": lambda u: str(u).upper(),
+    "braces": lambda u: "{%s}" % u,
+    "urn": lambda u: u.urn,
+}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "field,value_kind",
-    [
-        ("u_hex", "uuid"),
-        ("u_hex", "str"),
-        ("u_hex", "hex"),
-        ("u_str", "uuid"),
-        ("u_str", "str"),
-    ],
-)
-async def test_filter_uuid_accepts_uuid_and_string(field, value_kind):
+@pytest.mark.parametrize("form", UUID_STRING_FORMS)
+@pytest.mark.parametrize("field", ["u_hex", "u_str"])
+async def test_uuid_accepts_any_form_of_the_uuid(field, form):
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
-            value = uuid.uuid4()
-            row = await NullableUuid.objects.create(
-                name="uuid-filter", **{field: value}
-            )
-            if value_kind == "uuid":
-                lookup = value
-            elif value_kind == "str":
-                lookup = str(value)
-            else:
-                lookup = value.hex
-            loaded = await NullableUuid.objects.filter(**{field: lookup}).get()
+            value, other = uuid.uuid4(), uuid.uuid4()
+            row = await NullableUuid.objects.create(name="a", **{field: other})
+            lookup = UUID_STRING_FORMS[form](value)
+
+            await NullableUuid.objects.filter(id=row.id).update(**{field: lookup})
+            loaded = await NullableUuid.objects.filter(**{field: value}).get()
             assert loaded.id == row.id
             assert getattr(loaded, field) == value
+
+            assert await NullableUuid.objects.filter(**{field: lookup}).count() == 1
+            in_filter = {f"{field}__in": [lookup, str(other)]}
+            assert await NullableUuid.objects.filter(**in_filter).count() == 1
+            assert await NullableUuid.objects.exclude(**{field: lookup}).count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operator,part",
+    [
+        ("contains", "9abc"),
+        ("contains", "5678-9abc"),
+        ("icontains", "9ABC-DEF0"),
+        ("startswith", "12345678"),
+        ("istartswith", "12345678-9ABC"),
+    ],
+)
+@pytest.mark.parametrize("field", ["u_hex", "u_str"])
+async def test_uuid_like_filters_match_the_stored_form(field, operator, part):
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            value = uuid.UUID("12345678-9abc-def0-1234-56789abcdef0")
+            await NullableUuid.objects.create(name="a", **{field: value})
+            await NullableUuid.objects.create(name="b", **{field: uuid.uuid4()})
+            lookup = {f"{field}__{operator}": part}
+            loaded = await NullableUuid.objects.filter(**lookup).all()
+            assert [row.name for row in loaded] == ["a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["u_hex", "u_str"])
+async def test_uuid_filter_rejects_a_string_that_is_no_uuid(field):
+    async with base_ormar_config.database:
+        with pytest.raises(ValueError):
+            await NullableUuid.objects.filter(**{field: "nope"}).count()
 
 
 @pytest.mark.asyncio
