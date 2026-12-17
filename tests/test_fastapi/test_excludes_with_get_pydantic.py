@@ -112,7 +112,10 @@ async def test_read_main():
         assert self_ref.id == 3
         assert self_ref.name == "test3"
         assert self_ref.parent is None
-        assert self_ref.children[0].model_dump() == {"id": 4}
+        assert self_ref.children[0].model_dump() == {
+            "id": 4,
+            "parent": {"id": 3, "name": "test3"},
+        }
 
         response = await client.get("/selfrefs/3/")
         assert response.status_code == 200

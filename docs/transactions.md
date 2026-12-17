@@ -105,6 +105,12 @@ async def create_multiple_authors_with_books():
             # book1 was rolled back
 ```
 
+!!!note
+    Inside a transaction the queries of an `iterate()` loop run on the transaction's connection, the one the loop is still reading.
+    On MySQL that makes the loop raise `IterateInterruptedError`.
+    Outside a transaction they run on other connections and commit at once.
+    See [iterate](queries/read.md#iterate).
+
 ## Force Rollback for Testing
 
 Transactions can be extremely useful during testing when you can apply force rollback
@@ -328,6 +334,11 @@ async with database.transaction():
     A `"commit"` or `"rollback"` event listener of the engine must not run SQL on the
     transaction's connection: the commit holds the connection, so the listener's statement
     would wait for it forever.
+
+!!!note
+    `iterate()` outside a transaction runs on `database.iterate_engine`, a second engine
+    with its own pool, not on `database.engine`.
+    Attach engine event listeners to both, see [Database Connection](models/index.md#database-connection).
 
 ## Transaction Context Management
 

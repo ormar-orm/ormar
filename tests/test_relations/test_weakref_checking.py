@@ -53,19 +53,21 @@ def test_json_serialization_skips_collected_reverse_children():
 
     dumped = Band.__pydantic_serializer__.to_python(band, mode="json")
 
-    assert dumped == {"id": 1, "name": "Band", "artists": None}
+    assert dumped == {"id": 1, "name": "Band", "artists": []}
 
 
 def test_pop_of_collected_child_keeps_cache_of_the_others():
     band = Band(id=1, name="Band")
     Artist(id=1, name="Artist 1", band=band)
     artist2 = Artist(id=2, name="Artist 2", band=band)
+    artist3 = Artist(id=3, name="Artist 3", band=band)
     gc.collect()
 
-    band.artists.pop(0)
+    popped = band.artists.pop(0)
 
-    assert [artist.name for artist in band.artists] == ["Artist 2"]
-    assert band.artists.index(artist2) == 0
+    assert popped.name == artist2.name
+    assert [artist.name for artist in band.artists] == ["Artist 3"]
+    assert band.artists.index(artist3) == 0
 
 
 def test_reverse_children_of_dropped_parent_are_freed_without_gc_collect():

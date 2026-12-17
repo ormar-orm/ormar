@@ -90,6 +90,15 @@ class SignalDefinitionError(AsyncOrmException):
     pass
 
 
+class IterateInterruptedError(AsyncOrmException):
+    """
+    Raised by ``QuerySet.iterate()`` on MySQL when another statement on its
+    connection dropped the rows it had not read yet.
+    """
+
+    pass
+
+
 class ModelListEmptyError(AsyncOrmException):
     """
     Raised for objects is empty when bulk_update

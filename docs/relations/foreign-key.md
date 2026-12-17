@@ -36,7 +36,69 @@ The list object taken before, e.g. `courses = department.courses` or the list in
 
 Serializing or pickling the department (`model_dump()`, `model_dump_json()`, `TypeAdapter`, a FastAPI `response_model`, `pickle.dumps(department)`) counts as a read of `department.courses` too, so a list taken before a course moved is a detached copy afterwards.
 
+A course set with `course.department = department` is listed by the department weakly, so the department does not keep the course alive. Once the course is freed, reading `department.courses` or serializing the department leaves it out.
+
+```python
+course.department = department
+del course
+department.courses  # -> []
+```
+
+A list object taken before the course was freed, e.g. `courses = department.courses`, keeps its entry, which raises `ReferenceError` when read, as it keeps a course that moved out. Once `department.courses` is read again, that list is a detached copy, as for a moved course: later edits to it, e.g. `courses.append(other_course)`, do not reach `department.courses`. Read `department.courses` again instead of keeping the list.
+
+A course put into another department's list by hand, e.g. `other.courses.append(department.courses[0])`, leaves that list too once it is freed.
+
+!!!note "Known limitation"
+    `department.courses` lists each course row once, by primary key. If two separate objects
+    stand for the same course row and both are linked to the department, the list keeps only
+    the first one. Once that object is freed, the course is gone from `department.courses`,
+    although the other object still points at the department:
+
+    ```python
+    course = await Course.objects.get(id=1)
+    same_course = await Course.objects.get(id=1)  # a second object for the same row
+    course.department = department
+    same_course.department = department
+    del course
+    department.courses  # [] - same_course.department is still department
+    ```
+
+    Link one object per row, or load the list again with `await department.courses.all()`.
+
 A course the department lists, e.g. after `Department(courses=[course])` or `select_related("courses")`, refers back to the department weakly, so holding only the course does not keep the department alive. Once the department is gone, `course.department` reads a pk-only `Department` with the key the department had last, like a course loaded without `select_related()`, and `update()` keeps the foreign key. A copy of the course made with `copy.copy()` or `model_copy()` holds the department itself.
+
+Setting `course.department = department` again for a course the department lists keeps it that way: the department holds the course, and `course.department` refers back weakly. Only a different department makes the course hold its department.
+
+A course set with `course.department = department` and then put into `department.courses` by hand (`append()`, `insert()`, `extend()`, `+=`, item assignment), or added with `await department.courses.add(course)`, is held by the department from then on, and `course.department` refers back weakly. A course the department lists already is not listed twice by `append()`, `insert()`, `extend()` or `+=`.
+
+```python
+course.department = department
+department.courses.append(course)
+len(department.courses)  # -> 1
+del course
+len(department.courses)  # -> 1, the department holds the course
+```
+
+Dropping the department instead turns `course.department` into a pk-only `Department`, as for a course the department lists from the start.
+
+```python
+course.department = department
+department.courses.append(course)
+del department
+course.department  # -> Department(id=1), pk-only
+```
+
+A course given to the department by its key, e.g. `Department(courses=[{"id": 2}])` or `Department(courses=[2])`, is a pk-only `Course` that refers to the department. While the department is alive, dumping and pickling the course keep it, nested as a full course dumps it:
+
+```python
+department = Department(id=1, name="Science", courses=[{"id": 2}])
+department.courses[0].model_dump()
+# {"id": 2, "department": {"id": 1, "name": "Science"}}
+```
+
+Once the department is freed, only its key is kept: `{"id": 2, "department": {"id": 1}}`.
+
+A required relation of a pk-only model that was not given holds a placeholder keyed with `-1`. The placeholder is left out of `model_dump()`, `model_dump_json()` and pickling, and is `null` in `TypeAdapter` and a FastAPI `response_model`.
 
 ### Skipping reverse relation
 
@@ -156,6 +218,8 @@ But if you want to clear the relation and delete the child at the same time you 
 # this will not only clear the relation 
 # but also delete related course from db
 await department.courses.remove(course, keep_reversed=False)
+course.department  # None
+course.saved  # False
 ```
 
 ### clear
@@ -169,11 +233,20 @@ Like with remove, by default, `clear()` nulls the ForeigKey column on child mode
 await department.courses.clear()
 ```
 
+The courses already loaded in `department.courses` no longer point at the department.
+
+```python
+await department.courses.clear()
+course.department  # None
+```
+
 If you want to remove the children altogether from the database, set `keep_reversed=False`
 
 ```python
 # deletes from db all courses related to this department 
 await department.courses.clear(keep_reversed=False)
+course.department  # None
+course.saved  # False
 ```
 
 ### Editing the list by hand

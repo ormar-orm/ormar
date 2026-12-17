@@ -63,3 +63,23 @@ async def test_uuid_fk():
             )
             await Token.objects.create(text="AAAA", user=user)
             await Token.objects.order_by("-created_at").all()
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda key: Token(text="AAAA", user=str(key)), id="init"),
+        pytest.param(
+            lambda key: Token.model_validate_json(
+                f'{{"text": "AAAA", "user": "{key}"}}'
+            ),
+            id="json",
+        ),
+    ],
+)
+def test_uuid_key_given_as_string(build):
+    key = uuid.uuid4()
+
+    user = build(key).user
+
+    assert (user.pk, user.__pk_only__) == (key, True)

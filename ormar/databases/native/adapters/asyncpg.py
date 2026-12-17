@@ -118,7 +118,7 @@ class AsyncpgAdapter(DriverAdapter):
 
     async def stream(
         self, raw: Any, bound: BoundStatement, batch_size: int
-    ) -> AsyncGenerator[Dict[str, Any], None]:
+    ) -> AsyncGenerator[List[Dict[str, Any]], None]:
         """
         Stream rows through a PostgreSQL server-side cursor, fetching
         ``batch_size`` rows at a time; PostgreSQL only allows such cursors
@@ -134,8 +134,8 @@ class AsyncpgAdapter(DriverAdapter):
         :type bound: BoundStatement
         :param batch_size: rows fetched per round trip
         :type batch_size: int
-        :return: rows keyed by result label
-        :rtype: AsyncGenerator[Dict[str, Any], None]
+        :return: batches of rows keyed by result label
+        :rtype: AsyncGenerator[List[Dict[str, Any]], None]
         """
         driver = raw.driver_connection
         async with execute_mutex(raw=raw):
@@ -146,8 +146,7 @@ class AsyncpgAdapter(DriverAdapter):
                 rows = await cursor.fetch(n=batch_size)
             if not rows:
                 return
-            for row in rows:
-                yield row_to_dict(plan=bound.plan, values=row)
+            yield [row_to_dict(plan=bound.plan, values=row) for row in rows]
 
     async def start_transaction(self, sa_connection: AsyncConnection) -> None:
         """

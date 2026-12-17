@@ -21,6 +21,10 @@ The checks:
   never raises ``ReferenceError``
 - an exempt one-sided link (see ``check_relations``) still exists
 
+``strong_links_both_ways`` finds two instances holding each other strongly
+through the two sides of one link, which only the cyclic garbage collector
+frees once they are dropped.
+
 ``stored_key_mismatches`` compares the foreign keys of saved instances with
 their database rows.
 
@@ -34,7 +38,7 @@ from typing import Any, Iterable, NamedTuple, cast
 import ormar
 from ormar.fields import ForeignKeyField
 from ormar.relations.relation_proxy import RelationProxy
-from ormar.relations.utils import is_dead_proxy, referent
+from ormar.relations.utils import is_dead_proxy, is_proxy, referent
 
 
 class RowKey(NamedTuple):
@@ -150,6 +154,46 @@ def held_models(model: ormar.Model, relation_name: str) -> list[ormar.Model]:
     return [related for related in live if related is not None]
 
 
+def strong_links_both_ways(models: Iterable[ormar.Model]) -> set[Edge]:
+    """
+    Links between two of the given instances that each holds strongly, so the
+    pair is a reference cycle. An instance linked to itself (a node that is
+    its own parent) is a cycle of the data and is not reported.
+
+    :param models: instances to check
+    :type models: Iterable[ormar.Model]
+    :return: the links, once from each side
+    :rtype: set[Edge]
+    """
+    checked = list(models)
+    checked_ids = {id(model) for model in checked}
+    links: set[Edge] = set()
+    for model in checked:
+        fields = model.ormar_config.model_fields
+        for relation_name in model.extract_related_names():
+            back_name = fields[relation_name].get_related_name()
+            links.update(
+                Edge(
+                    source=row_key(model=model),
+                    field_name=relation_name,
+                    back_name=back_name,
+                    target=row_key(model=related),
+                )
+                for related in strongly_held_models(
+                    model=model, relation_name=relation_name
+                )
+                if related is not model
+                and id(related) in checked_ids
+                and any(
+                    held is model
+                    for held in strongly_held_models(
+                        model=related, relation_name=back_name
+                    )
+                )
+            )
+    return links
+
+
 def reachable_models(roots: Iterable[ormar.Model]) -> list[ormar.Model]:
     """
     Every live instance reachable from the roots through registered
@@ -187,6 +231,59 @@ def graph_edges(roots: Iterable[ormar.Model]) -> frozenset[Edge]:
         edge
         for model in reachable_models(roots=roots)
         for edge in model_edges(model=model)
+    )
+
+
+def strongly_held_models(model: ormar.Model, relation_name: str) -> list[ormar.Model]:
+    """
+    :param model: model instance
+    :type model: ormar.Model
+    :param relation_name: name of the relation
+    :type relation_name: str
+    :return: models one relation of an instance holds by strong references,
+        which keep them alive; weak proxies are left out
+    :rtype: list[ormar.Model]
+    """
+    stored = stored_value(model=model, relation_name=relation_name)
+    if stored is None or is_proxy(stored):
+        return []
+    entries = list(list.__iter__(stored)) if isinstance(stored, list) else [stored]
+    return [entry for entry in entries if not is_proxy(entry)]
+
+
+def surviving_edges(roots: Iterable[ormar.Model]) -> frozenset[Edge]:
+    """
+    Links left once the garbage is collected while only the roots are held:
+    the links between the instances the roots reach through strong
+    references, as a model listed only through weak proxies is freed.
+
+    :param roots: instances to start from
+    :type roots: Iterable[ormar.Model]
+    :return: links that survive between the instances kept alive
+    :rtype: frozenset[Edge]
+    """
+    alive: dict[int, ormar.Model] = {}
+    pending = list(roots)
+    while pending:
+        model = pending.pop()
+        if id(model) not in alive:
+            alive[id(model)] = model
+            pending.extend(
+                related
+                for relation_name in model._orm._relations
+                for related in strongly_held_models(
+                    model=model, relation_name=relation_name
+                )
+            )
+    return frozenset(
+        edge
+        for model in alive.values()
+        for edge in model_edges(model=model)
+        if any(
+            row_key(model=related) == edge.target
+            for related in held_models(model=model, relation_name=edge.field_name)
+            if id(related) in alive
+        )
     )
 
 

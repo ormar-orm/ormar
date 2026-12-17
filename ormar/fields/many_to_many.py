@@ -12,9 +12,9 @@ import ormar  # noqa: I100
 from ormar.fields import BaseField
 from ormar.fields.foreign_key import (
     ForeignKeyField,
+    populate_fk_params_based_on_to_model,
     validate_not_allowed_fields,
 )
-from ormar.fields.key_only import key_only_model_type
 from ormar.fields.link import RelationLink
 from ormar.fields.relation_kind import MANY_TO_MANY, RelationKind
 
@@ -30,32 +30,25 @@ def populate_m2m_params_based_on_to_model(
 ) -> tuple[Any, Any, Any]:
     """
     Based on target to model to which relation leads to populates the type of the
-    pydantic field to use and type of the target column field.
+    pydantic field to use and type of the target column field. The field takes
+    what a foreign key to the model takes (the model, its key or its key-only
+    model) or a list of those, as a reverse foreign key does.
 
     :param to: target related ormar Model
     :type to: Model class
     :param nullable: marks field as optional/ required
     :type nullable: bool
-    :return: tuple[list, Any]
-    :rtype: tuple with target pydantic type and target col type
+    :return: pydantic type, target column type and key-only model
+    :rtype: tuple[Any, Any, Any]
     """
-    key = to.ormar_config.pk
-    to_field = to.ormar_config.model_fields[key.fields[0]]
-    pk_only_model = key_only_model_type(target=to, fields=key.fields)
-    base_type = Union[  # type: ignore
-        key.python_type(),  # type: ignore
-        to,  # type: ignore
-        pk_only_model,  # type: ignore
-        list[to],  # type: ignore
-        list[pk_only_model],  # type: ignore
-    ]
-    __type__ = (
-        base_type  # type: ignore
-        if not nullable
-        else Optional[base_type]  # type: ignore
+    params = populate_fk_params_based_on_to_model(to=to, nullable=False, virtual=False)
+    related = params.annotation
+    annotation = Union[related, list[related]]  # type: ignore[valid-type]
+    return (
+        annotation if not nullable else Optional[annotation],
+        params.column_type,
+        params.key_only_model,
     )
-    column_type = to_field.column_type
-    return __type__, column_type, pk_only_model
 
 
 @overload

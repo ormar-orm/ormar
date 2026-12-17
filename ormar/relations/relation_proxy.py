@@ -1,6 +1,16 @@
 import copy
 import operator
-from typing import TYPE_CHECKING, Any, Callable, Generic, Iterable, Optional, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Generic,
+    Iterable,
+    Optional,
+    TypeVar,
+    cast,
+)
+from weakref import ProxyTypes
 
 from typing_extensions import Self, SupportsIndex
 
@@ -11,12 +21,29 @@ from ormar.relations.utils import is_dead_proxy, is_same_model, referent
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model, RelationType
+    from ormar.fields import ForeignKeyField
     from ormar.models import T
     from ormar.queryset import QuerySet
     from ormar.relations import Relation
     from ormar.relations.pending_entries import PendingEntries
 else:
     T = TypeVar("T", bound="Model")
+
+
+# set of the weak proxy types, for a hashed membership check per entry
+WEAK_PROXY_TYPES = frozenset(ProxyTypes)
+
+
+def unhashable_entry(entry: Any) -> TypeError:
+    """
+    :param entry: entry without a hash added to a relation list
+    :type entry: Any
+    :return: the error to raise for it
+    :rtype: TypeError
+    """
+    return TypeError(
+        f"Relation lists only hold models, got unhashable '{type(entry).__name__}'"
+    )
 
 
 class RelationProxy(Generic[T], list[T]):
@@ -127,21 +154,30 @@ class RelationProxy(Generic[T], list[T]):
         :type item: T
         :raises TypeError: when ``item`` has no hash, the list stays as it was
         """
-        self._check_hashable(entries=(item,))
-        self._append_entry(item=item)
+        entry = self._hand_added_entry(entry=item)
+        try:
+            self._append_entry(item=entry, by_hand=True)
+        except ReferenceError:
+            # a dead entry has no key to index; the next read drops it
+            list.append(self, entry)
         self._hand_edited(before=None)
 
-    def _append_entry(self, item: Any) -> None:
+    def _append_entry(self, item: Any, by_hand: bool = False) -> None:
         """
         Appends the entry of a child to the list and gives its row a key when
         the row is not listed yet. Used by the relation itself; ``append`` is
-        the same edit made by hand.
+        the same edit made by hand, which appends nothing for a linked child
+        the list lists already (see ``_take_linked``).
 
         :param item: model, or weak proxy to one, to list
         :type item: Any
+        :param by_hand: whether the entry is appended by hand
+        :type by_hand: bool
         """
         position = list.__len__(self)
         if self._relation_cache.setdefault(item.__hash__(), position) != position:
+            if by_hand and self._take_linked(child=item):
+                return
             self._may_repeat = True
         list.append(self, item)
 
@@ -156,9 +192,10 @@ class RelationProxy(Generic[T], list[T]):
         :raises TypeError: when an entry has no hash, the list stays as it was
         """
         if isinstance(index, slice):
-            value = self._check_hashable(entries=value)
+            value = self._hand_added(entries=value, take_linked=True)
         else:
-            self._check_hashable(entries=(value,))
+            value = self._hand_added_entry(entry=value)
+            self._take_linked(child=value)
         self._edit(change=lambda: list.__setitem__(self, index, value))
 
     def __delitem__(self, index: Any) -> None:
@@ -180,8 +217,9 @@ class RelationProxy(Generic[T], list[T]):
         :type item: T
         :raises TypeError: when ``item`` has no hash, the list stays as it was
         """
-        self._check_hashable(entries=(item,))
-        self._edit(change=lambda: list.insert(self, index, item))
+        entry = self._hand_added_entry(entry=item)
+        if not self._take_linked(child=entry):
+            self._edit(change=lambda: list.insert(self, index, entry))
 
     def extend(self, items: Iterable["T"]) -> None:
         """
@@ -191,8 +229,11 @@ class RelationProxy(Generic[T], list[T]):
         :type items: Iterable[T]
         :raises TypeError: when an entry has no hash, the list stays as it was
         """
-        entries = self._check_hashable(entries=items)
+        entries = self._hand_added(entries=items, take_linked=False)
+        start = list.__len__(self)
         self._edit(change=lambda: list.extend(self, entries))
+        if self._may_repeat:
+            self._take_relisted(start=start)
 
     def __iadd__(self, items: Iterable["T"]) -> Self:  # type: ignore[override,misc]
         """
@@ -204,8 +245,11 @@ class RelationProxy(Generic[T], list[T]):
         :return: this list
         :rtype: RelationProxy
         """
-        entries = self._check_hashable(entries=items)
+        entries = self._hand_added(entries=items, take_linked=False)
+        start = list.__len__(self)
         self._edit(change=lambda: list.extend(self, entries))
+        if self._may_repeat:
+            self._take_relisted(start=start)
         return self
 
     def __imul__(self, times: SupportsIndex) -> Self:
@@ -239,31 +283,165 @@ class RelationProxy(Generic[T], list[T]):
         """
         self._edit(change=lambda: list.sort(self, key=key, reverse=reverse))
 
-    @staticmethod
-    def _check_hashable(entries: Iterable[Any]) -> list:
+    def _hand_added(self, entries: Iterable[Any], take_linked: bool) -> list:
         """
-        Checks that new entries can be indexed before they are listed, so an
-        entry without a hash (e.g. a dict) raises and leaves the list as it
-        was, instead of failing the re-index of an already changed list.
+        Takes the entries added to the list by hand. Each must have a hash
+        before it is listed, so an entry without one (e.g. a dict) raises and
+        leaves the list as it was, instead of failing the re-index of an
+        already changed list.
+
+        A weak proxy, e.g. ``other.tracks.append(album.tracks[0])``, is
+        listed as a weak entry of this list's relation, so this list drops it
+        too once its model is freed (see ``Relation._weak_entry``); a dead one
+        is noted to leave the list on the next read of the relation.
+
+        With ``take_linked`` a linked child the list lists already is taken
+        by the list (see ``_take_linked``), as slice assignment needs; other
+        edits take them after the change (see ``_take_relisted``).
 
         :param entries: entries to list
         :type entries: Iterable[Any]
+        :param take_linked: take the linked children the list lists already
+        :type take_linked: bool
         :raises TypeError: when an entry has no hash
-        :return: the entries, taken all
+        :return: the entries to list, weak ones of this relation
         :rtype: list
         """
+        # inlined ``_hand_added_entry``: a call per entry slows ``extend`` ~20%
         taken = list(entries)
-        for entry in taken:
+        cache = self._relation_cache
+        # an empty list lists none of the entries
+        check = take_linked and bool(cache)
+        for position, entry in enumerate(taken):
             try:
-                entry.__hash__()
+                key = entry.__hash__()
             except ReferenceError:
+                self._note_dead_entry()
                 continue
             except TypeError:
-                raise TypeError(
-                    "Relation lists only hold models, got unhashable "
-                    f"'{type(entry).__name__}'"
-                ) from None
+                raise unhashable_entry(entry=entry) from None
+            if type(entry) in WEAK_PROXY_TYPES:
+                taken[position] = self._rewrapped(entry=entry)
+            elif check and key in cache:
+                self._take_linked(child=entry)
         return taken
+
+    def _take_relisted(self, start: int) -> None:
+        """
+        Takes the linked children the list listed already and that an edit
+        by hand appended again from ``start`` on (see ``_take_linked``), and
+        removes their appended entries, so each is listed once.
+
+        :param start: position of the first appended entry
+        :type start: int
+        """
+        cache = self._relation_cache
+        relisted = []
+        for position in range(start, list.__len__(self)):
+            entry = list.__getitem__(self, position)
+            if type(entry) in WEAK_PROXY_TYPES:
+                continue
+            if cache.get(entry.__hash__()) != position and self._take_linked(
+                child=entry
+            ):
+                relisted.append(position)
+        if relisted:
+            before = list.copy(self)
+            for position in reversed(relisted):
+                list.__delitem__(self, position)
+            self._reindex(before=before)
+
+    def _hand_added_entry(self, entry: Any) -> Any:
+        """
+        Takes one entry added to the list by hand, as ``_hand_added`` does.
+
+        :param entry: entry to list
+        :type entry: Any
+        :raises TypeError: when the entry has no hash
+        :return: the entry to list, a weak one of this relation
+        :rtype: Any
+        """
+        try:
+            entry.__hash__()
+        except ReferenceError:
+            self._note_dead_entry()
+            return entry
+        except TypeError:
+            raise unhashable_entry(entry=entry) from None
+        if type(entry) in WEAK_PROXY_TYPES:
+            return self._rewrapped(entry=entry)
+        return entry
+
+    def _take_linked(self, child: Any) -> bool:
+        """
+        Makes the list hold ``child``, a linked child it lists already and
+        that is added again by hand (see ``_hold``).
+
+        :param child: entry added by hand
+        :type child: Any
+        :return: whether ``child`` was listed, so the edit lists it no more
+        :rtype: bool
+        """
+        owner = referent(value=self._owner)
+        if owner is None or type(child) in WEAK_PROXY_TYPES:
+            return False
+        index = self._relation_cache.get(child.__hash__())
+        if (
+            index is None
+            or referent(value=list.__getitem__(self, index)) is not child
+            or referent(
+                value=getattr(child, "__dict__", {}).get(self.related_field_name)
+            )
+            is not owner
+        ):
+            return False
+        self._hold(child=child, owner=owner)
+        return True
+
+    def _hold(self, child: "T", owner: "Model") -> None:
+        """
+        Registers the link of ``child`` from the owner's side, as
+        ``album.tracks = [track]`` does: the list holds ``child`` (a weak entry
+        of it becomes strong) and its foreign key refers back weakly.
+
+        :param child: child linked to the owner
+        :type child: T
+        :param owner: the owner of the list
+        :type owner: Model
+        """
+        owner._orm.add(
+            parent=child,
+            child=owner,
+            field=cast(
+                "ForeignKeyField", owner.ormar_config.model_fields[self.field_name]
+            ),
+        )
+
+    def _note_dead_entry(self) -> None:
+        """
+        Notes a dead weak proxy added by hand, so the next read of the
+        relation drops it, as it drops its own dead weak entries; nothing is
+        noted for a list the relation no longer uses, or once it is gone.
+        """
+        try:
+            relation = self.relation
+            if relation.related_models is self:
+                relation._pending_entries().add_dead()
+        except ReferenceError:
+            pass
+
+    def _rewrapped(self, entry: Any) -> Any:
+        """
+        :param entry: live weak proxy added by hand
+        :type entry: Any
+        :return: a weak entry of this list's relation for the model of
+            ``entry``, or ``entry`` when the relation is gone
+        :rtype: Any
+        """
+        try:
+            return self.relation._weak_entry(model=referent(value=entry))
+        except ReferenceError:
+            return entry
 
     def _edit(self, change: Callable[[], Any]) -> None:
         """
@@ -555,16 +733,13 @@ class RelationProxy(Generic[T], list[T]):
         Looks up the position of the entry listed under the key of ``item`` in
         the index cache, in O(1).
 
-        :param item: model, or weak proxy to one, to look for
+        :param item: model, or live weak proxy to one, to look for
         :type item: Any
         :return: position of the entry of the row of ``item``, or None when
-            the row is not listed (or ``item`` is a dead weak proxy)
+            the row is not listed
         :rtype: Optional[int]
         """
-        try:
-            return self._relation_cache.get(item.__hash__())
-        except ReferenceError:
-            return None
+        return self._relation_cache.get(item.__hash__())
 
     def index(self, item: T, *args: Any) -> int:
         """
@@ -754,7 +929,11 @@ class RelationProxy(Generic[T], list[T]):
         return list, (self.__copy__(),)
 
     def _clear(self) -> None:
+        """
+        Empties the list and its index; an empty list lists no row twice.
+        """
         self._relation_cache.clear()
+        self._may_repeat = False
         super().clear()
 
     def _initialize_queryset(self) -> None:
@@ -865,14 +1044,12 @@ class RelationProxy(Generic[T], list[T]):
         self._pop_entry(index=self._relation_cache[item.__hash__()])
 
         relation_name = self.related_field_name
-        relation = item._orm._get(relation_name)
-        # if relation is None:  # pragma nocover
-        #     raise ValueError(
-        #         f"{self._owner.get_name()} does not have relation {relation_name}"
-        #     )
-        if relation:
-            relation.remove(self._owner)
-        self.relation.remove(item)
+        if self.type_ == ormar.RelationType.MULTIPLE:
+            item._orm.remove(name=relation_name, child=self._owner)
+        else:
+            # the foreign key may hold another instance of the owner row
+            item._orm.detach(name=relation_name)
+        self.relation.remove(child=item)
         if self.type_ != ormar.RelationType.MULTIPLE:
             if keep_reversed:
                 setattr(item, relation_name, None)
@@ -919,6 +1096,7 @@ class RelationProxy(Generic[T], list[T]):
             # marks the child as unsaved
             check_exists = not item.saved
             setattr(item, relation_name, self._owner)
+            self._hold(child=item, owner=referent(value=self._owner))
             await item.upsert(__force_save__=check_exists)
         await self._owner.signals.post_relation_add.send(
             sender=self._owner.__class__,
