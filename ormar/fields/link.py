@@ -65,6 +65,19 @@ def key_parts(value: Any, size: int) -> tuple[Any, ...]:
     return (value,) if size == 1 else tuple(value)
 
 
+def key_from_json(value: Any) -> Any:
+    """
+    A key of several columns given as a JSON list becomes the tuple a key
+    of several columns is; other values are returned unchanged.
+
+    :param value: key value as passed
+    :type value: Any
+    :return: the key value
+    :rtype: Any
+    """
+    return tuple(value) if value.__class__ is list else value
+
+
 ColumnReader = Callable[[Any], Any]
 
 

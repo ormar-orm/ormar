@@ -28,6 +28,7 @@ from ormar.fields.link import (
     ColumnPair,
     RelationLink,
     column_value,
+    key_from_json,
     key_parts,
     qualified_fk_reference,
 )
@@ -98,7 +99,10 @@ def populate_fk_params_based_on_to_model(
 ) -> FkParams:
     """
     Based on target to model to which relation leads to populates the type of the
-    pydantic field to use and the type of the referencing column.
+    pydantic field to use and the type of the referencing column. The field takes
+    the related model, its key or its key-only model, in this order: pydantic
+    tries the arms in order until one matches exactly, and related models are
+    the most common value.
 
     :param to: target related ormar Model
     :type to: Model class
@@ -127,9 +131,9 @@ def populate_fk_params_based_on_to_model(
     target_field = to.ormar_config.model_fields[target_fields[0]]
     key_only_model = key_only_model_type(target=to, fields=target_fields)
     annotation = (
-        Union[value_type, to, key_only_model]
+        Union[to, value_type, key_only_model]
         if not nullable
-        else Optional[Union[value_type, to, key_only_model]]
+        else Optional[Union[to, value_type, key_only_model]]
     )
     return FkParams(
         annotation=annotation,
@@ -863,8 +867,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         return [
             self.expand_relationship(  # type: ignore
-                # a key of several columns given as a JSON list
-                value=tuple(val) if val.__class__ is list else val,
+                value=key_from_json(value=val),
                 child=child,
                 to_register=to_register,
             )
@@ -921,20 +924,18 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :return: (if needed) registered Model
         :rtype: Model
         """
-        key_only_model = None
         if self.is_key_only_dict(value=value):
             key_only_model = self.to_key_only(**value)
-            model = cast(
-                "Model",
-                self.to._internal_construct(_pk_only=True, _excluded=None, **value),
-            )
-        else:
-            model = self.to(
-                **self.with_required_back_reference(value=value, parent=child)
-            )
+            if to_register:
+                model = self.to._internal_construct(
+                    _pk_only=True, _excluded=None, **value
+                )
+                self.register_relation(model=cast("Model", model), child=child)
+            return key_only_model
+        model = self.to(**self.with_required_back_reference(value=value, parent=child))
         if to_register:
             self.register_relation(model=model, child=child)
-        return key_only_model if key_only_model is not None else model
+        return model
 
     def with_required_back_reference(self, value: dict, parent: "Model") -> dict:
         """
@@ -1056,9 +1057,22 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         if isinstance(value, self.to_key_only):
             values = {field: getattr(value, field) for field in self.target_fields()}
-            return key_only_instance(target=self.to, values=values)
+        else:
+            values = self.target_values(value=self.checked_key(value=value))
+        return key_only_instance(target=self.to, values=values)
+
+    def checked_key(self, value: Any) -> Any:
+        """
+        Checks that a raw key matches the type of the referenced field(s).
+
+        :param value: value of a related pk / fk column
+        :type value: Any
+        :raises RelationshipInstanceError: if value does not match the pk type
+        :return: the key, a string converted for a UUID key
+        :rtype: Any
+        """
         value_type = self.target_value_type()
-        if value_type == uuid.UUID and isinstance(value, str):  # pragma: nocover
+        if value_type == uuid.UUID and isinstance(value, str):
             value = uuid.UUID(value)
         if not isinstance(value, value_type):
             raise RelationshipInstanceError(
@@ -1066,7 +1080,59 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
                 f"is of type {value_type} "
                 f"while {type(value)} passed as a parameter."
             )
-        return key_only_instance(target=self.to, values=self.target_values(value=value))
+        return value
+
+    def value_to_validate(
+        self, value: Any, child: Union["Model", "NewBaseModel"]
+    ) -> Any:
+        """
+        Turns a value passed for the relation into the one pydantic validates
+        before the relation is registered. A key of the related model is
+        validated as the key itself (each key of a list for a relation to many
+        models), so the related model and its validators are not involved;
+        registration builds the key-only related models afterwards. Models,
+        dicts and relation lists are expanded into related models (a dict
+        holding only the key into the key-only model of the field).
+
+        :param value: value passed for the relation
+        :type value: Any
+        :param child: model the relation is set on
+        :type child: Union[Model, NewBaseModel]
+        :raises RelationshipInstanceError: if a key does not match the pk type
+        :return: value to validate
+        :rtype: Any
+        """
+        if value.__class__ is list and self.kind.many:
+            return [self.item_to_validate(value=item, child=child) for item in value]
+        return self.item_to_validate(value=value, child=child)
+
+    def item_to_validate(
+        self, value: Any, child: Union["Model", "NewBaseModel"]
+    ) -> Any:
+        """
+        The value pydantic validates for one related model (see
+        ``value_to_validate``): the checked key for a key, the expanded value
+        otherwise.
+
+        :param value: a related model as passed: a key, a dict, a model or
+            a relation list
+        :type value: Any
+        :param child: model the relation is set on
+        :type child: Union[Model, NewBaseModel]
+        :raises RelationshipInstanceError: if a key does not match the pk type
+        :return: value to validate
+        :rtype: Any
+        """
+        value_class = value.__class__
+        if (
+            value is None
+            or value_class is self.to
+            or value_class is dict
+            or value_class is self.to_key_only
+            or value_class.__name__ == "RelationProxy"
+        ):
+            return self.expand_relationship(value=value, child=child, to_register=False)
+        return self.checked_key(value=key_from_json(value=value))
 
     def target_value_of(self, related: Any) -> Any:
         """
@@ -1306,9 +1372,8 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             if to_register:
                 self.register_relation(model=value, child=cast("Model", child))
             return value
-        if value.__class__ is list and self.kind.holds_columns:
-            # a key of several columns given as a JSON list
-            value = tuple(value)
+        if self.kind.holds_columns:
+            value = key_from_json(value=value)
         return self._constructor_dispatch.get(
             value.__class__.__name__, self._construct_model_from_pk
         )(value, child, to_register)

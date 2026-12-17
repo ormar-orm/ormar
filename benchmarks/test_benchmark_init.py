@@ -1,5 +1,6 @@
 import random
 import string
+from typing import Any
 
 import pytest
 
@@ -46,3 +47,23 @@ async def test_initializing_models_with_related_models(aio_benchmark, num_models
     _ = initialize_models_with_related_models(
         author=author, publisher=publisher, num_models=num_models
     )
+
+
+@pytest.mark.parametrize("relation", ["key", "key_dict", "model"])
+async def test_initializing_models_with_related_keys(aio_benchmark, relation: str):
+    @aio_benchmark
+    async def initialize_models_with_related_keys(author: Any, publisher: Any):
+        _ = [
+            Book(author=author, publisher=publisher, title="Title", year=2000)
+            for _ in range(100)
+        ]
+
+    author = await Author(name="Author", score=10).save()
+    publisher = await Publisher(name="Publisher", prestige=3).save()
+    values = {
+        "key": (author.id, publisher.id),
+        "key_dict": ({"id": author.id}, {"id": publisher.id}),
+        "model": (author, publisher),
+    }[relation]
+
+    _ = initialize_models_with_related_keys(author=values[0], publisher=values[1])
