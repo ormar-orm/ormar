@@ -6,7 +6,9 @@
 
 * **Fields with a literal default are NOT NULL** (announced in 0.31.0)
 
-    `not_null_defaults` now defaults to `True`. A field with a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a `String` field) and no explicit `nullable` gets a `NOT NULL DEFAULT ...` column and a non-`Optional` pydantic type. `None` is rejected on init, on assignment and in FastAPI requests, and the OpenAPI schema of the field is no longer nullable. Alembic autogenerate emits `alter_column(..., nullable=False)` for existing columns: backfill their `NULL`s first, see [NOT NULL literal defaults](models/migrations.md#not-null-literal-defaults-not_null_defaults). Keep the old behaviour with `nullable=True` on the field or `not_null_defaults=False` in `OrmarConfig`. The 0.31 `DeprecationWarning` is no longer emitted; `OrmarDefaultChangeSince031` stays importable.
+    `not_null_defaults` now defaults to `True`. A field with a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a `String` field) and no explicit `nullable` gets a `NOT NULL DEFAULT ...` column and a non-`Optional` pydantic type. `None` is rejected on init, on assignment and in FastAPI requests, and the OpenAPI schema of the field is no longer nullable. Alembic autogenerate emits `alter_column(..., nullable=False)` for existing columns: backfill their `NULL`s first, see [NOT NULL literal defaults](models/migrations.md#not-null-literal-defaults-not_null_defaults). Keep the old behaviour with `nullable=True` on the field or `not_null_defaults=False` in `OrmarConfig`; an explicit `not_null_defaults=None` now means `True`. The 0.31 `DeprecationWarning` is no longer emitted; `OrmarDefaultChangeSince031` stays importable.
+
+    The annotation is not read: `x: Optional[int] = ormar.Integer(default=0)` becomes `NOT NULL` too, pass `nullable=True` to keep it nullable. With an explicit `sql_nullable=True` the column stays nullable and only the pydantic type becomes non-`Optional`.
 
     ```python
     is_active: bool = ormar.Boolean(default=False)  # is_active BOOLEAN DEFAULT false NOT NULL

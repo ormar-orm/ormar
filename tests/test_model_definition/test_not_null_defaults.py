@@ -250,6 +250,23 @@ def test_default_config_makes_literal_defaults_not_null_without_a_warning():
     assert not Article.ormar_config.model_fields["ready"].nullable
 
 
+def test_explicit_none_flag_means_true():
+    config = ormar.OrmarConfig(
+        metadata=sqlalchemy.MetaData(),
+        database=base_ormar_config.database,
+        not_null_defaults=None,
+    )
+
+    class Gauge(ormar.Model):
+        ormar_config = config.copy(tablename="gauges")
+
+        id: int = ormar.Integer(primary_key=True)
+        level: int = ormar.Integer(default=0)
+
+    assert not Gauge.ormar_config.model_fields["level"].nullable
+    assert not Gauge.ormar_config.table.columns["level"].nullable
+
+
 def test_old_deprecation_warning_class_stays_importable():
     warning = OrmarDefaultChangeSince031("message")
     assert isinstance(warning, DeprecationWarning)
