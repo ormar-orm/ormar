@@ -6,6 +6,7 @@ import sqlalchemy
 
 import ormar  # noqa: I100, I202
 from ormar.databases.dialects import rules_for
+from ormar.fields.constraints import IndexColumns
 from ormar.fields.link import qualified_fk_reference
 from ormar.models.descriptors import PkDescriptor, RelationDescriptor
 from ormar.models.helpers.pydantic import set_relation_pydantic_field
@@ -546,6 +547,7 @@ def populate_config_sqlalchemy_table_if_required(config: "OrmarConfig") -> None:
     if config.table is None and check_for_null_type_columns_from_forward_refs(
         config=config
     ):
+        validate_partial_indexes(config=config)
         set_constraint_names(config=config)
         # a view gets its own metadata so create_all and Alembic leave it alone
         table = sqlalchemy.Table(
@@ -583,6 +585,32 @@ def index_name_fragment(expression: Any) -> str:
     :rtype: str
     """
     return re.sub(r"[^0-9a-zA-Z]+", "_", str(expression)).strip("_")
+
+
+def validate_partial_indexes(config: "OrmarConfig") -> None:
+    """
+    Rejects a unique ``IndexColumns(where=)`` on a backend without partial
+    indexes (MySQL), where it would become a unique index over all rows.
+    A plain partial index becomes a full index there, with the same results.
+
+    :raises ModelDefinitionError: for a unique partial index on such backend
+    :param config: OrmarConfig of the Model without sqlalchemy table constructed
+    :type config: Model class OrmarConfig
+    """
+    rules = config.database.rules
+    if rules.partial_indexes:
+        return
+    for constraint in config.constraints:
+        if (
+            isinstance(constraint, IndexColumns)
+            and constraint.where is not None
+            and constraint.unique
+        ):
+            raise ormar.ModelDefinitionError(
+                f"{rules.backend_name} has no partial indexes: "
+                f"the unique index of {config.tablename} with where="
+                f"{constraint.where!r} would be unique over all rows"
+            )
 
 
 def set_constraint_names(config: "OrmarConfig") -> None:
