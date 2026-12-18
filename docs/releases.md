@@ -27,6 +27,10 @@
 
 ### 🆕 Features
 
+* **Warning when an annotation disagrees with the field's nullability**
+
+    The annotation of a field does not decide if it is nullable, the field parameters do. A model whose fields are annotated `Optional[T]` / `T | None` but are `NOT NULL`, or annotated `T` but are nullable (e.g. `author: Author = ormar.ForeignKey(Author)`, or a callable default without `nullable=False`), now emits one `OrmarAnnotationNullabilityWarning` (a `UserWarning`, exported from `ormar`) listing them. Nothing else changes. Make them agree by changing the annotation or by passing `nullable=`; a field whose only default is a `server_default` is not reported. See [the annotation does not set nullability](fields/common-parameters.md#the-annotation-does-not-set-nullability).
+
 * **Partial indexes with `IndexColumns(where=)`**
 
     `ormar.IndexColumns("code_hash", unique=True, where="used_at IS NULL")` builds a partial index on PostgreSQL and SQLite from one condition, raw SQL or a SQLAlchemy expression. Before, the condition had to be passed per dialect (`postgresql_where`), and without `sqlite_where` SQLite silently got a unique index over all rows. MySQL has no partial indexes: a unique index with `where` raises `ModelDefinitionError` there, a non-unique one becomes a plain index. See [partial index](models/index.md#partial-index).
@@ -35,6 +39,7 @@
 
 ### 🐛 Fixes
 
+* An encrypted field with `nullable=True, sql_nullable=False` gets a `NOT NULL` column; the column used `nullable` and ignored `sql_nullable`.
 * `load_all(exclude=...)` with an excluded field of a related model that is not nullable, e.g. a literal default under `not_null_defaults=True`, no longer raises `ValidationError`. The related models are attached as the query loaded them instead of being dumped and validated again, so the excluded field reads `None`, as with `exclude_fields()`.
 
     Behaviour change: related models are no longer validated again, as with `get()`, and they keep `saved=True` and the fields set by the load. The reloaded model is marked as saved too, as after `load()`, unless an excluded field with `nullable=False` kept a value of its own; then it keeps the save status it had. `save_related(follow=True)` right after `load_all()` no longer rewrites them, nor re-creates a many to many link deleted in the meantime. A related model reloaded with `exclude="relation__field"` remembers the columns it was loaded without, so its `update()` no longer writes `NULL` into them, nor does `save_related(save_all=True)` into the columns of a through model (the exception named in 0.32.1), and a child removed by hand from a list after `load_all()` is unlinked by `save_related()`; both were forgotten. `load_all(exclude="books")` followed by `save_related(follow=True)` no longer clears the foreign key of the books listed before. `load_all()` of a model with many children is also about 25% faster.
