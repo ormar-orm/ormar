@@ -394,7 +394,10 @@ MySQL would read the new value: keep such fields out of `update_fields` and
     A `conflict_target` can name the columns of a partial unique index
     (`IndexColumns(..., unique=True, where=...)`). Ormar repeats the index condition in
     `ON CONFLICT (code_hash) WHERE used_at IS NULL`, so only rows inside the condition
-    conflict. See [partial index](../models/index.md#partial-index).
+    conflict. A full unique key on the same columns (primary key, `UniqueColumns`, a
+    unique field or a unique index without `where`) is used instead, without a condition.
+    Several partial unique indexes on the target columns raise `QueryDefinitionError`.
+    See [partial index](../models/index.md#partial-index).
 
 !!!note
     SQLite supports `ON CONFLICT` with `RETURNING` from version 3.35.
