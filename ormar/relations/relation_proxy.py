@@ -1534,8 +1534,20 @@ class RelationProxy(Generic[T], list[T]):
                 instance=self._owner,
                 child=item,
                 relation_name=self.field_name,
-                passed_kwargs={},
+                passed_kwargs=self._signal_kwargs(item=item),
             )
+
+    def _signal_kwargs(self, item: "T") -> dict[str, Any]:
+        """
+        :param item: child linked by hand
+        :type item: Model
+        :return: the ``passed_kwargs`` of its relation signals, as ``add()``
+            sends them: the through model fields of a many to many item
+        :rtype: dict[str, Any]
+        """
+        if self.type_ == ormar.RelationType.MULTIPLE:
+            return self.through_values(item=item)
+        return {}
 
     async def _apply_hand_removal(self, edit: PlannedHandEdit, model: Any) -> int:
         """
@@ -1568,9 +1580,10 @@ class RelationProxy(Generic[T], list[T]):
     async def _link_added(self, item: "T", save_all: bool) -> bool:
         """
         Links ``item``, put into the list by hand. A many to many item stored
-        in the database and not changed since is added as by ``add()``, with
-        its through model fields, unless the loop saves it anyway. A key-only
-        reverse child, which the loop skips, gets its foreign key written.
+        in the database and not changed since, or a key-only one, is added as
+        by ``add()``, with its through model fields, unless the loop saves it
+        anyway. A key-only reverse child, which the loop skips, gets its
+        foreign key written.
         Other children are linked in memory, with ``pre_relation_add``, and
         the loop of ``save_related()`` over the list saves them, with their own
         relations first under ``follow=True``.
@@ -1583,11 +1596,9 @@ class RelationProxy(Generic[T], list[T]):
             writes it and ``send_linked`` signals it
         :rtype: bool
         """
-        if (
-            self.type_ == ormar.RelationType.MULTIPLE
-            and item.persisted
-            and item.saved
-            and not save_all
+        if self.type_ == ormar.RelationType.MULTIPLE and (
+            # the loop skips key-only models
+            item.__pk_only__ or (item.persisted and item.saved and not save_all)
         ):
             await self.add(item=item, **self.through_values(item=item))
             return True
@@ -1596,7 +1607,7 @@ class RelationProxy(Generic[T], list[T]):
             instance=self._owner,
             child=item,
             relation_name=self.field_name,
-            passed_kwargs={},
+            passed_kwargs=self._signal_kwargs(item=item),
         )
         if self.type_ == ormar.RelationType.MULTIPLE:
             setattr(self._owner, self.field_name, item)

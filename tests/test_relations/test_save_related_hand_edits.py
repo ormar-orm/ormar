@@ -1221,3 +1221,55 @@ async def test_saved_item_with_through_fields_is_written_once(
     assert await book.save_related(save_all=save_all) == count
 
     assert sorted((note.sort or 0) for note in await Note.objects.all()) == [0, 5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_all", [False, True])
+async def test_key_only_item_appended_gets_its_through_row(database, save_all):
+    book = await loaded_book()
+    field = Book2.ormar_config.model_fields["pages"]
+    book.pages.append(field.construct_key_only_model(value=9))
+    sent = []
+
+    @post_relation_add(Book2)
+    async def after_add(sender, instance, child, relation_name, **kwargs):
+        sent.append(child.id)
+
+    try:
+        await book.save_related(save_all=save_all)
+    finally:
+        Book2.ormar_config.signals.post_relation_add.disconnect(after_add)
+
+    stored = await Book2.objects.select_related("pages").get(id=1)
+    assert [page.id for page in stored.pages] == [1, 9]
+    assert sent == [9]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["through", "save_all"])
+async def test_signals_of_appended_item_carry_its_through_fields(database, change):
+    book = await loaded_book()
+    page = await Page.objects.get(id=9)
+    page.note = {"sort": 7}
+    book.pages.append(page)
+    sent = []
+
+    @pre_relation_add(Book2)
+    async def before_add(
+        sender, instance, child, relation_name, passed_kwargs, **kwargs
+    ):
+        sent.append(("pre", passed_kwargs))
+
+    @post_relation_add(Book2)
+    async def after_add(
+        sender, instance, child, relation_name, passed_kwargs, **kwargs
+    ):
+        sent.append(("post", passed_kwargs))
+
+    try:
+        await book.save_related(save_all=change == "save_all")
+    finally:
+        Book2.ormar_config.signals.pre_relation_add.disconnect(before_add)
+        Book2.ormar_config.signals.post_relation_add.disconnect(after_add)
+
+    assert sent == [("pre", {"sort": 7}), ("post", {"sort": 7})]
