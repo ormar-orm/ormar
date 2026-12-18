@@ -315,7 +315,7 @@ class QuerysetProxy(Generic[T]):
         or not, keep_reversed=False deletes them from database.
         :type keep_reversed: bool
         :raises ModelPersistenceError: when reverse models with a required
-            foreign key would be kept, before anything changes
+            foreign key exist and would be kept, before anything changes
         :return: number of deleted models
         :rtype: int
         """
@@ -327,7 +327,10 @@ class QuerysetProxy(Generic[T]):
             owner_column = self.related_field_name
         kwargs = {owner_column: self._owner}
         if keep_reversed and self.type_ == ormar.RelationType.REVERSE:
-            if not self.related_field.nullable:
+            if (
+                not self.related_field.nullable
+                and await queryset.filter(_exclude=False, **kwargs).exists()
+            ):
                 raise required_key_error(
                     children=f"the {self.to.get_name()} rows",
                     owner_name=self._owner.get_name(),

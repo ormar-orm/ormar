@@ -2440,6 +2440,33 @@ REGRESSION_TRAILS = {
             Step(op_name="save_related", args=(Ref(model_name="Post", pk=1, twin=0),)),
         ],
     ),
+    # an item linked from the other side by a save and then popped by hand
+    # was taken for an item never linked, so the save left it linked
+    "save_related_unlinks_item_linked_from_the_other_side": (
+        DATABASE,
+        [
+            Step(
+                op_name="append",
+                args=(
+                    Ref(model_name="Tag", pk=1, twin=0),
+                    "posts",
+                    "append",
+                    Ref(model_name="Post", pk=1, twin=0),
+                ),
+            ),
+            Step(op_name="save_related", args=(Ref(model_name="Tag", pk=1, twin=0),)),
+            Step(
+                op_name="pop_negative",
+                args=(
+                    Ref(model_name="Post", pk=1, twin=0),
+                    "tags",
+                    "pop_negative",
+                    None,
+                ),
+            ),
+            Step(op_name="save_related", args=(Ref(model_name="Post", pk=1, twin=0),)),
+        ],
+    ),
     "clear_unlinks_many_to_many_items": (
         DATABASE,
         [

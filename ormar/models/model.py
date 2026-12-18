@@ -528,8 +528,9 @@ class Model(ModelRow):
                 for field in post_save
                 if (edited := self._orm.hand_edited_list(name=field.name)) is not None
             ]
-            for edited in edited_lists:
-                await edited.verify_hand_edits()
+            plans = [
+                (edited, await edited.plan_hand_edits()) for edited in edited_lists
+            ]
 
             update_count = await self._update_relation_list(
                 fields_list=pre_save,
@@ -547,8 +548,8 @@ class Model(ModelRow):
                 update_count=update_count,
             )
 
-            for edited in edited_lists:
-                update_count += await edited.save_hand_edits()
+            for edited, plan in plans:
+                update_count += await edited.save_hand_edits(plan=plan)
 
             update_count = await self._update_relation_list(
                 fields_list=post_save,

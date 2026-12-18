@@ -197,7 +197,8 @@ def strong_links_both_ways(models: Iterable[ormar.Model]) -> set[Edge]:
 def reachable_models(roots: Iterable[ormar.Model]) -> list[ormar.Model]:
     """
     Every live instance reachable from the roots through registered
-    relations, through models included, in a stable order: the roots first,
+    relations, through models included, and the children removed by hand
+    that the records of the lists hold, in a stable order: the roots first,
     then relations by name and lists in their order.
 
     :param roots: instances to start from
@@ -212,6 +213,7 @@ def reachable_models(roots: Iterable[ormar.Model]) -> list[ormar.Model]:
         if id(model) in found:
             continue
         found[id(model)] = model
+        pending.extend(removed_by_hand(model=model)[::-1])
         pending.extend(
             related
             for relation_name in sorted(model._orm._relations, reverse=True)
@@ -251,11 +253,30 @@ def strongly_held_models(model: ormar.Model, relation_name: str) -> list[ormar.M
     return [entry for entry in entries if not is_proxy(entry)]
 
 
+def removed_by_hand(model: ormar.Model) -> list[ormar.Model]:
+    """
+    :param model: model instance
+    :type model: ormar.Model
+    :return: the children removed by hand from the relation lists of the
+        instance that the records of the lists hold strongly, until the
+        instance is saved or the lists are loaded again
+    :rtype: list[ormar.Model]
+    """
+    return [
+        removal.entry
+        for relation in model._orm._relations.values()
+        if relation.hand_edits is not None
+        for removal in relation.hand_edits.removed.values()
+        if not is_proxy(removal.entry)
+    ]
+
+
 def surviving_edges(roots: Iterable[ormar.Model]) -> frozenset[Edge]:
     """
     Links left once the garbage is collected while only the roots are held:
     the links between the instances the roots reach through strong
-    references, as a model listed only through weak proxies is freed.
+    references, as a model listed only through weak proxies is freed. The
+    record of a list holds the children removed from it by hand strongly.
 
     :param roots: instances to start from
     :type roots: Iterable[ormar.Model]
@@ -275,6 +296,7 @@ def surviving_edges(roots: Iterable[ormar.Model]) -> frozenset[Edge]:
                     model=model, relation_name=relation_name
                 )
             )
+            pending.extend(removed_by_hand(model=model))
     return frozenset(
         edge
         for model in alive.values()

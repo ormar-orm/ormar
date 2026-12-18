@@ -397,7 +397,6 @@ async def pop_twin_listed_first(album: Album) -> None:
 
 SKIPPED_EDITS = {
     "moved_after_delete": (move_after_delete, {**ALL_LINKED, 1: 2}),
-    "unlinked_in_memory_after_delete": (unlink_in_memory_after_delete, ALL_LINKED),
     "relinked_after_delete": (relink_after_delete, ALL_LINKED),
     "moved_after_append": (move_after_append, {**ALL_LINKED, 9: 2}),
     "row_listed_by_twin": (append_twin_and_delete_listed, ALL_LINKED),
@@ -419,6 +418,40 @@ async def test_save_related_skips_hand_edits_overtaken_since(database, edit_name
 
     assert await stored_tracks() == expected
     assert edited is None or edited.id == 1
+
+
+@pytest.mark.asyncio
+async def test_child_deleted_and_unlinked_in_memory_is_stored_unlinked(database):
+    album = await loaded_album()
+    track = await unlink_in_memory_after_delete(album)
+
+    assert await album.save_related() == 1
+
+    assert await stored_tracks() == {**ALL_LINKED, 1: None}
+    assert track.saved
+
+
+@pytest.mark.asyncio
+async def test_failed_save_unlinks_the_rest_on_retry(database):
+    @pre_update(Track)
+    async def fail_once(sender, instance, **kwargs):
+        if instance.id == 2 and not failed:
+            failed.append(instance.id)
+            raise RuntimeError("update fails")
+
+    failed: list = []
+    try:
+        album = await loaded_album()
+        kept = album.tracks[0:2]
+        del album.tracks[0:2]
+        with pytest.raises(RuntimeError):
+            await album.save_related()
+        assert await album.save_related() == 1
+    finally:
+        Track.ormar_config.signals.pre_update.disconnect(fail_once)
+
+    assert await stored_tracks() == {**ALL_LINKED, 1: None, 2: None}
+    assert [track.album for track in kept] == [None, None]
 
 
 @pytest.mark.asyncio
@@ -539,17 +572,16 @@ async def test_dropped_child_appended_by_hand_is_skipped(database):
 @pytest.mark.asyncio
 async def test_dropped_many_to_many_item_is_unlinked_by_its_key(database):
     post = await loaded_post()
-    tag = await tag_9()
+    tag = post.tags[0]
+    del post.tags[0]
     post.tags.append(weakref.proxy(tag))
-    await post.save_related()
-    assert await stored_tags() == [1, 2, 3, 9]
     post.tags.pop(-1)
     del tag
     gc.collect()
 
     assert await post.save_related() == 1
 
-    assert await stored_tags() == [1, 2, 3]
+    assert await stored_tags() == [2, 3]
 
 
 @pytest.mark.asyncio
@@ -811,16 +843,16 @@ RecordEdit = Callable[[HandEdits, FakeModel], None]
 
 def stale_removal(record: HandEdits, model: FakeModel) -> None:
     record.removed[id(model)] = HandRemoval(
-        entry=weakref.proxy(FakeModel()), row_key=0, pk=None
+        entry=weakref.proxy(FakeModel()), linked=True, row_key=0, pk=None
     )
-    record.note_added(model=model, parent_values=None)
+    record.note_added(model=model, entry=model, parent_values=None)
 
 
 def stale_addition(record: HandEdits, model: FakeModel) -> None:
     record.added[id(model)] = HandAddition(
         entry=weakref.proxy(FakeModel()), parent_values=None
     )
-    record.note_removed(model=model)
+    record.note_removed(model=model, entry=model, linked=True)
 
 
 @pytest.mark.parametrize(
@@ -859,3 +891,254 @@ def test_hand_edits_keep_no_model_alive():
         assert attached_ref() is None
     finally:
         gc.enable()
+
+
+class Label(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="hand_labels")
+
+    id: int = ormar.Integer(primary_key=True)
+
+
+class Song(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="hand_songs")
+
+    id: int = ormar.Integer(primary_key=True)
+    album: Optional[Album] = ormar.ForeignKey(Album, related_name="songs")
+    label: Optional[Label] = ormar.ForeignKey(Label, related_name="songs")
+
+
+class Note(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="hand_notes")
+
+    id: int = ormar.Integer(primary_key=True)
+    sort: Optional[int] = ormar.Integer(nullable=True)
+
+
+class Page(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="hand_pages")
+
+    id: int = ormar.Integer(primary_key=True)
+
+
+class Book2(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="hand_books2")
+
+    id: int = ormar.Integer(primary_key=True)
+    pages = ormar.ManyToMany(Page, related_name="books", through=Note)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_all", [False, True])
+async def test_new_child_with_new_parent_is_saved_with_follow(database, save_all):
+    album = await Album(id=1).save()
+    album = await Album.objects.select_related("songs").get(id=1)
+    album.songs.append(Song(id=20, label=Label(id=7)))
+
+    await album.save_related(follow=True, save_all=save_all)
+
+    song = await Song.objects.select_related("label").get(id=20)
+    assert (song.album.id, song.label.id) == (1, 7)
+
+
+@pytest.mark.asyncio
+async def test_saved_child_appended_is_written_once_with_save_all(database):
+    album = await loaded_album()
+    updates = []
+
+    @pre_update(Track)
+    async def count_updates(sender, instance, **kwargs):
+        updates.append(instance.id)
+
+    try:
+        album.tracks.append(await track_9())
+        assert await album.save_related(save_all=True) == 5
+    finally:
+        Track.ormar_config.signals.pre_update.disconnect(count_updates)
+
+    assert sorted(updates) == [1, 2, 3, 9]
+    assert (await stored_tracks())[9] == 1
+
+
+async def loaded_book() -> Book2:
+    """
+    :return: book 1 loaded with page 1; page 9 is saved without books
+    :rtype: Book2
+    """
+    book = await Book2(id=1).save()
+    await book.pages.add(await Page(id=1).save())
+    await Page(id=9).save()
+    return await Book2.objects.select_related("pages").get(id=1)
+
+
+async def new_page() -> Page:
+    return Page(id=20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("load_page", [new_page, lambda: Page.objects.get(id=9)])
+@pytest.mark.parametrize(
+    "follow, save_all", [(False, False), (False, True), (True, False)]
+)
+async def test_through_fields_of_appended_item_are_saved(
+    database, load_page, follow, save_all
+):
+    book = await loaded_book()
+    page = await load_page()
+    page.note = {"sort": 5}
+    book.pages.append(page)
+
+    await book.save_related(follow=follow, save_all=save_all)
+
+    sorts = sorted((note.sort or 0) for note in await Note.objects.all())
+    assert sorts == [0, 5]
+    assert [listed.id for listed in page.books] == [1]
+
+
+@pytest.mark.asyncio
+async def test_through_fields_of_listed_item_are_saved_with_save_all(database):
+    book = await loaded_book()
+    book.pages[0].note = {"sort": 5}
+
+    await book.save_related(save_all=True)
+
+    assert [note.sort for note in await Note.objects.all()] == [5]
+
+
+@pytest.mark.asyncio
+async def test_clear_of_required_key_with_no_rows_does_nothing(database):
+    await loaded_shelf()
+    shelf = await Shelf.objects.select_related("books").get(id=2)
+
+    assert await shelf.books.clear() == 0
+
+
+@pytest.mark.asyncio
+async def test_child_moved_by_hand_between_required_lists_saves_destination_first(
+    database,
+):
+    shelf = await loaded_shelf()
+    other = await Shelf.objects.select_related("books").get(id=2)
+    book = shelf.books[0]
+    del shelf.books[0]
+    other.books.append(book)
+
+    await other.save_related()
+    await shelf.save_related()
+
+    assert await stored_books() == {1: 2, 2: 1}
+
+
+@pytest.mark.asyncio
+async def test_loaded_child_removed_by_hand_gets_signals(database):
+    sent = []
+
+    @post_relation_remove(Album)
+    async def after_remove(sender, instance, child, relation_name, **kwargs):
+        sent.append(child.id)
+
+    try:
+        album = await loaded_album()
+        del album.tracks[0]
+        gc.collect()
+        await album.save_related()
+    finally:
+        Album.ormar_config.signals.post_relation_remove.disconnect(after_remove)
+
+    assert sent == [1]
+
+
+def test_child_linked_again_is_held_by_the_list():
+    gc.disable()
+    try:
+        album = Album(id=1, tracks=[Track(id=1)])
+        track = album.tracks[0]
+        del album.tracks[0]
+        track.album = album
+
+        assert list.__getitem__(album.tracks, 0) is track
+        assert type(track.__dict__["album"]) is weakref.ProxyType
+        assert album._orm._relations["tracks"].hand_edits.removed == {}
+        owner = weakref.ref(album)
+        del album
+        assert owner() is None
+    finally:
+        gc.enable()
+
+
+@pytest.mark.asyncio
+async def test_key_only_child_appended_gets_its_key_written(database):
+    album = await loaded_album()
+    field = Album.ormar_config.model_fields["tracks"]
+    album.tracks.append(field.construct_key_only_model(value=9))
+
+    assert await album.save_related() == 1
+
+    assert (await stored_tracks())[9] == 1
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda tracks: tracks.__delitem__(10),
+        lambda tracks: tracks.__setitem__(10, Track(id=10)),
+        lambda tracks: tracks.__delitem__("first"),
+    ],
+)
+def test_edit_out_of_the_list_raises_and_records_nothing(edit):
+    album = Album(id=1, tracks=[Track(id=1)])
+
+    with pytest.raises((IndexError, TypeError)):
+        edit(album.tracks)
+
+    assert album._orm._relations["tracks"].hand_edits is None
+
+
+@pytest.mark.asyncio
+async def test_dropped_child_never_linked_is_not_unlinked(database):
+    album = await loaded_album()
+    track = await Track(id=30, album=await Album.objects.get(id=2)).save()
+    album.tracks.append(weakref.proxy(track))
+    album.tracks.pop(-1)
+    del track
+    gc.collect()
+
+    assert await album.save_related() == 0
+    assert (await stored_tracks())[30] == 2
+
+
+def relink_weak_entry(album: Album) -> Track:
+    track = Track(id=2)
+    track.album = album
+    del album.tracks[-1]
+    track.album = album
+    return track
+
+
+def link_other_child(album: Album) -> Track:
+    del album.tracks[0]
+    track = Track(id=2)
+    track.album = album
+    return track
+
+
+@pytest.mark.parametrize("edit", [relink_weak_entry, link_other_child])
+def test_child_linked_by_key_while_a_removal_is_recorded_is_listed_weakly(edit):
+    album = Album(id=1, tracks=[Track(id=1)])
+
+    track = edit(album)
+
+    assert type(list.__getitem__(album.tracks, -1)) is weakref.ProxyType
+    assert track.__dict__["album"] is album
+
+
+@pytest.mark.asyncio
+async def test_child_of_a_dropped_album_appended_by_hand_moves(database):
+    await loaded_album()
+    track = (await Album.objects.select_related("tracks").get(id=1)).tracks[0]
+    gc.collect()
+    other = await Album.objects.select_related("tracks").get(id=2)
+    other.tracks.append(track)
+
+    await other.save_related()
+
+    assert (await stored_tracks())[1] == 2

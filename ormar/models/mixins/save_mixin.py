@@ -658,17 +658,10 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :param previous_model: previous model from which method came
         :type previous_model: Model
         """
-        through_name = previous_model.ormar_config.model_fields[
-            relation_field.name
-        ].through.get_name()
-        through = getattr(instance, through_name)
-        if through:
-            through_dict = through.model_dump(exclude=through.extract_related_names())
-        else:
-            through_dict = {}
-        await getattr(
-            previous_model, relation_field.name
-        ).queryset_proxy.upsert_through_instance(instance, **through_dict)
+        items = getattr(previous_model, relation_field.name)
+        await items.queryset_proxy.upsert_through_instance(
+            child=instance, **items.through_values(item=instance)
+        )
 
     async def _update_relation_list(
         self,

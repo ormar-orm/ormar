@@ -156,6 +156,7 @@ assert len(categories) == 1
 As for a [foreign key][editing-the-list-by-hand], the list can be edited in place, and `save_related()` saves the edits.
 A category removed from `post.categories` loses its through model row, and `category.posts` no longer lists the post.
 A category put into the list gets a through model row, also when it is saved already.
+The row gets the [through fields][through-fields] the category carries, e.g. `category.postcategory = {"sort_order": 1}`.
 
 ```python
 del post.categories[0]
@@ -622,3 +623,4 @@ To read which methods of QuerySet are available read below [querysetproxy][query
 [exclude_fields]: ./queries.md#exclude_fields
 [order_by]: ./queries.md#order_by
 [editing-the-list-by-hand]: ./foreign-key.md#editing-the-list-by-hand
+[through-fields]: #through-fields
