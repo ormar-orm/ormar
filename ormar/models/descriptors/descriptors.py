@@ -2,7 +2,7 @@ import base64
 from typing import TYPE_CHECKING, Any, cast
 
 from ormar.fields.parsers import decode_bytes, encode_json
-from ormar.fields.relation_kind import REVERSE_FOREIGN_KEY, REVERSE_ONE_TO_ONE
+from ormar.fields.relation_kind import REVERSE_KINDS
 from ormar.relations.utils import referent
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -123,10 +123,6 @@ class PkDescriptor:
         instance.set_save_status(False)
 
 
-REVERSE_KINDS = (REVERSE_FOREIGN_KEY, REVERSE_ONE_TO_ONE)
-"""Kinds of the relations whose children hold the foreign key to the owner."""
-
-
 class RelationDescriptor:
     """
     Relation descriptor expands the relation to initialize the related model
@@ -183,15 +179,16 @@ class RelationDescriptor:
         )
         link = foreign_key.link
         parent_values = link.values_for(related=instance)
-        keyed = None not in parent_values.values()
         children = value if isinstance(value, list) else [value]
-        moved = []
-        for child in children:
-            if not isinstance(child, field.to):
-                continue
-            parent = getattr(child, foreign_key.name)
-            if referent(value=parent) is not instance and (
-                not keyed or link.values_for(related=parent) != parent_values
-            ):
-                moved.append(child)
-        return moved
+        return [
+            child
+            for child in children
+            if isinstance(child, field.to)
+            and referent(value=(parent := getattr(child, foreign_key.name)))
+            is not instance
+            # a parent without a key yet is held by its children themselves
+            and (
+                None in parent_values.values()
+                or link.values_for(related=parent) != parent_values
+            )
+        ]

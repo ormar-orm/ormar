@@ -977,6 +977,45 @@ async def assign_list(
     return []
 
 
+def save_owner_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(owner,)`` of every held owner of a reverse list
+    :rtype: list[tuple]
+    """
+    return [
+        (owner,)
+        for owner_cls, _ in REVERSE_LISTS
+        for owner in world.instances(model_cls=owner_cls)
+    ]
+
+
+async def save_owner(world: World, owner: ormar.Model) -> list[ormar.Model]:
+    """
+    Save an owner with ``save_related()``: every held instance of a row with
+    no other held instance that is marked as saved then matches its database
+    row, so a child given to a parent by ``owner.children = [...]`` is
+    written with its new parent.
+
+    :param world: world of the sequence
+    :type world: World
+    :param owner: held owner of a reverse list
+    :type owner: ormar.Model
+    :return: the held saved instances of rows with no twin
+    :rtype: list[ormar.Model]
+    """
+    await owner.save_related()
+    world.hold(models=[owner])
+    return [
+        model
+        for model in world.held
+        if model.saved
+        and model.pk is not None
+        and not has_twin(world=world, model=model)
+    ]
+
+
 class ListMutation(NamedTuple):
     """
     An in-memory change of a relation list.
@@ -2038,6 +2077,12 @@ OPS = (
         run=assign_list,
         disabled=TWIN_MOVES,
     ),
+    Op(
+        name="save_owner",
+        candidates=save_owner_candidates,
+        run=save_owner,
+        worlds=(DATABASE,),
+    ),
     *(
         Op(
             name=mutation_name,
@@ -2168,6 +2213,30 @@ ENABLED_OPS = tuple(
 )
 
 REGRESSION_TRAILS = {
+    # a saved child given to another album by ``album.tracks = [track]`` stayed
+    # marked as saved, so ``save_related()`` kept its old album in the database
+    "assign_list_move_then_save": (
+        DATABASE,
+        [
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=2, twin=0),
+                ),
+            ),
+            Step(
+                op_name="assign_list_move",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    (Ref(model_name="Track", pk=1, twin=0),),
+                ),
+            ),
+            Step(op_name="save_owner", args=(Ref(model_name="Album", pk=1, twin=0),)),
+        ],
+    ),
     # a child listed by its parent and then given that parent again held it
     # strongly, as the list held the child: a cycle
     "reattach_listed_child_to_its_parent": (

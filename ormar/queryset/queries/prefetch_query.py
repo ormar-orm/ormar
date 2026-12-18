@@ -456,6 +456,8 @@ class LoadNode(Node):
                     fields_to_exclude, **item
                 )
                 instance.set_persisted(persisted=instance.pk is not None)
+                # loaded from the database: nothing to save yet
+                instance.set_save_status(True)
                 parsed_rows[hashable_item] = instance
             self.models.append(instance)
 
