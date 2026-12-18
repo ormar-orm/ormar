@@ -586,6 +586,7 @@ class Event(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     published: int = ormar.Integer()
+    title: str = ormar.String(max_length=100)
 
 # CREATE INDEX ix_events_published ON events USING brin (published)
 ```
@@ -594,7 +595,7 @@ On a MySQL database `fulltext` builds a full-text index:
 
 ```python
 ormar.IndexColumns("title", method="fulltext")
-# CREATE FULLTEXT INDEX ix_articles_title ON articles (title)
+# CREATE FULLTEXT INDEX ix_events_title ON events (title)
 ```
 
 The method must exist on the backend of the model.
@@ -606,8 +607,8 @@ Other backends ignore it.
 
 ```python
 ormar.IndexColumns("published", postgresql_using="brin")
-# PostgreSQL:     CREATE INDEX ix_articles_published ON articles USING brin (published)
-# SQLite, MySQL:  CREATE INDEX ix_articles_published ON articles (published)
+# PostgreSQL:     CREATE INDEX ix_events_published ON events USING brin (published)
+# SQLite, MySQL:  CREATE INDEX ix_events_published ON events (published)
 ```
 
 A plain index does not fit every column, so check it on each backend.
@@ -617,7 +618,7 @@ Operator classes are PostgreSQL only, so they are passed with the `postgresql_op
 
 ```python
 ormar.IndexColumns("title", method="gin", postgresql_ops={"title": "gin_trgm_ops"})
-# CREATE INDEX ix_articles_title ON articles USING gin (title gin_trgm_ops)
+# CREATE INDEX ix_events_title ON events USING gin (title gin_trgm_ops)
 ```
 
 `gin_trgm_ops` comes from the `pg_trgm` extension, so run `CREATE EXTENSION pg_trgm` before the table is created.
