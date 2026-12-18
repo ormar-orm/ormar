@@ -1,4 +1,5 @@
 import asyncio
+import decimal
 import functools
 from contextlib import aclosing
 from typing import (
@@ -27,6 +28,7 @@ from ormar.exceptions import (
     QueryDefinitionError,
 )
 from ormar.models.row_registry import RowRegistry
+from ormar.protocols.queryset_protocol import NumberT, ValueT
 from ormar.queryset import FieldAccessor, SelectAction
 from ormar.queryset.actions.order_action import (
     AnnotationOrderAction,
@@ -42,8 +44,10 @@ from ormar.queryset.actions.select_action import (
 from ormar.queryset.annotations import NO_ANNOTATIONS, Annotations
 from ormar.queryset.clause import FilterGroup, QueryClause
 from ormar.queryset.expressions import (
+    AGGREGATE_FUNCTIONS,
     Expression,
     Random,
+    aggregated_value,
     expression_key,
     expression_params,
     fields_read,
@@ -495,8 +499,8 @@ class QuerySet(Generic[T]):
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
-        if wrap is not None and self._annotations:
-            return self._without_annotations().build_select_template(
+        if wrap is not None and (self._annotations or self._excludable.items):
+            return self._without_projection().build_select_template(
                 variant=variant,
                 limit=limit,
                 offset=offset,
@@ -1169,15 +1173,17 @@ class QuerySet(Generic[T]):
         )
         return self.rebuild_self(annotations=annotations, select_related=select_related)
 
-    def _without_annotations(self) -> "QuerySet[T]":
+    def _without_projection(self) -> "QuerySet[T]":
         """
-        :return: the queryset without annotations and the orders by them,
-            for ``count()``, ``exists()`` and the aggregates, which return no
-            rows
+        :return: the queryset without annotations, the orders by them and
+            the fields chosen with ``fields()`` / ``exclude_fields()``, for
+            ``count()``, ``exists()`` and the aggregates, which return no rows
+            and read any column of the joined tables
         :rtype: QuerySet
         """
         return self.rebuild_self(
             annotations=NO_ANNOTATIONS,
+            excludable=ormar.ExcludableItems(),
             order_bys=[
                 order
                 for order in self.order_bys
@@ -1362,7 +1368,9 @@ class QuerySet(Generic[T]):
             )
             return int(result) if result is not None else 0
 
-    async def _query_aggr_function(self, func_name: str, columns: list) -> Any:
+    async def _query_aggr_function(
+        self, func_name: str, columns: Union[str, FieldAccessor, list]
+    ) -> Any:
         """
         Runs the aggregate function ``func_name`` on ``columns``, joining the
         relations of related columns first.
@@ -1372,17 +1380,25 @@ class QuerySet(Generic[T]):
         it is read from, so each of them is counted once. ``max`` and ``min``
         do not depend on repeated rows and read the joined select directly.
 
+        Each value has the type of its field on every database (``avg`` a
+        ``Decimal``, see ``AGGREGATE_FUNCTIONS``), and ``sum`` of no rows is
+        zero.
+
         :param func_name: aggregate function name
         :type func_name: str
-        :param columns: dunder paths of the aggregated columns
-        :type columns: list
+        :param columns: dunder path or field accessor of the aggregated
+            column, or a list of them
+        :type columns: Union[str, FieldAccessor, list]
         :raises QueryDefinitionError: if a column does not exist or ``sum`` /
             ``avg`` get a non numeric column
         :return: aggregated value, or values by column if several were passed
         :rtype: Any
         """
+        paths = extract_access_chains(columns)
+        if isinstance(paths, str):
+            paths = [paths]
         select_actions = [
-            SelectAction(select_str=column, model_cls=self.model) for column in columns
+            SelectAction(select_str=column, model_cls=self.model) for column in paths
         ]
         if func_name in ["sum", "avg"]:
             if any(not x.is_numeric for x in select_actions):
@@ -1403,26 +1419,40 @@ class QuerySet(Generic[T]):
         if missing_joins:
             return await self.select_related(
                 related=missing_joins
-            )._query_aggr_function(func_name=func_name, columns=columns)
+            )._query_aggr_function(func_name=func_name, columns=paths)
+        aggregate = AGGREGATE_FUNCTIONS[func_name](path=paths[0])
         wrap = functools.partial(
             self._aggregate_statement,
+            measure=aggregate._measure,
             func_name=func_name,
             select_actions=select_actions,
         )
         template = self.build_select_template(
-            variant=("aggregate", func_name, tuple(columns)), wrap=wrap
+            variant=("aggregate", func_name, tuple(paths)), wrap=wrap
         )
         async with self.model_config.database.get_query_executor() as executor:
             result = await executor.fetch_one(
                 query=template.statement, params=template.params
             )
-        values_by_column = dict(zip(columns, result.values()))  # type: ignore
-        return values_by_column if len(columns) > 1 else values_by_column[columns[0]]
+        values_by_column = {
+            column: aggregated_value(
+                aggregate=aggregate,
+                field_type=select_action.get_target_field_type(),
+                value=value,
+            )
+            for column, select_action, value in zip(
+                paths,
+                select_actions,
+                result.values(),  # type: ignore
+            )
+        }
+        return values_by_column if len(paths) > 1 else values_by_column[paths[0]]
 
     def _aggregate_statement(
         self,
         select: sqlalchemy.sql.Select,
         func_name: str,
+        measure: Callable[[Any], Any],
         select_actions: list[SelectAction],
     ) -> Any:
         """
@@ -1435,6 +1465,8 @@ class QuerySet(Generic[T]):
         :type select: sqlalchemy.sql.Select
         :param func_name: aggregate function name
         :type func_name: str
+        :param measure: builds the aggregate function of a column
+        :type measure: Callable[[Any], Any]
         :param select_actions: aggregated columns
         :type select_actions: list[SelectAction]
         :return: aggregate statement
@@ -1451,62 +1483,119 @@ class QuerySet(Generic[T]):
             AggregateColumn(
                 label=select_action.result_label,
                 column_name=select_action.get_text_clause().name,
+                column_type=select_action.column.type,
                 row_key_names=(
                     select_action.row_key_names()
                     if select_action.repeated_by(many_paths=many_paths)
                     else ()
                 ),
+                measure=measure,
             )
             for select_action in select_actions
         ]
         return aggregate_statement(select=select, func_name=func_name, columns=columns)
 
-    async def max(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def max(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def max(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def max(self, columns: Optional[ValueT]) -> Optional[ValueT]: ...  # noqa: A003
+
+    async def max(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns max value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches. The value has the type of the field.
 
-        :return: max value of column(s)
+        Pass a field accessor (``Book.year``) for a value typed as the field.
+
+        :param columns: dunder path or field accessor of the column, or a
+            list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: max value of the column, or values by column if several
+            columns were passed
         :rtype: Any
         """
-        if not isinstance(columns, list):
-            columns = [columns]
         return await self._query_aggr_function(func_name="max", columns=columns)
 
-    async def min(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def min(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def min(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def min(self, columns: Optional[ValueT]) -> Optional[ValueT]: ...  # noqa: A003
+
+    async def min(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns min value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches. The value has the type of the field.
 
-        :return: min value of column(s)
+        Pass a field accessor (``Book.year``) for a value typed as the field.
+
+        :param columns: dunder path or field accessor of the column, or a
+            list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: min value of the column, or values by column if several
+            columns were passed
         :rtype: Any
         """
-        if not isinstance(columns, list):
-            columns = [columns]
         return await self._query_aggr_function(func_name="min", columns=columns)
 
-    async def sum(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def sum(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def sum(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def sum(self, columns: Optional[NumberT]) -> NumberT: ...  # noqa: A003
+
+    async def sum(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns sum value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before). The sum has the
+        type of the field (``int``, ``float`` or ``Decimal``) and is zero when
+        no row matches.
 
-        :return: sum value of columns
-        :rtype: int
+        Pass a field accessor (``Book.pages``) for a sum typed as the field.
+
+        :param columns: dunder path or field accessor of a numeric column, or
+            a list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: sum of the column, or sums by column if several columns
+            were passed
+        :rtype: Union[int, float, Decimal, dict]
         """
-        if not isinstance(columns, list):
-            columns = [columns]
         return await self._query_aggr_function(func_name="sum", columns=columns)
 
-    async def avg(self, columns: Union[str, list[str]]) -> Any:
+    @overload
+    async def avg(self, columns: str) -> Any: ...
+
+    @overload
+    async def avg(self, columns: list) -> Any: ...
+
+    @overload
+    async def avg(self, columns: Optional[NumberT]) -> Optional[decimal.Decimal]: ...
+
+    async def avg(self, columns: Any) -> Any:
         """
         Returns avg value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), as a ``Decimal``,
+        None when no row matches.
 
-        :return: avg value of columns
-        :rtype: Union[int, float, list]
+        :param columns: dunder path or field accessor of a numeric column, or
+            a list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: average of the column, or averages by column if several
+            columns were passed
+        :rtype: Union[Decimal, None, dict]
         """
-        if not isinstance(columns, list):
-            columns = [columns]
         return await self._query_aggr_function(func_name="avg", columns=columns)
 
     def _filters_read_related(self) -> bool:

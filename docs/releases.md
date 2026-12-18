@@ -1,5 +1,27 @@
 # Release notes
 
+## 0.33.0
+
+### ✨ Breaking changes
+
+* **`sum()` of no rows is zero**
+
+    `sum()` returned `None` when no row matched, or when the column held only `NULL`, so `total + 1` failed at run time. It now returns zero of the field's type: `0` for an `Integer` field, `0.0` for a `Float` and `Decimal("0")` for a `Decimal`, also per column of `sum([...])`. Code that tested the result for `None` has to test for zero. `avg()`, `min()` and `max()` of no rows are still `None`, and so is `ormar.Sum` in `annotate()`. See [sum](queries/aggregations.md#value-types).
+
+* **`avg()` is a `Decimal` on every database**
+
+    `avg()` returned a `float` on SQLite and for `Float` fields, a `Decimal` on PostgreSQL and MySQL for other fields. It is now a `Decimal` everywhere, as `ormar.Avg` in `annotate()` already was. Wrap it in `float()` where you need a float, e.g. to multiply it by one.
+
+### 🆕 Features
+
+* `sum()`, `avg()`, `min()` and `max()`, also on a relation (`author.books.sum(...)`), take field accessors: `await Book.objects.sum(Book.pages)`. With an accessor the result is typed as the field for mypy and pyright: `int` for `sum(Book.pages)`, `Optional[date]` for `max(Book.published)`, `Optional[Decimal]` for `avg()`. A name given as a string stays typed `Any`.
+
+### 🐛 Fixes
+
+* `sum()`, `min()` and `max()` return the type of the field on every database: a sum of an `Integer` field was a `Decimal` on MySQL, of a `BigInteger` field a `Decimal` on PostgreSQL and MySQL, of a `Decimal` field a `float` on SQLite, and `min()` / `max()` of a `Date` or `DateTime` field a string on SQLite.
+* `ormar.Avg` of a `Float` field in `annotate()` is a `Decimal` on MySQL too; it was a `float` there.
+* `sum()`, `avg()`, `min()` and `max()` of a column left out by `fields()` or `exclude_fields()`, e.g. `exclude_fields("pages").sum("pages")`, raised a database error ("no such column"). The aggregated columns are read whatever fields the queryset selects.
+
 ## 0.32.0
 
 ### ✨ Breaking changes
