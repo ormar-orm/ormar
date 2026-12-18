@@ -456,6 +456,8 @@ class LoadNode(Node):
                     fields_to_exclude, **item
                 )
                 instance.set_persisted(persisted=instance.pk is not None)
+                # loaded from the database: nothing to save yet
+                instance.set_save_status(True)
                 parsed_rows[hashable_item] = instance
             self.models.append(instance)
 
@@ -486,10 +488,13 @@ class LoadNode(Node):
         """
         Populate parent node models with own child models from grouped dictionary
         """
-        link = self.relation_field.link
+        field = self.relation_field
+        link = field.link
         for model in self.parent.models:
             for child in self.grouped_models.get(link.key_of(model=model), []):
-                setattr(model, self.relation_field.name, child)
+                # loaded rows: registered without the checks and the save status
+                # changes of an assignment by the user
+                field.expand_relationship(value=child, child=model)
 
 
 @dataclass
