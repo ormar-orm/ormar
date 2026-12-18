@@ -149,6 +149,11 @@ build-backend = "poetry.core.masonry.api"
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "module"
 asyncio_default_test_loop_scope = "module"
+# test models mix annotations and nullability on purpose; the warning is
+# covered by tests/test_model_definition/test_annotation_nullability_warning.py
+filterwarnings = [
+    "ignore:Model .+ the annotation of fields:UserWarning",
+]
 
 [tool.mypy]
 # TODO: Enable mypy plugin after pydantic release supporting toml file

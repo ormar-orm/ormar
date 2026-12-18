@@ -59,7 +59,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     title: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python
@@ -80,7 +80,7 @@ class SchoolClass(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
-    department: Optional[Department] = ormar.ForeignKey(Department, nullable=False)
+    department: Department = ormar.ForeignKey(Department, nullable=False)
 
 
 class Category(ormar.Model):
@@ -213,7 +213,7 @@ class Company(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100, nullable=False, name="company_name")
-    founded: int = ormar.Integer(nullable=True)
+    founded: Optional[int] = ormar.Integer(nullable=True)
     branches = ormar.ManyToMany(Branch)  
 ```
 
@@ -273,7 +273,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     title: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python
@@ -295,7 +295,7 @@ class SchoolClass(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
-    department: Optional[Department] = ormar.ForeignKey(Department, nullable=False)
+    department: Department = ormar.ForeignKey(Department, nullable=False)
 
 
 class Category(ormar.Model):

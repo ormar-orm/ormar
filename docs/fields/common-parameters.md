@@ -44,6 +44,36 @@ If you want to set different setting for pydantic and the database see `sql_null
     By default all `ForeignKeys` are also nullable, meaning the related `Model` is not required.
     
     If you change the `ForeignKey` column to `nullable=False`, it becomes required.
+
+### The annotation does not set nullability
+
+The annotation of a field is not read to decide if it is nullable: the parameters above decide.
+When the two disagree, the model emits one `OrmarAnnotationNullabilityWarning` (a `UserWarning`)
+listing the fields.
+
+```python
+class Book(ormar.Model):
+    ormar_config = base_ormar_config.copy()
+
+    id: int = ormar.Integer(primary_key=True)
+    author: Author = ormar.ForeignKey(Author)  # nullable, annotated without None
+    note: Optional[str] = ormar.String(max_length=100)  # NOT NULL, annotated Optional
+
+# OrmarAnnotationNullabilityWarning: Model Book: the annotation of fields author says
+# not None but the field is nullable, and the annotation of fields note says Optional
+# but the field is NOT NULL. Make them agree: ...
+```
+
+Make them agree by changing the annotation (`author: Optional[Author]`) or by passing `nullable`
+(`ormar.ForeignKey(Author, nullable=False)`).
+
+* A field whose only default is a `server_default` may be annotated without `None`, as the
+  database fills it.
+* Primary keys, many to many and reverse relations, fields without an annotation, and
+  annotations that cannot be read yet (`Any`, a type variable, a `ForwardRef` or a string naming
+  a model defined later) are not checked.
+* Abstract models and proxy models do not warn; each concrete model checks its own and its
+  inherited fields.
     
 
 ### NOT NULL literal defaults (`not_null_defaults`)
@@ -130,11 +160,15 @@ name: str = ormar.String(max_length=200, default="Name")
 # note that when you call a function it's not a pointer to Callable
 # a definition like this will call the function at startup and assign
 # the result of the function to the default, so it will be constant value for all instances
-created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now())
+created_date: datetime.datetime = ormar.DateTime(
+    default=datetime.datetime.now(), nullable=False
+)
 
 # if you want to pass Callable reference (note that it cannot have arguments)
 # note lack of the parenthesis -> ormar will call this function for you on each model
-created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+created_date: datetime.datetime = ormar.DateTime(
+    default=datetime.datetime.now, nullable=False
+)
 
 # Callable can be a function, builtin, class etc.
 ```
@@ -231,7 +265,7 @@ class Task(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     # callable - invoked on every update
     updated_at: datetime = ormar.DateTime(
-        default=datetime.now, on_update=datetime.now
+        default=datetime.now, on_update=datetime.now, nullable=False
     )
     # static value
     is_dirty: bool = ormar.Boolean(default=False, on_update=True)

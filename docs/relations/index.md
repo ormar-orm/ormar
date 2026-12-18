@@ -112,7 +112,7 @@ class PostCategory(ormar.Model):
     )
 
     id: int = ormar.Integer(primary_key=True)
-    sort_order: int = ormar.Integer(nullable=True)
+    sort_order: Optional[int] = ormar.Integer(nullable=True)
     param_name: str = ormar.String(default="Name", max_length=200)
 
 
@@ -177,8 +177,8 @@ class Book(ormar.Model):
         Author, orders_by=["name"], related_orders_by=["-year"]
     )
     title: str = ormar.String(max_length=100)
-    year: int = ormar.Integer(nullable=True)
-    ranking: int = ormar.Integer(nullable=True)
+    year: Optional[int] = ormar.Integer(nullable=True)
+    ranking: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 Now calls:
