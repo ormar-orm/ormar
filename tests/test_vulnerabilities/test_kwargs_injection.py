@@ -3,6 +3,8 @@
 Tests that __pk_only__ and __excluded__ cannot be injected via kwargs.
 """
 
+from typing import Optional
+
 import pytest
 
 import ormar
@@ -19,7 +21,9 @@ class Item(Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
-    secret: str = ormar.String(max_length=100, default="default_secret")
+    secret: Optional[str] = ormar.String(
+        max_length=100, default="default_secret", nullable=True
+    )
 
 
 class Category(Model):

@@ -744,7 +744,7 @@ class ModelMetaclass(pydantic._internal._model_construction.ModelMetaclass):
             )
         if "ormar_config" in attrs:
             model_fields = apply_not_null_defaults(
-                attrs=attrs, model_fields=model_fields, model_name=name
+                attrs=attrs, model_fields=model_fields
             )
             attrs["model_config"]["ignored_types"] = (OrmarConfig,)
             attrs["model_config"]["from_attributes"] = True

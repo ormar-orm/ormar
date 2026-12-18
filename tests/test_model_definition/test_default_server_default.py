@@ -2,6 +2,7 @@ import decimal
 import enum
 import uuid
 
+import pydantic
 import pytest
 import sqlalchemy
 from sqlalchemy.dialects import mysql, postgresql, sqlite
@@ -318,7 +319,7 @@ def test_explicit_server_default_and_nullable_win(dialect, expected_defaults):
         == expected_defaults["active"]
     )
     assert not columns["strict_flag"].nullable
-    assert Explicit.ormar_config.model_fields["strict_flag"].nullable
+    assert not Explicit.ormar_config.model_fields["strict_flag"].nullable
 
 
 def test_field_server_default_stays_unset():
@@ -326,8 +327,8 @@ def test_field_server_default_stays_unset():
         field = Gadget.ormar_config.model_fields[field_name]
         assert field.server_default is None
         assert field.has_default(use_server=False)
-        assert field.nullable
-        assert Gadget.ormar_config.table.columns[field_name].nullable
+        assert not field.nullable
+        assert not Gadget.ormar_config.table.columns[field_name].nullable
     assert not Gadget.ormar_config.model_fields["label"].has_default()
 
 
@@ -336,13 +337,28 @@ def test_field_server_default_stays_unset():
     [
         (
             sqlite.dialect(),
-            ["flag BOOLEAN DEFAULT false", "ratio FLOAT DEFAULT (0.5)"],
+            [
+                "flag BOOLEAN DEFAULT false NOT NULL",
+                "ratio FLOAT DEFAULT (0.5) NOT NULL",
+                "name VARCHAR(20) DEFAULT 'it''s' NOT NULL",
+            ],
         ),
         (
             postgresql.dialect(),
-            ["flag BOOLEAN DEFAULT false", "ratio FLOAT DEFAULT 0.5"],
+            [
+                "flag BOOLEAN DEFAULT false NOT NULL",
+                "ratio FLOAT DEFAULT 0.5 NOT NULL",
+                "name VARCHAR(20) DEFAULT 'it''s' NOT NULL",
+            ],
         ),
-        (mysql.dialect(), ["flag BOOL DEFAULT false", "count INTEGER DEFAULT 5"]),
+        (
+            mysql.dialect(),
+            [
+                "flag BOOL NOT NULL DEFAULT false",
+                "count INTEGER NOT NULL DEFAULT 5",
+                "name VARCHAR(20) NOT NULL DEFAULT 'it''s'",
+            ],
+        ),
     ],
 )
 def test_create_table_ddl(dialect, expected_fragments):
@@ -350,29 +366,27 @@ def test_create_table_ddl(dialect, expected_fragments):
     excluded_ddl = str(
         CreateTable(Excluded.ormar_config.table).compile(dialect=dialect)
     )
-    for fragment in [*expected_fragments, "name VARCHAR(20) DEFAULT 'it''s'"]:
+    for fragment in expected_fragments:
         assert fragment in gadget_ddl
     assert "notes TEXT," in excluded_ddl
     assert "DEFAULT" not in excluded_ddl
 
 
 @pytest.mark.asyncio
-async def test_saving_keeps_runtime_defaults_and_explicit_none():
+async def test_saving_keeps_runtime_defaults():
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             with_defaults = await Gadget(label="defaults").save()
-            explicit_none = await Gadget(label="none", flag=None, count=None).save()
 
             loaded = await Gadget.objects.get(label="defaults")
             for field_name, value in DERIVED_DEFAULTS.items():
                 assert getattr(with_defaults, field_name) == value
                 assert getattr(loaded, field_name) == value
 
-            loaded_none = await Gadget.objects.get(label="none")
-            assert explicit_none.flag is None
-            assert loaded_none.flag is None
-            assert loaded_none.count is None
-            assert loaded_none.ratio == 0.5
+
+def test_explicit_none_is_rejected_for_a_literal_default():
+    with pytest.raises(pydantic.ValidationError):
+        Gadget(label="none", flag=None)
 
 
 @pytest.mark.asyncio

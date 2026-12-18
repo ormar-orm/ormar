@@ -26,8 +26,8 @@ Used both in sql and pydantic (changes pk field to optional for autoincrement).
 
 Automatically changed to True if user provide one of the following:
 
-* `default` value or function is provided (a literal default stays not null with
-  [`not_null_defaults`](#not-null-literal-defaults-not_null_defaults))
+* `default` value or function is provided, except a simple literal default, which stays not null
+  (see [`not_null_defaults`](#not-null-literal-defaults-not_null_defaults))
 * `server_default` value or function is provided
 * `autoincrement` is set on `Integer` `primary_key` field
 
@@ -49,13 +49,13 @@ If you want to set different setting for pydantic and the database see `sql_null
 ### NOT NULL literal defaults (`not_null_defaults`)
 
 A field with a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a
-`String` field, the ones that also get a column default, see [default](#default)) is nullable
-today. With `OrmarConfig(not_null_defaults=True)` such a field becomes `nullable=False` and
-`sql_nullable=False`: the column is `NOT NULL DEFAULT ...` and the pydantic type is not
-`Optional`, but the field is still optional to pass because of the default.
+`String` field, the ones that also get a column default, see [default](#default)) is
+`nullable=False` and `sql_nullable=False`: the column is `NOT NULL DEFAULT ...` and the pydantic
+type is not `Optional`, but the field is still optional to pass because of the default.
+`OrmarConfig(not_null_defaults=True)` is the default since 0.32.
 
 ```python
-base_ormar_config = ormar.OrmarConfig(..., not_null_defaults=True)
+base_ormar_config = ormar.OrmarConfig(...)
 
 
 class User(ormar.Model):
@@ -86,12 +86,10 @@ User(is_active=None)  # ValidationError
     the model's own excluded fields with `nullable=False`, including a local change that was
     not saved yet; excluded fields of related models read `None`, as the query loaded them.
 
-!!!warning
-    Without the flag (`not_null_defaults=None`) the fields stay nullable and each model with
-    such fields emits one `DeprecationWarning` listing them: **in 0.32 the default changes to
-    `True`**. Set `not_null_defaults=True` to opt in now, `not_null_defaults=False` to keep the
-    old behaviour without the warning, or `nullable=True` on single fields. Switching an existing
-    project on needs a migration, see
+!!!note
+    Before 0.32 such fields were nullable. Keep that for the whole config with
+    `not_null_defaults=False`, or for single fields with `nullable=True`. Switching an existing
+    project needs a migration, see
     [NOT NULL literal defaults](../models/migrations.md#not-null-literal-defaults-not_null_defaults).
 
 ## sql_nullable
