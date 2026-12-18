@@ -86,6 +86,7 @@ class ModelFieldFactory:
         encrypt_custom_backend = kwargs.pop("encrypt_custom_backend", None)
 
         overwrite_pydantic_type = kwargs.pop("overwrite_pydantic_type", None)
+        pydantic_type_explicit = overwrite_pydantic_type is not None
 
         nullable_explicit = nullable is not None
         sql_nullable_explicit = sql_nullable is not None
@@ -119,6 +120,7 @@ class ModelFieldFactory:
             sql_nullable=sql_nullable,
             nullable_explicit=nullable_explicit,
             sql_nullable_explicit=sql_nullable_explicit,
+            pydantic_type_explicit=pydantic_type_explicit,
             index=kwargs.pop("index", False),
             unique=kwargs.pop("unique", False),
             autoincrement=autoincrement,
@@ -267,16 +269,21 @@ class IntegerField(BaseField):
 
     unsigned: bool = False
 
-    def construct_table_constraints(self) -> list:
+    def construct_table_constraints(self, table_name: str) -> list:
         """
+        :param table_name: name of the table of the field, used in the names
+        :type table_name: str
         :return: the constraints of the field plus the ``>= 0`` check of an
             unsigned column
         :rtype: list
         """
-        constraints = super().construct_table_constraints()
+        constraints = super().construct_table_constraints(table_name=table_name)
         if not self.unsigned:
             return constraints
-        check = sqlalchemy.CheckConstraint(sqlalchemy.column(self.get_alias()) >= 0)
+        check = sqlalchemy.CheckConstraint(
+            sqlalchemy.column(self.get_alias()) >= 0,
+            name=f"ck_{table_name}_{self.get_alias()}_unsigned",
+        )
         return [*constraints, check.ddl_if(callable_=creates_unsigned_check)]
 
 
@@ -790,7 +797,11 @@ class IntegerEnum(sqlalchemy.types.TypeDecorator, SchemaEventTarget):
 
     def _add_check(self, column: sqlalchemy.Column, table: sqlalchemy.Table) -> None:
         values = [int(member) for member in self.enum_class]
-        table.append_constraint(sqlalchemy.CheckConstraint(column.in_(values)))
+        table.append_constraint(
+            sqlalchemy.CheckConstraint(
+                column.in_(values), name=f"ck_{table.name}_{column.name}_in"
+            )
+        )
 
     def process_bind_param(self, value: Any, dialect: Any) -> Optional[int]:
         return None if value is None else int(value)
