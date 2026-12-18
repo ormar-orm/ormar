@@ -1193,8 +1193,25 @@ async def load_twin(world: World, model: ormar.Model) -> list[ormar.Model]:
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
-    world.hold(models=[await reloaded(model=model)])
+    loaded = await reloaded(model=model)
+    assert hand_edited_lists(model=loaded) == []
+    world.hold(models=[loaded])
     return []
+
+
+def hand_edited_lists(model: ormar.Model) -> list[str]:
+    """
+    :param model: instance
+    :type model: ormar.Model
+    :return: names of the relation lists of the instance that keep edits
+        made by hand for ``save_related()``
+    :rtype: list[str]
+    """
+    return [
+        name
+        for name, relation in model._orm._relations.items()
+        if relation.hand_edits is not None
+    ]
 
 
 def related_ids(model: ormar.Model) -> set[int]:
@@ -1549,6 +1566,9 @@ async def change_list(
     )
     world.hold(models=touched)
     await change.apply(items, target)
+    if change.pick == "none":
+        # clear() leaves the list as the database holds it
+        assert list_name not in hand_edited_lists(model=owner)
     back_name = owner.ormar_config.model_fields[list_name].get_related_name()
     assert not change.links_row or row_key(model=owner) in {
         row_key(model=model)
@@ -1628,6 +1648,8 @@ async def save_related(world: World, owner: ormar.Model) -> list[ormar.Model]:
         for model in ends
     }
     await owner.save_related()
+    # every edit is written or overtaken: none is kept for a later save
+    assert hand_edited_lists(model=owner) == []
     world.hold(models=[owner])
     # the save links or unlinks both sides of each changed link
     world.expire_exemptions(touched={id(owner), *linked})
@@ -1705,9 +1727,9 @@ async def load(world: World, model_name: str, pk: Any) -> list[ormar.Model]:
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
-    world.hold(
-        models=[await load_query(model_cls=MODELS_BY_NAME[model_name]).get(pk=pk)]
-    )
+    loaded = await load_query(model_cls=MODELS_BY_NAME[model_name]).get(pk=pk)
+    assert hand_edited_lists(model=loaded) == []
+    world.hold(models=[loaded])
     return []
 
 

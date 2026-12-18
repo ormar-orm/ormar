@@ -1293,7 +1293,10 @@ class RelationProxy(Generic[T], list[T]):
         if self.type_ != ormar.RelationType.MULTIPLE:
             if keep_reversed:
                 setattr(item, self.related_field_name, None)
-                await item.update()
+                # a key-only child holds no other values to write
+                await item.update(
+                    _columns=[self.related_field_name] if item.__pk_only__ else None
+                )
             else:
                 await item.delete()
         await self._owner.signals.post_relation_remove.send(
@@ -1383,7 +1386,10 @@ class RelationProxy(Generic[T], list[T]):
             )
         ):
             return HandAction.KEEP
-        return HandAction.UNLINK if model.persisted else HandAction.UNLINK_IN_MEMORY
+        # a key-only model refers to a stored row
+        if model.persisted or model.__pk_only__:
+            return HandAction.UNLINK
+        return HandAction.UNLINK_IN_MEMORY
 
     def _addition_action(self, addition: "HandAddition") -> HandAction:
         """
@@ -1469,43 +1475,77 @@ class RelationProxy(Generic[T], list[T]):
             field_name=self.related_field_name,
         )
 
-    async def save_hand_edits(self, plan: HandEditsPlan) -> int:
+    async def save_hand_edits(
+        self, plan: HandEditsPlan, save_all: bool
+    ) -> tuple[int, list["T"]]:
         """
         Writes the edits made to the list by hand, for ``save_related()``,
         once the owner is saved, as ``plan_hand_edits`` decided: a child
         removed from the list is unlinked as by ``remove()`` (a reverse child
         is kept, its foreign key set to None), and a child put into it is
         linked; the loop of ``save_related()`` over the list then saves the
-        new children and the reverse children linked. The order of the list is
-        not saved. Each edit leaves the record once it is written; the edits
-        made meanwhile, e.g. by a signal receiver, wait for the next save. A
-        list loaded again since the plan writes nothing.
+        children linked in memory, and ``send_linked`` sends their
+        ``post_relation_add`` after it. The order of the list is not saved.
+        Each edit leaves the record once it is written; the edits made
+        meanwhile, e.g. by a signal receiver, wait for the next save. A list
+        loaded again since the plan writes nothing.
 
         :param plan: the plan of the edits
         :type plan: HandEditsPlan
-        :return: number of children linked or unlinked here
-        :rtype: int
+        :param save_all: whether ``save_related()`` saves every child of the
+            list anyway
+        :type save_all: bool
+        :return: number of children linked or unlinked here, and the children
+            linked in memory, for the loop to save
+        :rtype: tuple[int, list[T]]
         """
         relation = self.relation
         record = plan.record
         if relation.hand_edits is not record:
-            return 0
+            return 0, []
         count = 0
+        linked: list["T"] = []
         for edit in plan.edits:
-            count += await self._apply_hand_edit(edit=edit)
+            model = referent(value=edit.entry)
+            if edit.action == HandAction.LINK:
+                if await self._link_added(item=model, save_all=save_all):
+                    count += 1
+                else:
+                    linked.append(model)
+            else:
+                count += await self._apply_hand_removal(edit=edit, model=model)
             (record.added if edit.added else record.removed).pop(edit.key, None)
         if relation.hand_edits is record and not record:
             relation.hand_edits = None
-        return count
+        return count, linked
 
-    async def _apply_hand_edit(self, edit: PlannedHandEdit) -> int:
+    async def send_linked(self, items: list["T"]) -> None:
         """
-        :param edit: planned edit made to the list by hand
+        Sends ``post_relation_add`` for the children ``save_hand_edits``
+        linked in memory, once the loop of ``save_related()`` saved them, so
+        their rows exist, as after ``add()``.
+
+        :param items: the children linked in memory
+        :type items: list[T]
+        """
+        for item in items:
+            await self._owner.signals.post_relation_add.send(
+                sender=self._owner.__class__,
+                instance=self._owner,
+                child=item,
+                relation_name=self.field_name,
+                passed_kwargs={},
+            )
+
+    async def _apply_hand_removal(self, edit: PlannedHandEdit, model: Any) -> int:
+        """
+        :param edit: planned edit of a model removed from the list by hand
         :type edit: PlannedHandEdit
-        :return: number of children linked or unlinked in the database here
+        :param model: the model, None when it was dropped
+        :type model: Any
+        :return: number of children unlinked in the database here
         :rtype: int
         """
-        model = referent(value=edit.entry)
         if edit.action == HandAction.UNLINK:
             await self._unlink(item=model, keep_reversed=True)
             return 1
@@ -1523,27 +1563,34 @@ class RelationProxy(Generic[T], list[T]):
                     each=False, **{self.related_field_name: None}
                 )
             return int(bool(removed))
-        if edit.action == HandAction.LINK:
-            return await self._link_added(item=model)
         return 0
 
-    async def _link_added(self, item: "T") -> int:
+    async def _link_added(self, item: "T", save_all: bool) -> bool:
         """
         Links ``item``, put into the list by hand. A many to many item stored
-        in the database is added as by ``add()``, with its through model
-        fields. A reverse child, and a many to many item not stored yet, is
-        linked in memory, and the loop of ``save_related()`` over the list
-        saves it, with its own relations first under ``follow=True``; the
-        loop skips a key-only child, whose foreign key is written here.
+        in the database and not changed since is added as by ``add()``, with
+        its through model fields, unless the loop saves it anyway. A key-only
+        reverse child, which the loop skips, gets its foreign key written.
+        Other children are linked in memory, with ``pre_relation_add``, and
+        the loop of ``save_related()`` over the list saves them, with their own
+        relations first under ``follow=True``.
 
         :param item: child to link
         :type item: Model
-        :return: number of children linked in the database here
-        :rtype: int
+        :param save_all: whether the loop saves every child of the list
+        :type save_all: bool
+        :return: whether the link is written and signalled here, else the loop
+            writes it and ``send_linked`` signals it
+        :rtype: bool
         """
-        if self.type_ == ormar.RelationType.MULTIPLE and item.persisted:
+        if (
+            self.type_ == ormar.RelationType.MULTIPLE
+            and item.persisted
+            and item.saved
+            and not save_all
+        ):
             await self.add(item=item, **self.through_values(item=item))
-            return 1
+            return True
         await self._owner.signals.pre_relation_add.send(
             sender=self._owner.__class__,
             instance=self._owner,
@@ -1551,24 +1598,17 @@ class RelationProxy(Generic[T], list[T]):
             relation_name=self.field_name,
             passed_kwargs={},
         )
-        linked = 0
         if self.type_ == ormar.RelationType.MULTIPLE:
             setattr(self._owner, self.field_name, item)
-        else:
-            setattr(item, self.related_field_name, self._owner)
-            self._hold(child=item, owner=referent(value=self._owner))
-            if item.__pk_only__:
-                # the loop skips key-only models: only the foreign key is written
-                await item.update(_columns=[self.related_field_name])
-                linked = 1
-        await self._owner.signals.post_relation_add.send(
-            sender=self._owner.__class__,
-            instance=self._owner,
-            child=item,
-            relation_name=self.field_name,
-            passed_kwargs={},
-        )
-        return linked
+            return False
+        setattr(item, self.related_field_name, self._owner)
+        self._hold(child=item, owner=referent(value=self._owner))
+        if not item.__pk_only__:
+            return False
+        # the loop skips key-only models: only the foreign key is written
+        await item.update(_columns=[self.related_field_name])
+        await self.send_linked(items=[item])
+        return True
 
     def through_values(self, item: "T") -> dict[str, Any]:
         """

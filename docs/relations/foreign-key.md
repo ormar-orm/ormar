@@ -277,7 +277,7 @@ department.courses[-1].department  # department, also in the database
 The order of the list is not saved, so `sort()` and `reverse()` write nothing.
 A department given to a course since the edit wins: a removed course given another department, or an added course given another department, keeps that department.
 A removed course set to no department in memory, `course.department = None`, is stored without one.
-The relation signals `pre_relation_add`, `post_relation_add`, `pre_relation_remove` and `post_relation_remove` are sent for each saved edit.
+The relation signals `pre_relation_add`, `post_relation_add`, `pre_relation_remove` and `post_relation_remove` are sent for each saved edit, the `post_` ones once the row is written.
 
 The department keeps a removed course alive until it is saved or the list is loaded again.
 A course the list referred to weakly, e.g. one set with `course.department = department`, is not kept alive: when it is dropped before the save, its row is unlinked by its key, without signals.

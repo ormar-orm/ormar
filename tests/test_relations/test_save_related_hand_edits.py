@@ -12,7 +12,7 @@ import pytest
 import pytest_asyncio
 
 import ormar
-from ormar import post_relation_remove, pre_relation_add, pre_update
+from ormar import post_relation_add, post_relation_remove, pre_relation_add, pre_update
 from ormar.exceptions import ModelPersistenceError, NoMatch
 from ormar.relations.hand_edits import HandAddition, HandEdits, HandRemoval
 from tests.lifespan import init_tests
@@ -1142,3 +1142,82 @@ async def test_child_of_a_dropped_album_appended_by_hand_moves(database):
     await other.save_related()
 
     assert (await stored_tracks())[1] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relink", ["add", "assign"])
+async def test_item_linked_again_from_the_other_side_holds_no_cycle(database, relink):
+    post = await loaded_post()
+    tag = post.tags[0]
+    del post.tags[0]
+    if relink == "add":
+        await tag.posts.add(post)
+    else:
+        tag.posts = [post]
+    gc.collect()
+    gc.disable()
+    try:
+        refs = [weakref.ref(post), weakref.ref(tag)]
+        del post, tag
+        assert [ref() for ref in refs] == [None, None]
+    finally:
+        gc.enable()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_name", ["album", "post"])
+async def test_post_add_signal_of_hand_edit_sees_the_stored_row(database, owner_name):
+    seen = []
+    if owner_name == "album":
+        owner: Any = await loaded_album()
+        owner.tracks.append(Track(id=20))
+    else:
+        owner = await loaded_post()
+        owner.tags.append(Tag(id=20))
+
+    @post_relation_add([Album, Post])
+    async def check_row(sender, instance, child, relation_name, **kwargs):
+        seen.append(await type(child).objects.filter(pk=child.pk).exists())
+
+    try:
+        await owner.save_related()
+    finally:
+        Album.ormar_config.signals.post_relation_add.disconnect(check_row)
+        Post.ormar_config.signals.post_relation_add.disconnect(check_row)
+
+    assert seen == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unlink", ["remove", "del"])
+async def test_key_only_child_unlinked_keeps_its_other_columns(database, unlink):
+    owner = await Album(id=1).save()
+    await Label(id=1).save()
+    await Song(id=2, album=owner, label=1).save()
+    album = await Album.objects.get(id=1)
+    album.songs = [{"id": 2}]
+    child = album.songs[0]
+    assert child.__pk_only__
+    if unlink == "remove":
+        await album.songs.remove(child)
+    else:
+        del album.songs[0]
+        assert await album.save_related() == 1
+
+    song = await Song.objects.get(id=2)
+    assert (song.album, song.label.id) == (None, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_all, count", [(False, 1), (True, 3)])
+async def test_saved_item_with_through_fields_is_written_once(
+    database, save_all, count
+):
+    book = await loaded_book()
+    page = await Page.objects.get(id=9)
+    page.note = {"sort": 5}
+    book.pages.append(page)
+
+    assert await book.save_related(save_all=save_all) == count
+
+    assert sorted((note.sort or 0) for note in await Note.objects.all()) == [0, 5]
