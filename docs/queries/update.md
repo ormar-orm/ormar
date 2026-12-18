@@ -299,6 +299,16 @@ All `Models` passed need to have primary key column populated.
 You can also select which fields to update by passing `columns` list as a list of string
 names.
 
+A model holding only some of its fields, like a related model loaded only by its key, writes only the columns it holds, as its `update()` does.
+A model holding none of the updated columns is skipped.
+
+```python
+track = await Track.objects.get(id=1)  # track.album holds only its key
+track.album.name = "Renamed"
+await Album.objects.bulk_update([track.album])
+# UPDATE albums SET name=:new_name WHERE albums.id = :new_id
+```
+
 ```python hl_lines="8"
 # continuing the example from bulk_create
 # update objects

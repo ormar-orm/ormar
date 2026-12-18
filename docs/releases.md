@@ -60,6 +60,7 @@
 * Models loaded with `prefetch_related()`, and the models they are loaded into, are marked as saved, so `save_related()` right after the load writes nothing; they were marked as not saved, and every one of them was written again.
 * A `UUID` field takes the UUID as a string in any form (dashed, hex, uppercase, `{...}`, `urn:uuid:`) in `filter()`, `exclude()`, `__in`, `get()` and `update()`: the default hex format raised `AttributeError`, the string format found no rows and `update()` stored the string as given. `contains()` and `startswith()` (and their `i` variants) match the stored form, so `ref__contains="5678-9abc"` finds the row in both formats; on the hex format they raised.
 * `model_construct()` takes a related model given as a dict holding only its key, e.g. `Track.model_construct(album={"id": 1})`, `Album.model_construct(tracks=[{"id": 2}])` or `Post.model_construct(tags=[{"id": 3}])`, and builds the key-only related model as `__init__` does; it raised `AttributeError`.
+* `bulk_update()` of a model holding only some of its fields, like a key-only related model (`track.album` loaded without `select_related`), writes only the columns that model holds, as its `update()` does, and skips a model holding none of them; it raised `InvalidRequestError` ("A value is required for bind parameter"). `bulk_update(objects, columns=["id"])` with only the key columns writes nothing instead of failing with a SQL syntax error.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
 
