@@ -48,7 +48,7 @@ class Player(ormar.Model):
     name: str = ormar.String(max_length=20)
     score: int = ormar.Integer(default=0)
     rank: Optional[int] = ormar.Integer(nullable=True)
-    active: bool = ormar.Boolean(default=False)
+    active: Optional[bool] = ormar.Boolean(default=False, nullable=True)
     label: Optional[str] = ormar.String(max_length=20, nullable=True)
     revision: int = ormar.Integer(default=0, on_update=1)
     team: Optional[Team] = ormar.ForeignKey(Team, nullable=True, related_name="players")

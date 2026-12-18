@@ -4,6 +4,15 @@
 
 ### ✨ Breaking changes
 
+* **Fields with a literal default are NOT NULL** (announced in 0.31.0)
+
+    `not_null_defaults` now defaults to `True`. A field with a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a `String` field) and no explicit `nullable` gets a `NOT NULL DEFAULT ...` column and a non-`Optional` pydantic type. `None` is rejected on init, on assignment and in FastAPI requests, and the OpenAPI schema of the field is no longer nullable. Alembic autogenerate emits `alter_column(..., nullable=False)` for existing columns: backfill their `NULL`s first, see [NOT NULL literal defaults](models/migrations.md#not-null-literal-defaults-not_null_defaults). Keep the old behaviour with `nullable=True` on the field or `not_null_defaults=False` in `OrmarConfig`. The 0.31 `DeprecationWarning` is no longer emitted; `OrmarDefaultChangeSince031` stays importable.
+
+    ```python
+    is_active: bool = ormar.Boolean(default=False)  # is_active BOOLEAN DEFAULT false NOT NULL
+    User(is_active=None)  # ValidationError
+    ```
+
 * `get_relations_sides_and_names` is removed from `ormar.relations`; it was an internal helper of relation registration.
 * A book deleted by `await author.books.remove(book, keep_reversed=False)` or `clear(keep_reversed=False)` no longer holds the author: `book.author` reads `None` and the book is marked as not saved. A later `book.save()` inserts the row without the author when the foreign key is nullable, and raises `ModelPersistenceError` when it is required; before, the book could keep the author and re-create its row with it.
 * A child given to its parent by its key, e.g. `Album(id=1, name="a", tracks=[{"id": 2}]).tracks[0]` or `tracks=[2]`, dumps its parent: `model_dump()` and `model_dump_json()` give `{"id": 2, "album": {"id": 1, "name": "a"}}` instead of `{"id": 2}`. The parent is nested as a full child dumps it, without its list of children, and a pk-only model dumps any foreign key it holds a model for, also after `load()`.
