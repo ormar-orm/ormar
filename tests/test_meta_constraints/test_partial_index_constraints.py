@@ -91,10 +91,9 @@ def test_where_combines_with_case_insensitive() -> None:
 
 @pytest.mark.parametrize("keyword", ["postgresql_where", "sqlite_where"])
 def test_where_with_dialect_where_is_rejected(keyword: str) -> None:
+    dialect_where: dict[str, Any] = {keyword: "used_at IS NULL"}
     with pytest.raises(ModelDefinitionError, match="either where or"):
-        ormar.IndexColumns(
-            "code_hash", where="used_at IS NULL", **{keyword: "used_at IS NULL"}
-        )
+        ormar.IndexColumns("code_hash", where="used_at IS NULL", **dialect_where)
 
 
 def test_unique_partial_index_is_rejected_on_mysql() -> None:

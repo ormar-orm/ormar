@@ -18,10 +18,10 @@ from ormar import ModelDefinitionError  # noqa I100
 from ormar.exceptions import ModelError
 from ormar.fields import BaseField
 from ormar.fields.constraints import (
-    PARTIAL_INDEX_KWARGS,
     CheckColumns,
     IndexColumns,
     UniqueColumns,
+    option_kwargs,
 )
 from ormar.fields.foreign_key import ForeignKeyField
 from ormar.fields.key_only import is_placeholder
@@ -210,29 +210,81 @@ def constraint_column_names(columns: Sequence[Any]) -> list[str]:
     ]
 
 
+def inherited_dialect_kwargs(
+    *,
+    constraint: Union[sqlalchemy.Index, sqlalchemy.UniqueConstraint],
+    options: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Dialect keywords of a parent constraint that a copy has to pass itself:
+    all but the ones its ormar options set again.
+
+    :param constraint: index or unique key of the parent model
+    :type constraint: Union[sqlalchemy.Index, sqlalchemy.UniqueConstraint]
+    :param options: ormar options of the constraint, passed to the copy
+    :type options: dict[str, Any]
+    :return: dialect keywords for the copy
+    :rtype: dict[str, Any]
+    """
+    set_by_options = {
+        key
+        for dialect_kwargs in option_kwargs(**options).values()
+        for key in dialect_kwargs
+    }
+    return {
+        key: value
+        for key, value in constraint.dialect_kwargs.items()
+        if key not in set_by_options
+    }
+
+
 def index_copy(index: sqlalchemy.Index) -> IndexColumns:
     """
     Copy an index for a model inheriting it, with its uniqueness, condition,
-    ``info`` and dialect keywords; its name is generated again for the new
-    table.
+    method, ``info`` and dialect keywords; its name is generated again for the
+    new table.
 
     :param index: index of the parent model
     :type index: sqlalchemy.Index
     :return: copy of the index
     :rtype: IndexColumns
     """
-    where = getattr(index, "where", None)
-    dialect_kwargs = {
-        key: value
-        for key, value in index.dialect_kwargs.items()
-        if where is None or key not in PARTIAL_INDEX_KWARGS
+    options: dict[str, Any] = {
+        "where": getattr(index, "where", None),
+        "method": getattr(index, "method", None),
+        "nulls_not_distinct": getattr(index, "nulls_not_distinct", False),
     }
     return IndexColumns(
         *index.expressions,
         unique=index.unique,
-        where=where,
         info=dict(index.info),
-        **dialect_kwargs,
+        **options,
+        **inherited_dialect_kwargs(constraint=index, options=options),
+    )
+
+
+def unique_copy(constraint: sqlalchemy.UniqueConstraint) -> UniqueColumns:
+    """
+    Copy a unique key for a model inheriting it, with ``nulls_not_distinct``,
+    ``info``, comment, deferrability and dialect keywords; its name is generated again
+    for the new table.
+
+    :param constraint: unique key of the parent model
+    :type constraint: sqlalchemy.UniqueConstraint
+    :return: copy of the unique key
+    :rtype: UniqueColumns
+    """
+    options: dict[str, Any] = {
+        "nulls_not_distinct": getattr(constraint, "nulls_not_distinct", False)
+    }
+    return UniqueColumns(
+        *constraint._pending_colargs,
+        info=dict(constraint.info),
+        comment=constraint.comment,
+        deferrable=constraint.deferrable,
+        initially=constraint.initially,
+        **options,
+        **inherited_dialect_kwargs(constraint=constraint, options=options),
     )
 
 
@@ -249,7 +301,7 @@ def get_constraint_copy(
     :rtype: Union[UniqueColumns, IndexColumns, CheckColumns]
     """
     if isinstance(constraint, sqlalchemy.UniqueConstraint):
-        return UniqueColumns(*cast(list[str], constraint._pending_colargs))
+        return unique_copy(constraint=constraint)
     if isinstance(constraint, sqlalchemy.Index):
         return index_copy(index=constraint)
     if isinstance(constraint, sqlalchemy.CheckConstraint):
