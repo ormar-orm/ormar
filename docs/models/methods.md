@@ -572,6 +572,13 @@ await chapter.load_all(follow=True, max_depth=2)  # book and its author
 Method accepts also optional exclude parameter that works exactly the same as exclude_fields method in `QuerySet`.
 That way you can remove fields from related models being refreshed or skip whole related models.
 
+The related models are attached as the query loaded them, so an excluded field of a related model reads `None`, as with `exclude_fields()`, also when it is not nullable.
+
+```python
+await author.load_all(exclude="books__pages")
+author.books[0].pages  # None
+```
+
 Method performs one database query so it's more efficient than nested calls to `load()` and `all()` on related models.
 
 !!!tip
