@@ -569,8 +569,78 @@ The condition for one dialect only can still be set with `postgresql_where` or `
     The generated name does not include the condition, so a full and a partial index on the same columns also need an explicit `name`.
 
 !!!note
-    A model inheriting from an abstract model gets its indexes with their `unique`, `where` and dialect arguments.
+    A model inheriting from an abstract model gets its indexes with their `unique`, `where`, `method`, `nulls_not_distinct` and dialect arguments.
     Their names are generated again for the new table.
+
+##### Index method
+
+Pass `method` to build the index with a method other than the default B-tree.
+`gin`, `gist` and `brin` work on PostgreSQL, `fulltext` works on MySQL.
+
+```python
+class Article(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        tablename="articles",
+        constraints=[
+            ormar.IndexColumns("published", method="brin"),
+            ormar.IndexColumns("title", method="fulltext"),
+        ],
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+    published: int = ormar.Integer()
+    title: str = ormar.String(max_length=100)
+
+# PostgreSQL: CREATE INDEX ix_articles_published ON articles USING brin (published)
+# MySQL:      CREATE FULLTEXT INDEX ix_articles_title ON articles (title)
+```
+
+A backend without the method gets a plain index on the same columns, so the model works on every backend.
+A plain index cannot hold every column type: MySQL rejects it on a `JSON` column, so a `gin` index on such column fails there.
+None of these methods builds a unique index, so `method` with `unique=True` raises `ModelDefinitionError`.
+
+Operator classes are PostgreSQL only, so they are passed with the `postgresql_ops` argument of SQLAlchemy:
+
+```python
+ormar.IndexColumns("title", method="gin", postgresql_ops={"title": "gin_trgm_ops"})
+# CREATE INDEX ix_articles_title ON articles USING gin (title gin_trgm_ops)
+```
+
+`method` sets `postgresql_using` or `mysql_prefix`, so it cannot be combined with the argument it sets.
+An argument of the other backend can be added, e.g. `method="gin", mysql_prefix="FULLTEXT"`.
+
+!!!note
+    Alembic autogenerate writes the method when it creates the index.
+    It does not notice a method changed on an existing index, as with `where`.
+
+##### NULLs in unique indexes
+
+A unique index allows many rows with `NULL`, as NULLs are not equal to each other.
+Pass `nulls_not_distinct=True` to treat them as equal, so only one row can have `NULL`.
+It works on PostgreSQL 15 and newer, for `IndexColumns(..., unique=True)` and for `UniqueColumns`.
+
+```python
+class Member(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        tablename="members",
+        constraints=[
+            ormar.IndexColumns("email", unique=True, nulls_not_distinct=True),
+            ormar.UniqueColumns("club", "nickname", nulls_not_distinct=True),
+        ],
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+    email: Optional[str] = ormar.String(max_length=100, nullable=True)
+    club: str = ormar.String(max_length=100)
+    nickname: Optional[str] = ormar.String(max_length=100, nullable=True)
+
+# CREATE UNIQUE INDEX ix_members_email ON members (email) NULLS NOT DISTINCT
+# CONSTRAINT uc_members_club_nickname UNIQUE NULLS NOT DISTINCT (club, nickname)
+```
+
+SQLite and MySQL always treat NULLs as distinct, so `nulls_not_distinct=True` raises `ModelDefinitionError` when the model is defined there.
+PostgreSQL older than 15 rejects the statement when the table is created.
+Alembic autogenerate notices `nulls_not_distinct` added to or removed from an existing index.
 
 #### CheckColumns
 

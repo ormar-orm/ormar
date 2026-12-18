@@ -344,6 +344,8 @@ class DialectRules:
     buffered_iterate: ClassVar[bool] = False
     #: indexes take a ``WHERE`` condition (``IndexColumns(where=)``)
     partial_indexes: ClassVar[bool] = True
+    #: unique keys take ``NULLS NOT DISTINCT`` (``nulls_not_distinct=True``)
+    nulls_not_distinct: ClassVar[bool] = False
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -577,6 +579,8 @@ class PostgresRules(DialectRules):
     PostgreSQL: ``ON CONFLICT`` inserts and ``bool_or`` to order by booleans,
     which ``min`` and ``max`` do not take.
     """
+
+    nulls_not_distinct = True
 
     def make_insert(self, *, table: sqlalchemy.Table) -> postgresql.Insert:
         """

@@ -48,6 +48,14 @@
 
     `ormar.IndexColumns("code_hash", unique=True, where="used_at IS NULL")` builds a partial index on PostgreSQL and SQLite from one condition, raw SQL or a SQLAlchemy expression. Before, the condition had to be passed per dialect (`postgresql_where`), and without `sqlite_where` SQLite silently got a unique index over all rows. MySQL has no partial indexes: a unique index with `where` raises `ModelDefinitionError` there, a non-unique one becomes a plain index. See [partial index](models/index.md#partial-index).
 
+* **Index methods with `IndexColumns(method=)`**
+
+    `ormar.IndexColumns("published", method="brin")` builds the index with `gin`, `gist` or `brin` on PostgreSQL and `fulltext` builds a `FULLTEXT` index on MySQL. A backend without the method gets a plain index on the same columns. Operator classes go in `postgresql_ops`. See [index method](models/index.md#index-method).
+
+* **`nulls_not_distinct` for unique indexes and `UniqueColumns`**
+
+    `ormar.IndexColumns("email", unique=True, nulls_not_distinct=True)` and `ormar.UniqueColumns("club", "nickname", nulls_not_distinct=True)` allow one `NULL` only, with `NULLS NOT DISTINCT` on PostgreSQL 15+. SQLite and MySQL have no such option, so the model raises `ModelDefinitionError` there. See [NULLs in unique indexes](models/index.md#nulls-in-unique-indexes).
+
 * `IndexColumns(..., case_insensitive=["title"])` lowers only the listed columns, e.g. `ON books (child, lower(title))`; `True` still lowers all of them.
 
 ### 🐛 Fixes
@@ -55,6 +63,8 @@
 * `post.tags = [tag]` (also `post.tags = tag`, a dict or a key of the tag, and `tag.posts = [post]` on the other side) is written by `post.save_related()` as `post.tags.append(tag)` is: the through model row is created, with the through fields the tag carries. Before, a saved tag got no row. The tag is not saved again, no relation signals are sent, and the tags listed before stay linked, as they stay in the list.
 * A child taken out of its parent's list by hand, e.g. `del album.tracks[0]` or `album.tracks.pop()`, keeps the parent's new key once the parent's primary key (or the field a `to_field` foreign key references) changes and the parent is freed: `track.album` read a pk-only `Album` of the old key, also after the track was listed again.
 * `create()` and `bulk_create()` with `on_conflict="update"` and a `conflict_target` that is a partial unique index failed with "no unique or exclusion constraint matching the ON CONFLICT specification" (PostgreSQL) or "ON CONFLICT clause does not match" (SQLite). The index condition is now added to `ON CONFLICT`, for `where` and for `postgresql_where` / `sqlite_where`. A full unique key on the target columns (primary key, `UniqueColumns`, a unique field or a unique index without `where`) wins over a partial index, so no condition is added; several partial unique indexes on the target columns raise `QueryDefinitionError`.
+* `mysql_prefix`, `mysql_length`, `mysql_using` and `mysql_with_parser` of an `IndexColumns` reach the index on MySQL and MariaDB; SQLAlchemy ignored them because `IndexColumns` is a subclass of `Index`.
+* A `UniqueColumns` inherited from an abstract model keeps its dialect arguments (`postgresql_nulls_not_distinct` too), `info`, `deferrable` and `initially`.
 * A case-insensitive `IndexColumns` declared on an abstract model can be inherited; it raised `ModelDefinitionError` ("column names that are not in the model fields").
 * Lists of related models no longer show children that were freed: `track.album = album; del track` left a dead entry in `album.tracks` (and in many to many lists), so reading the list raised `ReferenceError`, `len()` counted it, `save_related()` failed and `TypeAdapter` / a FastAPI `response_model` dumped junk. A child taken from another list and put into a list by hand, e.g. `other.tracks.append(album.tracks[0])`, or passed to a relation, e.g. `Album(tracks=[album.tracks[0]])`, leaves that list too once it is freed, and one freed before it was put there leaves on the next read instead of breaking the list (`append()` raised `ReferenceError`).
 * Changing the primary key of a model whose one to one child set with `passport.holder = person` was freed no longer raises `ReferenceError`.

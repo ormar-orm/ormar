@@ -301,6 +301,18 @@ Sets the unique constraint on a table's column.
 
 Used in sql only.
 
+## comment
+
+`comment`: `str` = `None` -> defaults to None
+
+Sets the comment of the column in the database (`COMMENT` in `CREATE TABLE` on MySQL, `COMMENT ON COLUMN` on PostgreSQL; SQLite ignores it).
+
+```python
+title: str = ormar.String(max_length=100, comment="Title shown in the catalogue")
+```
+
+A comment for the whole table is set with `comment` of `OrmarConfig`, see [table comment](../models/index.md#table-comment).
+
 ## overwrite_pydantic_type
 
 By default, ormar uses predefined pydantic field types that it applies on model creation (hence the type hints are optional).
