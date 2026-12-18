@@ -84,7 +84,7 @@ User(is_active=None)  # ValidationError
     [selecting columns](../queries/select-columns.md)), so the rule that a field has to be
     nullable to be excluded still applies. `load_all(exclude=...)` keeps the current value of
     the model's own excluded fields with `nullable=False`, including a local change that was
-    not saved yet; excluded fields of related models are not covered yet.
+    not saved yet; excluded fields of related models read `None`, as the query loaded them.
 
 !!!warning
     Without the flag (`not_null_defaults=None`) the fields stay nullable and each model with

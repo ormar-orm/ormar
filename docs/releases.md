@@ -10,7 +10,6 @@
 
 * The `ormar` versions of `dict()`, `json()` and `construct()`, deprecated since 0.20, and `ormar.warnings.OrmarDeprecatedSince020` are removed. Calls reach the deprecated methods of pydantic, which give the same results as `model_dump()`, `model_dump_json()` and `model_construct()`, with pydantic's warning. Parameters that only ormar has, e.g. `album.dict(exclude_primary_keys=True)`, raise `TypeError`, and so does `album.json(indent=2)`, where `indent` was ignored. See the [migration guide](migration.md#deprecated-methods). ([#2181](https://github.com/ormar-orm/ormar/pull/2181))
 * `copy()`, deprecated in pydantic, raises `TypeError`, use `model_copy()`. It left out the relations and the save state, so the copy failed when it was changed or saved, and with relations also in `model_dump()`. The same goes for `copy(include=...)` and `copy(exclude=...)` of a plain pydantic model that holds an ormar model. ([#2181](https://github.com/ormar-orm/ormar/pull/2181))
-
 * An `IndexColumns(..., unique=True)` inherited from a parent model (abstract or not) is unique again. The copy dropped `unique` and every dialect argument (`postgresql_where` too), so the child table got a plain index. `create_all()` or a migration of such a table now fails if it already holds duplicates; remove them first. An inherited `IndexColumns(..., unique=True, postgresql_where=...)` on SQLite or MySQL, which ignore `postgresql_where`, now becomes unique over all rows, so inserts it accepted before can raise `IntegrityError`; use `where=` for a portable condition (MySQL rejects a unique `where=` index at definition).
 
 ### 🆕 Features
@@ -23,6 +22,7 @@
 
 ### 🐛 Fixes
 
+* `load_all(exclude=...)` with an excluded field of a related model that is not nullable, e.g. a literal default under `not_null_defaults=True`, no longer raises `ValidationError`. The related models are attached as the query loaded them instead of being dumped and validated again, so the excluded field reads `None`, as with `exclude_fields()`.
 * `pickle.loads()` of a model with a related model loaded without a not nullable column, e.g. `Book.objects.select_related("author").exclude_fields("author__rank")`, raised `ValidationError`. The column now stays unloaded, so `update()` skips it. Pickles made by 0.32 load too. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 * `pickle.loads()` raised `ValidationError: Field required` when `model_dump()` left out a required foreign key to break a cycle, e.g. for `Author.objects.select_related("books__reviews")` with a required `Review.author`. The foreign key now reads as a key-only model, as a nullable one does. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 * A related model with no fields besides its primary key and foreign keys became key-only after unpickling, so `save_related()` skipped it and its changes were lost. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
