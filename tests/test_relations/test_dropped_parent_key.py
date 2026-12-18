@@ -406,6 +406,26 @@ async def test_dropped_parent_serializes_like_a_loaded_key_only_parent(
     assert serialized == serialize(loaded)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("build", SAVED_BUILDS)
+async def test_views_of_a_child_show_the_key_only_parent_of_a_dropped_one(
+    build: Callable[[], Awaitable[tuple]],
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await seed_rows()
+            held = await drop_parent(build=build)
+
+            shown = str(held.child)
+            parent = dict(held.child)[held.field_name]
+
+    field = cast(
+        ForeignKeyField, type(held.child).ormar_config.model_fields[held.field_name]
+    )
+    assert "to NoneType" not in shown
+    assert field.link.values_for(related=parent) == held.expected
+
+
 def shallow_copy(child: Any) -> Any:
     return copy.copy(child)
 
