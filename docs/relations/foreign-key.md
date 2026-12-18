@@ -282,7 +282,7 @@ A removed course dropped before the save is unlinked by its key.
 
 !!!warning
     Edits by hand send no relation signals: `pre_relation_add`, `post_relation_add`, `pre_relation_remove` and `post_relation_remove` are sent only by `add()` and `remove()`.
-    The `pre_save` and `pre_update` signals of the courses `save_related()` writes are sent as for any save.
+    The `pre_save` and `pre_update` signals of the courses `save_related()` writes are sent as for any save, except for a removed course dropped before the save: its row is unlinked by its key, without its update signals.
 
 A removed course whose foreign key is required makes `save_related()` raise `ModelPersistenceError` before anything is written; delete it with `remove(course, keep_reversed=False)` or move it to another department instead.
 To move such a course by hand from one department's list to another's, save the department that gets it first: `save_related()` of the other one then finds the course moved and leaves it.

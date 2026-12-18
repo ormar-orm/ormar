@@ -854,6 +854,7 @@ class FakeModel:
 
     persisted = False
     persisted_key = None
+    __pk_only__ = False
 
 
 RecordEdit = Callable[[HandEdits, FakeModel], None]
@@ -1181,3 +1182,17 @@ async def test_item_removed_by_hand_and_linked_again_is_not_unlinked(database):
     assert await post.save_related() == 0
 
     assert await stored_tags() == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_key_only_child_removed_and_dropped_is_unlinked_by_its_key(database):
+    owner = await Album(id=1).save()
+    await Song(id=2, album=owner).save()
+    album = await Album.objects.get(id=1)
+    album.songs = [{"id": 2}]
+    del album.songs[0]
+    gc.collect()
+
+    assert await album.save_related() == 1
+
+    assert (await Song.objects.get(id=2)).album is None

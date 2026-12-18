@@ -152,7 +152,8 @@ class HandEdits:
             entry=entry if type(entry) in ProxyTypes else weak_proxy(model),
             linked=linked,
             row_key=model.__hash__(),
-            pk=model.persisted_key if model.persisted else None,
+            # a key-only model refers to a stored row
+            pk=model.persisted_key if model.persisted or model.__pk_only__ else None,
         )
 
     def forget_removal(self, model: Any) -> None:
