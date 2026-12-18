@@ -597,15 +597,17 @@ def validate_partial_indexes(config: "OrmarConfig") -> None:
     :param config: OrmarConfig of the Model without sqlalchemy table constructed
     :type config: Model class OrmarConfig
     """
+    rules = config.database.rules
+    if rules.partial_indexes:
+        return
     for constraint in config.constraints:
         if (
             isinstance(constraint, IndexColumns)
             and constraint.where is not None
             and constraint.unique
-            and not config.database.rules.partial_indexes
         ):
             raise ormar.ModelDefinitionError(
-                f"{config.database.rules.backend_name} has no partial indexes: "
+                f"{rules.backend_name} has no partial indexes: "
                 f"the unique index of {config.tablename} with where="
                 f"{constraint.where!r} would be unique over all rows"
             )
