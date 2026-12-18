@@ -4,6 +4,15 @@
 
 ### ✨ Breaking changes
 
+* **Fields with a literal default are NOT NULL** (announced in 0.31.0)
+
+    `not_null_defaults` now defaults to `True`. A field with a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a `String` field) and no explicit `nullable` gets a `NOT NULL DEFAULT ...` column and a non-`Optional` pydantic type. `None` is rejected on init, on assignment and in FastAPI requests, and the OpenAPI schema of the field is no longer nullable. Alembic autogenerate emits `alter_column(..., nullable=False)` for existing columns: backfill their `NULL`s first, see [NOT NULL literal defaults](models/migrations.md#not-null-literal-defaults-not_null_defaults). Keep the old behaviour with `nullable=True` on the field or `not_null_defaults=False` in `OrmarConfig`. The `DeprecationWarning` of 0.31 and 0.32 is no longer emitted; `OrmarDefaultChangeSince031` stays importable.
+
+    ```python
+    is_active: bool = ormar.Boolean(default=False)  # is_active BOOLEAN DEFAULT false NOT NULL
+    User(is_active=None)  # ValidationError
+    ```
+
 * **Validators of related models no longer run on `pickle.loads()`** ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 
     A pickled model itself was always restored as it was pickled, without validation, but its related models were built and validated again. A validator that changes its value, e.g. one that hashes or adds a suffix, changed it once more on every load, and one that refuses `None` failed on a column that was not loaded. Now related models, saved or not, are restored as they were pickled too. `model_post_init()` still runs for them. Their values are not converted or refused either: `Book.model_construct(id=1, year="7")` keeps the string. A required foreign key to a parent not saved yet that `model_dump()` left out to break a cycle reads `None`, as a nullable one does; it raised `ValidationError`. Models with a custom `__init__()`, `model_dump()`, field serializer, computed field or `extra="allow"`, or with a field that is not an ormar field, is shown as a base64 string or has its own pydantic type, or with both validators and private attributes, are still built and validated, as their dump may differ from what they hold.
