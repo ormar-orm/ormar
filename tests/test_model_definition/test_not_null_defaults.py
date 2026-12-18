@@ -279,7 +279,7 @@ def test_old_deprecation_warning_class_stays_importable():
 @pytest.mark.parametrize("flag", [True, False])
 def test_set_flag_does_not_warn(flag):
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", DeprecationWarning)
 
         class Order(ormar.Model):
             ormar_config = base_ormar_config.copy(

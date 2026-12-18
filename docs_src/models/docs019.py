@@ -1,3 +1,5 @@
+from typing import Optional
+
 import sqlalchemy
 
 import ormar
@@ -27,4 +29,4 @@ class Book(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=100)
-    author: Author = ormar.ForeignKey(Author)
+    author: Optional[Author] = ormar.ForeignKey(Author)

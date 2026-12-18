@@ -1,4 +1,5 @@
 import asyncio
+from typing import Optional
 
 import sqlalchemy
 from examples import create_drop_database
@@ -22,7 +23,7 @@ class Company(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
-    founded: int = ormar.Integer(nullable=True)
+    founded: Optional[int] = ormar.Integer(nullable=True)
 
 
 class Car(ormar.Model):
@@ -31,10 +32,10 @@ class Car(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     manufacturer = ormar.ForeignKey(Company)
     name: str = ormar.String(max_length=100)
-    year: int = ormar.Integer(nullable=True)
-    gearbox_type: str = ormar.String(max_length=20, nullable=True)
-    gears: int = ormar.Integer(nullable=True)
-    aircon_type: str = ormar.String(max_length=20, nullable=True)
+    year: Optional[int] = ormar.Integer(nullable=True)
+    gearbox_type: Optional[str] = ormar.String(max_length=20, nullable=True)
+    gears: Optional[int] = ormar.Integer(nullable=True)
+    aircon_type: Optional[str] = ormar.String(max_length=20, nullable=True)
 
 
 @create_drop_database(base_config=base_ormar_config)
