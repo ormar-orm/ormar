@@ -190,7 +190,8 @@ def verify_constraint_names(
 def constraint_column_names(columns: Sequence[Any]) -> list[str]:
     """
     Return the names of the columns of a constraint, given as names or as the
-    columns sqlalchemy found in its SQL expressions::
+    columns sqlalchemy found in its SQL expressions; raw SQL (``text()``) names
+    no column it can be checked by::
 
         constraint_column_names(columns=["child", column("title")])
         # -> ["child", "title"]
@@ -205,13 +206,15 @@ def constraint_column_names(columns: Sequence[Any]) -> list[str]:
         if isinstance(constraint_column, str)
         else constraint_column.name
         for constraint_column in columns
+        if constraint_column is not None
     ]
 
 
 def index_copy(index: sqlalchemy.Index) -> IndexColumns:
     """
-    Copy an index for a model inheriting it, with its uniqueness, condition
-    and dialect keywords; its name is generated again for the new table.
+    Copy an index for a model inheriting it, with its uniqueness, condition,
+    ``info`` and dialect keywords; its name is generated again for the new
+    table.
 
     :param index: index of the parent model
     :type index: sqlalchemy.Index
@@ -225,7 +228,11 @@ def index_copy(index: sqlalchemy.Index) -> IndexColumns:
         if where is None or key not in PARTIAL_INDEX_KWARGS
     }
     return IndexColumns(
-        *index.expressions, unique=index.unique, where=where, **dialect_kwargs
+        *index.expressions,
+        unique=index.unique,
+        where=where,
+        info=dict(index.info),
+        **dialect_kwargs,
     )
 
 
