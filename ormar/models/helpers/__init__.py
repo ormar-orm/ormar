@@ -10,6 +10,7 @@ from ormar.models.helpers.pydantic import (
     get_potential_fields,
     get_pydantic_base_orm_config,
     merge_or_generate_pydantic_config,
+    warn_annotation_nullability,
 )
 from ormar.models.helpers.rebuild import (
     building_schemas,
@@ -30,6 +31,7 @@ from ormar.models.helpers.validation import modify_schema_example
 
 __all__ = [
     "apply_not_null_defaults",
+    "warn_annotation_nullability",
     "building_schemas",
     "mark_for_rebuild",
     "rebuild_model",

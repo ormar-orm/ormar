@@ -1,4 +1,5 @@
 import asyncio
+from typing import Optional
 
 import sqlalchemy
 from examples import create_drop_database
@@ -29,7 +30,7 @@ class Toy(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
-    owner: Owner = ormar.ForeignKey(Owner)
+    owner: Optional[Owner] = ormar.ForeignKey(Owner)
 
 
 @create_drop_database(base_config=ormar_base_config)

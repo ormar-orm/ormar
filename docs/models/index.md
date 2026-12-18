@@ -89,7 +89,7 @@ class User(ormar.Model):
     password: str = ormar.String(max_length=255)
     first_name: str = ormar.String(max_length=255)
     last_name: str = ormar.String(max_length=255)
-    category: str = ormar.String(max_length=255, nullable=True)
+    category: Optional[str] = ormar.String(max_length=255, nullable=True)
     timestamp: datetime.datetime = pydantic.Field(
         default=datetime.datetime.now
     )

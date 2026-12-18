@@ -58,6 +58,8 @@ class BaseField(FieldInfo):  # type: ignore[misc]
             "is_relation", None
         )  # ForeignKeyField + subclasses
         self.is_through: bool = kwargs.pop("is_through", False)  # ThroughFields
+        # annotation written on the model class, resolved when it could be
+        self.declared_annotation: Any = None
         # reverse relations: name of the not nullable foreign key on the related
         # model that leads back here, set when the reverse field is registered
         self.required_back_reference: Optional[str] = kwargs.pop(
@@ -437,7 +439,7 @@ class BaseField(FieldInfo):  # type: ignore[misc]
                 encrypt_backend=self.encrypt_backend,
                 encrypt_custom_backend=self.encrypt_custom_backend,
             ),
-            nullable=self.nullable,
+            nullable=self.sql_nullable,
             index=self.index,
             unique=self.unique,
             default=self.ormar_default,

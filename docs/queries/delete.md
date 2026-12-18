@@ -79,7 +79,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     title: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python
@@ -118,7 +118,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     title: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python

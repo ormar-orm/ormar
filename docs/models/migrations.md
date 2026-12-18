@@ -281,7 +281,7 @@ class Book(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=100)
-    author: Author = ormar.ForeignKey(Author)
+    author: Optional[Author] = ormar.ForeignKey(Author)
 ```
 
 `my_project/models/__init__.py` acts as a central import point:

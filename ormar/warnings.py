@@ -63,3 +63,9 @@ class OrmarDefaultChangeSince031(OrmarDeprecationWarning):
         return (
             f"{self.message}. Deprecated in Ormar V0.31, the default changes in V0.32."
         )
+
+
+class OrmarAnnotationNullabilityWarning(UserWarning):
+    """Warns that the annotation of a model field disagrees with its
+    nullability: ``Optional`` on a NOT NULL field, or a bare type on a nullable
+    one. The nullability comes from the field parameters, not the annotation."""
