@@ -12,11 +12,21 @@
 
     `ormar.IndexColumns("code_hash", unique=True, where="used_at IS NULL")` builds a partial index on PostgreSQL and SQLite from one condition, raw SQL or a SQLAlchemy expression. Before, the condition had to be passed per dialect (`postgresql_where`), and without `sqlite_where` SQLite silently got a unique index over all rows. MySQL has no partial indexes: a unique index with `where` raises `ModelDefinitionError` there, a non-unique one becomes a plain index. See [partial index](models/index.md#partial-index).
 
+* **Index methods with `IndexColumns(method=)`**
+
+    `ormar.IndexColumns("published", method="brin")` builds the index with `gin`, `gist` or `brin` on PostgreSQL and `fulltext` builds a `FULLTEXT` index on MySQL. A backend without the method gets a plain index on the same columns. Operator classes go in `postgresql_ops`. See [index method](models/index.md#index-method).
+
+* **`nulls_not_distinct` for unique indexes and `UniqueColumns`**
+
+    `ormar.IndexColumns("email", unique=True, nulls_not_distinct=True)` and `ormar.UniqueColumns("club", "nickname", nulls_not_distinct=True)` allow one `NULL` only, with `NULLS NOT DISTINCT` on PostgreSQL 15+. SQLite and MySQL have no such option, so the model raises `ModelDefinitionError` there. See [NULLs in unique indexes](models/index.md#nulls-in-unique-indexes).
+
 * `IndexColumns(..., case_insensitive=["title"])` lowers only the listed columns, e.g. `ON books (child, lower(title))`; `True` still lowers all of them.
 
 ### 🐛 Fixes
 
 * `create()` and `bulk_create()` with `on_conflict="update"` and a `conflict_target` that is a partial unique index failed with "no unique or exclusion constraint matching the ON CONFLICT specification" (PostgreSQL) or "ON CONFLICT clause does not match" (SQLite). The index condition is now added to `ON CONFLICT`, for `where` and for `postgresql_where` / `sqlite_where`. A full unique key on the target columns (primary key, `UniqueColumns`, a unique field or a unique index without `where`) wins over a partial index, so no condition is added; several partial unique indexes on the target columns raise `QueryDefinitionError`.
+* `mysql_prefix`, `mysql_length`, `mysql_using` and `mysql_with_parser` of an `IndexColumns` reach the index on MySQL and MariaDB; SQLAlchemy ignored them because `IndexColumns` is a subclass of `Index`.
+* A `UniqueColumns` inherited from an abstract model keeps its dialect arguments (`postgresql_nulls_not_distinct` too), `info`, `deferrable` and `initially`.
 * A case-insensitive `IndexColumns` declared on a parent model (abstract or not), and any expression index (`func.lower(column(...))`, `text(...)`), can be inherited; it raised `ModelDefinitionError` ("column names that are not in the model fields").
 * A many to many field of an abstract model can use a `through` model with `IndexColumns`: the link table of each child gets its own index. Defining the child raised `ArgumentError`.
 * Two `IndexColumns` on the same columns, e.g. a full and a partial one, can be inherited, also with explicit names: the second generated name gets a number (`ix_codes_code_2`). Both had the same name, so creating the table failed.
