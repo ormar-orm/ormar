@@ -16,7 +16,7 @@ from sqlalchemy.sql import ClauseElement
 
 import ormar
 from ormar.databases.dialects import PostgresRules, SqliteRules
-from ormar.exceptions import ModelDefinitionError
+from ormar.exceptions import ModelDefinitionError, QueryDefinitionError
 from ormar.queryset.templates import value_binds
 
 DATABASE_URLS = {
@@ -41,7 +41,7 @@ def make_config(backend: str = "postgresql", **kwargs: Any) -> ormar.OrmarConfig
 
 
 def make_code_model(
-    *constraints: Any, backend: str = "postgresql"
+    *constraints: Any, backend: str = "postgresql", unique_code: bool = False
 ) -> type[ormar.Model]:
     class Code(ormar.Model):
         ormar_config = make_config(
@@ -49,7 +49,7 @@ def make_code_model(
         )
 
         id: int = ormar.Integer(primary_key=True)
-        code_hash: str = ormar.String(max_length=50)
+        code_hash: str = ormar.String(max_length=50, unique=unique_code)
         title: str = ormar.String(max_length=50)
         used_at: Optional[int] = ormar.Integer(nullable=True)
 
@@ -136,6 +136,11 @@ def test_case_insensitive_columns(
     assert index_ddl(model=model, backend="postgresql").endswith(f"ON codes {expected}")
 
 
+def test_case_insensitive_string_is_rejected() -> None:
+    with pytest.raises(ModelDefinitionError, match=r"pass \['title'\]"):
+        ormar.IndexColumns("code_hash", "title", case_insensitive="title")
+
+
 def test_case_insensitive_unknown_column_is_rejected() -> None:
     with pytest.raises(ModelDefinitionError, match=r"\['name'\]"):
         ormar.IndexColumns("code_hash", unique=True, case_insensitive=["name"])
@@ -199,6 +204,21 @@ def test_inherited_index_keeps_its_definition(
     for model in make_inheriting_models(constraint=constraint(), backend=backend):
         table = model.ormar_config.tablename
         assert index_ddl(model=model, backend=backend) == expected.format(table=table)
+
+
+def test_inherited_index_keeps_info_and_raw_sql() -> None:
+    models = make_inheriting_models(
+        constraint=ormar.IndexColumns(
+            sqlalchemy.text("lower(code_hash)"), info={"owner": "codes"}
+        ),
+        backend="postgresql",
+    )
+    for model in models:
+        (index,) = model.ormar_config.table.indexes
+        assert index.info == {"owner": "codes"}
+        assert index_ddl(model=model, backend="postgresql").endswith(
+            "(lower(code_hash))"
+        )
 
 
 def test_inherited_unique_partial_index_is_rejected_on_mysql() -> None:
@@ -304,6 +324,53 @@ def test_conflict_target_without_partial_index_has_no_condition(
     model = make_code_model(constraint)
     sql = conflict_sql(model=model, backend="postgresql", target=target)
     assert f"ON CONFLICT ({', '.join(target)}) DO UPDATE" in sql
+
+
+PARTIAL = "used_at IS NULL"
+
+
+@pytest.mark.parametrize("backend", ["postgresql", "sqlite"])
+@pytest.mark.parametrize(
+    "full_key, unique_code, target",
+    [
+        (lambda: ormar.UniqueColumns("code_hash"), False, ("code_hash",)),
+        (lambda: ormar.IndexColumns("code_hash", unique=True), False, ("code_hash",)),
+        (None, True, ("code_hash",)),
+        (
+            lambda: ormar.UniqueColumns("title", "code_hash"),
+            False,
+            ("code_hash", "title"),
+        ),
+    ],
+    ids=["unique-columns", "unique-index", "unique-field", "unordered-columns"],
+)
+def test_full_unique_key_wins_over_partial_index(
+    full_key: Any, unique_code: bool, target: tuple, backend: str
+) -> None:
+    constraints = [ormar.IndexColumns(*target, unique=True, where=PARTIAL)]
+    if full_key is not None:
+        constraints.append(full_key())
+    model = make_code_model(*constraints, backend=backend, unique_code=unique_code)
+    sql = conflict_sql(model=model, backend=backend, target=target)
+    assert f"ON CONFLICT ({', '.join(target)}) DO UPDATE" in sql
+
+
+@pytest.mark.parametrize("backend", ["postgresql", "sqlite"])
+def test_primary_key_wins_over_partial_index(backend: str) -> None:
+    model = make_code_model(
+        ormar.IndexColumns("id", unique=True, where=PARTIAL), backend=backend
+    )
+    sql = conflict_sql(model=model, backend=backend, target=("id",))
+    assert "ON CONFLICT (id) DO UPDATE" in sql
+
+
+def test_several_partial_indexes_on_target_are_rejected() -> None:
+    model = make_code_model(
+        ormar.IndexColumns("code_hash", unique=True, where=PARTIAL, name="ix_live"),
+        ormar.IndexColumns("code_hash", unique=True, where="title = 'a'", name="ix_a"),
+    )
+    with pytest.raises(QueryDefinitionError, match=r"\['ix_a', 'ix_live'\]"):
+        conflict_sql(model=model, backend="postgresql", target=("code_hash",))
 
 
 def test_dialect_where_applies_only_to_its_dialect() -> None:

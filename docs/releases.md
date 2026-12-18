@@ -4,7 +4,7 @@
 
 ### ✨ Breaking changes
 
-* An `IndexColumns(..., unique=True)` inherited from an abstract model is unique again. The copy dropped `unique` and every dialect argument (`postgresql_where` too), so the child table got a plain index. `create_all()` or a migration of such a table now fails if it already holds duplicates; remove them first.
+* An `IndexColumns(..., unique=True)` inherited from an abstract model is unique again. The copy dropped `unique` and every dialect argument (`postgresql_where` too), so the child table got a plain index. `create_all()` or a migration of such a table now fails if it already holds duplicates; remove them first. An inherited `IndexColumns(..., unique=True, postgresql_where=...)` on SQLite or MySQL, which ignore `postgresql_where`, now becomes unique over all rows, so inserts it accepted before can raise `IntegrityError`; use `where=` for a portable condition (MySQL rejects a unique `where=` index at definition).
 
 ### 🆕 Features
 

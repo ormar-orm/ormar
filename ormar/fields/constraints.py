@@ -77,7 +77,7 @@ class IndexColumns(Index):
 
 
 def lowered_columns(
-    columns: Sequence[Any], case_insensitive: Union[bool, Sequence[str]]
+    *, columns: Sequence[Any], case_insensitive: Union[bool, Sequence[str]]
 ) -> tuple[Any, ...]:
     """
     Wrap the column names of an index in ``LOWER()``: every name for ``True``,
@@ -86,7 +86,8 @@ def lowered_columns(
         lowered_columns(columns=("child", "title"), case_insensitive=["title"])
         # -> ("child", lower(title))
 
-    :raises ModelDefinitionError: if a listed name is not a column of the index
+    :raises ModelDefinitionError: if a listed name is not a column of the
+        index, or a single string is given instead of a list
     :param columns: column names or SQL expressions of the index
     :type columns: Sequence[Any]
     :param case_insensitive: ``True`` or the names of the lowered columns
@@ -94,6 +95,11 @@ def lowered_columns(
     :return: index columns with the chosen ones lowered
     :rtype: tuple[Any, ...]
     """
+    if isinstance(case_insensitive, str):
+        raise ModelDefinitionError(
+            f"case_insensitive takes True or a list of column names, "
+            f"not the string {case_insensitive!r}: pass [{case_insensitive!r}]"
+        )
     names = {column_name for column_name in columns if isinstance(column_name, str)}
     lowered = names if isinstance(case_insensitive, bool) else set(case_insensitive)
     unknown = lowered - names

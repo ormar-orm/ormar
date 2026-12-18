@@ -30,6 +30,21 @@ class PairingCode(ormar.Model):
     child: int = ormar.Integer(default=0)
 
 
+class Voucher(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        tablename="partial_vouchers",
+        constraints=[
+            ormar.UniqueColumns("code_hash"),
+            ormar.IndexColumns("code_hash", unique=True, where="used_at IS NULL"),
+        ],
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+    code_hash: str = ormar.String(max_length=50)
+    used_at: Optional[int] = ormar.Integer(nullable=True)
+    child: int = ormar.Integer(default=0)
+
+
 create_test_database = init_tests(base_ormar_config)
 
 
@@ -76,3 +91,18 @@ async def test_bulk_create_upsert_targets_partial_unique_index() -> None:
                 ["code_hash", "used_at", "child"]
             )
             assert rows == [("a", 1, 1), ("a", None, 2), ("b", None, 0)]
+
+
+@pytest.mark.asyncio
+async def test_upsert_uses_full_unique_key_beside_partial_index() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            used = await Voucher.objects.create(code_hash="a", used_at=1, child=1)
+            upserted = await Voucher.objects.create(
+                code_hash="a",
+                child=2,
+                on_conflict="update",
+                conflict_target=["code_hash"],
+                update_fields=["child"],
+            )
+            assert (upserted.id, upserted.child) == (used.id, 2)

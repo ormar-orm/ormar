@@ -435,32 +435,59 @@ class DialectRules:
         self, *, table: sqlalchemy.Table, target: Tuple[str, ...]
     ) -> Optional[Any]:
         """
-        Return the condition of the partial unique index on exactly the
-        ``target`` columns, which ``ON CONFLICT`` has to repeat to use it::
+        Return the condition ``ON CONFLICT`` has to repeat to use the partial
+        unique index on exactly the ``target`` columns::
 
             ON CONFLICT (code_hash) WHERE used_at IS NULL DO UPDATE ...
 
+        A full unique key (primary key, unique constraint or unique index) on
+        the same columns is used without a condition.
+
+        :raises QueryDefinitionError: if several partial unique indexes have
+            the ``target`` columns
         :param table: written table
         :type table: sqlalchemy.Table
         :param target: conflicting column names
         :type target: Tuple[str, ...]
-        :return: index condition, None if the target is no partial index
+        :return: index condition, None for a full unique key or no index
         :rtype: Optional[Any]
         """
+        wanted = sorted(target)
+        if any(
+            sorted(constraint.columns.keys()) == wanted
+            for constraint in table.constraints
+            if isinstance(
+                constraint,
+                (sqlalchemy.UniqueConstraint, sqlalchemy.PrimaryKeyConstraint),
+            )
+        ):
+            return None
+        conditions = []
         for index in table.indexes:
-            where = index.dialect_options[self.backend_name]["where"]
-            columns = [
-                expression.name if isinstance(expression, sqlalchemy.Column) else None
+            names = [
+                expression.name
                 for expression in index.expressions
+                if isinstance(expression, sqlalchemy.Column)
             ]
             if (
-                index.unique
-                and where is not None
-                and len(columns) == len(target)
-                and set(columns) == set(target)
+                not index.unique
+                or len(names) != len(index.expressions)
+                or sorted(names) != wanted
             ):
-                return sqlalchemy.text(where) if isinstance(where, str) else where
-        return None
+                continue
+            where = index.dialect_options[self.backend_name]["where"]
+            if where is None:
+                return None
+            conditions.append((index.name, where))
+        if len(conditions) > 1:
+            raise QueryDefinitionError(
+                f"conflict_target {list(target)} matches several partial unique "
+                f"indexes: {sorted(str(name) for name, _ in conditions)}"
+            )
+        if not conditions:
+            return None
+        where = conditions[0][1]
+        return sqlalchemy.text(where) if isinstance(where, str) else where
 
     def is_duplicate_key(self, *, error: IntegrityError) -> bool:
         """
