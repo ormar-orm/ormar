@@ -56,7 +56,7 @@
 
 * **Warning when an annotation disagrees with the field's nullability**
 
-    The annotation of a field does not decide if it is nullable, the field parameters do. A model whose fields are annotated `Optional[T]` / `T | None` but are `NOT NULL`, or annotated `T` but are nullable (e.g. `author: Author = ormar.ForeignKey(Author)`, or a callable default without `nullable=False`), now emits one `OrmarAnnotationNullabilityWarning` (a `UserWarning`, exported from `ormar`) listing them. Nothing else changes. Make them agree by changing the annotation or by passing `nullable=`; a field whose only default is a `server_default` is not reported. See [the annotation does not set nullability](fields/common-parameters.md#the-annotation-does-not-set-nullability).
+    The annotation of a field does not decide if it is nullable, the field parameters do. A model whose fields are annotated `Optional[T]` / `T | None` but are `NOT NULL`, or annotated `T` but are nullable (e.g. `author: Author = ormar.ForeignKey(Author)`, or a callable default without `nullable=False`), now emits one `OrmarAnnotationNullabilityWarning` (a `UserWarning`, exported from `ormar`) listing them. Nothing else changes. Make them agree by changing the annotation or by passing `nullable=`; a field whose only default is a `server_default` is not reported. Projects that run with `filterwarnings = error` (e.g. in pytest) fail at import for such models until the annotations agree or the warning is filtered. See [the annotation does not set nullability](fields/common-parameters.md#the-annotation-does-not-set-nullability).
 
 ### 🐛 Fixes
 
