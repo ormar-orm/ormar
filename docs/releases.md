@@ -41,6 +41,7 @@
 * `TypeAdapter` and a FastAPI `response_model` give `null` for the `-1` placeholder of a required relation of a pk-only model, instead of dumping the placeholder with its relations.
 * `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, and a many to many `tag.posts` no longer lists the post.
 * `post.tags.append(tag)` followed by `await post.tags.remove(tag)` no longer raises `ValueError` when `tag.posts` was never read.
+* `album.tracks = [track]` (also `album.tracks = track`, and `person.passport = passport` for a one to one relation) marks a track whose album changes as not saved, as `track.album = album` does, so `album.save_related()` writes the new album; a saved track kept its old album in the database. Loading the tracks (`await album.tracks.all()`, `prefetch_related()`) does not change their save status.
 * A `UUID` field takes the UUID as a string in any form (dashed, hex, uppercase, `{...}`, `urn:uuid:`) in `filter()`, `exclude()`, `__in`, `get()` and `update()`: the default hex format raised `AttributeError`, the string format found no rows and `update()` stored the string as given. `contains()` and `startswith()` (and their `i` variants) match the stored form, so `ref__contains="5678-9abc"` finds the row in both formats; on the hex format they raised.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**

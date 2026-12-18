@@ -109,9 +109,11 @@ class QuerysetProxy(Generic[T]):
         :type child: Model
         """
         if child:
-            owner = self._owner
-            rel_name = self.relation.field_name
-            setattr(owner, rel_name, child)
+            owner = cast("Model", self._owner)
+            field = owner.ormar_config.model_fields[self.relation.field_name]
+            # a loaded child holds the owner already: it is registered without
+            # the checks of an assignment by the user
+            field.expand_relationship(value=child, child=owner)
 
     def _register_related(self, child: Union["T", Sequence[Optional["T"]]]) -> None:
         """

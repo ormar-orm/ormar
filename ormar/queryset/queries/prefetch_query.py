@@ -486,10 +486,16 @@ class LoadNode(Node):
         """
         Populate parent node models with own child models from grouped dictionary
         """
-        link = self.relation_field.link
+        field = self.relation_field
+        link = field.link
         for model in self.parent.models:
             for child in self.grouped_models.get(link.key_of(model=model), []):
-                setattr(model, self.relation_field.name, child)
+                if field.kind.many:
+                    # a loaded child holds the parent already: it is registered
+                    # without the checks of an assignment by the user
+                    field.expand_relationship(value=child, child=model)
+                else:
+                    setattr(model, field.name, child)
 
 
 @dataclass
