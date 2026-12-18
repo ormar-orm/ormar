@@ -42,6 +42,7 @@
 * `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, and a many to many `tag.posts` no longer lists the post.
 * `post.tags.append(tag)` followed by `await post.tags.remove(tag)` no longer raises `ValueError` when `tag.posts` was never read.
 * A `UUID` field takes the UUID as a string in any form (dashed, hex, uppercase, `{...}`, `urn:uuid:`) in `filter()`, `exclude()`, `__in`, `get()` and `update()`: the default hex format raised `AttributeError`, the string format found no rows and `update()` stored the string as given. `contains()` and `startswith()` (and their `i` variants) match the stored form, so `ref__contains="5678-9abc"` finds the row in both formats; on the hex format they raised.
+* `bulk_update()` of a model holding only some of its fields, like a key-only related model (`track.album` loaded without `select_related`), writes only the columns that model holds, as its `update()` does, and skips a model holding none of them; it raised `InvalidRequestError` ("A value is required for bind parameter"). `bulk_update(objects, columns=["id"])` with only the key columns writes nothing instead of failing with a SQL syntax error.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
 
