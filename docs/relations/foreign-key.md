@@ -252,7 +252,8 @@ course.saved  # False
 ### Editing the list by hand
 
 The list of related models is a python list, so you can edit it in place.
-Such an edit changes only the list in memory: it does not link or unlink a child right away.
+Editing it by hand is discouraged: use `add()` and `remove()` to change the relation, as they write it at once and send the relation signals.
+An edit by hand changes only the list in memory: it does not link or unlink a child right away.
 
 ```python
 del department.courses[0]  # the course keeps its department
@@ -261,7 +262,7 @@ department.courses.sort(key=lambda course: course.name)
 department.courses += [course]
 ```
 
-`save_related()` saves these edits.
+As a safety net, `save_related()` saves these edits.
 A course removed from the list is unlinked: its row stays, with the department set to `NULL`.
 A course put into the list is linked to the department, and a new course is inserted with it.
 
@@ -277,10 +278,11 @@ department.courses[-1].department  # department, also in the database
 The order of the list is not saved, so `sort()` and `reverse()` write nothing.
 A department given to a course since the edit wins: a removed course given another department, or an added course given another department, keeps that department.
 A removed course set to no department in memory, `course.department = None`, is stored without one.
-The relation signals `pre_relation_add`, `post_relation_add`, `pre_relation_remove` and `post_relation_remove` are sent for each saved edit, the `post_` ones once the row is written.
+A removed course dropped before the save is unlinked by its key.
 
-The department keeps a removed course alive until it is saved or the list is loaded again.
-A course the list referred to weakly, e.g. one set with `course.department = department`, is not kept alive: when it is dropped before the save, its row is unlinked by its key, without signals.
+!!!warning
+    Edits by hand send no relation signals: `pre_relation_add`, `post_relation_add`, `pre_relation_remove` and `post_relation_remove` are sent only by `add()` and `remove()`.
+    The `pre_save` and `pre_update` signals of the courses `save_related()` writes are sent as for any save.
 
 A removed course whose foreign key is required makes `save_related()` raise `ModelPersistenceError` before anything is written; delete it with `remove(course, keep_reversed=False)` or move it to another department instead.
 To move such a course by hand from one department's list to another's, save the department that gets it first: `save_related()` of the other one then finds the course moved and leaves it.

@@ -507,20 +507,9 @@ class Relation(Generic[T]):
                         # would otherwise grow the list without bound
                         self._drop_pending()
                         proxy = cast("RelationProxy", self.related_models)
-                    hand_edits = self.hand_edits
-                    # a child removed by hand and held by the record comes
-                    # back: the record lets it go, so it holds no cycle, and a
-                    # reverse list holds it instead, as it did before; a many to
-                    # many list lists it weakly, the item holds the owner
-                    if (
-                        weak
-                        and hand_edits is not None
-                        and hand_edits.take_held_removal(model=child)
-                        and self._type is RelationType.REVERSE
-                    ):
-                        proxy._append_entry(item=child)
-                        self._owner.__dict__[relation_name] = proxy
-                        return True
+                    if self.hand_edits is not None:
+                        # a child removed by hand and linked again is not unlinked
+                        self.hand_edits.forget_removal(model=child)
                     proxy._append_entry(
                         item=self._weak_entry(model=child) if weak else child
                     )

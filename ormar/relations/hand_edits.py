@@ -1,3 +1,4 @@
+import itertools
 from enum import Enum
 from typing import Any, NamedTuple, Optional
 from weakref import ProxyTypes
@@ -8,16 +9,15 @@ from ormar.relations.utils import referent
 
 class HandRemoval(NamedTuple):
     """
-    A model removed from a relation list by hand: its entry as the list held
-    it, and whether the model was linked to the owner then. A weak entry
-    keeps the key of the row and the database key of the model too, so a
-    model dropped since is still unlinked by its key.
+    A model removed from a relation list by hand: a weak reference to it,
+    whether it was linked to the owner then, and the key of its row and its
+    database key, so a model dropped since is still unlinked by its key.
     """
 
     entry: Any
     linked: bool
-    row_key: Optional[int] = None
-    pk: Any = None
+    row_key: int
+    pk: Any
 
 
 class HandAddition(NamedTuple):
@@ -75,19 +75,20 @@ class HandEdits:
     put there is unlinked when it was linked to the owner, and
     ``save_related()`` skips a model that is linked or unlinked already.
 
-    A removed model is kept as the list held it: a strong entry stays strong,
-    so the model and its id live on until the owner is saved or the list is
-    loaded again, and a weak one stays weak. An added model is referred to
-    weakly, as the list holds it while it is listed. A weak record matches
-    only while its entry points at the model, as the id of a dropped model is
-    reused.
+    Models are referred to weakly, so the record keeps no model alive: a
+    removed model dropped since is unlinked by its key. The id of a dropped
+    model is reused by new models, so a record matches only while its entry
+    points at the model, and the record of a dropped model moves to a key of
+    its own when its id is taken.
     """
 
-    __slots__ = ("added", "removed")
+    __slots__ = ("added", "removed", "_dropped_keys")
 
     def __init__(self) -> None:
         self.added: dict[int, HandAddition] = {}
         self.removed: dict[int, HandRemoval] = {}
+        # keys of the records of dropped models, never an id
+        self._dropped_keys = itertools.count(start=-1, step=-1)
 
     def __bool__(self) -> bool:
         """
@@ -95,6 +96,23 @@ class HandEdits:
         :rtype: bool
         """
         return bool(self.added or self.removed)
+
+    def _free(self, records: dict[int, Any], model: Any) -> Optional[Any]:
+        """
+        :param records: the added or the removed records
+        :type records: dict[int, Any]
+        :param model: the model itself
+        :type model: Any
+        :return: the record of ``model``, taken out; the record of another
+            model under its id, one dropped since, moves to a key of its own
+        :rtype: Optional[Any]
+        """
+        key = id(model)
+        record = records.pop(key, None)
+        if record is not None and referent(value=record.entry) is not model:
+            records[next(self._dropped_keys)] = record
+            return None
+        return record
 
     def note_added(
         self, model: Any, entry: Any, parent_values: Optional[dict[str, Any]]
@@ -109,11 +127,9 @@ class HandEdits:
         :param parent_values: values of its foreign key to the owner's model
         :type parent_values: Optional[dict[str, Any]]
         """
-        key = id(model)
-        removal = self.removed.get(key)
-        if removal is not None and referent(value=removal.entry) is model:
-            del self.removed[key]
-        self.added[key] = HandAddition(
+        self._free(records=self.removed, model=model)
+        self._free(records=self.added, model=model)
+        self.added[id(model)] = HandAddition(
             entry=entry if type(entry) in ProxyTypes else weak_proxy(model),
             parent_values=parent_values,
         )
@@ -130,35 +146,24 @@ class HandEdits:
         :param linked: whether the model was linked to the owner
         :type linked: bool
         """
-        key = id(model)
-        addition = self.added.get(key)
-        if addition is not None and referent(value=addition.entry) is model:
-            del self.added[key]
-        if type(entry) in ProxyTypes:
-            self.removed[key] = HandRemoval(
-                entry=entry,
-                linked=linked,
-                row_key=model.__hash__(),
-                pk=model.persisted_key if model.persisted else None,
-            )
-        else:
-            self.removed[key] = HandRemoval(entry=entry, linked=linked)
+        self._free(records=self.added, model=model)
+        self._free(records=self.removed, model=model)
+        self.removed[id(model)] = HandRemoval(
+            entry=entry if type(entry) in ProxyTypes else weak_proxy(model),
+            linked=linked,
+            row_key=model.__hash__(),
+            pk=model.persisted_key if model.persisted else None,
+        )
 
-    def take_held_removal(self, model: Any) -> bool:
+    def forget_removal(self, model: Any) -> None:
         """
-        Drops the record of ``model`` removed from the list by hand, when the
-        record holds the model itself, as its relation lists it again.
+        Drops the record of ``model`` removed from the list by hand, as its
+        relation lists it again.
 
         :param model: the model itself
         :type model: Any
-        :return: whether the record held ``model``, so the list holds it now
-        :rtype: bool
         """
-        removal = self.removed.get(id(model))
-        if removal is None or removal.entry is not model:
-            return False
-        del self.removed[id(model)]
-        return True
+        self._free(records=self.removed, model=model)
 
 
 class HandEditsPlan(NamedTuple):

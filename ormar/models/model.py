@@ -548,13 +548,10 @@ class Model(ModelRow):
                 update_count=update_count,
             )
 
-            linked_lists = []
             for edited, plan in plans:
-                saved, linked = await edited.save_hand_edits(
+                update_count += await edited.save_hand_edits(
                     plan=plan, save_all=save_all
                 )
-                update_count += saved
-                linked_lists.append((edited, linked))
 
             update_count = await self._update_relation_list(
                 fields_list=post_save,
@@ -563,8 +560,6 @@ class Model(ModelRow):
                 relation_map=relation_map,
                 update_count=update_count,
             )
-            for edited, linked in linked_lists:
-                await edited.send_linked(items=linked)
 
         else:
             update_count = await self._upsert_model(

@@ -12,7 +12,7 @@ import pytest
 import pytest_asyncio
 
 import ormar
-from ormar import post_relation_add, post_relation_remove, pre_relation_add, pre_update
+from ormar import pre_update
 from ormar.exceptions import ModelPersistenceError, NoMatch
 from ormar.relations.hand_edits import HandAddition, HandEdits, HandRemoval
 from tests.lifespan import init_tests
@@ -754,29 +754,45 @@ async def test_remove_of_child_moved_after_removal_by_hand_raises(database):
     assert album._orm._relations["tracks"].hand_edits is not None
 
 
+RELATION_SIGNALS = (
+    "pre_relation_add",
+    "post_relation_add",
+    "pre_relation_remove",
+    "post_relation_remove",
+)
+
+
 @pytest.mark.asyncio
-async def test_hand_edits_send_relation_signals(database):
+@pytest.mark.parametrize("owner_name", ["album", "post"])
+async def test_hand_edits_send_no_relation_signals(database, owner_name):
+    if owner_name == "album":
+        owner: Any = await loaded_album()
+        first = owner.tracks[0]
+        owner.tracks[0] = await track_9()
+    else:
+        owner = await loaded_post()
+        first = owner.tags[0]
+        owner.tags[0] = await tag_9()
+    signals = type(owner).ormar_config.signals
     sent = []
 
-    @pre_relation_add(Album)
-    async def before_add(sender, instance, child, relation_name, **kwargs):
-        sent.append(("add", child.id))
+    async def receiver(sender, instance, child, relation_name, **kwargs):
+        sent.append(child.id)
 
-    @post_relation_remove(Album)
-    async def after_remove(sender, instance, child, relation_name, **kwargs):
-        sent.append(("remove", child.id))
-
+    for name in RELATION_SIGNALS:
+        getattr(signals, name).connect(receiver)
     try:
-        album = await loaded_album()
-        first = album.tracks[0]
-        album.tracks[0] = await track_9()
-        await album.save_related()
+        assert await owner.save_related() == 2
+        assert sent == []
+        # the relation API sends them
+        items = owner.tracks if owner_name == "album" else owner.tags
+        await items.add(await type(first)(id=30).save())
     finally:
-        Album.ormar_config.signals.pre_relation_add.disconnect(before_add)
-        Album.ormar_config.signals.post_relation_remove.disconnect(after_remove)
+        for name in RELATION_SIGNALS:
+            getattr(signals, name).disconnect(receiver)
 
-    assert sent == [("remove", 1), ("add", 9)]
-    assert first.album is None
+    assert sent == [30, 30]
+    assert not getattr(first, "album" if owner_name == "album" else "posts")
 
 
 @pytest.mark.asyncio
@@ -800,23 +816,25 @@ async def test_list_loaded_again_while_owner_saves_drops_its_edits(database):
 async def test_edit_made_while_saving_is_kept_for_next_save(database):
     appended = []
 
-    @pre_relation_add(Album)
-    async def append_track(sender, instance, child, relation_name, **kwargs):
+    @pre_update(Track)
+    async def append_track(sender, instance, **kwargs):
         if not appended:
             appended.append(Track(id=22))
-            instance.tracks.append(appended[0])
+            album.tracks.append(appended[0])
 
     try:
         album = await loaded_album()
-        album.tracks.append(await track_9())
+        first = album.tracks[0]
+        del album.tracks[0]
         await album.save_related()
     finally:
-        Album.ormar_config.signals.pre_relation_add.disconnect(append_track)
+        Track.ormar_config.signals.pre_update.disconnect(append_track)
 
     # the new track is saved as it is listed, its edit is written by the next save
-    assert await stored_tracks() == {**ALL_LINKED, 9: 1, 22: None}
+    assert await stored_tracks() == {**ALL_LINKED, 1: None, 22: None}
     await album.save_related()
-    assert await stored_tracks() == {**ALL_LINKED, 9: 1, 22: 1}
+    assert await stored_tracks() == {**ALL_LINKED, 1: None, 22: 1}
+    assert first.album is None
 
 
 @pytest.mark.asyncio
@@ -856,18 +874,19 @@ def stale_addition(record: HandEdits, model: FakeModel) -> None:
 
 
 @pytest.mark.parametrize(
-    "record_edit, kept", [(stale_removal, "removed"), (stale_addition, "added")]
+    "record_edit, noted, moved",
+    [(stale_removal, "added", "removed"), (stale_addition, "removed", "added")],
 )
-def test_record_of_a_reused_id_is_not_taken_for_the_model(
-    record_edit: RecordEdit, kept: str
+def test_record_of_a_reused_id_moves_to_a_key_of_its_own(
+    record_edit: RecordEdit, noted: str, moved: str
 ):
     record = HandEdits()
     model = FakeModel()
 
     record_edit(record, model)
 
-    assert id(model) in getattr(record, kept)
-    assert bool(record)
+    assert list(getattr(record, noted)) == [id(model)]
+    assert list(getattr(record, moved)) == [-1]
 
 
 def test_hand_edits_keep_no_model_alive():
@@ -1029,43 +1048,6 @@ async def test_child_moved_by_hand_between_required_lists_saves_destination_firs
 
 
 @pytest.mark.asyncio
-async def test_loaded_child_removed_by_hand_gets_signals(database):
-    sent = []
-
-    @post_relation_remove(Album)
-    async def after_remove(sender, instance, child, relation_name, **kwargs):
-        sent.append(child.id)
-
-    try:
-        album = await loaded_album()
-        del album.tracks[0]
-        gc.collect()
-        await album.save_related()
-    finally:
-        Album.ormar_config.signals.post_relation_remove.disconnect(after_remove)
-
-    assert sent == [1]
-
-
-def test_child_linked_again_is_held_by_the_list():
-    gc.disable()
-    try:
-        album = Album(id=1, tracks=[Track(id=1)])
-        track = album.tracks[0]
-        del album.tracks[0]
-        track.album = album
-
-        assert list.__getitem__(album.tracks, 0) is track
-        assert type(track.__dict__["album"]) is weakref.ProxyType
-        assert album._orm._relations["tracks"].hand_edits.removed == {}
-        owner = weakref.ref(album)
-        del album
-        assert owner() is None
-    finally:
-        gc.enable()
-
-
-@pytest.mark.asyncio
 async def test_key_only_child_appended_gets_its_key_written(database):
     album = await loaded_album()
     field = Album.ormar_config.model_fields["tracks"]
@@ -1106,31 +1088,6 @@ async def test_dropped_child_never_linked_is_not_unlinked(database):
     assert (await stored_tracks())[30] == 2
 
 
-def relink_weak_entry(album: Album) -> Track:
-    track = Track(id=2)
-    track.album = album
-    del album.tracks[-1]
-    track.album = album
-    return track
-
-
-def link_other_child(album: Album) -> Track:
-    del album.tracks[0]
-    track = Track(id=2)
-    track.album = album
-    return track
-
-
-@pytest.mark.parametrize("edit", [relink_weak_entry, link_other_child])
-def test_child_linked_by_key_while_a_removal_is_recorded_is_listed_weakly(edit):
-    album = Album(id=1, tracks=[Track(id=1)])
-
-    track = edit(album)
-
-    assert type(list.__getitem__(album.tracks, -1)) is weakref.ProxyType
-    assert track.__dict__["album"] is album
-
-
 @pytest.mark.asyncio
 async def test_child_of_a_dropped_album_appended_by_hand_moves(database):
     await loaded_album()
@@ -1162,30 +1119,6 @@ async def test_item_linked_again_from_the_other_side_holds_no_cycle(database, re
         assert [ref() for ref in refs] == [None, None]
     finally:
         gc.enable()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("owner_name", ["album", "post"])
-async def test_post_add_signal_of_hand_edit_sees_the_stored_row(database, owner_name):
-    seen = []
-    if owner_name == "album":
-        owner: Any = await loaded_album()
-        owner.tracks.append(Track(id=20))
-    else:
-        owner = await loaded_post()
-        owner.tags.append(Tag(id=20))
-
-    @post_relation_add([Album, Post])
-    async def check_row(sender, instance, child, relation_name, **kwargs):
-        seen.append(await type(child).objects.filter(pk=child.pk).exists())
-
-    try:
-        await owner.save_related()
-    finally:
-        Album.ormar_config.signals.post_relation_add.disconnect(check_row)
-        Post.ormar_config.signals.post_relation_add.disconnect(check_row)
-
-    assert seen == [True]
 
 
 @pytest.mark.asyncio
@@ -1229,47 +1162,22 @@ async def test_key_only_item_appended_gets_its_through_row(database, save_all):
     book = await loaded_book()
     field = Book2.ormar_config.model_fields["pages"]
     book.pages.append(field.construct_key_only_model(value=9))
-    sent = []
 
-    @post_relation_add(Book2)
-    async def after_add(sender, instance, child, relation_name, **kwargs):
-        sent.append(child.id)
-
-    try:
-        await book.save_related(save_all=save_all)
-    finally:
-        Book2.ormar_config.signals.post_relation_add.disconnect(after_add)
+    await book.save_related(save_all=save_all)
 
     stored = await Book2.objects.select_related("pages").get(id=1)
     assert [page.id for page in stored.pages] == [1, 9]
-    assert sent == [9]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["through", "save_all"])
-async def test_signals_of_appended_item_carry_its_through_fields(database, change):
-    book = await loaded_book()
-    page = await Page.objects.get(id=9)
-    page.note = {"sort": 7}
-    book.pages.append(page)
-    sent = []
+async def test_item_removed_by_hand_and_linked_again_is_not_unlinked(database):
+    post = await loaded_post()
+    tag = post.tags[0]
+    del post.tags[0]
+    tag.posts = [post]
+    del tag
+    gc.collect()
 
-    @pre_relation_add(Book2)
-    async def before_add(
-        sender, instance, child, relation_name, passed_kwargs, **kwargs
-    ):
-        sent.append(("pre", passed_kwargs))
+    assert await post.save_related() == 0
 
-    @post_relation_add(Book2)
-    async def after_add(
-        sender, instance, child, relation_name, passed_kwargs, **kwargs
-    ):
-        sent.append(("post", passed_kwargs))
-
-    try:
-        await book.save_related(save_all=change == "save_all")
-    finally:
-        Book2.ormar_config.signals.pre_relation_add.disconnect(before_add)
-        Book2.ormar_config.signals.post_relation_add.disconnect(after_add)
-
-    assert sent == [("pre", {"sort": 7}), ("post", {"sort": 7})]
+    assert await stored_tags() == [1, 2, 3]

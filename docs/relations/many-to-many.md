@@ -153,7 +153,8 @@ assert len(categories) == 1
 
 ### Editing the list by hand
 
-As for a [foreign key][editing-the-list-by-hand], the list can be edited in place, and `save_related()` saves the edits.
+As for a [foreign key][editing-the-list-by-hand], editing the list in place is discouraged; use `add()` and `remove()`.
+As a safety net, `save_related()` saves such edits, without relation signals.
 A category removed from `post.categories` loses its through model row, and `category.posts` no longer lists the post.
 A category put into the list gets a through model row, also when it is saved already.
 The row gets the [through fields][through-fields] the category carries, e.g. `category.postcategory = {"sort_order": 1}`.
