@@ -16,7 +16,7 @@
 
 ### 🐛 Fixes
 
-* `create()` and `bulk_create()` with `on_conflict="update"` and a `conflict_target` that is a partial unique index failed with "no unique or exclusion constraint matching the ON CONFLICT specification" (PostgreSQL) or "ON CONFLICT clause does not match" (SQLite). The index condition is now added to `ON CONFLICT`, for `where` and for `postgresql_where` / `sqlite_where`.
+* `create()` and `bulk_create()` with `on_conflict="update"` and a `conflict_target` that is a partial unique index failed with "no unique or exclusion constraint matching the ON CONFLICT specification" (PostgreSQL) or "ON CONFLICT clause does not match" (SQLite). The index condition is now added to `ON CONFLICT`, for `where` and for `postgresql_where` / `sqlite_where`. A full unique key on the target columns (primary key, `UniqueColumns`, a unique field or a unique index without `where`) wins over a partial index, so no condition is added; several partial unique indexes on the target columns raise `QueryDefinitionError`.
 * A case-insensitive `IndexColumns` declared on an abstract model can be inherited; it raised `ModelDefinitionError` ("column names that are not in the model fields").
 
 ## 0.32.1
