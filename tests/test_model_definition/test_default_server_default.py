@@ -1,6 +1,7 @@
 import decimal
 import enum
 import uuid
+from typing import Optional
 
 import pydantic
 import pytest
@@ -118,6 +119,7 @@ class Explicit(ormar.Model):
     count: int = ormar.Integer(default=1, server_default=sqlalchemy.text("2"))
     flag: bool = ormar.Boolean(default=False, nullable=False)
     strict_flag: bool = ormar.Boolean(default=True, sql_nullable=False)
+    loose_count: Optional[int] = ormar.Integer(default=7, nullable=True)
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -382,6 +384,19 @@ async def test_saving_keeps_runtime_defaults():
             for field_name, value in DERIVED_DEFAULTS.items():
                 assert getattr(with_defaults, field_name) == value
                 assert getattr(loaded, field_name) == value
+
+
+@pytest.mark.asyncio
+async def test_explicit_none_is_saved_as_null_on_a_nullable_literal_default():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            explicit_none = await Explicit(loose_count=None).save()
+            with_default = await Explicit().save()
+
+            assert Explicit.ormar_config.table.columns["loose_count"].nullable
+            assert explicit_none.loose_count is None
+            assert (await Explicit.objects.get(id=explicit_none.id)).loose_count is None
+            assert (await Explicit.objects.get(id=with_default.id)).loose_count == 7
 
 
 def test_explicit_none_is_rejected_for_a_literal_default():

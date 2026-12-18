@@ -107,19 +107,18 @@ def apply_not_null_defaults(attrs: dict, model_fields: dict) -> dict:
     ):
         return model_fields
     updated_fields = dict(model_fields)
-    for field_name, literal_field in model_fields.items():
-        if (
-            literal_field.nullable_explicit
-            or literal_field.get_literal_server_default() is None
-        ):
+    for field_name, field in model_fields.items():
+        if field.nullable_explicit or field.get_literal_server_default() is None:
             continue
-        field = copy.copy(literal_field)
-        field.nullable = False
-        if not field.sql_nullable_explicit:
-            field.sql_nullable = False
-        updated_fields[field_name] = field
-        attrs[field_name] = field
-        attrs["__annotations__"][field_name] = get_field_annotation(field=field)
+        not_null_field = copy.copy(field)
+        not_null_field.nullable = False
+        if not not_null_field.sql_nullable_explicit:
+            not_null_field.sql_nullable = False
+        updated_fields[field_name] = not_null_field
+        attrs[field_name] = not_null_field
+        attrs["__annotations__"][field_name] = get_field_annotation(
+            field=not_null_field
+        )
     return updated_fields
 
 
