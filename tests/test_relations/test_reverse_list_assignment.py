@@ -9,6 +9,7 @@ from typing import Any, Callable, Optional
 
 import pytest
 import pytest_asyncio
+import sqlalchemy
 
 import ormar
 from tests.lifespan import init_tests
@@ -166,3 +167,46 @@ async def test_children_loaded_through_the_relation_stay_saved(database):
     tracks = await album.tracks.all()
 
     assert [track.saved for track in tracks] == [True]
+
+
+@pytest.mark.asyncio
+async def test_passport_moved_to_a_holder_of_another_one_must_unlink_it_first(
+    database,
+):
+    first = await Person(id=1).save()
+    second = await Person(id=2).save()
+    await Passport(id=1, holder=first).save()
+    await Passport(id=2, holder=second).save()
+    second = await Person.objects.select_related("passport").get(id=2)
+    old = second.passport
+    moved = await Passport.objects.get(id=1)
+
+    second.passport = moved
+
+    with pytest.raises(sqlalchemy.exc.IntegrityError):
+        # a savepoint, so the failed statement leaves the test transaction usable
+        async with base_ormar_config.database.transaction():
+            await second.save_related()
+    old.holder = None
+    await old.update()
+    await second.save_related()
+    stored = await Passport.objects.select_related("holder").all()
+    assert sorted(
+        (passport.id, passport.holder and passport.holder.id) for passport in stored
+    ) == [(1, 2), (2, None)]
+
+
+@pytest.mark.asyncio
+async def test_save_related_after_prefetch_writes_nothing(database):
+    await loaded_album()
+    person = await Person(id=1).save()
+    await Passport(id=1, holder=person).save()
+    album = await Album.objects.prefetch_related("tracks").get(id=1)
+    passport = await Passport.objects.prefetch_related("holder").get(id=1)
+    holder = await Person.objects.prefetch_related("passport").get(id=1)
+
+    assert [track.saved for track in album.tracks] == [True]
+    assert (passport.holder.saved, holder.passport.saved) == (True, True)
+    assert await album.save_related() == 0
+    assert await passport.save_related() == 0
+    assert await holder.save_related() == 0

@@ -456,6 +456,8 @@ class LoadNode(Node):
                     fields_to_exclude, **item
                 )
                 instance.set_persisted(persisted=instance.pk is not None)
+                # loaded from the database: nothing to save yet
+                instance.set_save_status(True)
                 parsed_rows[hashable_item] = instance
             self.models.append(instance)
 
@@ -490,12 +492,9 @@ class LoadNode(Node):
         link = field.link
         for model in self.parent.models:
             for child in self.grouped_models.get(link.key_of(model=model), []):
-                if field.kind.many:
-                    # a loaded child holds the parent already: it is registered
-                    # without the checks of an assignment by the user
-                    field.expand_relationship(value=child, child=model)
-                else:
-                    setattr(model, field.name, child)
+                # loaded rows: registered without the checks and the save status
+                # changes of an assignment by the user
+                field.expand_relationship(value=child, child=model)
 
 
 @dataclass

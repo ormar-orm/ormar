@@ -45,8 +45,11 @@ user.model_dump()  # {"id": 1, "name": "Ann", "profile": {"id": 1, "bio": ...}}
 
 * The reverse side has no queryset proxy (there is nothing to filter); load it with
   `select_related` / `prefetch_related`.
-* Assigning on the reverse side (`user.profile = profile`) links both models in memory;
-  save the profile to store the link.
+* Assigning on the reverse side (`user.profile = profile`) links both models in memory
+  and marks the profile as not saved, so `user.save_related()` stores the link.
+* If the user holds another profile already, unlink it first: the unique foreign key
+  rejects a second profile, so saving the new one fails until the old one is stored
+  without the user (`old.user = None; await old.update()`).
 * Assigning a new value on either side unlinks the model it replaced: after
   `user.profile = new` the old profile's `user` is `None`, and after
   `profile.user = bob` the previous user's `profile` is `None`. `user.profile = None`
