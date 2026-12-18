@@ -165,15 +165,17 @@ class Step(NamedTuple):
 class ExemptLink(NamedTuple):
     """
     A link a list change made one-sided on purpose: ``source`` holds
-    ``target`` through ``field_name``, ``target`` does not hold it back. The
-    instances are weak references, so the exemption follows primary key
-    changes and keeps no instance alive.
+    ``target`` through ``field_name``, ``target`` does not hold it back.
+    ``list_owner`` owns the list the change edited. The instances are weak
+    references, so the exemption follows primary key changes and keeps no
+    instance alive.
     """
 
     source: weakref.ref
     field_name: str
     back_name: str
     target: weakref.ref
+    list_owner: weakref.ref
 
     def edge(self) -> Optional[Edge]:
         """
@@ -1047,6 +1049,7 @@ async def mutate_list(
             field_name=back_name,
             back_name=list_name,
             target=weakref.ref(target),
+            list_owner=weakref.ref(owner),
         )
         for item, target in linking_back
         if row_key(model=item) in removed
@@ -1057,6 +1060,7 @@ async def mutate_list(
             field_name=list_name,
             back_name=back_name,
             target=weakref.ref(after[row]),
+            list_owner=weakref.ref(owner),
         )
         for row in after.keys() - before.keys()
     )
@@ -1555,6 +1559,125 @@ async def change_list(
     return touched if change.writes else []
 
 
+def edited_items(world: World, owner: ormar.Model) -> list[ormar.Model]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param owner: held instance
+    :type owner: ormar.Model
+    :return: the items of the links an in-memory change of a relation list
+        of the owner made one-sided
+    :rtype: list[ormar.Model]
+    """
+    items = [
+        link.target() if link.source() is owner else link.source()
+        for link in world.exempt_links
+        if link.list_owner() is owner
+    ]
+    return [item for item in items if item is not None]
+
+
+def save_related_candidates(world: World, twin_linked: bool) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param twin_linked: take the owners whose row, or the row of an item of
+        their edited links, has other held instances, instead of the others
+    :type twin_linked: bool
+    :return: ``(owner,)`` of every held instance with a relation list edited
+        by hand since it was loaded or saved
+    :rtype: list[tuple]
+    """
+    owners = {
+        id(owner): owner
+        for owner_cls, list_name in RELATION_LISTS
+        for owner in world.instances(model_cls=owner_cls)
+        if owner._orm.hand_edited_list(name=list_name) is not None
+    }
+    return [
+        (owner,)
+        for owner in owners.values()
+        if twin_linked
+        == any(
+            has_twin(world=world, model=model)
+            for model in (owner, *edited_items(world=world, owner=owner))
+        )
+    ]
+
+
+async def save_related(world: World, owner: ormar.Model) -> list[ormar.Model]:
+    """
+    Save the edits made by hand to the relation lists of the owner. The links
+    the edits made one-sided are two-sided again, or gone, after it, unless a
+    later change of the item's foreign key won, so their exemptions end then.
+
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the edited lists
+    :type owner: ormar.Model
+    :return: the items of the edited links that now hold the owner row or
+        no parent, whose rows the save wrote
+    :rtype: list[ormar.Model]
+    """
+    items = edited_items(world=world, owner=owner)
+    linked = {
+        id(model)
+        for link in world.exempt_links
+        for ends in [(link.source(), link.target())]
+        if any(model is owner for model in ends)
+        for model in ends
+    }
+    await owner.save_related()
+    world.hold(models=[owner])
+    # the save links or unlinks both sides of each changed link
+    world.expire_exemptions(touched={id(owner), *linked})
+    left = [
+        item
+        for item in edited_items(world=world, owner=owner)
+        if not holds_other_parent(item=item, owner=owner)
+    ]
+    assert left == [], f"save_related() left the hand edits of {left} one-sided"
+    return [
+        item
+        for item in items
+        if parent_keys(item=item, owner=owner)
+        and not holds_other_parent(item=item, owner=owner)
+    ]
+
+
+def parent_keys(item: ormar.Model, owner: ormar.Model) -> list[str]:
+    """
+    :param item: instance of an edited link
+    :type item: ormar.Model
+    :param owner: owner of the edited list
+    :type owner: ormar.Model
+    :return: the foreign keys of the item to the model of the owner
+    :rtype: list[str]
+    """
+    return [
+        name
+        for name in forward_keys(model=item)
+        if item.ormar_config.model_fields[name].to is type(owner)
+    ]
+
+
+def holds_other_parent(item: ormar.Model, owner: ormar.Model) -> bool:
+    """
+    :param item: instance of an edited link
+    :type item: ormar.Model
+    :param owner: owner of the edited list
+    :type owner: ormar.Model
+    :return: whether a foreign key of the item to the model of the owner holds
+        another row than the owner's, set after the edit, which wins over it
+    :rtype: bool
+    """
+    return any(
+        row_key(model=parent) != row_key(model=owner)
+        for name in parent_keys(item=item, owner=owner)
+        for parent in held_models(model=item, relation_name=name)
+    )
+
+
 def load_candidates(world: World) -> list[tuple]:
     """
     :param world: world of the sequence
@@ -1819,6 +1942,19 @@ OPS = (
         )
     ),
     Op(name="load", candidates=load_candidates, run=load, worlds=(DATABASE,)),
+    Op(
+        name="save_related",
+        candidates=partial(save_related_candidates, twin_linked=False),
+        run=save_related,
+        worlds=(DATABASE,),
+    ),
+    Op(
+        name="save_related_twin_linked",
+        candidates=partial(save_related_candidates, twin_linked=True),
+        run=save_related,
+        worlds=(DATABASE,),
+        disabled=TWIN_LINKS,
+    ),
 )
 """Every operation; ``disabled`` ones run when named in ``ORMAR_INVARIANT_OPS``."""
 
@@ -2229,6 +2365,79 @@ REGRESSION_TRAILS = {
                     None,
                 ),
             ),
+        ],
+    ),
+    # save_related() left a child deleted from the list by hand linked in the
+    # database
+    "save_related_unlinks_child_deleted_by_hand": (
+        DATABASE,
+        [
+            Step(
+                op_name="add",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "add",
+                    Ref(model_name="Track", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="del_first",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "del_first",
+                    None,
+                ),
+            ),
+            Step(op_name="save_related", args=(Ref(model_name="Album", pk=1, twin=0),)),
+        ],
+    ),
+    # a child appended by hand and moved to another parent since keeps the
+    # other parent when the first one is saved
+    "save_related_keeps_child_moved_after_append": (
+        DATABASE,
+        [
+            Step(
+                op_name="append",
+                args=(
+                    Ref(model_name="Album", pk=1, twin=0),
+                    "tracks",
+                    "append",
+                    Ref(model_name="Track", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="attach",
+                args=(
+                    Ref(model_name="Track", pk=1, twin=0),
+                    "album",
+                    Ref(model_name="Album", pk=2, twin=0),
+                ),
+            ),
+            Step(op_name="save_related", args=(Ref(model_name="Album", pk=1, twin=0),)),
+        ],
+    ),
+    # save_related() linked a saved item appended by hand to a many to many
+    # list only with save_all=True, and never unlinked one popped by hand
+    "save_related_links_and_unlinks_many_to_many_items": (
+        DATABASE,
+        [
+            Step(
+                op_name="append",
+                args=(
+                    Ref(model_name="Post", pk=1, twin=0),
+                    "tags",
+                    "append",
+                    Ref(model_name="Tag", pk=1, twin=0),
+                ),
+            ),
+            Step(op_name="save_related", args=(Ref(model_name="Post", pk=1, twin=0),)),
+            Step(
+                op_name="pop_first",
+                args=(Ref(model_name="Post", pk=1, twin=0), "tags", "pop_first", None),
+            ),
+            Step(op_name="save_related", args=(Ref(model_name="Post", pk=1, twin=0),)),
         ],
     ),
     "clear_unlinks_many_to_many_items": (

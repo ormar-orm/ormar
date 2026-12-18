@@ -13,6 +13,7 @@ from ormar.fields.relation_kind import (
     REVERSE_ONE_TO_ONE,
     THROUGH,
 )
+from ormar.relations.hand_edits import HandEdits
 from ormar.relations.pending_entries import PendingEntries
 from ormar.relations.relation_proxy import RelationProxy
 from ormar.relations.utils import (
@@ -106,6 +107,10 @@ class Relation(Generic[T]):
     # ``_weak_entry``); a class default, so relations with no weak entry in
     # a list do not store it
     _entry_died: Optional[Callable[[Any], None]] = None
+    # models removed from or put into the list by hand, waiting for
+    # ``save_related()`` (see ``RelationProxy.save_hand_edits``); a class
+    # default, so relations never edited by hand do not store it
+    hand_edits: Optional[HandEdits] = None
 
     def __init__(
         self,
@@ -285,6 +290,16 @@ class Relation(Generic[T]):
         :rtype: bool
         """
         return self._pending is not None
+
+    def hand_edits_record(self) -> HandEdits:
+        """
+        :return: the models removed from or put into the list by hand, built on
+            first use
+        :rtype: HandEdits
+        """
+        if self.hand_edits is None:
+            self.hand_edits = HandEdits()
+        return self.hand_edits
 
     def _pending_entries(self) -> PendingEntries:
         """
@@ -624,6 +639,9 @@ class Relation(Generic[T]):
         if isinstance(proxy, RelationProxy):
             proxy._clear()
             self._pending = None
+            if self.hand_edits is not None:
+                # the list is the database's again: unsaved edits by hand are gone
+                self.hand_edits = None
 
     def get(self) -> Optional[Union[list["Model"], "Model"]]:
         """

@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union, cast
 from weakref import proxy
 
 from ormar.relations.relation import RELATION_TYPE_BY_KIND, Relation
+from ormar.relations.relation_proxy import RelationProxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.fields import ForeignKeyField
@@ -202,6 +203,19 @@ class RelationsManager:
                 copy_values[name] = target._relations[name].related_models
             else:
                 copy_values[name] = copy_value(value)
+
+    def hand_edited_list(self, name: str) -> Optional[RelationProxy]:
+        """
+        :param name: name of a reverse or many to many relation
+        :type name: str
+        :return: the list of the relation when it was edited by hand since it
+            was loaded or saved, else None; no relation is built for it
+        :rtype: Optional[RelationProxy]
+        """
+        relation = self._relations.get(name)
+        if relation is None or relation.hand_edits is None:
+            return None
+        return cast(RelationProxy, relation.get())
 
     def _get(self, name: str) -> Optional[Relation]:
         """

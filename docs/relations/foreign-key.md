@@ -252,7 +252,7 @@ course.saved  # False
 ### Editing the list by hand
 
 The list of related models is a python list, so you can edit it in place.
-Such an edit changes only the list in memory: it does not save anything and does not link or unlink a child.
+Such an edit changes only the list in memory: it does not link or unlink a child right away.
 
 ```python
 del department.courses[0]  # the course keeps its department
@@ -260,6 +260,27 @@ department.courses.insert(0, course)  # course.department is not set
 department.courses.sort(key=lambda course: course.name)
 department.courses += [course]
 ```
+
+`save_related()` saves these edits.
+A course removed from the list is unlinked: its row stays, with the department set to `NULL`.
+A course put into the list is linked to the department, and a new course is inserted with it.
+
+```python
+removed = department.courses[0]
+del department.courses[0]
+department.courses.append(Course(course_name="new"))
+await department.save_related()
+removed.department  # None, and NULL in the database
+department.courses[-1].department  # department, also in the database
+```
+
+The order of the list is not saved, so `sort()` and `reverse()` write nothing.
+A foreign key set since the edit wins: a removed course given another department, or an added course given another department, keeps that department.
+A removed course whose foreign key is required makes `save_related()` raise `ModelPersistenceError` before anything is written; delete it with `remove(course, keep_reversed=False)` or move it to another department instead.
+A removed course that was dropped before the save is unlinked by its key, without signals.
+
+!!!tip
+    To show a filtered list without changing the relation, filter a copy of it: `copy.copy(department.courses)` is a plain list.
 
 Membership checks and relation changes follow the edited list.
 
@@ -269,8 +290,9 @@ course in department.courses  # -> True
 await department.courses.remove(course)  # removes this course
 ```
 
-Loading the relation again, e.g. with `await department.courses.all()`, replaces the edited list with the models from the database.
-Use `add()`, `remove()` or the foreign key of the child to change the relation itself.
+Loading the relation again, e.g. with `await department.courses.all()`, replaces the edited list with the models from the database, and the edits not saved yet are dropped.
+Use `add()`, `remove()` or the foreign key of the child to change the relation in the database at once.
+`remove()` also takes a course removed from the list by hand and not saved since.
 
 !!!warning
     A model put into the list by hand, and not linked to its owner, does not tell the list when its primary key changes.

@@ -17,7 +17,12 @@ from typing_extensions import Self, SupportsIndex
 import ormar
 from ormar.exceptions import NoMatch, RelationshipInstanceError
 from ormar.relations.querysetproxy import QuerysetProxy
-from ormar.relations.utils import is_dead_proxy, is_same_model, referent
+from ormar.relations.utils import (
+    is_dead_proxy,
+    is_same_model,
+    referent,
+    required_key_error,
+)
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model, RelationType
@@ -25,6 +30,7 @@ if TYPE_CHECKING:  # pragma no cover
     from ormar.models import T
     from ormar.queryset import QuerySet
     from ormar.relations import Relation
+    from ormar.relations.hand_edits import HandAddition, HandRemoval
     from ormar.relations.pending_entries import PendingEntries
 else:
     T = TypeVar("T", bound="Model")
@@ -32,6 +38,9 @@ else:
 
 # set of the weak proxy types, for a hashed membership check per entry
 WEAK_PROXY_TYPES = frozenset(ProxyTypes)
+
+# a model removed from the list by hand that ``save_related()`` leaves as it is
+KEEP = object()
 
 
 def unhashable_entry(entry: Any) -> TypeError:
@@ -155,12 +164,15 @@ class RelationProxy(Generic[T], list[T]):
         :raises TypeError: when ``item`` has no hash, the list stays as it was
         """
         entry = self._hand_added_entry(entry=item)
+        model = referent(value=entry)
+        listed = model is not None and self._lists_model(model=model)
         try:
             self._append_entry(item=entry, by_hand=True)
         except ReferenceError:
             # a dead entry has no key to index; the next read drops it
             list.append(self, entry)
-        self._hand_edited(before=None)
+        if model is not None and not listed:
+            self._note_hand_edit(added=[model], removed=[])
 
     def _append_entry(self, item: Any, by_hand: bool = False) -> None:
         """
@@ -449,7 +461,7 @@ class RelationProxy(Generic[T], list[T]):
         with the entries listed before it, also when the edit raises part-way
         (e.g. a sort key that fails), as the list may have changed already.
         A hand edit changes only the list in memory: it neither links nor
-        unlinks children.
+        unlinks children, ``save_related()`` does (see ``save_hand_edits``).
 
         :param change: the edit of the list
         :type change: Callable[[], Any]
@@ -460,20 +472,132 @@ class RelationProxy(Generic[T], list[T]):
         finally:
             self._hand_edited(before=before)
 
-    def _hand_edited(self, before: Optional[list]) -> None:
+    def _hand_edited(self, before: list) -> None:
         """
-        Runs after every plain list edit made by hand, and only then: the
-        relation's own changes use ``_append_entry`` and ``_pop_entry``.
-        An edit that moves or replaces entries passes the entries listed
-        before it, and the list is re-indexed in O(n). ``append`` and ``pop``
-        keep the index cache right themselves, in O(1), and pass None.
+        Runs after every plain list edit made by hand that moves or replaces
+        entries: re-indexes the list in O(n) and records the models it no
+        longer or newly lists (see ``_note_hand_edit``). The relation's own
+        changes use ``_append_entry`` and ``_pop_entry``; ``append`` and
+        ``pop`` keep the index cache right themselves, in O(1).
 
-        :param before: the entries listed before the edit, None for
-            ``append`` and ``pop``
-        :type before: Optional[list]
+        :param before: the entries listed before the edit
+        :type before: list
         """
-        if before is not None:
-            self._reindex(before=before)
+        self._reindex(before=before)
+        listed_before = self._models_by_id(entries=before)
+        listed_now = self._models_by_id(entries=list.__iter__(self))
+        if listed_before.keys() != listed_now.keys():
+            self._note_hand_edit(
+                added=[
+                    listed_now[key] for key in listed_now.keys() - listed_before.keys()
+                ],
+                removed=[
+                    listed_before[key]
+                    for key in listed_before.keys() - listed_now.keys()
+                ],
+            )
+
+    @staticmethod
+    def _models_by_id(entries: Iterable[Any]) -> dict[int, Any]:
+        """
+        :param entries: entries of the list
+        :type entries: Iterable[Any]
+        :return: each live model listed, by its id
+        :rtype: dict[int, Any]
+        """
+        models = (referent(value=entry) for entry in entries)
+        return {id(model): model for model in models if model is not None}
+
+    def _note_hand_edit(self, added: list[Any], removed: list[Any]) -> None:
+        """
+        Records the models a hand edit put into or removed from the list, so
+        ``save_related()`` links or unlinks them. Nothing is recorded for a
+        list the relation no longer uses, or once the relation is gone.
+
+        :param added: models put into the list
+        :type added: list[Any]
+        :param removed: models removed from the list
+        :type removed: list[Any]
+        """
+        try:
+            relation = self.relation
+            if relation.related_models is not self:
+                return
+        except ReferenceError:
+            return
+        record = relation.hand_edits_record()
+        for model in removed:
+            record.note_removed(model=model)
+        for model in added:
+            record.note_added(
+                model=model, parent_values=self._parent_values(model=model)
+            )
+
+    def _lists_model(self, model: Any) -> bool:
+        """
+        :param model: model to look for
+        :type model: Any
+        :return: whether the list lists ``model`` itself, in O(1) unless
+            another instance of its row is listed first
+        :rtype: bool
+        """
+        position = self._relation_cache.get(model.__hash__())
+        if position is None:
+            return False
+        return (
+            referent(value=list.__getitem__(self, position)) is model
+            or self._find_by_identity(item=model) is not None
+        )
+
+    def _child_field(self) -> "ForeignKeyField":
+        """
+        :return: the foreign key of the children that points at the owner, or
+            the field of the children leading back for many to many lists
+        :rtype: ForeignKeyField
+        """
+        return cast(
+            "ForeignKeyField",
+            self._to.ormar_config.model_fields[self.related_field_name],
+        )
+
+    def _parent_values(self, model: Any) -> Optional[dict[str, Any]]:
+        """
+        :param model: child listed in a reverse foreign key list
+        :type model: Any
+        :return: the values of the foreign key of ``model`` to the owner's
+            model, None for many to many lists
+        :rtype: Optional[dict[str, Any]]
+        """
+        if self.type_ != ormar.RelationType.REVERSE:
+            return None
+        name = self.related_field_name
+        # read from ``__dict__``, so no relation is built for a child without a
+        # parent; a weak parent may be dropped and is read through the relation
+        parent = getattr(model, "__dict__", {}).get(name)
+        if type(parent) in WEAK_PROXY_TYPES:
+            parent = getattr(model, name)
+        return self._child_field().link.values_for(related=parent)
+
+    def _points_at_owner(self, model: Any) -> bool:
+        """
+        :param model: child of a reverse foreign key list
+        :type model: Any
+        :return: whether the foreign key of ``model`` holds the owner, or
+            another instance of the owner's row
+        :rtype: bool
+        """
+        parent = getattr(model, self.related_field_name, None)
+        if parent is None:
+            return False
+        owner = referent(value=self._owner)
+        if referent(value=parent) is owner:
+            return True
+        link = self._child_field().link
+        owner_values = link.values_for(related=owner)
+        return (
+            None not in owner_values.values()
+            and link.values_for(related=parent) == owner_values
+        )
 
     def _reindex(self, before: list) -> None:
         """
@@ -761,7 +885,9 @@ class RelationProxy(Generic[T], list[T]):
         :rtype: "T"
         """
         popped = self._pop_entry(index=index)
-        self._hand_edited(before=None)
+        model = referent(value=popped)
+        if model is not None and not self._lists_model(model=model):
+            self._note_hand_edit(added=[], removed=[model])
         return popped
 
     def _pop_entry(self, index: SupportsIndex) -> T:
@@ -1020,39 +1146,77 @@ class RelationProxy(Generic[T], list[T]):
         should be kept or deleted from the database too (False means that models
         will be deleted, and not only removed from relation).
 
+        A child removed from the list by hand, and not saved since, is removed
+        too.
+
         :param item: child to remove from relation
         :type item: Model
         :param keep_reversed: flag if the reversed model should be kept or deleted too
         :type keep_reversed: bool
+        :raises NoMatch: when the relation does not list ``item``
+        :raises ModelPersistenceError: when ``item`` would be kept with its
+            required foreign key set to None, before anything changes
         """
         self._verify_writable(item=item)
+        removal_key = None
         if item not in self:
-            raise NoMatch(
-                f"Object {self._owner.get_name()} has no "
-                f"{item.get_name()} with given primary key!"
+            removal_key = self._hand_removal_key(item=item)
+            if removal_key is None:
+                raise NoMatch(
+                    f"Object {self._owner.get_name()} has no "
+                    f"{item.get_name()} with given primary key!"
+                )
+        if keep_reversed:
+            self._verify_unlinkable(item=item)
+        await self._unlink(item=item, keep_reversed=keep_reversed)
+        if removal_key is not None:
+            self._forget_hand_removal(key=removal_key)
+
+    def _verify_unlinkable(self, item: "T") -> None:
+        """
+        :param item: child of a reverse foreign key list to keep, unlinked
+        :type item: Model
+        :raises ModelPersistenceError: when the foreign key of the children
+            is required, so it cannot be set to None
+        """
+        if (
+            self.type_ == ormar.RelationType.REVERSE
+            and not self._child_field().nullable
+        ):
+            raise required_key_error(
+                children=f"{item.get_name()} {item.pk}",
+                owner_name=self._owner.get_name(),
+                field_name=self.related_field_name,
             )
+
+    async def _unlink(self, item: "T", keep_reversed: bool) -> None:
+        """
+        Unlinks ``item`` from the owner in the database and in memory, with
+        the relation signals: deletes the through model of a many to many
+        relation, sets the foreign key of a reverse child to None and updates
+        it, or deletes it with ``keep_reversed=False``. The list no longer
+        lists ``item``.
+
+        :param item: child to unlink
+        :type item: Model
+        :param keep_reversed: keep a reverse child, unlinked, instead of
+            deleting it
+        :type keep_reversed: bool
+        """
         await self._owner.signals.pre_relation_remove.send(
             sender=self._owner.__class__,
             instance=self._owner,
             child=item,
             relation_name=self.field_name,
         )
-
         if self.type_ == ormar.RelationType.MULTIPLE:
-            await self.queryset_proxy.delete_through_instance(item)
-
-        self._pop_entry(index=self._relation_cache[item.__hash__()])
-
-        relation_name = self.related_field_name
-        if self.type_ == ormar.RelationType.MULTIPLE:
-            item._orm.remove(name=relation_name, child=self._owner)
-        else:
-            # the foreign key may hold another instance of the owner row
-            item._orm.detach(name=relation_name)
-        self.relation.remove(child=item)
+            await self.queryset_proxy.delete_through_instance(child_pk=item.pk)
+        if item in self:
+            self._pop_entry(index=self._relation_cache[item.__hash__()])
+        self._unlink_in_memory(item=item)
         if self.type_ != ormar.RelationType.MULTIPLE:
             if keep_reversed:
-                setattr(item, relation_name, None)
+                setattr(item, self.related_field_name, None)
                 await item.update()
             else:
                 await item.delete()
@@ -1061,6 +1225,200 @@ class RelationProxy(Generic[T], list[T]):
             instance=self._owner,
             child=item,
             relation_name=self.field_name,
+        )
+
+    def _unlink_in_memory(self, item: "T") -> None:
+        """
+        Unlinks ``item`` from the owner in memory: a many to many item no
+        longer lists the owner, and the foreign key of a reverse child no
+        longer holds it.
+
+        :param item: child to unlink
+        :type item: Model
+        """
+        relation_name = self.related_field_name
+        if self.type_ == ormar.RelationType.MULTIPLE:
+            item._orm.remove(name=relation_name, child=self._owner)
+        else:
+            # the foreign key may hold another instance of the owner row
+            item._orm.detach(name=relation_name)
+        self.relation.remove(child=item)
+
+    def _hand_removal_key(self, item: "T") -> Optional[int]:
+        """
+        :param item: child the list does not list
+        :type item: Model
+        :return: the key of the record of ``item`` as a child removed from the
+            list by hand that ``save_related()`` would unlink, None when it
+            has none
+        :rtype: Optional[int]
+        """
+        record = self.relation.hand_edits
+        removal = None if record is None else record.removed.get(id(item))
+        if removal is None or self._removal_target(removal=removal) is not item:
+            return None
+        return id(item)
+
+    def _forget_hand_removal(self, key: int) -> None:
+        """
+        Drops the record of a child removed from the list by hand once it is
+        unlinked; the relation keeps no empty record.
+
+        :param key: key of the record
+        :type key: int
+        """
+        relation = self.relation
+        record = relation.hand_edits
+        if record is not None:
+            record.removed.pop(key, None)
+            if not record:
+                relation.hand_edits = None
+
+    def _removal_target(self, removal: "HandRemoval") -> Any:
+        """
+        Decides what ``save_related()`` does for a model removed from the list
+        by hand: nothing (``KEEP``) when its row is listed again or, for a
+        reverse foreign key, when the model points at another parent or at
+        none since; else it unlinks the model, or its row by key (None) when
+        the model was dropped.
+
+        :param removal: record of the removed model
+        :type removal: HandRemoval
+        :return: the model to unlink, None to unlink its row by key, or KEEP
+        :rtype: Any
+        """
+        model = referent(value=removal.entry)
+        if model is None:
+            listed = removal.pk is None or removal.row_key in self._relation_cache
+            return KEEP if listed else None
+        if model.__hash__() in self._relation_cache or (
+            self.type_ == ormar.RelationType.REVERSE
+            and not self._points_at_owner(model=model)
+        ):
+            return KEEP
+        return model
+
+    async def verify_hand_edits(self) -> None:
+        """
+        Checks, before ``save_related()`` writes anything, that every child of
+        a reverse foreign key list removed by hand can be unlinked.
+
+        :raises ModelPersistenceError: when a removed child stored in the
+            database points at the owner and its foreign key is required
+        """
+        record = self.relation.hand_edits
+        if (
+            record is None
+            or self.type_ != ormar.RelationType.REVERSE
+            or self._child_field().nullable
+        ):
+            return
+        for removal in record.removed.values():
+            target = self._removal_target(removal=removal)
+            if target is KEEP:
+                continue
+            if target is None:
+                if not await self._stored_row(pk=removal.pk).exists():
+                    continue
+                children = f"{self._to.get_name()} {removal.pk}"
+            elif not target.persisted:
+                continue
+            else:
+                children = f"{target.get_name()} {target.pk}"
+            raise required_key_error(
+                children=children,
+                owner_name=self._owner.get_name(),
+                field_name=self.related_field_name,
+            )
+
+    async def save_hand_edits(self) -> int:
+        """
+        Writes the edits made to the list by hand, for ``save_related()``,
+        once the owner is saved: a child removed from the list is unlinked as
+        by ``remove()`` (a reverse child is kept, its foreign key set to None),
+        and a child put into it is linked as by ``add()``. The order of the
+        list is not saved. Each edit leaves the record once it is written.
+
+        :return: number of children linked or unlinked
+        :rtype: int
+        """
+        relation = self.relation
+        record = relation.hand_edits
+        if record is None:
+            return 0
+        count = 0
+        for key, removal in list(record.removed.items()):
+            count += await self._save_removal(removal=removal)
+            record.removed.pop(key, None)
+        for key, addition in list(record.added.items()):
+            count += await self._save_addition(addition=addition)
+            record.added.pop(key, None)
+        # edits made meanwhile, e.g. by a signal receiver, wait for the next save
+        if relation.hand_edits is record and not record:
+            relation.hand_edits = None
+        return count
+
+    async def _save_removal(self, removal: "HandRemoval") -> int:
+        """
+        :param removal: record of a model removed from the list by hand
+        :type removal: HandRemoval
+        :return: number of children unlinked in the database
+        :rtype: int
+        """
+        target = self._removal_target(removal=removal)
+        if target is KEEP:
+            return 0
+        if target is None:
+            # the model was dropped: its row is unlinked by key, without signals
+            if self.type_ == ormar.RelationType.MULTIPLE:
+                removed = await self.queryset_proxy.delete_through_instance(
+                    child_pk=removal.pk
+                )
+            else:
+                removed = await self._stored_row(pk=removal.pk).update(
+                    each=False, **{self.related_field_name: None}
+                )
+            return int(bool(removed))
+        if not target.persisted:
+            self._unlink_in_memory(item=target)
+            return 0
+        await self._unlink(item=target, keep_reversed=True)
+        return 1
+
+    async def _save_addition(self, addition: "HandAddition") -> int:
+        """
+        :param addition: record of a model put into the list by hand
+        :type addition: HandAddition
+        :return: number of children linked in the database
+        :rtype: int
+        """
+        model = referent(value=addition.entry)
+        if model is None or not self._lists_model(model=model):
+            return 0
+        if self.type_ == ormar.RelationType.REVERSE:
+            parent_values = cast(dict, self._parent_values(model=model))
+            # a parent set since the model was put into the list wins
+            if self._points_at_owner(model=model) or (
+                parent_values != addition.parent_values
+                and any(value is not None for value in parent_values.values())
+            ):
+                return 0
+        elif not model.persisted:
+            # the through model refers to the row of the item
+            await model.upsert(__force_save__=True)
+        await self.add(model)
+        return 1
+
+    def _stored_row(self, pk: Any) -> "QuerySet[T]":
+        """
+        :param pk: primary key of a child dropped after it was removed from
+            the list by hand
+        :type pk: Any
+        :return: queryset of its row while the row points at the owner
+        :rtype: QuerySet
+        """
+        return ormar.QuerySet(model_cls=self._to).filter(
+            pk=pk, **{self.related_field_name: referent(value=self._owner)}
         )
 
     async def add(self, item: "T", **kwargs: Any) -> None:
