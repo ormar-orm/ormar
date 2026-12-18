@@ -71,35 +71,42 @@ def resolve_annotation(annotation: Any, namespace: dict) -> Any:
     if not isinstance(annotation, str):
         return annotation
     module = sys.modules.get(namespace.get("__module__", ""))
-    module_namespace = dict(vars(module)) if module is not None else {}
+    module_namespace = vars(module) if module is not None else {}
     try:
-        return eval(annotation, module_namespace, dict(namespace))  # noqa: S307
+        return eval(annotation, module_namespace, namespace)  # noqa: S307
     except Exception:  # noqa: BLE001
         return None
 
 
-def annotation_allows_none(annotation: Any) -> Optional[bool]:
+def split_annotation(annotation: Any) -> tuple[Any, Optional[bool]]:
     """
-    Tells whether an annotation accepts None: True for ``Optional[T]``,
-    ``T | None`` and ``Union[..., None]`` (also inside ``Annotated``), False for
-    other types, None when it says nothing (no annotation, ``Any``, a type
-    variable or a name that is not defined yet).
+    Splits an annotation into its core type and whether it accepts None:
+    ``Optional[T]``, ``T | None`` and ``Union[T, None]`` give ``(T, True)``,
+    ``Annotated`` is stripped, other types give ``(annotation, False)``. When the
+    annotation says nothing (missing, ``Any``, a type variable or a name that is
+    not defined yet) the second value is None.
 
     :param annotation: resolved annotation of a field
     :type annotation: Any
-    :return: whether None is allowed, None when unknown
-    :rtype: Optional[bool]
+    :return: core type and whether None is allowed (None when unknown)
+    :rtype: tuple[Any, Optional[bool]]
     """
     if annotation is None or annotation is Any or annotation is object:
-        return None
+        return annotation, None
     if isinstance(annotation, (typing.TypeVar, ForwardRef, str)):
-        return None
+        return annotation, None
     origin = typing.get_origin(annotation)
     if origin is typing.Annotated:
-        return annotation_allows_none(annotation=typing.get_args(annotation)[0])
+        return split_annotation(annotation=typing.get_args(annotation)[0])
     if origin in (Union, types.UnionType):
-        return type(None) in typing.get_args(annotation)
-    return False
+        members = [arg for arg in typing.get_args(annotation) if arg is not type(None)]
+        core = (
+            split_annotation(annotation=members[0])[0]
+            if len(members) == 1
+            else annotation
+        )
+        return core, len(members) < len(typing.get_args(annotation))
+    return annotation, False
 
 
 def annotation_disagrees(field: BaseField) -> Optional[bool]:
@@ -117,7 +124,7 @@ def annotation_disagrees(field: BaseField) -> Optional[bool]:
     """
     if field.primary_key or field.virtual or field.is_multi:
         return None
-    allows_none = annotation_allows_none(annotation=field.declared_annotation)
+    _, allows_none = split_annotation(annotation=field.declared_annotation)
     if allows_none is None or allows_none == field.nullable:
         return None
     if (
