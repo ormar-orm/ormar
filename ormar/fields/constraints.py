@@ -1,6 +1,12 @@
-from typing import Any, Optional
+from typing import Any, Optional, Sequence, Union
 
-from sqlalchemy import CheckConstraint, Index, UniqueConstraint, column, func
+from sqlalchemy import CheckConstraint, Index, UniqueConstraint, column, func, text
+from sqlalchemy.sql.elements import ColumnElement
+
+from ormar.exceptions import ModelDefinitionError
+
+#: dialect keywords of sqlalchemy.Index that ``IndexColumns(where=)`` sets
+PARTIAL_INDEX_KWARGS = frozenset({"postgresql_where", "sqlite_where"})
 
 
 class UniqueColumns(UniqueConstraint):
@@ -18,32 +24,91 @@ class IndexColumns(Index):
     Passing ``unique=True`` together with ``case_insensitive=True`` builds a
     case-insensitive unique index by wrapping each named column in ``LOWER()``,
     which is how case-insensitive uniqueness is expressed (a regular
-    UniqueConstraint cannot hold SQL expressions).
+    UniqueConstraint cannot hold SQL expressions). A list of column names
+    lowers only those columns.
+
+    ``where`` builds a partial index on PostgreSQL and SQLite::
+
+        IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+        # CREATE UNIQUE INDEX ix_codes_code_hash ON codes (code_hash)
+        # WHERE used_at IS NULL
     """
 
     def __init__(
         self,
         *args: Any,
         name: Optional[str] = None,
-        case_insensitive: bool = False,
+        case_insensitive: Union[bool, Sequence[str]] = False,
+        where: Union[str, ColumnElement[bool], None] = None,
         **kw: Any,
     ) -> None:
         """
+        :raises ModelDefinitionError: if ``case_insensitive`` names a column the
+            index does not have, or ``where`` is passed together with
+            ``postgresql_where`` or ``sqlite_where``
         :param args: column names, or SQL expressions for a functional index
         :type args: Any
         :param name: optional explicit index name
         :type name: Optional[str]
-        :param case_insensitive: wrap each named column in ``LOWER()`` so the
-            index (and its uniqueness, when ``unique=True``) ignores case
-        :type case_insensitive: bool
+        :param case_insensitive: wrap the named columns in ``LOWER()`` so the
+            index (and its uniqueness, when ``unique=True``) ignores case:
+            ``True`` for every named column, or the names of the columns
+        :type case_insensitive: Union[bool, Sequence[str]]
+        :param where: condition of a partial index, raw SQL with database
+            column names or a SQLAlchemy expression
+        :type where: Union[str, ColumnElement[bool], None]
         :param kw: additional keyword arguments passed to sqlalchemy.Index
         :type kw: Any
         """
         if case_insensitive:
-            args = tuple(func.lower(column(arg)) for arg in args)
+            args = lowered_columns(columns=args, case_insensitive=case_insensitive)
+        self.where = where
+        if where is not None:
+            if PARTIAL_INDEX_KWARGS & kw.keys():
+                raise ModelDefinitionError(
+                    "IndexColumns takes either where or "
+                    f"{' / '.join(sorted(PARTIAL_INDEX_KWARGS))}, not both"
+                )
+            condition = text(where) if isinstance(where, str) else where
+            kw.update(dict.fromkeys(PARTIAL_INDEX_KWARGS, condition))
         if not name:
             name = "TEMPORARY_NAME"
         super().__init__(name, *args, **kw)
+
+
+def lowered_columns(
+    columns: Sequence[Any], case_insensitive: Union[bool, Sequence[str]]
+) -> tuple[Any, ...]:
+    """
+    Wrap the column names of an index in ``LOWER()``: every name for ``True``,
+    else the listed ones; SQL expressions are kept as they are::
+
+        lowered_columns(columns=("child", "title"), case_insensitive=["title"])
+        # -> ("child", lower(title))
+
+    :raises ModelDefinitionError: if a listed name is not a column of the index
+    :param columns: column names or SQL expressions of the index
+    :type columns: Sequence[Any]
+    :param case_insensitive: ``True`` or the names of the lowered columns
+    :type case_insensitive: Union[bool, Sequence[str]]
+    :return: index columns with the chosen ones lowered
+    :rtype: tuple[Any, ...]
+    """
+    names = {column_name for column_name in columns if isinstance(column_name, str)}
+    lowered = names if isinstance(case_insensitive, bool) else set(case_insensitive)
+    unknown = lowered - names
+    if unknown:
+        raise ModelDefinitionError(
+            f"case_insensitive names columns the index does not have: {sorted(unknown)}"
+        )
+    return tuple(
+        (
+            func.lower(column(column_name))
+            if isinstance(column_name, str) and column_name in lowered
+            else column_name
+        )
+        for column_name in columns
+    )
 
 
 class CheckColumns(CheckConstraint):

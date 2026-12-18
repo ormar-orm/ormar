@@ -342,6 +342,8 @@ class DialectRules:
     #: an open read blocks writes of other connections, so ``iterate()``
     #: outside a transaction reads all rows before it yields the first one
     buffered_iterate: ClassVar[bool] = False
+    #: indexes take a ``WHERE`` condition (``IndexColumns(where=)``)
+    partial_indexes: ClassVar[bool] = True
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -413,6 +415,7 @@ class DialectRules:
         if on_conflict == "update":
             statement = statement.on_conflict_do_update(
                 index_elements=target,
+                index_where=self.conflict_index_where(table=table, target=target),
                 set_=conflict_updates(
                     table=table,
                     inserted=statement.excluded,
@@ -427,6 +430,37 @@ class DialectRules:
         if not returning:
             return statement
         return statement.returning(*(table.c[name] for name in returning))
+
+    def conflict_index_where(
+        self, *, table: sqlalchemy.Table, target: Tuple[str, ...]
+    ) -> Optional[Any]:
+        """
+        Return the condition of the partial unique index on exactly the
+        ``target`` columns, which ``ON CONFLICT`` has to repeat to use it::
+
+            ON CONFLICT (code_hash) WHERE used_at IS NULL DO UPDATE ...
+
+        :param table: written table
+        :type table: sqlalchemy.Table
+        :param target: conflicting column names
+        :type target: Tuple[str, ...]
+        :return: index condition, None if the target is no partial index
+        :rtype: Optional[Any]
+        """
+        for index in table.indexes:
+            where = index.dialect_options[self.backend_name]["where"]
+            columns = [
+                expression.name if isinstance(expression, sqlalchemy.Column) else None
+                for expression in index.expressions
+            ]
+            if (
+                index.unique
+                and where is not None
+                and len(columns) == len(target)
+                and set(columns) == set(target)
+            ):
+                return sqlalchemy.text(where) if isinstance(where, str) else where
+        return None
 
     def is_duplicate_key(self, *, error: IntegrityError) -> bool:
         """
@@ -545,6 +579,7 @@ class MysqlRules(DialectRules):
     random_order = "rand()"
     subquery_reads_written_table = False
     unbuffered_streams = True
+    partial_indexes = False
 
     def conflict_insert(
         self,
