@@ -575,29 +575,43 @@ The condition for one dialect only can still be set with `postgresql_where` or `
 ##### Index method
 
 Pass `method` to build the index with a method other than the default B-tree.
-`gin`, `gist` and `brin` work on PostgreSQL, `fulltext` works on MySQL.
+`gin`, `gist` and `brin` work on PostgreSQL, `fulltext` works on MySQL and MariaDB.
 
 ```python
-class Article(ormar.Model):
-    ormar_config = base_ormar_config.copy(
-        tablename="articles",
-        constraints=[
-            ormar.IndexColumns("published", method="brin"),
-            ormar.IndexColumns("title", method="fulltext"),
-        ],
+class Event(ormar.Model):
+    ormar_config = base_ormar_config.copy(  # a PostgreSQL database
+        tablename="events",
+        constraints=[ormar.IndexColumns("published", method="brin")],
     )
 
     id: int = ormar.Integer(primary_key=True)
     published: int = ormar.Integer()
-    title: str = ormar.String(max_length=100)
 
-# PostgreSQL: CREATE INDEX ix_articles_published ON articles USING brin (published)
-# MySQL:      CREATE FULLTEXT INDEX ix_articles_title ON articles (title)
+# CREATE INDEX ix_events_published ON events USING brin (published)
 ```
 
-A backend without the method gets a plain index on the same columns, so the model works on every backend.
-A plain index cannot hold every column type: MySQL rejects it on a `JSON` column, so a `gin` index on such column fails there.
-None of these methods builds a unique index, so `method` with `unique=True` raises `ModelDefinitionError`.
+On a MySQL database `fulltext` builds a full-text index:
+
+```python
+ormar.IndexColumns("title", method="fulltext")
+# CREATE FULLTEXT INDEX ix_articles_title ON articles (title)
+```
+
+The method must exist on the backend of the model.
+A method the backend does not have raises `ModelDefinitionError` when the model is defined.
+None of these methods builds a unique index, so `method` with `unique=True` raises `ModelDefinitionError` too.
+
+To build the method on one backend and a plain index on the others, pass the SQLAlchemy dialect argument instead of `method`.
+Other backends ignore it.
+
+```python
+ormar.IndexColumns("published", postgresql_using="brin")
+# PostgreSQL:     CREATE INDEX ix_articles_published ON articles USING brin (published)
+# SQLite, MySQL:  CREATE INDEX ix_articles_published ON articles (published)
+```
+
+A plain index does not fit every column, so check it on each backend.
+MySQL cannot index a `Text` column without a key length, and PostgreSQL rejects B-tree rows over about 2.7 KB.
 
 Operator classes are PostgreSQL only, so they are passed with the `postgresql_ops` argument of SQLAlchemy:
 
@@ -606,8 +620,8 @@ ormar.IndexColumns("title", method="gin", postgresql_ops={"title": "gin_trgm_ops
 # CREATE INDEX ix_articles_title ON articles USING gin (title gin_trgm_ops)
 ```
 
-`method` sets `postgresql_using` or `mysql_prefix`, so it cannot be combined with the argument it sets.
-An argument of the other backend can be added, e.g. `method="gin", mysql_prefix="FULLTEXT"`.
+`gin_trgm_ops` comes from the `pg_trgm` extension, so run `CREATE EXTENSION pg_trgm` before the table is created.
+`method` sets `postgresql_using`, or `mysql_prefix` and `mariadb_prefix`, so it cannot be combined with the argument it sets.
 
 !!!note
     Alembic autogenerate writes the method when it creates the index.

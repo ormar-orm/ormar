@@ -1,4 +1,4 @@
-from typing import Any, Literal, Optional, Sequence, Union, get_args
+from typing import Any, Literal, Optional, Sequence, Union
 
 from sqlalchemy import CheckConstraint, Index, UniqueConstraint, column, func, text
 from sqlalchemy.sql.elements import ColumnElement
@@ -30,7 +30,6 @@ class UniqueColumns(UniqueConstraint):
     def __init__(
         self,
         *columns: Any,
-        name: Optional[str] = None,
         nulls_not_distinct: bool = False,
         **kw: Any,
     ) -> None:
@@ -39,8 +38,6 @@ class UniqueColumns(UniqueConstraint):
             with ``postgresql_nulls_not_distinct``
         :param columns: column names of the unique key
         :type columns: Any
-        :param name: optional explicit constraint name
-        :type name: Optional[str]
         :param nulls_not_distinct: treat NULLs as equal, so the key allows one
             NULL; PostgreSQL 15+ only
         :type nulls_not_distinct: bool
@@ -51,7 +48,7 @@ class UniqueColumns(UniqueConstraint):
         add_option_kwargs(
             kw=kw, options=option_kwargs(nulls_not_distinct=nulls_not_distinct)
         )
-        super().__init__(*columns, name=name, **kw)
+        super().__init__(*columns, **kw)
 
 
 def option_kwargs(
@@ -85,7 +82,7 @@ def option_kwargs(
         if method not in INDEX_METHOD_KWARGS:
             raise ModelDefinitionError(
                 f"Unknown index method {method!r}, "
-                f"use one of {list(get_args(IndexMethod))}"
+                f"use one of {list(INDEX_METHOD_KWARGS)}"
             )
         options["method"] = INDEX_METHOD_KWARGS[method]
     if nulls_not_distinct:
@@ -132,8 +129,7 @@ class IndexColumns(Index):
         # CREATE UNIQUE INDEX ix_codes_code_hash ON codes (code_hash)
         # WHERE used_at IS NULL
 
-    ``method`` picks the index method of the backend that has it, other
-    backends get a plain index::
+    ``method`` picks an index method of the model's backend::
 
         IndexColumns("created", method="brin")
         # CREATE INDEX ix_events_created ON events USING brin (created)

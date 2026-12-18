@@ -21,6 +21,7 @@ DATABASE_URLS = {
     "postgresql": "postgresql+asyncpg://user:password@localhost/db",
     "sqlite": "sqlite+aiosqlite:///options.db",
     "mysql": "mysql+asyncmy://user:password@localhost/db",
+    "mariadb": "mariadb+asyncmy://user:password@localhost/db",
 }
 DIALECTS = {
     "postgresql": postgresql.dialect(),
@@ -84,46 +85,76 @@ def unique_ddl(model: type[ormar.Model], backend: str) -> str:
 
 
 @pytest.mark.parametrize(
-    "method, column, backend, expected",
+    "method, column, expected",
     [
-        ("brin", "created", "postgresql", "ON events USING brin (created)"),
-        ("gin", "title", "postgresql", "ON events USING gin (title)"),
-        ("gist", "title", "postgresql", "ON events USING gist (title)"),
-        ("brin", "created", "sqlite", "ON events (created)"),
-        ("brin", "created", "mysql", "ON events (created)"),
-        ("fulltext", "title", "postgresql", "ON events (title)"),
-        ("fulltext", "title", "sqlite", "ON events (title)"),
+        ("brin", "created", "ON events USING brin (created)"),
+        ("gin", "title", "ON events USING gin (title)"),
+        ("gist", "title", "ON events USING gist (title)"),
     ],
-    ids=[
-        "brin-pg",
-        "gin-pg",
-        "gist-pg",
-        "brin-sqlite",
-        "brin-mysql",
-        "fulltext-pg",
-        "fulltext-sqlite",
-    ],
+    ids=["brin", "gin", "gist"],
 )
-def test_method_builds_index_of_backend(
-    method: Any, column: str, backend: str, expected: str
+def test_method_builds_index_on_postgresql(
+    method: Any, column: str, expected: str
 ) -> None:
-    model = make_event_model(ormar.IndexColumns(column, method=method), backend=backend)
-    assert index_ddl(model=model, backend=backend) == (
+    model = make_event_model(
+        ormar.IndexColumns(column, method=method), backend="postgresql"
+    )
+    assert index_ddl(model=model, backend="postgresql") == (
         f"CREATE INDEX ix_events_{column} {expected}"
     )
 
 
 @pytest.mark.parametrize(
-    "dialect", [mysql.dialect(), MariaDBDialect()], ids=["mysql", "mariadb"]
+    "backend, dialect",
+    [("mysql", mysql.dialect()), ("mariadb", MariaDBDialect())],
+    ids=["mysql", "mariadb"],
 )
-def test_fulltext_method_on_mysql(dialect: Any) -> None:
+def test_fulltext_method_on_mysql(backend: str, dialect: Any) -> None:
     model = make_event_model(
-        ormar.IndexColumns("title", method="fulltext"), backend="mysql"
+        ormar.IndexColumns("title", method="fulltext"), backend=backend
     )
     (index,) = model.ormar_config.table.indexes
     assert str(CreateIndex(index).compile(dialect=dialect)).strip() == (
         "CREATE FULLTEXT INDEX ix_events_title ON events (title)"
     )
+
+
+@pytest.mark.parametrize(
+    "method, backend, dialect_kwargs",
+    [
+        ("brin", "sqlite", "postgresql_using='brin'"),
+        ("gin", "mysql", "postgresql_using='gin'"),
+        ("gist", "mariadb", "postgresql_using='gist'"),
+        ("fulltext", "postgresql", "mysql_prefix='FULLTEXT', mariadb_prefix="),
+        ("fulltext", "sqlite", "mysql_prefix='FULLTEXT', mariadb_prefix="),
+    ],
+    ids=["brin-sqlite", "gin-mysql", "gist-mariadb", "fulltext-pg", "fulltext-sqlite"],
+)
+def test_method_without_backend_support_is_rejected(
+    method: Any, backend: str, dialect_kwargs: str
+) -> None:
+    with pytest.raises(
+        ModelDefinitionError,
+        match=rf"{backend} has no {method} indexes: .* pass {dialect_kwargs}",
+    ):
+        make_event_model(ormar.IndexColumns("title", method=method), backend=backend)
+
+
+@pytest.mark.parametrize(
+    "backend, expected",
+    [
+        ("postgresql", "CREATE INDEX ix_events_title ON events USING gin (title)"),
+        ("sqlite", "CREATE INDEX ix_events_title ON events (title)"),
+        ("mysql", "CREATE INDEX ix_events_title ON events (title)"),
+    ],
+)
+def test_dialect_method_keyword_is_a_plain_index_elsewhere(
+    backend: str, expected: str
+) -> None:
+    model = make_event_model(
+        ormar.IndexColumns("title", postgresql_using="gin"), backend=backend
+    )
+    assert index_ddl(model=model, backend=backend) == expected
 
 
 def test_mysql_index_keywords_reach_the_index() -> None:
@@ -150,23 +181,6 @@ def test_method_takes_operator_classes_and_condition() -> None:
         "CREATE INDEX ix_events_title ON events USING gin (title gin_trgm_ops) "
         "WHERE email IS NOT NULL"
     )
-
-
-@pytest.mark.parametrize(
-    "backend, expected",
-    [
-        ("postgresql", "CREATE INDEX ix_events_title ON events USING gin (title)"),
-        ("mysql", "CREATE FULLTEXT INDEX ix_events_title ON events (title)"),
-    ],
-)
-def test_method_combines_with_dialect_keyword_of_other_backend(
-    backend: str, expected: str
-) -> None:
-    model = make_event_model(
-        ormar.IndexColumns("title", method="gin", mysql_prefix="FULLTEXT"),
-        backend=backend,
-    )
-    assert index_ddl(model=model, backend=backend) == expected
 
 
 @pytest.mark.parametrize(
@@ -311,10 +325,14 @@ def test_inherited_unique_columns_keep_nulls_not_distinct(constraint: Any) -> No
         )
 
 
-def test_inherited_unique_columns_keep_info_and_deferrable() -> None:
+def test_inherited_unique_columns_keep_info_comment_and_deferrable() -> None:
     models = make_inheriting_models(
         constraint=ormar.UniqueColumns(
-            "email", info={"owner": "events"}, deferrable=True, initially="DEFERRED"
+            "email",
+            info={"owner": "events"},
+            comment="one account per email",
+            deferrable=True,
+            initially="DEFERRED",
         ),
         backend="postgresql",
     )
@@ -324,8 +342,9 @@ def test_inherited_unique_columns_keep_info_and_deferrable() -> None:
             for constraint in model.ormar_config.table.constraints
             if isinstance(constraint, sqlalchemy.UniqueConstraint)
         ]
-        assert (unique.info, unique.deferrable, unique.initially) == (
+        assert (unique.info, unique.comment, unique.deferrable, unique.initially) == (
             {"owner": "events"},
+            "one account per email",
             True,
             "DEFERRED",
         )

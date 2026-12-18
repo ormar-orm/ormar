@@ -266,7 +266,7 @@ def index_copy(index: sqlalchemy.Index) -> IndexColumns:
 def unique_copy(constraint: sqlalchemy.UniqueConstraint) -> UniqueColumns:
     """
     Copy a unique key for a model inheriting it, with ``nulls_not_distinct``,
-    ``info``, deferrability and dialect keywords; its name is generated again
+    ``info``, comment, deferrability and dialect keywords; its name is generated again
     for the new table.
 
     :param constraint: unique key of the parent model
@@ -280,6 +280,7 @@ def unique_copy(constraint: sqlalchemy.UniqueConstraint) -> UniqueColumns:
     return UniqueColumns(
         *constraint._pending_colargs,
         info=dict(constraint.info),
+        comment=constraint.comment,
         deferrable=constraint.deferrable,
         initially=constraint.initially,
         **options,
