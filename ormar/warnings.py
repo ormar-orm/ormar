@@ -52,8 +52,9 @@ class OrmarDeprecatedSince020(OrmarDeprecationWarning):
 
 
 class OrmarDefaultChangeSince031(OrmarDeprecationWarning):
-    """An `OrmarDeprecationWarning` subclass for a default that changes in
-    Ormar 0.32, while the old behaviour stays available until Ormar 1.0."""
+    """An `OrmarDeprecationWarning` subclass for the ``not_null_defaults``
+    default that changed in Ormar 0.32. It is no longer emitted and is kept so
+    that warning filters naming it keep working."""
 
     def __init__(self, message: str, *args: object) -> None:
         super().__init__(message, *args, since=(0, 31))
