@@ -24,7 +24,6 @@ from ormar.queryset.write_statements import (
     UpdateWrite,
     row_template,
 )
-from ormar.relations import RelationsManager
 
 T = TypeVar("T", bound="Model")
 
@@ -862,27 +861,27 @@ class Model(ModelRow):
         instance = await queryset.select_related(relations).get(pk=self.persisted_key)
         self._orm.clear()
         related_names = self.extract_related_names()
-        # excluded own fields hold None without validation, a not nullable one
-        # keeps its current value instead of failing validation on the copy
-        skipped_fields = related_names | {
-            field_name
-            for field_name, field in self.ormar_config.model_fields.items()
-            if exclude
-            and not field.is_relation
-            and not field.nullable
-            and field_name not in instance.model_fields_set
-        }
+        skipped_fields = set(related_names)
+        if exclude:
+            # excluded own fields hold None without validation, a not nullable
+            # one keeps its current value instead of failing validation
+            skipped_fields.update(
+                field_name
+                for field_name, field in self.ormar_config.model_fields.items()
+                if not field.is_relation
+                and not field.nullable
+                and field_name not in instance.model_fields_set
+            )
         self.update_from_dict(instance.model_dump(exclude=skipped_fields))
         # related models are moved over as loaded, a dump would validate their
-        # excluded fields again
+        # excluded fields again; only their side is unlinked from the copy
         for related_name in related_names:
             related = getattr(instance, related_name)
             models = list(related) if isinstance(related, list) else [related]
+            back_name = self.ormar_config.model_fields[related_name].get_related_name()
             for model in models:
                 if model is not None:
-                    RelationsManager.remove_parent(
-                        item=instance, parent=model, name=related_name
-                    )
+                    model._orm.remove(name=back_name, child=instance)
             setattr(
                 self, related_name, models if isinstance(related, list) else related
             )

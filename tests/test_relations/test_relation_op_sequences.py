@@ -1588,6 +1588,35 @@ async def load(world: World, model_name: str, pk: Any) -> list[ormar.Model]:
     return []
 
 
+def load_all_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(instance,)`` for every held instance of a model in ``LOADS``
+    :rtype: list[tuple]
+    """
+    return [
+        (model,)
+        for model_cls in LOADS
+        for model in world.instances(model_cls=model_cls)
+    ]
+
+
+async def load_all(world: World, model: ormar.Model) -> list[ormar.Model]:
+    """
+    Reload a held instance in place with its relations.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    await model.load_all(order_by=LOADS[type(model)][1])
+    return []
+
+
 @dataclass(frozen=True)
 class Op:
     """
@@ -1635,6 +1664,13 @@ CLEAR_SKIPS_TWINS = (
     " or by another twin is judged by its foreign key in memory, not by its row"
 )
 """Reason of ``clear()``, which unlinks only the instances the list holds."""
+LOAD_ALL_KEEPS_OLD_CHILDREN = (
+    "load_all() clears only the side of the reloaded instance (Relation.clear()),"
+    " so the children it held before keep pointing at it while its list holds"
+    " the reloaded copies, as on 0.31"
+)
+"""Reason of ``load_all()``, whose old children stay one-sided."""
+
 DELETES_ROWS = (
     "the world keeps the deleted rows, so later steps write to rows that are"
     " gone or delete parents of other rows"
@@ -1819,6 +1855,13 @@ OPS = (
         )
     ),
     Op(name="load", candidates=load_candidates, run=load, worlds=(DATABASE,)),
+    Op(
+        name="load_all",
+        candidates=load_all_candidates,
+        run=load_all,
+        worlds=(DATABASE,),
+        disabled=LOAD_ALL_KEEPS_OLD_CHILDREN,
+    ),
 )
 """Every operation; ``disabled`` ones run when named in ``ORMAR_INVARIANT_OPS``."""
 
@@ -2614,3 +2657,24 @@ async def test_pop_dropping_the_kept_link_is_reported(
             mutation_name="pop_unlinking",
             extra=None,
         )
+
+
+@pytest.mark.asyncio
+async def test_load_all_leaves_old_children_pointing_at_the_owner() -> None:
+    """The reason ``load_all`` is disabled, see ``LOAD_ALL_KEEPS_OLD_CHILDREN``."""
+    async with zoo_config.database:
+        await clear_tables()
+        world = await new_world(kind=DATABASE, seed=0)
+        album_ref = Ref(model_name="Album", pk=1, twin=0)
+        track_ref = Ref(model_name="Track", pk=1, twin=0)
+        await run_step(
+            world=world,
+            step=Step(op_name="attach", args=(track_ref, "album", album_ref)),
+        )
+        album, track = world.resolve(value=(album_ref, track_ref))
+        op = OPS_BY_NAME["load_all"]
+        assert (album,) in op.candidates(world)
+        assert await op.run(world, album) == []
+        assert track.album.pk == album.pk
+        assert [listed.pk for listed in album.tracks] == [track.pk]
+        assert album.tracks[0].__dict__ is not track.__dict__
