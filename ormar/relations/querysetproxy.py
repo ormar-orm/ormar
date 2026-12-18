@@ -374,6 +374,10 @@ class QuerysetProxy(Generic[T]):
         Return a list of dictionaries with column values in order of the fields
         passed or all fields from queried models.
 
+        With ``fields`` the keys come in the order of ``fields`` (a set has no
+        order, so its fields come in model order); columns not named, like
+        those of through models, come after them.
+
         To filter for given row use filter/exclude methods before values,
         to limit number of rows use limit/offset or paginate before values.
 
@@ -397,6 +401,11 @@ class QuerysetProxy(Generic[T]):
         """
         Return a list of tuples with column values in order of the fields passed or
         all fields from queried models.
+
+        With ``fields`` the values come in the order of ``fields``, so they can be
+        unpacked in that order (a set has no order, so its fields come in model
+        order); columns not named, like those of through models, come after
+        them.
 
         When one field is passed you can flatten the list of tuples into list of values
         of that single field.

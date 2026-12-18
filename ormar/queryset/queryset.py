@@ -83,7 +83,11 @@ from ormar.queryset.utils import (
     normalize_slice,
     to_many_relation_paths,
 )
-from ormar.queryset.values_columns import extract_values, values_column_map
+from ormar.queryset.values_columns import (
+    extract_values,
+    field_positions,
+    values_column_map,
+)
 from ormar.queryset.write_statements import (
     BulkUpdateWrite,
     DeleteWrite,
@@ -1196,12 +1200,17 @@ class QuerySet(Generic[T]):
         Return a list of dictionaries with column values in order of the fields
         passed or all fields from queried models.
 
+        With ``fields`` the keys come in the order of ``fields`` (a set has no
+        order, so its fields come in model order); columns not named, like
+        those of through models, come after them. Without ``fields`` the keys
+        come in model order.
+
         To filter for given row use filter/exclude methods before values,
         to limit number of rows use limit/offset or paginate before values.
 
-        Annotations are returned too: all of them when no ``fields`` are
-        given, otherwise only the ones named in ``fields``. They always come
-        after the fields.
+        Annotations are returned too: all of them, after the fields, when no
+        ``fields`` are given, otherwise only the ones named in ``fields``, at
+        their place.
 
         Note that it always return a list even for one row from database.
 
@@ -1236,6 +1245,7 @@ class QuerySet(Generic[T]):
             exclude_through=exclude_through,
             column_names=list(rows[0].keys()) if model_columns else [],  # type: ignore
             annotation_names=annotation_names,
+            field_order=field_positions(fields=fields),
         )
         result = extract_values(rows=rows, columns=columns, as_dict=_as_dict)
         names = columns.returned_names()
@@ -1294,6 +1304,14 @@ class QuerySet(Generic[T]):
         """
         Return a list of tuples with column values in order of the fields passed or
         all fields from queried models.
+
+        With ``fields`` the values come in the order of ``fields``, so they can be
+        unpacked in that order (a set has no order, so its fields come in model
+        order); columns not named, like those of through models, come after
+        them. Without ``fields`` the values come in model order::
+
+            await Book.objects.values_list(["pages", "title"])
+            # -> [(100, "Ormar"), ...]
 
         When one field is passed you can flatten the list of tuples into list of values
         of that single field.

@@ -32,6 +32,7 @@ Return a list of dictionaries representing the values of the columns coming from
 You can select a subset of fields with fields parameter, that accepts the same set of parameters as `fields()` method.
 
 Note that passing fields to `values(fields)` is actually a shortcut for calling `fields(fields).values()`.
+The one difference is the order: the keys of `values(fields)` come in the order of `fields`, as in [values_list](#values_list).
 
 Related fields in `fields` (like `category__name`) join their relations automatically, so
 you do not need to call `select_related()` for them. The same applies to related fields
@@ -222,7 +223,21 @@ Return a list of tuples representing the values of the columns coming from the d
 
 You can select a subset of fields with fields parameter, that accepts the same set of parameters as `fields()` method.
 
-Note that passing fields to `values_list(fields)` is actually a shortcut for calling `fields(fields).values_list()`.
+Note that passing fields to `values_list(fields)` is actually a shortcut for calling `fields(fields).values_list()`,
+except for the order of the values described below.
+
+The values of each tuple come in the order of `fields`, so you can unpack them in that order.
+
+```python
+await Post.objects.values_list(["category__name", "name"])
+# -> [("News", "Ormar strikes again!"), ...]
+```
+
+A relation name (like `category` when its fields are selected) keeps its columns together at its place, in the order the model declares them.
+A dict of fields gives the order of its keys.
+A set has no order, so its fields come in the order the model declares them.
+Columns you did not name, like the through model columns of a many-to-many path or fields selected by an earlier `fields()` call, come after the named ones.
+Without `fields` the values come in the order the model declares the fields, followed by the annotations.
 
 Related fields in `fields` (like `category__name`) join their relations automatically, so
 you do not need to call `select_related()` for them. The same applies to related fields
