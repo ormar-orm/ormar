@@ -46,6 +46,7 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         self.sql_nullable: bool = kwargs.pop("sql_nullable", False)
         self.nullable_explicit: bool = kwargs.pop("nullable_explicit", False)
         self.sql_nullable_explicit: bool = kwargs.pop("sql_nullable_explicit", False)
+        self.pydantic_type_explicit: bool = kwargs.pop("pydantic_type_explicit", False)
         self.index: bool = kwargs.pop("index", False)
         self.unique: bool = kwargs.pop("unique", False)
 
@@ -354,8 +355,11 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         pydantic_type = self.__pydantic_type__
         return pydantic_type is self.__type__ or get_origin(pydantic_type) is Literal
 
-    def construct_table_constraints(self) -> list:
+    def construct_table_constraints(self, table_name: str) -> list:
         """
+        :param table_name: name of the table of the field, which named
+            constraints include as MySQL needs their names unique per schema
+        :type table_name: str
         :return: table-level constraints of the field: the CHECK limiting a
             ``Literal`` annotated column to its values (not for encrypted
             columns, which store ciphertext), none otherwise
@@ -364,7 +368,12 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         if not self.literal_values or self.encrypt_secret:
             return []
         column: sqlalchemy.ColumnClause = sqlalchemy.column(self.get_alias())
-        return [sqlalchemy.CheckConstraint(column.in_(self.literal_values))]
+        return [
+            sqlalchemy.CheckConstraint(
+                column.in_(self.literal_values),
+                name=f"ck_{table_name}_{self.get_alias()}_in",
+            )
+        ]
 
     def get_column(self, name: str) -> sqlalchemy.Column:
         """
