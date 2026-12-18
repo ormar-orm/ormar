@@ -1,10 +1,13 @@
 import base64
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ormar.fields.parsers import decode_bytes, encode_json
+from ormar.fields.relation_kind import REVERSE_FOREIGN_KEY, REVERSE_ONE_TO_ONE
+from ormar.relations.utils import referent
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar import Model
+    from ormar.fields import ForeignKeyField
     from ormar.models.primary_key import PrimaryKey
 
 
@@ -120,6 +123,10 @@ class PkDescriptor:
         instance.set_save_status(False)
 
 
+REVERSE_KINDS = (REVERSE_FOREIGN_KEY, REVERSE_ONE_TO_ONE)
+"""Kinds of the relations whose children hold the foreign key to the owner."""
+
+
 class RelationDescriptor:
     """
     Relation descriptor expands the relation to initialize the related model
@@ -139,7 +146,52 @@ class RelationDescriptor:
         field = instance.ormar_config.model_fields[self.name]
         if value is None:
             instance._orm.detach(name=self.name)
+        moved = (
+            self._moved_children(
+                instance=instance, field=cast("ForeignKeyField", field), value=value
+            )
+            if field.kind in REVERSE_KINDS
+            else ()
+        )
         field.expand_relationship(value=value, child=instance)
+        # the foreign key of a child given to its parent changes: the child
+        # is saved again, as after ``track.album = album``
+        for child in moved:
+            child.set_save_status(False)
 
         if not isinstance(instance.__dict__.get(self.name), list):
             instance.set_save_status(False)
+
+    @staticmethod
+    def _moved_children(
+        instance: "Model", field: "ForeignKeyField", value: Any
+    ) -> list["Model"]:
+        """
+        :param instance: parent given the children of a reverse relation
+        :type instance: Model
+        :param field: the reverse relation field of the parent
+        :type field: ForeignKeyField
+        :param value: the children, or one child, given to the parent
+        :type value: Any
+        :return: the given child models whose foreign key does not hold the
+            row of the parent yet, so setting the relation changes it
+        :rtype: list[Model]
+        """
+        foreign_key = cast(
+            "ForeignKeyField",
+            field.to.ormar_config.model_fields[field.get_related_name()],
+        )
+        link = foreign_key.link
+        parent_values = link.values_for(related=instance)
+        keyed = None not in parent_values.values()
+        children = value if isinstance(value, list) else [value]
+        moved = []
+        for child in children:
+            if not isinstance(child, field.to):
+                continue
+            parent = getattr(child, foreign_key.name)
+            if referent(value=parent) is not instance and (
+                not keyed or link.values_for(related=parent) != parent_values
+            ):
+                moved.append(child)
+        return moved

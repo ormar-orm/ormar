@@ -55,6 +55,7 @@
 * `await album.tracks.remove(track)` of a key-only track, e.g. one given as `Album(id=1, tracks=[{"id": 2}])`, writes only its foreign key; it overwrote its other columns with empty values.
 * `save_related(save_all=True)` of a many to many item whose through model fields are set, e.g. `post.tags[0].posttag = {"sort": 5}`, saves them; it failed with `UPDATE ... SET id=NULL`.
 * `await album.tracks.remove(track)` of a track removed from the list by hand unlinks it, as `save_related()` would; it raised `NoMatch`.
+* `album.tracks = [track]` (also `album.tracks = track`, and `person.passport = passport` for a one to one relation) marks a track whose album changes as not saved, as `track.album = album` does, so `album.save_related()` writes the new album; a saved track kept its old album in the database. Loading the tracks (`await album.tracks.all()`, `prefetch_related()`) does not change their save status.
 * A `UUID` field takes the UUID as a string in any form (dashed, hex, uppercase, `{...}`, `urn:uuid:`) in `filter()`, `exclude()`, `__in`, `get()` and `update()`: the default hex format raised `AttributeError`, the string format found no rows and `update()` stored the string as given. `contains()` and `startswith()` (and their `i` variants) match the stored form, so `ref__contains="5678-9abc"` finds the row in both formats; on the hex format they raised.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
