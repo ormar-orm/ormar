@@ -11,7 +11,7 @@
 
 * **A ForwardRef foreign key has the same pydantic annotation and JSON/OpenAPI schema as a concrete one**
 
-    After `update_forward_refs()` the pydantic field of a foreign key declared with a `ForwardRef` is the one a foreign key to a concrete model gets: `Union[Target, <key type>, PkOnlyTarget]`, plus `None` when nullable. Its JSON and OpenAPI schema changes from `{"$ref": "Target"}` to `anyOf` of the target, the key and its key-only model, so clients generated from the old schema see the new type. FastAPI responses of such a model now list the related model's back-reference, as they already did for concrete foreign keys.
+    After `update_forward_refs()` the pydantic field of a foreign key declared with a `ForwardRef` is the one a foreign key to a concrete model gets: `Union[Target, <key type>, PkOnlyTarget]`, plus `None` when nullable. Its JSON and OpenAPI schema changes from `{"$ref": "Target"}` to `anyOf` of the target, the key and its key-only model, so clients generated from the old schema see the new type.
 
 * **Validators of a model see a foreign key given as a bare key as the key**
 
@@ -42,6 +42,7 @@
 * `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, and a many to many `tag.posts` no longer lists the post.
 * `post.tags.append(tag)` followed by `await post.tags.remove(tag)` no longer raises `ValueError` when `tag.posts` was never read.
 * A `UUID` field takes the UUID as a string in any form (dashed, hex, uppercase, `{...}`, `urn:uuid:`) in `filter()`, `exclude()`, `__in`, `get()` and `update()`: the default hex format raised `AttributeError`, the string format found no rows and `update()` stored the string as given. `contains()` and `startswith()` (and their `i` variants) match the stored form, so `ref__contains="5678-9abc"` finds the row in both formats; on the hex format they raised.
+* A related model holding only its key, e.g. `track.album` of a track loaded without `select_related()`, `Track(album=1)`, `Album(tracks=[{"id": 2}])` or `Post(tags=[1])`, is serialized by `TypeAdapter` and a FastAPI `response_model` as `model_dump()` shows it: `{"id": 1}`. It was serialized with its back references (`{"id": 1, "tracks": [...]}`), and a many to many list of such models raised `RelationshipInstanceError` (a 500 response) when its owner was not saved.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
 
