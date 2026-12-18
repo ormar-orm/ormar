@@ -20,7 +20,7 @@
 
 * **A ForwardRef foreign key has the same pydantic annotation and JSON/OpenAPI schema as a concrete one**
 
-    After `update_forward_refs()` the pydantic field of a foreign key declared with a `ForwardRef` is the one a foreign key to a concrete model gets: `Union[Target, <key type>, PkOnlyTarget]`, plus `None` when nullable. Its JSON and OpenAPI schema changes from `{"$ref": "Target"}` to `anyOf` of the target, the key and its key-only model, so clients generated from the old schema see the new type. FastAPI responses of such a model now list the related model's back-reference, as they already did for concrete foreign keys.
+    After `update_forward_refs()` the pydantic field of a foreign key declared with a `ForwardRef` is the one a foreign key to a concrete model gets: `Union[Target, <key type>, PkOnlyTarget]`, plus `None` when nullable. Its JSON and OpenAPI schema changes from `{"$ref": "Target"}` to `anyOf` of the target, the key and its key-only model, so clients generated from the old schema see the new type.
 
 * **Validators of a model see a foreign key given as a bare key as the key**
 
@@ -62,6 +62,7 @@
 * `model_construct()` takes a related model given as a dict holding only its key, e.g. `Track.model_construct(album={"id": 1})`, `Album.model_construct(tracks=[{"id": 2}])` or `Post.model_construct(tags=[{"id": 3}])`, and builds the key-only related model as `__init__` does; it raised `AttributeError`.
 * `bulk_update()` of a model holding only some of its fields, like a key-only related model (`track.album` loaded without `select_related()`), writes only the columns that model holds, plus its `on_update` fields, as its `update()` does, and skips a model holding none of them. It raised `InvalidRequestError` ("A value is required for bind parameter") for a list of such models, and `KeyError` for a list mixing them with full models. `bulk_update(objects, columns=["id"])` with only the key columns writes nothing instead of failing with a SQL syntax error, and the `columns` list passed is no longer changed.
 * `str(model)` and `dict(model)` (and rich / devtools output) show a relation as reading it gives it: a parent that was freed shows as its key-only model and a list leaves out the children that were freed. They showed the dead weak reference (`<weakproxy at … to NoneType>`), which raised `ReferenceError` when used.
+* A related model holding only its key, e.g. `track.album` of a track loaded without `select_related()`, `Track(album=1)`, `Album(tracks=[{"id": 2}])` or `Post(tags=[1])`, is serialized by `TypeAdapter` and a FastAPI `response_model` as `model_dump()` shows it: `{"id": 1}`. It was serialized with its back references (`{"id": 1, "tracks": [...]}`), and a many to many list of such models raised `RelationshipInstanceError` (a 500 response) when its owner was not saved.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
 
