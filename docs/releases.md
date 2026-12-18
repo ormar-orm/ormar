@@ -42,6 +42,7 @@
 * `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, and a many to many `tag.posts` no longer lists the post.
 * `post.tags.append(tag)` followed by `await post.tags.remove(tag)` no longer raises `ValueError` when `tag.posts` was never read.
 * A `UUID` field takes the UUID as a string in any form (dashed, hex, uppercase, `{...}`, `urn:uuid:`) in `filter()`, `exclude()`, `__in`, `get()` and `update()`: the default hex format raised `AttributeError`, the string format found no rows and `update()` stored the string as given. `contains()` and `startswith()` (and their `i` variants) match the stored form, so `ref__contains="5678-9abc"` finds the row in both formats; on the hex format they raised.
+* `str(model)` and `dict(model)` (and rich / devtools output) show a relation as reading it gives it: a parent that was freed shows as its key-only model and a list leaves out the children that were freed. They showed the dead weak reference (`<weakproxy at … to NoneType>`), which raised `ReferenceError` when used.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**
 

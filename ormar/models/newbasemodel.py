@@ -9,6 +9,7 @@ from typing import (
     AbstractSet,
     Any,
     Callable,
+    Generator,
     Iterable,
     Literal,
     Mapping,
@@ -52,6 +53,7 @@ from ormar.models.helpers.rebuild import (
 from ormar.models.helpers.relations import (
     expand_reverse_relationship,
     reset_relation_caches,
+    serialized_relation_value,
     verify_deferred_related_names,
 )
 from ormar.models.helpers.sqlalchemy import (
@@ -594,6 +596,48 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             return False
         self._update_relation_cache(prev_hash, new_hash)
         return True
+
+    def __iter__(self) -> Generator[tuple[str, Any], None, None]:
+        """
+        Yields the fields as pydantic does, so ``dict(model)`` works, with each
+        relation read as the attribute gives it: a parent that was freed is
+        its key-only model and a list leaves out the children that were freed,
+        instead of the dead weak references ``__dict__`` may still hold.
+
+        :return: field names and values
+        :rtype: Generator[tuple[str, Any], None, None]
+        """
+        return self._resolved_relation_items(items=super().__iter__())
+
+    def __repr_args__(self) -> Generator[tuple[Optional[str], Any], None, None]:
+        """
+        Arguments of ``str(model)`` and of rich and devtools output, as pydantic
+        gives them, with relations read as in ``__iter__``.
+
+        :return: field names and values
+        :rtype: Generator[tuple[Optional[str], Any], None, None]
+        """
+        return self._resolved_relation_items(items=list(super().__repr_args__()))
+
+    def _resolved_relation_items(
+        self, items: Iterable[tuple[Any, Any]]
+    ) -> Generator[tuple[Any, Any], None, None]:
+        """
+        Pass the values of relations among ``items`` through
+        ``serialized_relation_value``, other values as they are.
+
+        :param items: field names and values
+        :type items: Iterable[tuple[Any, Any]]
+        :return: field names and values with relations resolved
+        :rtype: Generator[tuple[Any, Any], None, None]
+        """
+        related_names = self.extract_related_names()
+        for name, value in items:
+            if name in related_names:
+                value = serialized_relation_value(
+                    model=cast("Model", self), field_name=name, value=value
+                )
+            yield name, value
 
     def __getattr__(self, item: str) -> Any:
         """
