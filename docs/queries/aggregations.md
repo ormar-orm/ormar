@@ -5,8 +5,8 @@ Currently 6 aggregation functions are supported.
 
 * `count(distinct: bool = True) -> int`
 * `exists() -> bool`
-* `sum(columns) -> Any`
-* `avg(columns) -> Any`
+* `sum(columns) -> int | float | Decimal`
+* `avg(columns) -> Decimal | None`
 * `min(columns) -> Any`
 * `max(columns) -> Any`
 
@@ -37,6 +37,46 @@ await Author.objects.select_related("books").sum("rating")  # 8, once per author
 await Author.objects.sum(["rating", "books__year"])  # {"rating": 8, "books__year": 4010}
 await Book.objects.sum("tags__priority")  # 4, once per link
 await Book.objects.sum("author__rating")  # 10, once per book
+```
+
+### Value types
+
+Each value has the type of its field, the same on every database.
+A `sum` of an `Integer` field is an `int`, of a `Float` field a `float` and of a `Decimal` field a `Decimal`.
+An `avg` is a `Decimal`.
+A `min` and a `max` have the type of the field, e.g. a `date` for a `Date` field.
+
+A `sum` of no rows is zero, of the field's type.
+An `avg`, a `min` and a `max` of no rows are `None`.
+
+```python
+await Book.objects.filter(year__gt=3000).sum("year")  # 0
+await Book.objects.filter(year__gt=3000).max("year")  # None
+```
+
+Pass a field accessor instead of the name to get the value typed as the field for mypy and pyright.
+
+```python
+total = await Book.objects.sum(Book.year)  # typed int
+latest = await Book.objects.max(Book.published)  # typed Optional[date]
+```
+
+A name is a string, so its result is typed `Any`.
+
+The fields chosen with `fields()` and `exclude_fields()` do not limit the aggregated columns.
+
+```python
+await Book.objects.exclude_fields("year").sum("year")  # 5773
+```
+
+### On a relation
+
+An aggregate on a relation, like `author.books.sum("year")`, filters the related models by the relation.
+A related field of the same relation then reads only the rows that match that filter, as in `filter()`:
+
+```python
+# tag "a" lists books 1 and 2, tag "b" books 1 and 3
+await book1.tags.sum("books__year")  # the year of book 1 for each of its tags
 ```
 
 
@@ -104,7 +144,7 @@ has_sample = await Book.objects.filter(title='Sample').exists()
 
 ## sum
 
-`sum(columns) -> Any`
+`sum(columns) -> int | float | Decimal`
 
 Returns sum value of columns for rows matching the given criteria (applied with `filter` and `exclude` if set before).
 
@@ -158,7 +198,7 @@ assert (
 
 ## avg
 
-`avg(columns) -> Any`
+`avg(columns) -> Decimal | None`
 
 Returns avg value of columns for rows matching the given criteria (applied with `filter` and `exclude` if set before).
 
@@ -262,8 +302,6 @@ assert (
 `max(columns) -> Any`
 
 Returns max value of columns for rows matching the given criteria (applied with `filter` and `exclude` if set before).
-
-Returns min value of columns for rows matching the given criteria (applied with `filter` and `exclude` if set before).
 
 You can pass one or many column names including related columns.
 

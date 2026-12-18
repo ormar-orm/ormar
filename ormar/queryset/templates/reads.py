@@ -9,6 +9,7 @@ seen, and the wrapped statement is what gets cached.
 
 from typing import (
     Any,
+    Callable,
     List,
     NamedTuple,
     Tuple,
@@ -70,14 +71,25 @@ def count_statement(
 class AggregateColumn(NamedTuple):
     """
     Column of an aggregate function: its ``label`` in the result row, its
-    ``column_name`` in the read select and the labels of the primary key
-    columns identifying the row it is read from (``row_key_names``), empty
-    when the joins do not repeat its rows.
+    ``column_name`` in the read select, its ``column_type`` (the type of the
+    field's column, so the result is read as the field's type), the labels
+    of the primary key columns identifying the row it is read from
+    (``row_key_names``), empty when the joins do not repeat its rows, and
+    ``measure``, which builds the aggregate function of the column.
     """
 
     label: str
     column_name: str
+    column_type: Any
     row_key_names: Tuple[str, ...]
+    measure: Callable[[Any], Any]
+
+    def column(self) -> sqlalchemy.ColumnClause:
+        """
+        :return: the column in the read select, typed as the field's column
+        :rtype: sqlalchemy.ColumnClause
+        """
+        return sqlalchemy.column(text=self.column_name, type_=self.column_type)
 
 
 def aggregate_statement(
@@ -109,21 +121,17 @@ def aggregate_statement(
 
     :param select: read select of the queryset
     :type select: sqlalchemy.sql.Select
-    :param func_name: aggregate function name
+    :param func_name: aggregate function name, naming the subqueries
     :type func_name: str
     :param columns: aggregated columns
     :type columns: List[AggregateColumn]
     :return: aggregate statement
     :rtype: Executable
     """
-    func = getattr(sqlalchemy.func, func_name)
     if not any(column.row_key_names for column in columns):
         subquery = select.alias(name=f"subquery_for_{func_name}")
         return sqlalchemy.select(
-            *(
-                func(sqlalchemy.column(column.column_name)).label(column.label)
-                for column in columns
-            )
+            *(column.measure(column.column()).label(column.label) for column in columns)
         ).select_from(subquery)
     aggregates = []
     for index, column in enumerate(columns):
@@ -144,7 +152,7 @@ def aggregate_statement(
                 .alias(name=f"distinct_rows_{index}")
             )
         aggregate = (
-            sqlalchemy.select(func(sqlalchemy.column(column.column_name)))
+            sqlalchemy.select(column.measure(column.column()))
             .select_from(rows)
             .scalar_subquery()
         )
