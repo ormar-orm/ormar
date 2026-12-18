@@ -48,6 +48,7 @@ def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
             field.declared_annotation = resolve_annotation(
                 annotation=annotations[field_name], namespace=attrs
             )
+            apply_literal_annotation(field=field)
         model_fields[field_name] = field
         annotations[field_name] = get_field_annotation(field=field)
     return attrs, model_fields
@@ -88,6 +89,44 @@ def resolve_annotation(annotation: Any, namespace: dict) -> Any:
         return eval(annotation, module_namespace, namespace)  # noqa: S307
     except Exception:  # noqa: BLE001
         return None
+
+
+LITERAL_VALUE_TYPES = {str: (str,), int: (int,)}
+"""Python types of the fields that take a ``Literal`` annotation, with the
+types its values may have."""
+
+
+def apply_literal_annotation(field: BaseField) -> None:
+    """
+    Keeps a ``Literal`` annotation of a string or integer field as its pydantic
+    type, and stores its values for the column CHECK constraint. An explicit
+    ``overwrite_pydantic_type`` wins and gets no CHECK.
+
+    :param field: ormar field with its declared annotation resolved
+    :type field: BaseField
+    :raises ModelDefinitionError: if the values do not fit the field type
+    """
+    literal, _ = split_annotation(annotation=field.declared_annotation)
+    if typing.get_origin(literal) is not typing.Literal or field.is_relation:
+        return
+    if (
+        field.__pydantic_type__ is not None
+        and field.__pydantic_type__ != field.__type__
+    ):
+        return
+    values = typing.get_args(literal)
+    value_types = LITERAL_VALUE_TYPES.get(field.__type__)
+    if value_types is None or any(
+        type(value) is bool or not isinstance(value, value_types) for value in values
+    ):
+        raise ModelDefinitionError(
+            f"Literal annotation of field {field.name} has values {values!r} "
+            f"that do not fit its {field.__type__.__name__} type; Literal is "
+            f"supported on string fields with str values and integer fields with "
+            f"int values."
+        )
+    field.literal_values = values
+    field.__pydantic_type__ = literal
 
 
 def split_annotation(annotation: Any) -> tuple[Any, Optional[bool]]:
@@ -297,19 +336,21 @@ def set_relation_pydantic_field(model: type["Model"], field: BaseField) -> None:
 def get_field_annotation(field: BaseField) -> Any:
     """
     Returns the pydantic annotation of an ormar field: the overwritten pydantic
-    type if one was given, otherwise the field type, Optional when nullable.
+    type if one was given (a ``Literal`` annotation included), otherwise the
+    field type, Optional when nullable.
 
     :param field: ormar field
     :type field: BaseField
     :return: annotation used by pydantic
     :rtype: Any
     """
-    if (
-        field.__pydantic_type__ is not None
+    annotation = (
+        field.__pydantic_type__
+        if field.__pydantic_type__ is not None
         and field.__type__ != field.__pydantic_type__
-    ):
-        return field.__pydantic_type__
-    return field.__type__ if not field.nullable else Optional[field.__type__]
+        else field.__type__
+    )
+    return Optional[annotation] if field.nullable else annotation
 
 
 def apply_not_null_defaults(attrs: dict, model_fields: dict) -> dict:

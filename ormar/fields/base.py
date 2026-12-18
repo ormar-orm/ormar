@@ -60,6 +60,8 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         self.is_through: bool = kwargs.pop("is_through", False)  # ThroughFields
         # annotation written on the model class, resolved when it could be
         self.declared_annotation: Any = None
+        # values of a Literal annotation, limited by a CHECK constraint
+        self.literal_values: tuple = ()
         # reverse relations: name of the not nullable foreign key on the related
         # model that leads back here, set when the reverse field is registered
         self.required_back_reference: Optional[str] = kwargs.pop(
@@ -328,10 +330,15 @@ class BaseField(FieldInfo):  # type: ignore[misc]
 
     def construct_table_constraints(self) -> list:
         """
-        :return: table-level constraints of the field, none for plain fields
+        :return: table-level constraints of the field: the CHECK limiting a
+            ``Literal`` annotated column to its values (not for encrypted
+            columns, which store ciphertext), none otherwise
         :rtype: list
         """
-        return []
+        if not self.literal_values or self.encrypt_secret:
+            return []
+        column: sqlalchemy.ColumnClause = sqlalchemy.column(self.get_alias())
+        return [sqlalchemy.CheckConstraint(column.in_(self.literal_values))]
 
     def get_column(self, name: str) -> sqlalchemy.Column:
         """

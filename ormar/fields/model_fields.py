@@ -269,13 +269,15 @@ class IntegerField(BaseField):
 
     def construct_table_constraints(self) -> list:
         """
-        :return: the ``>= 0`` check of an unsigned column, empty otherwise
+        :return: the constraints of the field plus the ``>= 0`` check of an
+            unsigned column
         :rtype: list
         """
+        constraints = super().construct_table_constraints()
         if not self.unsigned:
-            return []
+            return constraints
         check = sqlalchemy.CheckConstraint(sqlalchemy.column(self.get_alias()) >= 0)
-        return [check.ddl_if(callable_=creates_unsigned_check)]
+        return [*constraints, check.ddl_if(callable_=creates_unsigned_check)]
 
 
 class Integer(ModelFieldFactory, int):
