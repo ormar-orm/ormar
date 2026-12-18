@@ -1,7 +1,7 @@
 """
-Indexes with a method are created on every backend: with the method where the
-backend has it (BRIN on PostgreSQL, FULLTEXT on MySQL), as a plain index on
-the others.
+Indexes with a method are created with it: BRIN on PostgreSQL and FULLTEXT on
+MySQL. SQLite has no index methods, so there a dialect keyword of PostgreSQL
+builds a plain index.
 """
 
 import pytest
@@ -13,14 +13,27 @@ from tests.settings import create_config
 
 base_ormar_config = create_config()
 
+BACKEND = base_ormar_config.database.rules.backend_name
+INDEXES = {
+    "postgresql": [
+        ormar.IndexColumns("published", method="brin"),
+        ormar.IndexColumns("title"),
+    ],
+    "mysql": [
+        ormar.IndexColumns("published"),
+        ormar.IndexColumns("title", method="fulltext"),
+    ],
+    "sqlite": [
+        ormar.IndexColumns("published", postgresql_using="brin"),
+        ormar.IndexColumns("title"),
+    ],
+}
+
 
 class Article(ormar.Model):
     ormar_config = base_ormar_config.copy(
         tablename="method_articles",
-        constraints=[
-            ormar.IndexColumns("published", method="brin"),
-            ormar.IndexColumns("title", method="fulltext"),
-        ],
+        constraints=INDEXES[BACKEND],
     )
 
     id: int = ormar.Integer(primary_key=True)
@@ -62,8 +75,7 @@ def reflected_indexes(sync_connection: sqlalchemy.Connection) -> dict[str, dict]
 async def test_indexes_use_the_method_of_the_backend() -> None:
     async with base_ormar_config.engine.connect() as connection:
         indexes = await connection.run_sync(reflected_indexes)
-        dialect_name = connection.dialect.name
-    assert indexes == EXPECTED_OPTIONS[dialect_name]
+    assert indexes == EXPECTED_OPTIONS[BACKEND]
 
 
 @pytest.mark.asyncio
