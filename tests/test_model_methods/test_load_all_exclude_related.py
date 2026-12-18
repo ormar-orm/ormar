@@ -11,6 +11,10 @@ from tests.settings import create_config
 base_ormar_config = create_config().copy(not_null_defaults=True)
 
 
+def first_edition() -> int:
+    return 1
+
+
 class Author(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="la_authors")
 
@@ -35,6 +39,7 @@ class Book(ormar.Model):
     title: str = ormar.String(max_length=100)
     pages: int = ormar.Integer(default=1)
     note: Optional[str] = ormar.String(max_length=100, nullable=True)
+    edition: int = ormar.Integer(default=first_edition, nullable=False)
     author: Optional[Author] = ormar.ForeignKey(Author, related_name="books")
 
 
@@ -96,6 +101,11 @@ async def create_library() -> tuple[Author, Book, Tag]:
         ),
         pytest.param(
             "books__note", lambda author: author.books[0].note, id="reverse-nullable"
+        ),
+        pytest.param(
+            "books__edition",
+            lambda author: author.books[0].edition,
+            id="reverse-callable-default",
         ),
         pytest.param(
             "profile__bio", lambda author: author.profile.bio, id="one-to-one"

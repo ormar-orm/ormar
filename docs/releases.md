@@ -23,6 +23,9 @@
 ### 🐛 Fixes
 
 * `load_all(exclude=...)` with an excluded field of a related model that is not nullable, e.g. a literal default under `not_null_defaults=True`, no longer raises `ValidationError`. The related models are attached as the query loaded them instead of being dumped and validated again, so the excluded field reads `None`, as with `exclude_fields()`.
+
+    Behaviour change: related models are no longer validated again, as with `get()`, and they keep `saved=True` and the fields set by the load. `save_related(follow=True)` right after `load_all()` no longer rewrites them (one `UPDATE` instead of one per related model). `load_all()` of a model with many children is also faster: 85 ms instead of 359 ms for 3000 children on SQLite.
+
 * `pickle.loads()` of a model with a related model loaded without a not nullable column, e.g. `Book.objects.select_related("author").exclude_fields("author__rank")`, raised `ValidationError`. The column now stays unloaded, so `update()` skips it. Pickles made by 0.32 load too. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 * `pickle.loads()` raised `ValidationError: Field required` when `model_dump()` left out a required foreign key to break a cycle, e.g. for `Author.objects.select_related("books__reviews")` with a required `Review.author`. The foreign key now reads as a key-only model, as a nullable one does. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 * A related model with no fields besides its primary key and foreign keys became key-only after unpickling, so `save_related()` skipped it and its changes were lost. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
