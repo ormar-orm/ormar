@@ -6,7 +6,11 @@ import sqlalchemy
 
 import ormar  # noqa: I100, I202
 from ormar.databases.dialects import rules_for
-from ormar.fields.constraints import IndexColumns, UniqueColumns
+from ormar.fields.constraints import (
+    INDEX_METHOD_KWARGS,
+    IndexColumns,
+    UniqueColumns,
+)
 from ormar.fields.link import qualified_fk_reference
 from ormar.models.descriptors import PkDescriptor, RelationDescriptor
 from ormar.models.helpers.pydantic import set_relation_pydantic_field
@@ -589,11 +593,11 @@ def index_name_fragment(expression: Any) -> str:
 
 def validate_index_options(config: "OrmarConfig") -> None:
     """
-    Rejects index options the backend cannot honour without weakening the
-    uniqueness they declare: a unique ``IndexColumns(where=)`` without partial
-    indexes (MySQL) is unique over all rows, and ``nulls_not_distinct`` without
-    ``NULLS NOT DISTINCT`` (SQLite, MySQL) lets NULLs repeat. A plain partial
-    index becomes a full index there, with the same results.
+    Rejects index options the backend cannot build: an index method it does
+    not have, a unique ``IndexColumns(where=)`` without partial indexes (MySQL),
+    which would be unique over all rows, and ``nulls_not_distinct`` without
+    ``NULLS NOT DISTINCT`` (SQLite, MySQL), which would let NULLs repeat. A plain
+    partial index becomes a full index there, with the same results.
     Called while the model's table is built.
 
     Example::
@@ -626,30 +630,54 @@ def validate_index_options(config: "OrmarConfig") -> None:
     :rtype: None
     """
     rules = config.database.rules
-    if rules.partial_indexes and rules.nulls_not_distinct:
-        return
     for constraint in config.constraints:
+        if isinstance(constraint, IndexColumns):
+            validate_index_method(index=constraint, config=config)
+            if (
+                not rules.partial_indexes
+                and constraint.where is not None
+                and constraint.unique
+            ):
+                raise ormar.ModelDefinitionError(
+                    f"{rules.backend_name} has no partial indexes: "
+                    f"the unique index of {config.tablename} with where="
+                    f"{constraint.where!r} would be unique over all rows"
+                )
         if (
-            not rules.partial_indexes
-            and isinstance(constraint, IndexColumns)
-            and constraint.where is not None
-            and constraint.unique
-        ):
-            raise ormar.ModelDefinitionError(
-                f"{rules.backend_name} has no partial indexes: "
-                f"the unique index of {config.tablename} with where="
-                f"{constraint.where!r} would be unique over all rows"
-            )
-        if (
-            not rules.nulls_not_distinct
-            and isinstance(constraint, (IndexColumns, UniqueColumns))
+            isinstance(constraint, (IndexColumns, UniqueColumns))
             and constraint.nulls_not_distinct
+            and not rules.nulls_not_distinct
         ):
             raise ormar.ModelDefinitionError(
                 f"{rules.backend_name} has no NULLS NOT DISTINCT: the unique key "
                 f"of {config.tablename} with nulls_not_distinct=True would "
                 "allow repeated NULLs"
             )
+
+
+def validate_index_method(index: IndexColumns, config: "OrmarConfig") -> None:
+    """
+    Rejects an ``IndexColumns(method=)`` the backend of the model cannot build,
+    pointing to the dialect keywords that build it on its own backend only.
+
+    :raises ModelDefinitionError: if the backend has no such index method
+    :param index: index of the model
+    :type index: IndexColumns
+    :param config: OrmarConfig of the Model without sqlalchemy table constructed
+    :type config: Model class OrmarConfig
+    """
+    rules = config.database.rules
+    if index.method is None or index.method in rules.index_methods:
+        return
+    dialect_kwargs = ", ".join(
+        f"{key}={value!r}" for key, value in INDEX_METHOD_KWARGS[index.method].items()
+    )
+    raise ormar.ModelDefinitionError(
+        f"{rules.backend_name} has no {index.method} indexes: the index of "
+        f"{config.tablename} with method={index.method!r} cannot be built; "
+        f"pass {dialect_kwargs} instead to build it where the backend has it "
+        "and a plain index elsewhere"
+    )
 
 
 def set_constraint_names(config: "OrmarConfig") -> None:

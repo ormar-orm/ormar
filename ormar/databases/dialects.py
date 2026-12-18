@@ -346,6 +346,8 @@ class DialectRules:
     partial_indexes: ClassVar[bool] = True
     #: unique keys take ``NULLS NOT DISTINCT`` (``nulls_not_distinct=True``)
     nulls_not_distinct: ClassVar[bool] = False
+    #: index methods of ``IndexColumns(method=)`` the backend builds
+    index_methods: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -581,6 +583,7 @@ class PostgresRules(DialectRules):
     """
 
     nulls_not_distinct = True
+    index_methods = frozenset({"gin", "gist", "brin"})
 
     def make_insert(self, *, table: sqlalchemy.Table) -> postgresql.Insert:
         """
@@ -621,6 +624,7 @@ class MysqlRules(DialectRules):
     subquery_reads_written_table = False
     unbuffered_streams = True
     partial_indexes = False
+    index_methods = frozenset({"fulltext"})
 
     def conflict_insert(
         self,
