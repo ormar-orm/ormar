@@ -516,6 +516,62 @@ class Person(ormar.Model):
     `ormar.IndexColumns(sqlalchemy.func.upper(sqlalchemy.column("name")), unique=True)`.
     On MySQL this requires version 8.0.13 or newer.
 
+To lower only some of the columns, pass their names to `case_insensitive`.
+The other columns are compared as they are.
+
+```python
+ormar.IndexColumns("child", "title", unique=True, case_insensitive=["title"])
+# CREATE UNIQUE INDEX ix_books_child_lower_title ON books (child, lower(title))
+```
+
+##### Partial index
+
+Pass `where` to index only the rows that match a condition.
+The condition is raw SQL with database column names, as in `CheckColumns`, or a SQLAlchemy expression.
+A unique partial index keeps values unique among the matching rows only.
+
+```python
+import ormar
+
+class PairingCode(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        tablename="pairing_codes",
+        constraints=[
+            ormar.IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+        ],
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+    code_hash: str = ormar.String(max_length=64)
+    used_at: Optional[datetime] = ormar.DateTime(nullable=True)
+
+# CREATE UNIQUE INDEX ix_pairing_codes_code_hash ON pairing_codes (code_hash)
+# WHERE used_at IS NULL
+```
+
+Two unused codes cannot share a hash, while used codes may repeat it.
+
+`where` works on PostgreSQL and SQLite.
+MySQL has no partial indexes, so a unique index with `where` raises `ModelDefinitionError` when the model is defined there.
+A non-unique index with `where` becomes a plain index on all rows on MySQL.
+
+A partial unique index can be the `conflict_target` of an [upsert](../queries/create.md#update-conflicting-rows).
+Ormar adds its condition to `ON CONFLICT`, which the database requires to use the index.
+
+`IndexColumns` passes other keyword arguments to `sqlalchemy.Index`.
+The condition for one dialect only can still be set with `postgresql_where` or `sqlite_where`.
+`where` sets both, so it cannot be combined with them.
+
+!!!note
+    Alembic autogenerate writes the condition when it creates the index.
+    It does not notice a condition added to or changed on an existing index.
+    Give the index an explicit `name` and rename it when you change the condition, or drop and create it in the migration by hand.
+    The generated name does not include the condition, so a full and a partial index on the same columns also need an explicit `name`.
+
+!!!note
+    A model inheriting from an abstract model gets its indexes with their `unique`, `where` and dialect arguments.
+    Their names are generated again for the new table.
+
 #### CheckColumns
 
 You can set this parameter by providing `ormar_config` object `constraints` argument.

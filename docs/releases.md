@@ -1,5 +1,24 @@
 # Release notes
 
+## 0.33.0
+
+### ✨ Breaking changes
+
+* An `IndexColumns(..., unique=True)` inherited from an abstract model is unique again. The copy dropped `unique` and every dialect argument (`postgresql_where` too), so the child table got a plain index. `create_all()` or a migration of such a table now fails if it already holds duplicates; remove them first.
+
+### 🆕 Features
+
+* **Partial indexes with `IndexColumns(where=)`**
+
+    `ormar.IndexColumns("code_hash", unique=True, where="used_at IS NULL")` builds a partial index on PostgreSQL and SQLite from one condition, raw SQL or a SQLAlchemy expression. Before, the condition had to be passed per dialect (`postgresql_where`), and without `sqlite_where` SQLite silently got a unique index over all rows. MySQL has no partial indexes: a unique index with `where` raises `ModelDefinitionError` there, a non-unique one becomes a plain index. See [partial index](models/index.md#partial-index).
+
+* `IndexColumns(..., case_insensitive=["title"])` lowers only the listed columns, e.g. `ON books (child, lower(title))`; `True` still lowers all of them.
+
+### 🐛 Fixes
+
+* `create()` and `bulk_create()` with `on_conflict="update"` and a `conflict_target` that is a partial unique index failed with "no unique or exclusion constraint matching the ON CONFLICT specification" (PostgreSQL) or "ON CONFLICT clause does not match" (SQLite). The index condition is now added to `ON CONFLICT`, for `where` and for `postgresql_where` / `sqlite_where`.
+* A case-insensitive `IndexColumns` declared on an abstract model can be inherited; it raised `ModelDefinitionError` ("column names that are not in the model fields").
+
 ## 0.32.1
 
 This release fixes three bugs that silently wrote wrong data to the database, please upgrade:
