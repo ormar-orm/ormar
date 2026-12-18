@@ -19,10 +19,40 @@ Each of the `Fields` has assigned both `sqlalchemy` column class and python type
         regex: str = None,)` has a required `max_length` parameter.  
 
 * Sqlalchemy column: `sqlalchemy.String`  
-* Type (used for pydantic): `str` 
+* Type (used for pydantic): `str`, or the `Literal` of the annotation (see below)
 
 !!!tip
     For explanation of other parameters check [pydantic](https://pydantic-docs.helpmanual.io/usage/schema/#field-customisation) documentation.
+
+#### Literal values
+
+Annotate a `String` or `Text` field with a `Literal` of strings, or an `Integer`, `SmallInteger` or
+`BigInteger` field with a `Literal` of ints, to limit it to those values. The model validates the
+value and the column gets a `CHECK` constraint, so rows written outside ormar are limited too.
+
+```python
+class Account(ormar.Model):
+    ormar_config = base_ormar_config.copy()
+
+    id: int = ormar.Integer(primary_key=True)
+    mode: Literal["user", "admin"] = ormar.String(max_length=10)
+    # mode VARCHAR(10) NOT NULL, CHECK (mode IN ('user', 'admin'))
+    level: Optional[Literal[1, 2, 3]] = ormar.SmallInteger(nullable=True)
+    # level SMALLINT, CHECK (level IN (1, 2, 3))
+
+
+Account(mode="guest")  # ValidationError
+```
+
+* The OpenAPI schema of the field lists the values as an `enum`.
+* Unlike `ormar.Enum`, the column stays a `VARCHAR` / integer, so adding a value only changes the
+  `CHECK`. Alembic autogenerate does not detect `CHECK` changes: add
+  `op.drop_constraint(...)` and `op.create_check_constraint(...)` to the migration yourself.
+* Values that do not fit the field type (`Literal[1]` on a `String`, `Literal[True]`) raise
+  `ModelDefinitionError`. An explicit `overwrite_pydantic_type` wins over the annotation and adds
+  no `CHECK`; an encrypted field validates the values but gets no `CHECK`.
+* Type checkers accept the `Literal` annotation: `String`, `Text` and the integer fields are typed
+  to return the annotated type.
 
 ### Text
 
