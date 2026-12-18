@@ -186,7 +186,8 @@ class RelationDescriptor:
             if isinstance(child, field.to)
             and referent(value=(parent := getattr(child, foreign_key.name)))
             is not instance
-            # a parent without a key yet is held by its children themselves
+            # a parent without a key: every child not holding this very instance
+            # is moved
             and (
                 None in parent_values.values()
                 or link.values_for(related=parent) != parent_values
