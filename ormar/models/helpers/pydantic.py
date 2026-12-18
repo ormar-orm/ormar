@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ForwardRef, Optional, Union
 
 import pydantic
+import sqlalchemy
 from pydantic import ConfigDict
 from pydantic.fields import FieldInfo
 
@@ -98,32 +99,38 @@ types its values may have."""
 
 def apply_literal_annotation(field: BaseField) -> None:
     """
-    Keeps a ``Literal`` annotation of a string or integer field as its pydantic
-    type, and stores its values for the column CHECK constraint. An explicit
-    ``overwrite_pydantic_type`` wins and gets no CHECK.
+    Keeps a ``Literal`` annotation of a string (``String``, ``Text``) or integer
+    field as its pydantic type, and stores its values for the column CHECK
+    constraint. An explicit ``overwrite_pydantic_type`` wins and gets no CHECK.
+    On other field types the annotation is ignored, as any other annotation.
 
     :param field: ormar field with its declared annotation resolved
     :type field: BaseField
-    :raises ModelDefinitionError: if the values do not fit the field type
+    :raises ModelDefinitionError: if a value does not fit the field type or is
+        longer than its ``max_length``
     """
     literal, _ = split_annotation(annotation=field.declared_annotation)
-    if typing.get_origin(literal) is not typing.Literal or field.is_relation:
-        return
+    value_types = LITERAL_VALUE_TYPES.get(field.__type__)
     if (
-        field.__pydantic_type__ is not None
-        and field.__pydantic_type__ != field.__type__
+        typing.get_origin(literal) is not typing.Literal
+        or value_types is None
+        or field.is_relation
+        or field.pydantic_type_explicit
+        or not isinstance(field.column_type, (sqlalchemy.String, sqlalchemy.Integer))
     ):
         return
     values = typing.get_args(literal)
-    value_types = LITERAL_VALUE_TYPES.get(field.__type__)
-    if value_types is None or any(
-        type(value) is bool or not isinstance(value, value_types) for value in values
+    max_length = getattr(field, "max_length", None)
+    if any(
+        type(value) is bool
+        or not isinstance(value, value_types)
+        or (max_length is not None and len(value) > max_length)
+        for value in values
     ):
         raise ModelDefinitionError(
-            f"Literal annotation of field {field.name} has values {values!r} "
-            f"that do not fit its {field.__type__.__name__} type; Literal is "
-            f"supported on string fields with str values and integer fields with "
-            f"int values."
+            f"Literal annotation of field {field.name} has values {values!r} that "
+            f"do not fit the field: a string field takes str values up to its "
+            f"max_length, an integer field takes int values."
         )
     field.literal_values = values
     field.__pydantic_type__ = literal

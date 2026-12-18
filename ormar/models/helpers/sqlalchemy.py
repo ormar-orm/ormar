@@ -201,7 +201,7 @@ def append_multi_column_m2m_fk(
     for column in through_field.get_columns():
         through.ormar_config.columns.append(column)
         table.append_column(column, replace_existing=True)
-    for constraint in through_field.construct_table_constraints():
+    for constraint in through_field.construct_table_constraints(table_name=table.name):
         table.append_constraint(constraint)
 
 
@@ -563,7 +563,9 @@ def populate_config_sqlalchemy_table_if_required(config: "OrmarConfig") -> None:
             *(
                 constraint
                 for field in config.model_fields.values()
-                for constraint in field.construct_table_constraints()
+                for constraint in field.construct_table_constraints(
+                    table_name=config.tablename
+                )
             ),
             schema=config.schema,
             comment=config.comment,

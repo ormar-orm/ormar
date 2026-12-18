@@ -1,3 +1,4 @@
+import enum
 from typing import Any, Literal, Optional
 
 import pydantic
@@ -138,12 +139,33 @@ async def test_values_round_trip_and_the_database_rejects_others():
         pytest.param(Literal[1], ormar.String(max_length=5), id="int-on-string"),
         pytest.param(Literal["a"], ormar.Integer(), id="str-on-integer"),
         pytest.param(Literal[True], ormar.Integer(), id="bool-on-integer"),
-        pytest.param(Literal[True], ormar.Boolean(), id="boolean-field"),
+        pytest.param(
+            Literal["fits", "toolong"], ormar.String(max_length=4), id="too-long"
+        ),
     ],
 )
 def test_literal_values_must_fit_the_field(annotation, field):
     with pytest.raises(ModelDefinitionError, match="Literal annotation of field value"):
         define_model(annotation=annotation, field=field)
+
+
+class Color(enum.Enum):
+    RED = "red"
+
+
+@pytest.mark.parametrize(
+    "annotation, field",
+    [
+        pytest.param(Literal[True], ormar.Boolean(), id="boolean"),
+        pytest.param(Literal[1.5], ormar.Float(), id="float"),
+        pytest.param(Literal[Color.RED], ormar.Enum(enum_class=Color), id="enum"),
+        pytest.param(Literal["x"], ormar.UUID(), id="uuid"),
+    ],
+)
+def test_literal_on_other_field_types_is_ignored(annotation, field):
+    model = define_model(annotation=annotation, field=field)
+    assert model.model_fields["value"].annotation != annotation
+    assert check_texts(model=model) == []
 
 
 def test_string_annotation_is_resolved():
@@ -152,6 +174,58 @@ def test_string_annotation_is_resolved():
     )
     assert model.model_fields["value"].annotation == Literal["a", "b"]
     assert check_texts(model=model) == ["value IN ('a', 'b')"]
+
+
+def test_explicit_pydantic_type_of_the_field_type_wins():
+    model = define_model(
+        annotation=Literal["a"],
+        field=ormar.String(max_length=5, overwrite_pydantic_type=str),
+    )
+    assert model.model_fields["value"].annotation is str
+    assert check_texts(model=model) == []
+
+
+def test_checks_are_named_with_a_naming_convention():
+    metadata = sqlalchemy.MetaData(
+        naming_convention={"ck": "ck_%(table_name)s_%(constraint_name)s"}
+    )
+
+    class Level(enum.IntEnum):
+        LOW = 1
+
+    class Named(ormar.Model):
+        ormar_config = base_ormar_config.copy(metadata=metadata, tablename="named")
+
+        id: int = ormar.Integer(primary_key=True)
+        mode: Literal["a", "b"] = ormar.String(max_length=5)
+        count: int = ormar.Integer(unsigned=True)
+        level: Level = ormar.Enum(enum_class=Level, store_values=True)
+
+    names = sorted(
+        constraint.name
+        for constraint in Named.ormar_config.table.constraints
+        if isinstance(constraint, sqlalchemy.CheckConstraint)
+    )
+    assert names == [
+        "ck_named_ck_named_count_unsigned",
+        "ck_named_ck_named_level_in",
+        "ck_named_ck_named_mode_in",
+    ]
+
+
+def test_checks_are_named_after_the_table_and_column():
+    assert sorted(
+        constraint.name
+        for constraint in Account.ormar_config.table.constraints
+        if isinstance(constraint, sqlalchemy.CheckConstraint)
+    ) == [
+        "ck_literal_accounts_access_in",
+        "ck_literal_accounts_level_in",
+        "ck_literal_accounts_mode_in",
+        "ck_literal_accounts_note_in",
+        "ck_literal_accounts_tier_in",
+        "ck_literal_accounts_tier_unsigned",
+    ]
 
 
 def test_explicit_pydantic_type_wins_without_a_check():
