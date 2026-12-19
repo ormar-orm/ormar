@@ -855,6 +855,66 @@ async def set_foreign_key(
     return [child]
 
 
+def many_to_many_assign_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(owner, list name, items)`` to assign a many to many list, the
+        items of distinct rows the owner row does not list, and not linked to
+        it through other instances
+    :rtype: list[tuple]
+    """
+    candidates: list[tuple] = []
+    for owner_cls, list_name in MANY_TO_MANY_LISTS:
+        index = LinkIndex(world=world, model_cls=owner_cls, field_name=list_name)
+        first_of_each_row: dict = {}
+        for item in world.instances(
+            model_cls=owner_cls.ormar_config.model_fields[list_name].to
+        ):
+            first_of_each_row.setdefault(row_key(model=item), item)
+        for owner in world.instances(model_cls=owner_cls):
+            listed = listed_by_row(owner=owner, list_name=list_name)
+            items = [
+                item
+                for row, item in first_of_each_row.items()
+                if row not in listed and index.is_fresh(model=owner, related=item)
+            ]
+            if items:
+                sample = world.rng.sample(items, k=min(2, len(items)))
+                candidates.append((owner, list_name, tuple(sample)))
+    return candidates
+
+
+async def assign_many_to_many(
+    world: World, owner: ormar.Model, list_name: str, items: tuple
+) -> list[ormar.Model]:
+    """
+    Assign a many to many list in memory: both sides list each other, and
+    ``save_related()`` of the owner writes the through rows. A new primary key
+    of an item does not reach the list of the owner, as after a growing list
+    change (see ``change_pk_listed_in_memory``).
+
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
+    :param items: items to put in the list
+    :type items: tuple
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    setattr(owner, list_name, list(items))
+    world.listed_in_memory.update(
+        (id(model), weakref.ref(model)) for model in (owner, *items)
+    )
+    world.assigned.extend(
+        (weakref.ref(owner), list_name, weakref.ref(item)) for item in items
+    )
+    return []
+
+
 def reverse_assign_candidates(
     world: World, linked: bool, twin_linked: bool = False
 ) -> list[tuple]:
@@ -914,66 +974,6 @@ async def assign_list(
     :rtype: list[ormar.Model]
     """
     setattr(owner, list_name, list(children))
-    return []
-
-
-def many_to_many_assign_candidates(world: World) -> list[tuple]:
-    """
-    :param world: world of the sequence
-    :type world: World
-    :return: ``(owner, list name, items)`` to assign a many to many list, the
-        items of distinct rows the owner row does not list, and not linked to
-        it through other instances
-    :rtype: list[tuple]
-    """
-    candidates: list[tuple] = []
-    for owner_cls, list_name in MANY_TO_MANY_LISTS:
-        index = LinkIndex(world=world, model_cls=owner_cls, field_name=list_name)
-        first_of_each_row: dict = {}
-        for item in world.instances(
-            model_cls=owner_cls.ormar_config.model_fields[list_name].to
-        ):
-            first_of_each_row.setdefault(row_key(model=item), item)
-        for owner in world.instances(model_cls=owner_cls):
-            listed = listed_by_row(owner=owner, list_name=list_name)
-            items = [
-                item
-                for row, item in first_of_each_row.items()
-                if row not in listed and index.is_fresh(model=owner, related=item)
-            ]
-            if items:
-                sample = world.rng.sample(items, k=min(2, len(items)))
-                candidates.append((owner, list_name, tuple(sample)))
-    return candidates
-
-
-async def assign_many_to_many(
-    world: World, owner: ormar.Model, list_name: str, items: tuple
-) -> list[ormar.Model]:
-    """
-    Assign a many to many list in memory: both sides list each other, and
-    ``save_related()`` of the owner writes the through rows. A new primary key
-    of an item does not reach the list of the owner, as after a growing list
-    change (see ``change_pk_listed_in_memory``).
-
-    :param world: world of the sequence
-    :type world: World
-    :param owner: instance owning the relation list
-    :type owner: ormar.Model
-    :param list_name: name of the relation list
-    :type list_name: str
-    :param items: items to put in the list
-    :type items: tuple
-    :return: no model written to the database
-    :rtype: list[ormar.Model]
-    """
-    setattr(owner, list_name, list(items))
-    world.listed_in_memory.update(
-        (id(model), weakref.ref(model)) for model in (owner, *items)
-    )
-    world.assigned.extend(
-        (weakref.ref(owner), list_name, weakref.ref(item)) for item in items
-    )
     return []
 
 
@@ -1992,11 +1992,6 @@ OPS = (
         run=assign_list,
         disabled=TWIN_MOVES,
     ),
-    Op(
-        name="assign_many_to_many",
-        candidates=many_to_many_assign_candidates,
-        run=assign_many_to_many,
-    ),
     *(
         Op(
             name=mutation_name,
@@ -2099,6 +2094,11 @@ OPS = (
     ),
     Op(name="load", candidates=load_candidates, run=load, worlds=(DATABASE,)),
     Op(
+        name="assign_many_to_many",
+        candidates=many_to_many_assign_candidates,
+        run=assign_many_to_many,
+    ),
+    Op(
         name="save_related",
         candidates=partial(save_related_candidates, twin_linked=False),
         run=save_related,
@@ -2122,22 +2122,6 @@ ENABLED_OPS = tuple(
 )
 
 REGRESSION_TRAILS = {
-    # a saved tag given to a post by ``post.tags = [tag]`` got no through row
-    # from ``post.save_related()``
-    "assign_many_to_many_then_save": (
-        DATABASE,
-        [
-            Step(
-                op_name="assign_many_to_many",
-                args=(
-                    Ref(model_name="Post", pk=1, twin=0),
-                    "tags",
-                    (Ref(model_name="Tag", pk=1, twin=0),),
-                ),
-            ),
-            Step(op_name="save_related", args=(Ref(model_name="Post", pk=1, twin=0),)),
-        ],
-    ),
     # a child listed by its parent and then given that parent again held it
     # strongly, as the list held the child: a cycle
     "reattach_listed_child_to_its_parent": (
@@ -2660,6 +2644,22 @@ REGRESSION_TRAILS = {
                     None,
                 ),
             ),
+        ],
+    ),
+    # a saved tag given to a post by ``post.tags = [tag]`` got no through row
+    # from ``post.save_related()``
+    "assign_many_to_many_then_save": (
+        DATABASE,
+        [
+            Step(
+                op_name="assign_many_to_many",
+                args=(
+                    Ref(model_name="Post", pk=1, twin=0),
+                    "tags",
+                    (Ref(model_name="Tag", pk=1, twin=0),),
+                ),
+            ),
+            Step(op_name="save_related", args=(Ref(model_name="Post", pk=1, twin=0),)),
         ],
     ),
 }
