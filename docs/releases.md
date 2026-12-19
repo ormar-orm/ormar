@@ -1,5 +1,13 @@
 # Release notes
 
+## 0.35.0
+
+### ✨ Breaking changes
+
+* **A `related_name` taken on the related model raises `ModelDefinitionError` when the model is defined**
+
+    The error names the column, relation or attribute that takes the name. Before, a column (`related_name="name"`) raised `AttributeError`, and a method or other attribute (`related_name="save"`) was silently replaced by the reverse relation. A relation declared on the related model that leads back, or the relation's own name on a self-referencing model, left the reverse relation unregistered. A relation declared there with a `ForwardRef` raised only once the reference resolved. Rename the `related_name` to fix it.
+
 ## 0.32.0
 
 ### ✨ Breaking changes
