@@ -23,10 +23,12 @@ from typing import (
 )
 
 from sqlalchemy import exc, text, util
-from sqlalchemy.engine import CursorResult
-from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.engine import Connection, CursorResult, Engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.pool import PoolProxiedConnection
 from sqlalchemy.sql import Executable
 from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.util import greenlet_spawn
 
 from ormar.databases.native.adapters.base import (
     ITERATE_BATCH_SIZE,
@@ -55,6 +57,27 @@ def cut_stream(connection: AsyncConnection) -> None:
     OPEN_STREAMS.pop(connection, None)
 
 
+def checkout_raw_connection(engine: Engine) -> PoolProxiedConnection:
+    """
+    Check a connection out of the engine's pool, raising the error opening an
+    SQLAlchemy connection raises when the driver cannot connect
+    (``sqlalchemy.exc.OperationalError`` and the like).
+
+    :param engine: engine of the pool
+    :type engine: Engine
+    :return: pool connection
+    :rtype: PoolProxiedConnection
+    """
+    try:
+        return engine.raw_connection()
+    except engine.dialect.loaded_dbapi.Error as error:
+        # private SQLAlchemy API, the one ``Connection()`` raises with; guarded
+        # in test_sqlalchemy_internals.py, check it on SQLAlchemy upgrades
+        Connection._handle_dbapi_exception_noconnection(
+            e=error, dialect=engine.dialect, engine=engine
+        )
+
+
 class QueryExecutor:
     """
     Executes database queries. With a native backend, statements run directly on
@@ -65,22 +88,90 @@ class QueryExecutor:
 
     def __init__(
         self,
-        connection: AsyncConnection,
+        connection: Optional[AsyncConnection],
         native: Optional[NativeBackend] = None,
         unbuffered_streams: bool = False,
+        raw: Any = None,
+        engine: Optional[AsyncEngine] = None,
     ) -> None:
         """
         Initialize query executor.
 
-        :param connection: SQLAlchemy async connection
+        :param connection: SQLAlchemy async connection, or None for a pool
+            connection checked out on its own (see ``checkout``)
         :param native: native backend of the database, if the driver has one
         :param unbuffered_streams: other statements on the connection drop the
             unread rows of an ``iterate()`` result (MySQL)
+        :param raw: the pool connection checked out on its own
+        :param engine: engine an SQLAlchemy connection is opened on around
+            ``raw`` when a statement needs one
         """
         self._connection = connection
         self._native = native
         self._unbuffered_streams = unbuffered_streams
-        self._raw: Any = None
+        self._raw: Any = raw
+        self._engine = engine
+
+    @classmethod
+    async def checkout(
+        cls,
+        engine: AsyncEngine,
+        native: NativeBackend,
+        unbuffered_streams: bool,
+    ) -> "QueryExecutor":
+        """
+        Check a connection out of the engine's pool without an SQLAlchemy
+        connection, for statements run natively outside of a transaction.
+        An SQLAlchemy connection is opened around it only when a statement
+        needs one (a statement run through SQLAlchemy, a driver error to
+        translate, an interrupted statement); ``release()`` gives it back.
+
+        Opening an SQLAlchemy connection per query costs more than most
+        native queries (about 40 µs of CPU), and its engine-level events
+        (``engine_connect``) are the only thing it adds to them.
+
+        :param engine: engine to check out from (the AUTOCOMMIT view)
+        :type engine: AsyncEngine
+        :param native: native backend of the database
+        :type native: NativeBackend
+        :param unbuffered_streams: as in the constructor
+        :type unbuffered_streams: bool
+        :return: executor on the checked out connection
+        :rtype: QueryExecutor
+        """
+        raw = await greenlet_spawn(checkout_raw_connection, engine=engine.sync_engine)
+        return cls(
+            connection=None,
+            native=native,
+            unbuffered_streams=unbuffered_streams,
+            raw=raw,
+            engine=engine,
+        )
+
+    async def release(self) -> None:
+        """Give a connection taken by ``checkout`` back to the pool."""
+        if self._connection is not None:
+            await self._connection.close()
+        else:
+            await greenlet_spawn(self._raw.close)
+
+    async def _sa_connection(self) -> AsyncConnection:
+        """
+        Return the SQLAlchemy connection of the executor, opened around the
+        checked out pool connection on first use.
+
+        :return: SQLAlchemy connection
+        :rtype: AsyncConnection
+        """
+        if self._connection is None:
+            assert self._engine is not None
+            sync_connection = await greenlet_spawn(
+                Connection, engine=self._engine.sync_engine, connection=self._raw
+            )
+            self._connection = AsyncConnection(
+                async_engine=self._engine, sync_connection=sync_connection
+            )
+        return self._connection
 
     async def fetch_all(
         self,
@@ -250,13 +341,17 @@ class QueryExecutor:
         """
         bound = self._bind(query=query, params=params)
         token = object()
+        # ormar iterates only on connections of a transaction, never on a
+        # checked out pool connection
+        connection = self._connection
+        assert connection is not None
         if self._unbuffered_streams:
             # held before the statement runs, so a statement that runs after
             # it on another task always cuts it
-            OPEN_STREAMS[self._connection] = token
+            OPEN_STREAMS[connection] = token
         try:
             if bound is None:
-                async with self._connection.stream(
+                async with connection.stream(
                     statement=query, parameters=params
                 ) as result:
                     if not self._unbuffered_streams:
@@ -344,6 +439,7 @@ class QueryExecutor:
 
     def _raise_if_cut(self, token: object) -> None:
         """Raise when a statement cut the stream of the token."""
+        assert self._connection is not None
         if OPEN_STREAMS.get(self._connection) is not token:
             raise IterateInterruptedError(
                 "Another statement ran on this MySQL connection while iterate() "
@@ -354,6 +450,7 @@ class QueryExecutor:
 
     def _release_stream(self, token: object) -> None:
         """Forget the stream of the token, if the connection still holds it."""
+        assert self._connection is not None
         if OPEN_STREAMS.get(self._connection) is token:
             del OPEN_STREAMS[self._connection]
 
@@ -361,10 +458,9 @@ class QueryExecutor:
         self, statement: Executable, parameters: Any
     ) -> CursorResult[Any]:
         """Run a statement through SQLAlchemy."""
-        cut_stream(connection=self._connection)
-        return await self._connection.execute(
-            statement=statement, parameters=parameters
-        )
+        connection = await self._sa_connection()
+        cut_stream(connection=connection)
+        return await connection.execute(statement=statement, parameters=parameters)
 
     async def _fetch_native(
         self, bound: BoundStatement, as_tuples: bool = False
@@ -408,6 +504,7 @@ class QueryExecutor:
         :return: pooled raw connection
         """
         if self._raw is None:
+            assert self._connection is not None
             # only a lazy, not yet connected connection needs SQLAlchemy's
             # greenlet
             raw = established_raw_connection(connection=self._connection)
@@ -432,7 +529,8 @@ class QueryExecutor:
         """
         assert self._native is not None
         raw = await self._raw_connection()
-        cut_stream(connection=self._connection)
+        if self._connection is not None:
+            cut_stream(connection=self._connection)
         try:
             return await method(raw, payload)
         except self._native.adapter.driver_errors as error:
@@ -460,8 +558,11 @@ class QueryExecutor:
         :param error: exception raised during the call
         """
         if util.is_exit_exception(e=error):
-            await self._connection.invalidate()
-        elif self._connection.closed:
+            if self._connection is None:
+                await greenlet_spawn(self._raw.invalidate)
+            else:
+                await self._connection.invalidate()
+        elif self._connection is not None and self._connection.closed:
             raise exc.ResourceClosedError("This Connection is closed") from error
         raise error
 
@@ -484,7 +585,7 @@ class QueryExecutor:
         await raise_translated(
             error=error,
             backend=self._native,
-            sa_connection=self._connection,
+            sa_connection=await self._sa_connection(),
             sql=sql,
             args=args,
             ismulti=ismulti,

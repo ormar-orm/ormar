@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.34.0
+
+### ⚡ Performance
+
+* Queries outside of a transaction take their connection straight from the pool instead of opening an SQLAlchemy `Connection` around it, which cost more CPU than most native statements; one is opened only when a statement runs through SQLAlchemy, a driver error is translated or a statement is interrupted. `get()` uses about 15–30% less CPU on PostgreSQL and MySQL, and is 1.1–1.2× faster with 10 concurrent tasks. Applies with native execution on asyncpg, and on asyncmy and aiosqlite when the engine runs in AUTOCOMMIT (the default). Pool events still fire for them, and an engine with `engine_connect` listeners keeps opening the `Connection`, so the listeners run as before. See [native execution](models/index.md).
+
+### 🐛 Fixes
+
+* An isolation level given in the engine's execution options, `DatabaseConnection(url, execution_options={"isolation_level": "SERIALIZABLE"})`, lost the writes of standalone queries on SQLite and MySQL: ormar kept running the engine in AUTOCOMMIT, and the isolation level then applied to every connection, so the writes were never committed. It is now the engine's isolation level, as `isolation_level=` is. On PostgreSQL, `execution_options={"isolation_level": "AUTOCOMMIT"}` now gives transactions a real `BEGIN`, so a rolled-back transaction rolls back; before, one row stayed. As the level sits on the engine itself, `engine.get_execution_options()` no longer contains `isolation_level` when it was passed in `execution_options`.
+
 ## 0.32.0
 
 ### ✨ Breaking changes
