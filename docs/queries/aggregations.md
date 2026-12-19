@@ -5,8 +5,8 @@ Currently 6 aggregation functions are supported.
 
 * `count(distinct: bool = True) -> int`
 * `exists() -> bool`
-* `sum(columns) -> Any`
-* `avg(columns) -> Any`
+* `sum(columns) -> int | float | Decimal`
+* `avg(columns) -> float | Decimal | None`
 * `min(columns) -> Any`
 * `max(columns) -> Any`
 
@@ -37,6 +37,50 @@ await Author.objects.select_related("books").sum("rating")  # 8, once per author
 await Author.objects.sum(["rating", "books__year"])  # {"rating": 8, "books__year": 4010}
 await Book.objects.sum("tags__priority")  # 4, once per link
 await Book.objects.sum("author__rating")  # 10, once per book
+```
+
+### Value types
+
+Each value has the type of its field, the same on every database.
+A `sum` of an `Integer` field is an `int`, of a `Float` field a `float` and of a `Decimal` field a `Decimal`.
+An `avg` of an `Integer` or `Float` field is a `float`, of a `Decimal` field a `Decimal`.
+As a float, the average of a `BigInteger` field beyond 2**53 loses precision.
+The database computes it, so its precision is the database's: MySQL averages integers to 4 decimal places and a `Decimal` field to 4 places more than the field has.
+A `min` and a `max` have the type of the field, e.g. a `date` for a `Date` field.
+
+A `sum` of no rows is zero, of the field's type.
+An `avg`, a `min` and a `max` of no rows are `None`.
+
+```python
+await Book.objects.filter(year__gt=3000).sum("year")  # 0
+await Book.objects.filter(year__gt=3000).max("year")  # None
+```
+
+Only a field accessor passed instead of the name gives the value the type of the field for mypy and pyright.
+
+```python
+total = await Book.objects.sum(Book.year)  # typed int
+latest = await Book.objects.max(Book.published)  # typed Optional[date]
+```
+
+A name is a string, so its result is typed `Any`.
+So is a `min` or `max` of an accessor of a required `str` field, which the type checkers cannot tell from a name.
+A list of columns is typed `Any` too.
+
+The fields chosen with `fields()` and `exclude_fields()` do not limit the aggregated columns.
+
+```python
+await Book.objects.exclude_fields("year").sum("year")  # 5773
+```
+
+### On a relation
+
+An aggregate on a relation, like `author.books.sum("year")`, filters the related models by the relation.
+A related field of the same relation then reads only the rows that match that filter, as in `filter()`:
+
+```python
+# tag "a" lists books 1 and 2, tag "b" books 1 and 3
+await book1.tags.sum("books__year")  # the year of book 1 for each of its tags
 ```
 
 
@@ -104,7 +148,7 @@ has_sample = await Book.objects.filter(title='Sample').exists()
 
 ## sum
 
-`sum(columns) -> Any`
+`sum(columns) -> int | float | Decimal`
 
 Returns sum value of columns for rows matching the given criteria (applied with `filter` and `exclude` if set before).
 
@@ -158,7 +202,7 @@ assert (
 
 ## avg
 
-`avg(columns) -> Any`
+`avg(columns) -> float | Decimal | None`
 
 Returns avg value of columns for rows matching the given criteria (applied with `filter` and `exclude` if set before).
 
@@ -262,8 +306,6 @@ assert (
 `max(columns) -> Any`
 
 Returns max value of columns for rows matching the given criteria (applied with `filter` and `exclude` if set before).
-
-Returns min value of columns for rows matching the given criteria (applied with `filter` and `exclude` if set before).
 
 You can pass one or many column names including related columns.
 
@@ -409,7 +451,7 @@ Count("bookings__training", distinct=True).filter(status="active")
   distinct=True)` counts distinct trainings).
 * `Sum`, `Avg`, `Min` and `Max` take a path ending in a field and give `NULL` when
   there are no related rows. `Min` and `Max` keep the type of the field, `Avg` is a
-  decimal. The type of `Sum` depends on the database: the sum of an integer field
+  `float`, a `Decimal` for a decimal field. The type of `Sum` depends on the database: the sum of an integer field
   is a decimal on MySQL and a numeric on PostgreSQL for `bigint` fields
   ([annotations](#annotations) return it as an `int`).
 * Aggregates are not allowed in `update_values` of upserts.
@@ -485,7 +527,7 @@ Annotations always come after the fields, whatever order you name them in.
 * `Count` is an `int`.
 * `Sum` of an integer field is an `int`; `Sum` of other fields, `Min` and `Max`
   have the type of the field.
-* `Avg` is a `Decimal`.
+* `Avg` of an integer or float field is a `float`, of a decimal field a `Decimal`.
 * Other expressions come back as the database driver returns them, e.g. a `Sum`
   inside arithmetic is a `Decimal` on MySQL.
 

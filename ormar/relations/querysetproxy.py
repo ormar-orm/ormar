@@ -1,3 +1,4 @@
+import decimal
 from _weakref import CallableProxyType
 from typing import (  # noqa: I100, I201
     TYPE_CHECKING,
@@ -16,6 +17,7 @@ from typing import (  # noqa: I100, I201
 
 import ormar  # noqa: I100, I202
 from ormar.exceptions import ModelPersistenceError, NoMatch, QueryDefinitionError
+from ormar.protocols.queryset_protocol import NumberT, ValueT
 from ormar.relations.utils import is_dead_proxy
 
 if TYPE_CHECKING:  # pragma no cover
@@ -254,43 +256,116 @@ class QuerysetProxy(Generic[T]):
         """
         return await self.queryset.count(distinct=distinct)
 
-    async def max(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def max(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def max(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def max(self, columns: Optional[ValueT]) -> Optional[ValueT]: ...  # noqa: A003
+
+    async def max(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns max value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches. The value has the type of the field.
 
-        :return: max value of column(s)
+        Actual call delegated to QuerySet.
+
+        :param columns: dunder path or field accessor of the column, or a
+            list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: max value of the column, or values by column if several
+            columns were passed
         :rtype: Any
         """
         return await self.queryset.max(columns=columns)
 
-    async def min(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def min(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def min(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def min(self, columns: Optional[ValueT]) -> Optional[ValueT]: ...  # noqa: A003
+
+    async def min(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns min value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches. The value has the type of the field.
 
-        :return: min value of column(s)
+        Actual call delegated to QuerySet.
+
+        :param columns: dunder path or field accessor of the column, or a
+            list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: min value of the column, or values by column if several
+            columns were passed
         :rtype: Any
         """
         return await self.queryset.min(columns=columns)
 
-    async def sum(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def sum(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def sum(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def sum(self, columns: Optional[NumberT]) -> NumberT: ...  # noqa: A003
+
+    async def sum(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns sum value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before). The sum has the
+        type of the field (``int``, ``float`` or ``Decimal``) and is zero when
+        no row matches.
 
-        :return: sum value of columns
-        :rtype: int
+        Actual call delegated to QuerySet.
+
+        :param columns: dunder path or field accessor of a numeric column, or
+            a list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: sum of the column, or sums by column if several columns
+            were passed
+        :rtype: Union[int, float, Decimal, dict]
         """
         return await self.queryset.sum(columns=columns)
 
-    async def avg(self, columns: Union[str, list[str]]) -> Any:
+    @overload
+    async def avg(self, columns: str) -> Any: ...
+
+    @overload
+    async def avg(self, columns: list) -> Any: ...
+
+    @overload
+    async def avg(  # type: ignore[overload-overlap]
+        self, columns: Optional[float]
+    ) -> Optional[float]: ...
+
+    @overload
+    async def avg(
+        self, columns: Optional[decimal.Decimal]
+    ) -> Optional[decimal.Decimal]: ...
+
+    async def avg(self, columns: Any) -> Any:
         """
         Returns avg value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches: a ``float`` for an integer or float field, a ``Decimal`` for a
+        decimal field.
 
-        :return: avg value of columns
-        :rtype: Union[int, float, list]
+        Actual call delegated to QuerySet.
+
+        :param columns: dunder path or field accessor of a numeric column, or
+            a list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: average of the column, or averages by column if several
+            columns were passed
+        :rtype: Union[float, Decimal, None, dict]
         """
         return await self.queryset.avg(columns=columns)
 
