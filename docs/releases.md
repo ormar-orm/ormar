@@ -1,5 +1,11 @@
 # Release notes
 
+## 0.34.0
+
+### ⚡ Performance
+
+* Queries outside of a transaction take their connection straight from the pool instead of opening an SQLAlchemy `Connection` around it, which cost more CPU than most native statements; one is opened only when a statement runs through SQLAlchemy, a driver error is translated or a statement is interrupted. `get()` uses about 20–30% less CPU on PostgreSQL and MySQL, and is 1.1–1.2× faster with 10 concurrent tasks. Applies with native execution on asyncpg, and on asyncmy and aiosqlite when the engine runs in AUTOCOMMIT (the default). The engine's `engine_connect` event no longer fires for these queries; pool events still do. See [native execution](models/index.md).
+
 ## 0.32.0
 
 ### ✨ Breaking changes

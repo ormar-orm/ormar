@@ -17,8 +17,14 @@ class NativeBackend:
     once on ``connect()`` when the driver has an adapter: the dialect, the
     driver adapter that runs statements, and the compiler whose plan cache is
     shared by all queries on that database.
+
+    ``pooled_queries``: queries outside of a transaction check a pool
+    connection out without an SQLAlchemy connection (see
+    ``QueryExecutor.checkout``), as the statements they run natively commit
+    on their own.
     """
 
     dialect: Dialect
     adapter: DriverAdapter
     compiler: NativeCompiler
+    pooled_queries: bool = False
