@@ -983,9 +983,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :param name: name of the field
         :type name: str
         """
-        object.__setattr__(
-            self, "__ormar_unloaded__", self.__ormar_unloaded__.difference((name,))
-        )
+        unloaded = self.__ormar_unloaded__
+        if name in unloaded:
+            object.__setattr__(self, "__ormar_unloaded__", unloaded - {name})
 
     def _changed_fields(self) -> set[str]:
         """

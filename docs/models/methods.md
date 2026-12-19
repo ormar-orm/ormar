@@ -725,6 +725,10 @@ for related models loaded with `select_related()` or `prefetch_related()`.
 `save()` always inserts the values the model holds, also `None` of the columns it
 was loaded without.
 
+Copies and pickled models remember the columns they were loaded without.
+Related models nested in a pickled model are rebuilt from its dump and forget them,
+like nested models reloaded by `load_all(exclude="relation__field")`.
+
 ## upsert()
 
 `upsert(**kwargs) -> self`
