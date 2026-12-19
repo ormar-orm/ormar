@@ -455,6 +455,18 @@ class DialectRules:
         """
         return "max" if descending else "min"
 
+    def comparable_column(self, *, column: Any) -> Any:
+        """
+        Return a selected column the database can compare for equality, for
+        ``DISTINCT`` and ``GROUP BY``.
+
+        :param column: labelled column of a select
+        :type column: Any
+        :return: the column itself
+        :rtype: Any
+        """
+        return column
+
     def nulls_order(
         self, *, full_column: str, ordered: str, nulls_ordering: str
     ) -> str:
@@ -528,6 +540,26 @@ class PostgresRules(DialectRules):
         if field_type is bool:
             return "bool_or"
         return super().ordering_aggregate(field_type=field_type, descending=descending)
+
+    def comparable_column(self, *, column: Any) -> Any:
+        """
+        ``json`` values have no equality operator, so a ``JSON`` column is
+        compared as ``jsonb`` under the same label::
+
+            CAST(authors.extra AS JSONB) AS extra
+
+        :param column: labelled column of a select
+        :type column: Any
+        :return: the column, cast to ``jsonb`` if it is ``json``
+        :rtype: Any
+        """
+        if not isinstance(column.type, sqlalchemy.JSON) or isinstance(
+            column.type, postgresql.JSONB
+        ):
+            return column
+        return sqlalchemy.cast(expression=column.element, type_=postgresql.JSONB).label(
+            name=column.key
+        )
 
 
 class MysqlRules(DialectRules):
