@@ -82,7 +82,7 @@ from sqlalchemy.sql.functions import Function as SQLFunction
 from sqlalchemy.sql.functions import GenericFunction, ReturnTypeFromArgs, coalesce
 from sqlalchemy.sql.selectable import Alias, Subquery
 from sqlalchemy.sql.visitors import InternalTraversal, replacement_traverse
-from sqlalchemy.types import JSON, Float, Integer, NullType, Numeric, TypeEngine
+from sqlalchemy.types import JSON, Float, Integer, NullType, TypeEngine
 from sqlalchemy.types import to_instance as type_instance
 
 import ormar  # noqa: I100, I202
@@ -845,7 +845,18 @@ class Aggregate(Comparable, Expression):
         :return: SQL aggregate function of the column
         :rtype: Any
         """
-        return getattr(sqlalchemy.func, self._sql_name)(column)
+        return self._measure_column(column=column)
+
+    @classmethod
+    def _measure_column(cls, column: Any) -> Any:
+        """
+        :param column: aggregated column
+        :type column: Any
+        :return: SQL aggregate function of the column, also used by
+            ``QuerySet.sum()``, ``avg()``, ``min()`` and ``max()``
+        :rtype: Any
+        """
+        return getattr(sqlalchemy.func, cls._sql_name)(column)
 
     def _result_type(self) -> Optional[Callable[[Any], Any]]:
         """
@@ -860,7 +871,8 @@ class Aggregate(Comparable, Expression):
             field_type=cast("SelectAction", target).get_target_field_type()
         )
 
-    def _field_result_type(self, field_type: Any) -> Optional[Callable[[Any], Any]]:
+    @classmethod
+    def _field_result_type(cls, field_type: Any) -> Optional[Callable[[Any], Any]]:
         """
         Converts the aggregate of a field of ``field_type`` where database
         drivers return different types, None to keep the value read with the
@@ -914,12 +926,13 @@ class Sum(Aggregate):
 
     _sql_name = "sum"
 
-    def _field_result_type(self, field_type: Any) -> Optional[Callable[[Any], Any]]:
+    @classmethod
+    def _field_result_type(cls, field_type: Any) -> Optional[Callable[[Any], Any]]:
         """
         A sum of an integer field is an ``int``: MySQL returns it as a
         ``DECIMAL``, PostgreSQL a sum of a big integer too, SQLite an
-        ``int``. ``Count`` is an ``int``, ``Avg`` a ``Decimal`` and ``Min`` /
-        ``Max`` take the field's type on every dialect already.
+        ``int``. ``Count`` is an ``int``, ``Avg`` follows its own rule and
+        ``Min`` / ``Max`` take the field's type on every dialect already.
 
         :param field_type: Python type of the summed field
         :type field_type: Any
@@ -931,32 +944,29 @@ class Sum(Aggregate):
 
 class Avg(Aggregate):
     """
-    Average of a field of the related rows as a decimal, ``NULL`` when there
-    are none.
+    Average of a field of the related rows, ``NULL`` when there are none: a
+    ``float`` for an integer or float field, a ``Decimal`` for a decimal one.
     """
 
     _sql_name = "avg"
 
-    def _measure(self, column: Any) -> Any:
+    @classmethod
+    def _field_result_type(cls, field_type: Any) -> Optional[Callable[[Any], Any]]:
         """
-        :param column: averaged column
-        :type column: Any
-        :return: SQL ``avg`` typed as a decimal
-        :rtype: Any
-        """
-        return sqlalchemy.func.avg(column, type_=Numeric())
-
-    def _field_result_type(self, field_type: Any) -> Optional[Callable[[Any], Any]]:
-        """
-        MySQL returns the average of a float field as a ``float``, which the
-        ``Numeric`` type of the function does not convert there.
+        The average of an integer or float field is a ``float``: PostgreSQL
+        and MySQL return a ``DECIMAL`` for an integer field. The average of a
+        decimal field is a ``Decimal`` with the precision the database
+        computes it with: SQLite returns a ``float``.
 
         :param field_type: Python type of the averaged field
         :type field_type: Any
-        :return: conversion to ``Decimal`` for a float field, else None
+        :return: ``float``, a conversion to ``Decimal`` or None for other
+            fields
         :rtype: Optional[Callable[[Any], Any]]
         """
-        return to_decimal if field_type is float else None
+        if field_type in (int, float):
+            return float
+        return to_decimal if field_type is decimal.Decimal else None
 
 
 def to_decimal(value: Any) -> decimal.Decimal:
@@ -992,18 +1002,18 @@ AGGREGATE_FUNCTIONS: dict[str, type[Aggregate]] = {
 }
 
 
-def aggregated_value(aggregate: Aggregate, field_type: Any, value: Any) -> Any:
+def aggregated_value(aggregate: type[Aggregate], field_type: Any, value: Any) -> Any:
     """
     Value of ``QuerySet.sum()``, ``avg()``, ``min()`` or ``max()`` of a field
     as read from the database, converted where drivers differ (see
     ``Aggregate._field_result_type``). A sum of no rows, ``NULL`` in SQL, is
     the zero of the field's type::
 
-        aggregated_value(aggregate=Sum("pages"), field_type=int, value=None)
+        aggregated_value(aggregate=Sum, field_type=int, value=None)
         # -> 0
 
-    :param aggregate: aggregate expression of the function
-    :type aggregate: Aggregate
+    :param aggregate: aggregate expression class of the function
+    :type aggregate: type[Aggregate]
     :param field_type: Python type of the aggregated field
     :type field_type: Any
     :param value: value read from the database
@@ -1012,7 +1022,7 @@ def aggregated_value(aggregate: Aggregate, field_type: Any, value: Any) -> Any:
     :rtype: Any
     """
     if value is None:
-        return field_type(0) if isinstance(aggregate, Sum) else None
+        return field_type(0) if issubclass(aggregate, Sum) else None
     result_type = aggregate._field_result_type(field_type=field_type)
     return value if result_type is None else result_type(value)
 

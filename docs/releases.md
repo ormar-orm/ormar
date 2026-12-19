@@ -8,18 +8,22 @@
 
     `sum()` returned `None` when no row matched, or when the column held only `NULL`, so `total + 1` failed at run time. It now returns zero of the field's type: `0` for an `Integer` field, `0.0` for a `Float` and `Decimal("0")` for a `Decimal`, also per column of `sum([...])`. Code that tested the result for `None` has to test for zero. `avg()`, `min()` and `max()` of no rows are still `None`, and so is `ormar.Sum` in `annotate()`. See [sum](queries/aggregations.md#value-types).
 
-* **`avg()` is a `Decimal` on every database**
+* **`avg()` and `ormar.Avg` are a `float` for integer and float fields, a `Decimal` for decimal fields**
 
-    `avg()` returned a `float` on SQLite and for `Float` fields, a `Decimal` on PostgreSQL and MySQL for other fields. It is now a `Decimal` everywhere, as `ormar.Avg` in `annotate()` already was. Wrap it in `float()` where you need a float, e.g. to multiply it by one.
+    `avg()` returned a `float` on SQLite and a `Decimal` on PostgreSQL and MySQL; `ormar.Avg` in `annotate()` was always a `Decimal`, cut to 10 decimal places on SQLite and PostgreSQL, and a `float` for a `Float` field on MySQL. Both now follow the field: a `float` for an `Integer` or `Float` field, a `Decimal` with the precision the database computes for a `Decimal` field. Code that did `Decimal` arithmetic on the average of an integer field, e.g. `avg.quantize(...)`, has to wrap it in `Decimal(str(avg))`; code that wrapped it in `float()` keeps working.
+
+* **`min()` and `max()` return the field's type on every database**
+
+    The value is read with the type of the field's column. A `UUID` field gives a `UUID` instead of its stored string, an `Enum` field the enum member instead of its value, a `Boolean` field a `bool` instead of `0`/`1`, a `Time` field a `time` (a `timedelta` on MySQL, a string on SQLite), a `Decimal` field on SQLite a `Decimal` instead of a `float` or `int`, a `Date` or `DateTime` field on SQLite a `date` / `datetime` instead of a string, and an encrypted field the decrypted value instead of the ciphertext. Compare with values of the field's type, e.g. `max("ref") == uuid.UUID(...)`.
 
 ### 🆕 Features
 
-* `sum()`, `avg()`, `min()` and `max()`, also on a relation (`author.books.sum(...)`), take field accessors: `await Book.objects.sum(Book.pages)`. With an accessor the result is typed as the field for mypy and pyright: `int` for `sum(Book.pages)`, `Optional[date]` for `max(Book.published)`, `Optional[Decimal]` for `avg()`. A name given as a string stays typed `Any`.
+* `sum()`, `avg()`, `min()` and `max()`, also on a relation (`author.books.sum(...)`), take field accessors: `await Book.objects.sum(Book.pages)`. Only with an accessor the result is typed as the field for mypy and pyright: `int` for `sum(Book.pages)`, `Optional[date]` for `max(Book.published)`, `Optional[float]` for `avg()` of an integer or float field. A name given as a string, a list of columns and `min()` / `max()` of a required `str` field stay typed `Any`.
 
 ### 🐛 Fixes
 
-* `sum()`, `min()` and `max()` return the type of the field on every database: a sum of an `Integer` field was a `Decimal` on MySQL, of a `BigInteger` field a `Decimal` on PostgreSQL and MySQL, of a `Decimal` field a `float` on SQLite, and `min()` / `max()` of a `Date` or `DateTime` field a string on SQLite.
-* `ormar.Avg` of a `Float` field in `annotate()` is a `Decimal` on MySQL too; it was a `float` there.
+* `sum()` returns the type of the field on every database: a sum of an `Integer` field was a `Decimal` on MySQL, of a `BigInteger` field a `Decimal` on PostgreSQL and MySQL, and of a `Decimal` field a `float` on SQLite.
+* `sum()`, `avg()`, `min()` and `max()` of an empty list of columns raise `QueryDefinitionError`; they raised `IndexError`.
 * `sum()`, `avg()`, `min()` and `max()` of a column left out by `fields()` or `exclude_fields()`, e.g. `exclude_fields("pages").sum("pages")`, raised a database error ("no such column"). The aggregated columns are read whatever fields the queryset selects.
 
 ## 0.32.0
