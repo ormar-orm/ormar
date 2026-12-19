@@ -4,7 +4,7 @@
 
 ### ✨ Features
 
-* Subqueries in filters: `__in` takes a queryset (`filter(author__in=Author.objects.filter(name__startswith="A"))`, `filter(title__in=Author.objects.fields("name"))`), and `ormar.Exists(queryset)` with `ormar.OuterRef("field")` filters by a correlated `EXISTS`, negated by `exclude()` or `~`. See [subqueries](queries/filter-and-sort.md#subqueries).
+* Subqueries in filters: `__in` takes a queryset (`filter(author__in=Author.objects.filter(name__startswith="A"))`, `filter(title__in=Author.objects.fields("name"))`), and `ormar.Exists(queryset)` with `ormar.OuterRef("field")` filters by a correlated `EXISTS`, negated by `exclude()` or `~`; a relation of an instance (`author.books.filter(...)`) is taken as a queryset too. See [subqueries](queries/filter-and-sort.md#subqueries).
 
 ### ✨ Breaking changes
 
