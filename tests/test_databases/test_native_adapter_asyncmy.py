@@ -23,7 +23,9 @@ pytestmark = pytest.mark.skipif(
     reason="asyncmy adapter runs on MySQL with asyncmy",
 )
 
-base_ormar_config = create_config()
+# one pooled connection: the round trip test reads the per session counters
+# of the connection its queries run on
+base_ormar_config = create_config(pool_size=1, max_overflow=0)
 items = cases.make_items_table(base_ormar_config.metadata)
 
 
@@ -131,7 +133,7 @@ async def test_attribute_error_is_translated_as_disconnect(database, adapter):
 
 async def server_counters(conn) -> dict:
     rows = await conn.exec_driver_sql(
-        "SHOW GLOBAL STATUS WHERE Variable_name IN ('Com_select', 'Com_rollback')"
+        "SHOW SESSION STATUS WHERE Variable_name IN ('Com_select', 'Com_rollback')"
     )
     return {name: int(value) for name, value in rows}
 
@@ -145,9 +147,9 @@ async def test_standalone_get_takes_one_round_trip(database):
         assert (await PoolNote.objects.get(id=note.id)).text == "a"
     async with database.engine.connect() as conn:
         after = await server_counters(conn)
-    # the counter checkouts go through SQLAlchemy, which rolls back the
-    # transaction it began on each of them, before the first SHOW finishes
-    # counting and after the second one
+    # all queries run on the one pooled connection; the counter checkouts go
+    # through SQLAlchemy, which rolls back the transaction it began on each of
+    # them, after the first SHOW counted and after the second one
     assert after["Com_select"] - before["Com_select"] == 5
     assert after["Com_rollback"] - before["Com_rollback"] == 1
 
