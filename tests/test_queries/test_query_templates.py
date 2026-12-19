@@ -282,7 +282,9 @@ async def test_string_values_on_typed_columns_bind_like_sqlalchemy(  # noqa: E50
     async with base_ormar_config.database.transaction(force_rollback=True):
         await Event.objects.create(data={"name": "abc"})
         for _ in range(2):
-            assert await Event.objects.filter(data__contains="abc").count() == 1
+            assert (
+                await Event.objects.filter(data__contains={"name": "abc"}).count() == 1
+            )
             assert await Event.objects.filter(day__gte="2020-01-01").count() == 1
             assert await Event.objects.filter(at__gte="2020-01-01").count() == 1
             assert await Event.objects.filter(moment__gte="09:00").count() == 1

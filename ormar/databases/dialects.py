@@ -12,6 +12,7 @@ Rules only build statements and answer questions about the dialect. Running
 statements and reading results stays with the driver adapters.
 """
 
+import json
 import sqlite3
 from typing import (
     Any,
@@ -299,6 +300,90 @@ def update_assignment(
     return sqlalchemy.text(f"SET {assignments}").bindparams(*binds)
 
 
+# name of the SQLite function of JSON containment (see ``json_contains``)
+SQLITE_JSON_CONTAINS = "ormar_json_contains"
+
+
+def json_value_contains(target: Any, candidate: Any) -> bool:
+    """
+    Containment of decoded JSON values, as PostgreSQL's ``jsonb @>``::
+
+        json_value_contains(target={"a": 1, "b": 2}, candidate={"a": 1})  # True
+        json_value_contains(target=[1, 2, 3], candidate=[3, 1])  # True
+        json_value_contains(target=["a", "b"], candidate="a")  # True
+        json_value_contains(target=[1, [2, 3]], candidate=[3])  # False
+        json_value_contains(target={"a": ["x"]}, candidate={"a": "x"})  # False
+
+    A scalar candidate of an array target is read as an array of it, at the
+    top level only; then the values compare strictly (see
+    ``json_strictly_contains``).
+
+    :param target: value searched in
+    :type target: Any
+    :param candidate: value searched for
+    :type candidate: Any
+    :return: whether the target contains the candidate
+    :rtype: bool
+    """
+    if isinstance(target, list) and not isinstance(candidate, (dict, list)):
+        candidate = [candidate]
+    return json_strictly_contains(target=target, candidate=candidate)
+
+
+def json_strictly_contains(target: Any, candidate: Any) -> bool:
+    """
+    An object contains an object whose keys it has, with values containing
+    the candidate's values; an array contains an array whose every item some
+    of its items contains; scalars contain equal values of the same JSON type
+    (``true`` is no ``1``). Values of different kinds contain nothing.
+
+    :param target: value searched in
+    :type target: Any
+    :param candidate: value searched for
+    :type candidate: Any
+    :return: whether the target contains the candidate
+    :rtype: bool
+    """
+    if isinstance(target, dict):
+        return isinstance(candidate, dict) and all(
+            key in target
+            and json_strictly_contains(target=target[key], candidate=value)
+            for key, value in candidate.items()
+        )
+    if isinstance(target, list):
+        return isinstance(candidate, list) and all(
+            any(
+                json_strictly_contains(target=item, candidate=wanted) for item in target
+            )
+            for wanted in candidate
+        )
+    return (
+        not isinstance(candidate, (dict, list))
+        and isinstance(target, bool) == isinstance(candidate, bool)
+        and target == candidate
+    )
+
+
+def json_contains(target: Optional[str], candidate: Optional[str]) -> Optional[bool]:
+    """
+    SQLite function of JSON containment, ``ormar_json_contains(x, :value)``
+    (see ``json_value_contains``), registered on every SQLite connection.
+
+    :param target: JSON text searched in, NULL for none
+    :type target: Optional[str]
+    :param candidate: JSON text searched for, NULL for none
+    :type candidate: Optional[str]
+    :return: whether the target contains the candidate, NULL when either is
+        NULL
+    :rtype: Optional[bool]
+    """
+    if target is None or candidate is None:
+        return None
+    return json_value_contains(
+        target=json.loads(target), candidate=json.loads(candidate)
+    )
+
+
 class DialectRules:
     """
     Rules of a backend ormar has no specific rules for, and the base of the
@@ -349,6 +434,14 @@ class DialectRules:
         :type backend_name: str
         """
         self.backend_name = backend_name
+
+    def prepare_connection(self, *, dbapi_connection: Any) -> None:
+        """
+        Prepare a connection the pool opens, before its first statement.
+
+        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
+        :type dbapi_connection: Any
+        """
 
     def make_insert(
         self, *, table: sqlalchemy.Table
@@ -490,6 +583,18 @@ class SqliteRules(DialectRules):
     buffered_iterate = True
     # RETURNING came with SQLite 3.35, aiosqlite runs the stdlib sqlite3
     update_returning = sqlite3.sqlite_version_info >= (3, 35)
+
+    def prepare_connection(self, *, dbapi_connection: Any) -> None:
+        """
+        Register the SQL functions ormar's filters call on SQLite: JSON
+        containment (see ``json_contains``).
+
+        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
+        :type dbapi_connection: Any
+        """
+        dbapi_connection.create_function(
+            SQLITE_JSON_CONTAINS, 2, json_contains, deterministic=True
+        )
 
     def make_insert(self, *, table: sqlalchemy.Table) -> sqlite.Insert:
         """
