@@ -1168,7 +1168,10 @@ SELECT books.* FROM books WHERE books.id IN (
 ) ORDER BY books.year DESC
 ```
 
+`ROW_NUMBER()` needs SQLite 3.25 or newer and MySQL 8.0 or newer (MariaDB 10.2 or newer).
+
 The result keeps the order of `order_by()`, and `limit()`, `count()`, `exists()` and the aggregates read only the kept rows.
+`values()` with named fields joins only the relations those fields and the orders read, so a filter on a reverse or many to many relation does not repeat the kept rows.
 
 ```python
 await Book.objects.distinct(on="author").count()
@@ -1176,6 +1179,7 @@ await Book.objects.distinct(on="author").count()
 ```
 
 `update()` and `delete()` do not apply `distinct(on=...)` and raise `QueryDefinitionError`.
+A queryset takes one kind of `distinct()`: calling `distinct()` and `distinct(on=...)`, or `distinct(on=...)` with other fields, on the same queryset raises `QueryDefinitionError`.
 
 ### Default sorting in ormar
 

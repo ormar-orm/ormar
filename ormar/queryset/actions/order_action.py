@@ -151,15 +151,14 @@ class OrderAction(QueryAction):
             )
         )
 
-    def unlabelled_clause(self, clause: Any) -> Any:
+    def window_clause(self) -> Any:
         """
-        :param clause: the clause of this order in the select
-        :type clause: Any
         :return: the clause ordering a subquery reading the same tables,
-            where the select's labels are not defined
+            where the select's labels are not defined (the window of
+            ``distinct(on=...)``)
         :rtype: Any
         """
-        return clause
+        return self.get_text_clause()
 
     def _build_order_expression(self, full_column: str) -> str:
         """
@@ -361,11 +360,10 @@ class AnnotationOrderAction(OrderAction):
         """
         return (self.annotation.name,)
 
-    def unlabelled_clause(self, clause: Any) -> Any:
+    def window_clause(self) -> Any:
         """
-        :param clause: the clause ordering the select by the label
-        :type clause: Any
-        :return: the expression itself with the direction
+        :return: the expression itself with the direction, as the label is
+            not defined in a subquery
         :rtype: Any
         """
         ordered = self.annotation.clause()

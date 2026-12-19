@@ -2,9 +2,12 @@ from typing import Any, Optional
 
 import pytest
 import pytest_asyncio
+import sqlalchemy
+from sqlalchemy.dialects import postgresql
 
 import ormar
 from ormar import Count
+from ormar.databases.dialects import PostgresRules
 from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.actions.order_action import OrderAction
 from tests.lifespan import init_tests
@@ -33,6 +36,7 @@ class Author(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=20)
     city: Optional[str] = ormar.String(max_length=20, nullable=True)
+    extra: Optional[dict] = ormar.JSON(nullable=True)
     country: Optional[Country] = ormar.ForeignKey(
         Country, nullable=True, related_name="authors"
     )
@@ -68,8 +72,12 @@ async def library():
             de = await Country.objects.create(code="de")
             red = await Tag.objects.create(name="red")
             blue = await Tag.objects.create(name="blue")
-            ann = await Author.objects.create(name="Ann", city="Krakow", country=pl)
-            bob = await Author.objects.create(name="Bob", city=None, country=de)
+            ann = await Author.objects.create(
+                name="Ann", city="Krakow", country=pl, extra={"a": 1}
+            )
+            bob = await Author.objects.create(
+                name="Bob", city=None, country=de, extra={"a": 1}
+            )
             cid = await Author.objects.create(name="Cid", city="Krakow", country=de)
             await Author.objects.create(name="Dan", city=None, country=pl)
             await ann.tags.add(red)
@@ -298,16 +306,6 @@ async def test_distinct_does_not_change_models_or_count(library) -> None:
             [("Ann", 2), ("Bob", 2)],
             id="annotation_order",
         ),
-        pytest.param(
-            lambda: (
-                Author.objects.distinct()
-                .distinct(on="city")
-                .order_by("name")
-                .values_list("name", flatten=True)
-            ),
-            ["Ann", "Bob"],
-            id="on_replaces_distinct",
-        ),
     ],
 )
 async def test_distinct_on(library, build: Any, expected: list) -> None:
@@ -426,3 +424,93 @@ async def test_distinct_prefetch_queryset_raises(library) -> None:
         await Author.objects.prefetch_related(
             ormar.Prefetch("books", queryset=Book.objects.distinct(on="year"))
         ).all()
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda: Book.objects.distinct().distinct(on="year"), id="on"),
+        pytest.param(lambda: Book.objects.distinct(on="year").distinct(), id="plain"),
+        pytest.param(
+            lambda: Book.objects.distinct(on="year").distinct(on="author"),
+            id="other_fields",
+        ),
+    ],
+)
+def test_distinct_twice_differently_raises(build: Any) -> None:
+    with pytest.raises(QueryDefinitionError, match="once per queryset"):
+        build()
+
+
+def test_distinct_twice_the_same_way() -> None:
+    assert Book.objects.distinct(on="year").distinct(on=["year"])._shape == (
+        Book.objects.distinct(on="year")._shape
+    )
+
+
+@pytest.mark.asyncio
+async def test_distinct_values_of_json_field(library) -> None:
+    extras = await (
+        Author.objects.filter(extra__isnull=False)
+        .distinct()
+        .values_list("extra", flatten=True)
+    )
+    assert extras == [{"a": 1}]
+
+
+@pytest.mark.parametrize(
+    "column_type, cast",
+    [
+        pytest.param(sqlalchemy.JSON(), True, id="json"),
+        pytest.param(postgresql.JSONB(), False, id="jsonb"),
+        pytest.param(sqlalchemy.Integer(), False, id="other"),
+    ],
+)
+def test_postgres_compares_json_as_jsonb(column_type: Any, cast: bool) -> None:
+    column = sqlalchemy.column("extra", type_=column_type).label("extra")
+    compared = PostgresRules(backend_name="postgresql").comparable_column(column=column)
+    assert compared.key == "extra"
+    assert ("CAST" in str(compared.compile(dialect=postgresql.dialect()))) == cast
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build, expected",
+    [
+        pytest.param(
+            lambda: (
+                Author.objects.filter(books__year__gt=1995)
+                .distinct(on="country")
+                .order_by("name")
+                .values_list("name", flatten=True)
+            ),
+            ["Ann", "Bob"],
+            id="reverse_filter",
+        ),
+        pytest.param(
+            lambda: (
+                Author.objects.filter(tags__name__in=["red", "blue"])
+                .distinct(on="country")
+                .order_by("-name")
+                .values_list(["name", "country__code"])
+            ),
+            [("Bob", "de"), ("Ann", "pl")],
+            id="many_to_many_filter_and_related_field",
+        ),
+        pytest.param(
+            lambda: (
+                Author.objects.filter(books__year__gt=1995)
+                .annotate(written=Count("books"))
+                .distinct(on="country")
+                .order_by("-written")
+                .values_list(["name", "written"])
+            ),
+            [("Ann", 2), ("Bob", 2)],
+            id="annotation",
+        ),
+    ],
+)
+async def test_distinct_on_values_return_each_kept_row_once(
+    library, build: Any, expected: list
+) -> None:
+    assert await build() == expected

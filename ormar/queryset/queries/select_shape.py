@@ -6,15 +6,16 @@ turning a shape into SQL.
 """
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Iterable, Optional, Union
+from typing import Iterable, Optional, Union
 
+import ormar
 from ormar.exceptions import QueryDefinitionError
-from ormar.queryset.actions.order_action import RANDOM_ORDER, order_actions_for
+from ormar.queryset.actions.order_action import (
+    RANDOM_ORDER,
+    OrderAction,
+    order_actions_for,
+)
 from ormar.queryset.actions.select_action import check_condition_path
-
-if TYPE_CHECKING:  # pragma: no cover
-    from ormar import Model
-    from ormar.queryset.actions.order_action import OrderAction
 
 
 @dataclass(frozen=True)
@@ -48,11 +49,15 @@ class SelectShape:
         the order of ``order_by()``
     :ivar values: what ``values()`` returns, set by it on a distinct
         queryset only
+    :ivar values_joins: relations ``values()`` of a ``distinct(on=...)``
+        queryset joins, the ones its fields and orders read; None to join
+        all of them
     """
 
     distinct: bool = False
-    distinct_on: tuple["OrderAction", ...] = ()
+    distinct_on: tuple[OrderAction, ...] = ()
     values: Optional[ValuesRequest] = None
+    values_joins: Optional[tuple[str, ...]] = None
 
     def __bool__(self) -> bool:
         """
@@ -80,10 +85,11 @@ class SelectShape:
             self.distinct,
             tuple(action.query_str for action in self.distinct_on),
             self.values,
+            self.values_joins,
         )
 
     def with_distinct(
-        self, model_cls: type["Model"], on: Union[str, Iterable[str], None]
+        self, model_cls: type["ormar.Model"], on: Union[str, Iterable[str], None]
     ) -> "SelectShape":
         """
         :param model_cls: queried model
@@ -92,7 +98,8 @@ class SelectShape:
             None or empty for distinct values
         :type on: Union[str, Iterable[str], None]
         :raises QueryDefinitionError: if a field is not a field of the model
-            or of a model reached through foreign keys
+            or of a model reached through foreign keys, or the queryset keeps
+            distinct rows another way already
         :return: the shape keeping distinct rows
         :rtype: SelectShape
         """
@@ -102,7 +109,13 @@ class SelectShape:
             for name in names
             for action in distinct_on_actions(model_cls=model_cls, name=name)
         )
-        return replace(self, distinct=not actions, distinct_on=actions)
+        shape = replace(self, distinct=not actions, distinct_on=actions)
+        if self and shape.cache_key() != self.cache_key():
+            raise QueryDefinitionError(
+                "distinct() and distinct(on=...) can be called once per queryset, "
+                "with the same fields when repeated"
+            )
+        return shape
 
     def with_values(self, request: ValuesRequest) -> "SelectShape":
         """
@@ -114,8 +127,32 @@ class SelectShape:
         """
         return replace(self, values=request) if self.distinct else self
 
+    def with_values_joins(
+        self, select_related: list[str], read_paths: Iterable[str]
+    ) -> "SelectShape":
+        """
+        :param select_related: joined relations of the queryset
+        :type select_related: list[str]
+        :param read_paths: relations the returned fields and orders read
+        :type read_paths: Iterable[str]
+        :return: for ``distinct(on=...)`` the shape joining in ``values()``
+            only the relations read, else this shape
+        :rtype: SelectShape
+        """
+        if not self.distinct_on:
+            return self
+        read = set(read_paths)
+        return replace(
+            self,
+            values_joins=tuple(
+                path
+                for path in select_related
+                if any(name == path or name.startswith(f"{path}__") for name in read)
+            ),
+        )
 
-def distinct_on_actions(model_cls: type["Model"], name: str) -> list["OrderAction"]:
+
+def distinct_on_actions(model_cls: type["ormar.Model"], name: str) -> list[OrderAction]:
     """
     Resolve a field of ``distinct(on=...)``: ``author``, ``author__country``,
     ``pk`` (expanded into the key fields).

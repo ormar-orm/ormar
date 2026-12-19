@@ -415,6 +415,8 @@ await Author.objects.distinct().order_by("name").values("city")
 # QueryDefinitionError: distinct() values are ordered by the returned fields only
 ```
 
+On PostgreSQL `json` values cannot be compared, so `JSON` fields are compared as `jsonb` inside the `DISTINCT`.
+
 Models are always returned once, so `distinct()` does not change `all()`, `get()` or `count()`.
 
 To keep one row per group, e.g. the newest book of each author, use `distinct(on=...)`, see [filtering and sorting](./filter-and-sort.md#distinct-on).

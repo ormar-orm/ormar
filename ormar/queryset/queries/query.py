@@ -12,7 +12,11 @@ from ormar.queryset.actions.filter_action import FilterAction
 from ormar.queryset.annotations import NO_ANNOTATIONS
 from ormar.queryset.join import SqlJoin
 from ormar.queryset.queries import FilterQuery, LimitQuery, OffsetQuery, OrderQuery
-from ormar.queryset.queries.select_shape import PLAIN_SHAPE, SelectShape
+from ormar.queryset.queries.select_shape import (
+    PLAIN_SHAPE,
+    SelectShape,
+    ValuesRequest,
+)
 from ormar.queryset.values_columns import values_column_map
 from ormar.relations.aliases import prefixed_columns
 
@@ -21,7 +25,6 @@ if TYPE_CHECKING:  # pragma no cover
     from ormar.models.excludable import ExcludableItems
     from ormar.queryset import OrderAction
     from ormar.queryset.annotations import Annotations
-    from ormar.queryset.queries.select_shape import ValuesRequest
     from ormar.queryset.templates import SlotBinder
 
 
@@ -143,9 +146,11 @@ class Query:
         :rtype: sqlalchemy.sql.selectable.Select
         """
         self._join_related_models()
-        columns = [*self.columns, *self.annotations.columns()]
         if self.shape.distinct_on:
             self.row_condition = self._distinct_on_condition()
+            if self.shape.values_joins is not None:
+                self._join_values_relations(paths=self.shape.values_joins)
+        columns = [*self.columns, *self.annotations.columns()]
         if self.shape.projects_values:
             expr = self._project_values(columns=columns)
             self._reset_query_parameters()
@@ -211,17 +216,36 @@ class Query:
     def _apply_row_filters(self, expr: sqlalchemy.sql.Select) -> sqlalchemy.sql.Select:
         """
         Apply the filters and the rows ``distinct(on=...)`` keeps (see
-        ``_distinct_on_condition``) to a select reading the joined tables.
+        ``_distinct_on_condition``) to a select reading the joined tables;
+        only the kept rows when ``values()`` joined its own relations (see
+        ``_join_values_relations``).
 
         :param expr: select expression
         :type expr: sqlalchemy.sql.selectable.Select
         :return: filtered select
         :rtype: sqlalchemy.sql.selectable.Select
         """
-        expr = self._apply_filters(expr)
+        if self.shape.values_joins is None:
+            expr = self._apply_filters(expr)
         if self.row_condition is not None:
             expr = expr.where(self.row_condition)
         return expr
+
+    def _join_values_relations(self, paths: tuple[str, ...]) -> None:
+        """
+        Join again only the relations ``values()`` of a ``distinct(on=...)``
+        queryset reads. The window of ``_distinct_on_condition`` applied the
+        filters already, so relations joined only by filters, e.g. reverse
+        ones repeating the kept rows, are left out with the filters.
+
+        :param paths: relation paths the returned fields and orders read
+        :type paths: tuple[str, ...]
+        """
+        self._select_related = list(paths)
+        self.used_aliases = []
+        self.sorted_orders = {}
+        self._init_sorted_orders()
+        self._join_related_models()
 
     def _distinct_on_condition(self) -> Any:
         """
@@ -249,7 +273,7 @@ class Query:
             ],
             order_by=[
                 *(
-                    order.unlabelled_clause(clause=clause)
+                    order.window_clause()
                     for order, clause in self.sorted_orders.items()
                     if clause is not None
                 ),
@@ -284,7 +308,7 @@ class Query:
         :return: projected select
         :rtype: sqlalchemy.sql.selectable.Select
         """
-        request = cast("ValuesRequest", self.shape.values)
+        request = cast(ValuesRequest, self.shape.values)
         returned = values_column_map(
             model_cls=self.model_cls,
             select_related=self._select_related,
@@ -296,7 +320,10 @@ class Query:
             annotation_names=request.annotation_names,
         )
         labels = dict.fromkeys(label for label, _ in returned.names)
-        by_label = {column.key: column for column in columns}
+        rules = self.model_cls.ormar_config.database.rules
+        by_label = {
+            column.key: rules.comparable_column(column=column) for column in columns
+        }
         inner = sqlalchemy.sql.select(*(by_label[label] for label in labels))
         inner = self._apply_row_filters(
             inner.select_from(cast("FromClauseRole", self.select_from))

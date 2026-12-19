@@ -1289,6 +1289,11 @@ class QuerySet(Generic[T]):
                 model_columns=model_columns,
             )
         )
+        if fields:
+            shape = shape.with_values_joins(
+                select_related=queryset._select_related,
+                read_paths=queryset._read_relation_paths(),
+            )
         projected = (
             queryset
             if excludable is queryset._excludable and shape is queryset._shape
@@ -1325,6 +1330,22 @@ class QuerySet(Generic[T]):
                 )
             raise QueryDefinitionError(message)
         return result if not _flatten else [x[0] for x in result]
+
+    def _read_relation_paths(self) -> set[str]:
+        """
+        :return: relation paths the selected fields, the orders and the
+            annotations of the queryset read
+        :rtype: set[str]
+        """
+        return {
+            *self._excludable.included_relation_paths(),
+            *(order.related_str for order in self.order_bys),
+            *(
+                path.related_str
+                for annotation in self._annotations.values()
+                for path in annotation.paths()
+            ),
+        }
 
     def _values_queryset(self, fields: Any) -> tuple["QuerySet[T]", list[str], bool]:
         """
