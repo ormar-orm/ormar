@@ -5,6 +5,7 @@ import pytest_asyncio
 
 import ormar
 from ormar import F
+from ormar.queryset.utils import translate_pk_paths
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -167,3 +168,58 @@ async def test_querysetproxy_values_list_follows_fields_order():
         writer = await Writer.objects.get()
         rows = await writer.novels.values_list(["pages", "title"])
         assert rows == [(100, "Dune")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "queryset, expected",
+    [
+        pytest.param(
+            lambda: Novel.objects.fields(["pages", "title"]), (100, "Dune"), id="list"
+        ),
+        pytest.param(
+            lambda: Novel.objects.fields("pages").fields(["writer__name", "id"]),
+            (100, "Ann", 1),
+            id="chained-calls",
+        ),
+        pytest.param(
+            lambda: Novel.objects.fields({"title": ..., "id": ...}),
+            ("Dune", 1),
+            id="dict",
+        ),
+    ],
+)
+async def test_values_list_follows_order_of_fields_calls(queryset, expected):
+    async with base_ormar_config.database:
+        assert await queryset().values_list() == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        pytest.param(["pk", "title"], (1, "Dune"), id="pk-first"),
+        pytest.param(["title", "pk"], ("Dune", 1), id="pk-last"),
+        pytest.param(["writer__pk", "title"], (1, "Dune"), id="related-pk"),
+        pytest.param({"pk": ..., "writer": {"pk", "name"}}, (1, 1, "Ann"), id="dict"),
+        pytest.param({"title", "pk"}, (1, "Dune"), id="set"),
+        pytest.param("pk", (1,), id="string"),
+    ],
+)
+async def test_pk_in_fields_is_the_primary_key(fields, expected):
+    async with base_ormar_config.database:
+        assert await Novel.objects.values_list(fields) == [expected]
+
+
+@pytest.mark.asyncio
+async def test_pk_of_composite_key_in_fields_returns_its_fields():
+    async with base_ormar_config.database:
+        assert await Shelf.objects.values_list(["pk"]) == [(1, 7)]
+        assert await Shelf.objects.values_list("pk") == [(1, 7)]
+
+
+@pytest.mark.parametrize(
+    "path", ["nope__pk", "title__pk"], ids=["unknown-relation", "not-a-relation"]
+)
+def test_pk_after_a_non_relation_is_kept(path):
+    assert translate_pk_paths(fields=[path], model_cls=Novel) == [path]

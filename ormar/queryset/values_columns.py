@@ -211,52 +211,19 @@ def joined_table_columns(
     return tables
 
 
-def requested_groups(fields: Any, prefix: str = "") -> list[list[str]]:
+def field_positions(groups: Sequence[Sequence[str]]) -> dict[str, int]:
     """
-    Paths named in the ``fields`` of ``values()``, in the order given. The
-    names of a set share one group, as a set has no order::
+    Position of each path named in the fields of ``values()`` or
+    ``fields()``, by the group naming it first (see ``requested_groups``);
+    the names of a set share one position.
 
-        requested_groups(fields=["title", {"author": {"name", "age"}}])
-        # -> [["title"], ["author__name", "author__age"]]
-
-    :param fields: field name, list, set or dict of fields
-    :type fields: Any
-    :param prefix: relation path of the nested fields, ending in ``__``
-    :type prefix: str
-    :return: groups of dunder paths, in the order of ``fields``
-    :rtype: list[list[str]]
-    """
-    if isinstance(fields, str):
-        return [[f"{prefix}{fields}"]]
-    if isinstance(fields, (set, frozenset)):
-        return [[f"{prefix}{name}" for name in fields]]
-    if not isinstance(fields, dict):
-        return [
-            group
-            for name in fields
-            for group in requested_groups(fields=name, prefix=prefix)
-        ]
-    groups: list[list[str]] = []
-    for name, nested in fields.items():
-        if isinstance(nested, (dict, set, frozenset, list, tuple)):
-            groups.extend(requested_groups(fields=nested, prefix=f"{prefix}{name}__"))
-        else:
-            groups.append([f"{prefix}{name}"])
-    return groups
-
-
-def field_positions(fields: Any) -> dict[str, int]:
-    """
-    Position of each path named in the ``fields`` of ``values()``; the
-    names of a set share one position.
-
-    :param fields: field name, list, set or dict of fields, None for all
-    :type fields: Any
-    :return: position by dunder path, empty when no fields are given
+    :param groups: groups of dunder paths, in the order they were named
+    :type groups: Sequence[Sequence[str]]
+    :return: position by dunder path, empty when no fields are named
     :rtype: dict[str, int]
     """
     positions: dict[str, int] = dict()
-    for position, group in enumerate(requested_groups(fields=fields) if fields else []):
+    for position, group in enumerate(groups):
         for path in group:
             positions.setdefault(path, position)
     return positions

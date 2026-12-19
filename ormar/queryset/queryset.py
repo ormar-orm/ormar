@@ -81,7 +81,9 @@ from ormar.queryset.utils import (
     get_or_create_with_retry,
     get_relationship_alias_model_and_str,
     normalize_slice,
+    requested_groups,
     to_many_relation_paths,
+    translate_pk_paths,
 )
 from ormar.queryset.values_columns import (
     extract_values,
@@ -1203,7 +1205,8 @@ class QuerySet(Generic[T]):
         With ``fields`` the keys come in the order of ``fields`` (a set has no
         order, so its fields come in model order); columns not named, like
         those of through models, come after them. Without ``fields`` the keys
-        come in model order.
+        follow the ``fields()`` calls of the queryset the same way, and come
+        in model order without them. ``pk`` names the primary key.
 
         To filter for given row use filter/exclude methods before values,
         to limit number of rows use limit/offset or paginate before values.
@@ -1223,6 +1226,8 @@ class QuerySet(Generic[T]):
         :param fields: field name or list of field names to extract from db
         :type fields:  Union[list, str, set, dict]
         """
+        if fields:
+            fields = translate_pk_paths(fields=fields, model_cls=self.model)
         queryset, annotation_names, model_columns = self._values_queryset(fields=fields)
         excludable = queryset._excludable.with_projection_exclusions(
             source_model=self.model,
@@ -1245,7 +1250,11 @@ class QuerySet(Generic[T]):
             exclude_through=exclude_through,
             column_names=list(rows[0].keys()) if model_columns else [],  # type: ignore
             annotation_names=annotation_names,
-            field_order=field_positions(fields=fields),
+            field_order=field_positions(
+                groups=requested_groups(fields=fields)
+                if fields
+                else self._excludable.include_groups
+            ),
         )
         result = extract_values(rows=rows, columns=columns, as_dict=_as_dict)
         names = columns.returned_names()
@@ -1308,7 +1317,8 @@ class QuerySet(Generic[T]):
         With ``fields`` the values come in the order of ``fields``, so they can be
         unpacked in that order (a set has no order, so its fields come in model
         order); columns not named, like those of through models, come after
-        them. Without ``fields`` the values come in model order::
+        them. Without ``fields`` the values follow the ``fields()`` calls of the
+        queryset the same way, and come in model order without them::
 
             await Book.objects.values_list(["pages", "title"])
             # -> [(100, "Ormar"), ...]
