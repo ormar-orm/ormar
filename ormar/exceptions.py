@@ -104,8 +104,9 @@ class IterateInterruptedError(AsyncOrmException):
 class TransactionInterruptedError(AsyncOrmException, exc.PendingRollbackError):
     """
     Raised by a statement or the commit of a transaction after one of its
-    statements was interrupted (cancelled, e.g. by a timeout the code caught):
-    its connection was closed, so the transaction was rolled back. A
+    statements was interrupted (cancelled, e.g. by a timeout the code caught)
+    or lost its connection: the connection was closed, so the transaction was
+    rolled back. A
     ``sqlalchemy.exc.PendingRollbackError``, which SQLAlchemy raises there.
     """
 

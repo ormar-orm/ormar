@@ -343,6 +343,7 @@ async with database.transaction():
 ## Interrupted statements
 
 A statement cancelled while it runs, e.g. by a timeout, closes the connection of its transaction.
+So does a statement that loses its connection.
 The database rolls the transaction back, so everything written in it is lost.
 When the code catches the cancellation and stays in the block, the next statement raises `TransactionInterruptedError`.
 So does the commit when the block exits, and a savepoint opened after it.
@@ -363,6 +364,9 @@ async with database.transaction():
 Leave the block and run the work again in a new transaction.
 `TransactionInterruptedError` is a `sqlalchemy.exc.PendingRollbackError`, the error SQLAlchemy raises there.
 A block left with an error, the cancellation itself included, rolls back as before.
+
+Tasks sharing the transaction, e.g. with `asyncio.gather()`, see this error only for statements they start after the interruption.
+A task whose statement already waits for the connection when another task's statement is cancelled gets the driver's error instead, e.g. `InterfaceError`.
 
 ## Transaction Context Management
 

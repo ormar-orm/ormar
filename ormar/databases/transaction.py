@@ -15,17 +15,18 @@ if TYPE_CHECKING:  # pragma: no cover
 
 
 INTERRUPTED = (
-    "A statement of this transaction was interrupted (cancelled or timed out), so "
-    "its connection was closed and the transaction was rolled back. Leave the "
-    "transaction block and run its work again in a new transaction."
+    "A statement of this transaction was interrupted (cancelled or timed out) or "
+    "lost its connection, so its connection was closed and the transaction was "
+    "rolled back. Leave the transaction block and run its work again in a new "
+    "transaction."
 )
 
 
 def ensure_usable(connection: AsyncConnection) -> None:
     """
     Raise ``TransactionInterruptedError`` for the connection of a transaction
-    one of whose statements was interrupted, which closed the connection and
-    rolled the transaction back::
+    one of whose statements was interrupted or lost the connection, which
+    closed the connection and rolled the transaction back::
 
         async with database.transaction():
             with contextlib.suppress(TimeoutError):

@@ -4,7 +4,7 @@
 
 ### 🐛 Fixes
 
-* After a statement inside a transaction was cancelled, e.g. by a `wait_for` timeout the code caught, the transaction's connection was closed and the transaction rolled back, but its next statements and the commit raised SQLAlchemy's `PendingRollbackError` asking to call `rollback()`, which the code cannot do. They now raise `TransactionInterruptedError` (still a `PendingRollbackError`), which says the transaction was rolled back and has to be run again; the commit at the end of the block rolls back and gives the connection back first. See [Interrupted statements](transactions.md#interrupted-statements).
+* After a statement inside a transaction was cancelled, e.g. by a `wait_for` timeout the code caught, or lost its connection, the transaction's connection was closed and the transaction rolled back, but its next statements and the commit raised SQLAlchemy's `PendingRollbackError` asking to call `rollback()`, which the code cannot do. They now raise `TransactionInterruptedError` (still a `PendingRollbackError`), which says the transaction was rolled back and has to be run again; the commit at the end of the block rolls back and gives the connection back first. See [Interrupted statements](transactions.md#interrupted-statements).
 
 ## 0.32.0
 
