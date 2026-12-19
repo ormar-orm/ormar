@@ -221,6 +221,53 @@ class FieldAccessor(Expression):
         """
         return self._select_operator(op="in", other=other)
 
+    def not_in(self, other: Any) -> FilterGroup:
+        """
+        works as sql `column NOT IN (<VALUE1>, <VALUE2>,...)`
+
+        :param other: values, or a queryset read as a subquery
+        :type other: Any
+        :return: FilterGroup for operator
+        :rtype: ormar.queryset.clause.FilterGroup
+        """
+        return self._select_operator(op="not_in", other=other)
+
+    def range(self, low: Any, high: Any) -> FilterGroup:  # noqa: A003
+        """
+        works as sql `column BETWEEN <LOW> AND <HIGH>`, both ends included
+
+        :param low: lower end
+        :type low: Any
+        :param high: upper end
+        :type high: Any
+        :return: FilterGroup for operator
+        :rtype: ormar.queryset.clause.FilterGroup
+        """
+        return self._select_operator(op="range", other=(low, high))
+
+    def regex(self, other: str) -> FilterGroup:
+        """
+        works as sql `column ~ <PATTERN>`, the regular expression of the
+        database matching part of the value
+
+        :param other: regular expression
+        :type other: str
+        :return: FilterGroup for operator
+        :rtype: ormar.queryset.clause.FilterGroup
+        """
+        return self._select_operator(op="regex", other=other)
+
+    def iregex(self, other: str) -> FilterGroup:
+        """
+        works as sql `column ~* <PATTERN>`, a regular expression ignoring case
+
+        :param other: regular expression
+        :type other: str
+        :return: FilterGroup for operator
+        :rtype: ormar.queryset.clause.FilterGroup
+        """
+        return self._select_operator(op="iregex", other=other)
+
     def iexact(self, other: Any) -> FilterGroup:
         """
         works as sql `lower(column) = lower(<VALUE>)`
