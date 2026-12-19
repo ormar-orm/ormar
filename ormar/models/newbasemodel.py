@@ -52,7 +52,6 @@ from ormar.models.helpers.rebuild import (
 from ormar.models.helpers.relations import (
     expand_reverse_relationship,
     reset_relation_caches,
-    verify_deferred_related_names,
 )
 from ormar.models.helpers.sqlalchemy import (
     populate_config_sqlalchemy_table_if_required,
@@ -1308,7 +1307,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                     field = cast(ormar.ManyToManyField, field)
                     field.create_default_through_model()
                 set_relation_pydantic_field(model=cast(type["Model"], cls), field=field)
-                verify_deferred_related_names(model_field=field)
                 expand_reverse_relationship(model_field=field)
                 update_column_definition(model=cls, field=field)
         populate_config_sqlalchemy_table_if_required(config=cls.ormar_config)
