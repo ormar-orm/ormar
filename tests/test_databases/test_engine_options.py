@@ -44,6 +44,7 @@ async def select_one(database: DatabaseConnection) -> Optional[Any]:
         (POSTGRES, {"poolclass": StaticPool}, False),
         (POSTGRES, {"poolclass": AsyncAdaptedQueuePool}, True),
         (POSTGRES, {"pool": object()}, False),
+        ("postgresql+nosuchdriver://user:pass@localhost/db", {}, True),
     ],
 )
 def test_has_pool_size(url: str, options: Dict[str, Any], sized: bool) -> None:
@@ -148,3 +149,24 @@ def test_pool_instance_keeps_its_own_reset() -> None:
     )
     assert database._settings.lazy_reset_adapter is None
     assert "pool_reset_on_return" not in database._settings.engine_options
+
+
+@pytest.mark.asyncio
+async def test_configure_native_execution() -> None:
+    database = DatabaseConnection(ASYNC_DATABASE_URL, min_connections=0)
+    database.configure(native_execution=False)
+    async with database:
+        assert database.native_backend is None
+        assert await select_one(database=database) == 1
+
+
+def test_configure_none_removes_an_option() -> None:
+    database = DatabaseConnection(POSTGRES, pool_size=3)
+    database.configure(pool_size=None)
+    assert "pool_size" not in database._options
+    assert database._settings.engine_options["pool_size"] == 10
+
+
+def test_database_of_a_dialect_not_installed_is_created() -> None:
+    database = DatabaseConnection("postgresql+nosuchdriver://user:pass@localhost/db")
+    assert database._settings.engine_options["pool_size"] == 10

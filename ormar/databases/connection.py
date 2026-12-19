@@ -105,12 +105,15 @@ class DatabaseConnection:
 
             database = DatabaseConnection(DATABASE_URL)  # models bind to it
             ...
-            database.configure(pool_size=2, connect_args={"timeout": 5})
+            database.configure(pool_size=2, max_overflow=2)
             await database.connect()
 
-        Options given again replace the earlier values.
+        Options given again replace the earlier values, and an option given
+        as ``None`` is removed, so its default applies again.
+        ``native_execution`` can be set here too.
 
-        :param options: engine and ormar options, as in the constructor
+        :param options: engine and ormar options, as in the constructor, and
+            ``native_execution``
         :type options: Any
         :raises RuntimeError: when the database is connected
         """
@@ -119,7 +122,14 @@ class DatabaseConnection:
                 "configure() takes effect when the engine is created: call it "
                 "before connect(), or disconnect() first"
             )
-        self._options.update(options)
+        native_execution = options.pop("native_execution", None)
+        if native_execution is not None:
+            self._native_execution = native_execution
+        for name, value in options.items():
+            if value is None:
+                self._options.pop(name, None)
+            else:
+                self._options[name] = value
         self._settings = self._resolve_settings()
 
     def _resolve_settings(self) -> EngineSettings:

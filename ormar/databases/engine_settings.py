@@ -6,6 +6,7 @@ created with, in one place, when it connects.
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Type, cast
 
+from sqlalchemy import exc
 from sqlalchemy.engine import make_url
 from sqlalchemy.engine.default import DefaultDialect
 from sqlalchemy.pool import QueuePool
@@ -156,6 +157,7 @@ def has_pool_size(url: str, options: Mapping[str, Any]) -> bool:
         has_pool_size(url="postgresql+asyncpg://...", options={})  # True
         has_pool_size(url="sqlite+aiosqlite://", options={})  # False (StaticPool)
         has_pool_size(url=..., options={"poolclass": NullPool})  # False
+        has_pool_size(url="postgresql+nosuchdriver://...", options={})  # True
 
     :param url: database URL
     :type url: str
@@ -169,6 +171,11 @@ def has_pool_size(url: str, options: Mapping[str, Any]) -> bool:
     pool_class = options.get("poolclass")
     if pool_class is None:
         parsed = make_url(url)
-        dialect_class = cast(Type[DefaultDialect], parsed.get_dialect())
+        try:
+            dialect_class = cast(Type[DefaultDialect], parsed.get_dialect())
+        except exc.NoSuchModuleError:
+            # a dialect that is not installed fails when connect() creates the
+            # engine, not when the database is created at import
+            return True
         pool_class = dialect_class.get_pool_class(url=parsed)
     return issubclass(pool_class, QueuePool)
