@@ -62,6 +62,20 @@ class Post(ormar.Model):
     categories = ormar.ManyToMany(Category, through=PostCategory)
 
 
+class Link(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kod_links")
+
+    code: str = ormar.String(max_length=10, primary_key=True)
+    weight: Optional[int] = ormar.Integer(nullable=True)
+
+
+class Doc(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kod_docs")
+
+    id: int = ormar.Integer(primary_key=True)
+    cats = ormar.ManyToMany(Category, through=Link, related_name="docs")
+
+
 create_test_database = init_tests(base_ormar_config)
 
 MEMBER = {"tenant_id": 1, "login": "alice"}
@@ -228,4 +242,20 @@ async def test_full_dump_links_a_new_owner_without_the_old_link_key() -> None:
             links = await PostCategory.objects.order_by("id").all()
             assert [link.sort_order for link in links] == [3, 3]
             assert links[0].id != links[1].id
+            assert (await Category.objects.get(id=1)).name == "news"
+
+
+@pytest.mark.asyncio
+async def test_through_model_with_its_own_key_is_linked_with_the_key() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await Category.objects.create(id=1, name="news", hits=5)
+
+            doc = await Doc(
+                id=10, cats=[{"id": 1, "link": {"code": "k1", "weight": 3}}]
+            ).save()
+            await doc.save_related(follow=True)
+
+            links = await Link.objects.all()
+            assert [(link.code, link.weight) for link in links] == [("k1", 3)]
             assert (await Category.objects.get(id=1)).name == "news"

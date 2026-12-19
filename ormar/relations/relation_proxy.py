@@ -1895,15 +1895,23 @@ class RelationProxy(Generic[T], list[T]):
         :param item: item of a many to many list
         :type item: Model
         :return: the fields of the through model the item carries, without
-            its primary key and its relations, for the through row
+            its generated primary key and its relations, for the through row
         :rtype: dict[str, Any]
         """
         through = getattr(item, self.relation.through.get_name(), None)
         if not through:
             return {}
+        # a generated key of the through row is left out, so a link of another
+        # owner dumped with it can't collide with it; a natural key is kept
+        through_fields = through.ormar_config.model_fields
         return through.model_dump(
             exclude={
-                *through.ormar_config.pk.fields,
+                *(
+                    name
+                    for name in through.ormar_config.pk.fields
+                    if through_fields[name].autoincrement
+                    or through_fields[name].has_default()
+                ),
                 *through.extract_related_names(),
             }
         )

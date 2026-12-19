@@ -684,7 +684,13 @@ A key field that is itself a foreign key can be given by its key, a dict of its 
 
 ```python
 widget = Widget(settings={"profile": {"member": {"tenant_id": 1, "login": "alice"}}})
-widget = Widget(settings={"profile": (1, "alice")})  # the same key-only Settings
+widget.settings.pk  # (1, "alice"), a key-only Settings
+widget = Widget(settings={"profile": (1, "alice")})
+widget.settings.pk  # (1, "alice"), the same key-only Settings
+await widget.save_related()  # writes no Settings row, its theme stays as stored
+
+widget = Widget(settings={"profile": (1, "alice"), "theme": "light"})
+await widget.save_related()  # a full Settings: UPDATE settings SET theme='light' ...
 ```
 
 A dict with other fields builds a full model, and `save_related()` writes all its columns.

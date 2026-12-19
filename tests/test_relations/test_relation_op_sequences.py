@@ -714,6 +714,38 @@ async def init_child_by_key(
     return []
 
 
+def through_dict_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(tag,)`` for every held tag, to be given to a new post as a
+        dict of its key and the values of the through model
+    :rtype: list[tuple]
+    """
+    return [(tag,) for tag in world.instances(model_cls=Tag)]
+
+
+async def init_m2m_through_dict(world: World, tag: Tag) -> list[ormar.Model]:
+    """
+    Build a new post in memory with a tag given as a dict of the tag's key and
+    the values of the through model, so the post gets a key-only tag holding
+    the through values.
+
+    :param world: world of the sequence
+    :type world: World
+    :param tag: tag whose key is given
+    :type tag: Tag
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    post = Post(
+        id=world.fresh_pk(model_cls=Post),
+        tags=[{"id": tag.id, POST_TAG.get_name(): {}}],
+    )
+    world.hold(models=[post])
+    return []
+
+
 async def create_child(
     world: World, model_name: str, field_name: str, parent: Optional[ormar.Model]
 ) -> list[ormar.Model]:
@@ -2026,6 +2058,12 @@ OPS = (
         name="construct_child_by_key",
         candidates=key_child_candidates,
         run=partial(init_child_by_key, constructed=True),
+        worlds=(MEMORY,),
+    ),
+    Op(
+        name="init_m2m_through_dict",
+        candidates=through_dict_candidates,
+        run=init_m2m_through_dict,
         worlds=(MEMORY,),
     ),
     Op(
