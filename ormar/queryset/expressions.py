@@ -62,6 +62,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
     NamedTuple,
@@ -79,7 +80,8 @@ from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.sql.elements import BinaryExpression, BindParameter, ColumnElement
 from sqlalchemy.sql.functions import Function as SQLFunction
 from sqlalchemy.sql.functions import GenericFunction, ReturnTypeFromArgs, coalesce
-from sqlalchemy.sql.selectable import Alias, Subquery
+from sqlalchemy.sql.selectable import Alias
+from sqlalchemy.sql.selectable import Subquery as DerivedTable
 from sqlalchemy.sql.visitors import InternalTraversal, replacement_traverse
 from sqlalchemy.types import JSON, Float, Integer, NullType, Numeric, TypeEngine
 from sqlalchemy.types import to_instance as type_instance
@@ -953,6 +955,100 @@ class Max(Aggregate):
     _sql_name = "max"
 
 
+class OuterRef(Expression):
+    """
+    Field of the query enclosing a subquery, by its path from that query's
+    model, in the filters of the queryset given to ``Exists`` or compared by
+    ``__in``::
+
+        Author.objects.filter(
+            ormar.Exists(Book.objects.filter(author=ormar.OuterRef("id")))
+        )
+        # -> WHERE EXISTS (SELECT ... FROM books AS books_1
+        #                  WHERE books_1.author = authors.id)
+
+    It refers to the query one level up; a field of a related model of that
+    query is joined there (``OuterRef("publisher__country")``).
+    """
+
+    def __init__(self, path: str) -> None:
+        """
+        :param path: field name, prefixed by its relation path if any
+        :type path: str
+        """
+        self._path = path
+
+
+class Subquery(Expression):
+    """
+    A queryset read inside another query: the value of an ``__in`` filter
+    given a queryset (``filter(author__in=Author.objects.filter(...))``) or
+    the subquery of ``Exists``. It selects one column of the queryset's
+    model: ``column``, else the one field ``fields()`` narrows it to, else
+    the primary key.
+
+    Resolved per query (see ``resolve_subquery``) like an aggregate: its
+    filter actions are bound with the prefix ``{slot}_s{number}_`` and its
+    ``OuterRef`` fields are resolved from the enclosing query's model.
+    """
+
+    def __init__(self, queryset: Any, column: Optional[str] = None) -> None:
+        """
+        :param queryset: the read queryset
+        :type queryset: QuerySet
+        :param column: database name of the selected column, None to pick it
+            from ``fields()`` or the primary key
+        :type column: Optional[str]
+        """
+        self._queryset = queryset
+        self._column = column
+        # set on the copies resolved for a query (see ``resolve_subquery``)
+        self.number = 0
+        self.actions: list["FilterAction"] = []
+        self.outer_columns: dict[str, "SelectAction"] = {}
+        self.outer_model: Optional[type["Model"]] = None
+
+    def slot_prefix(self, slot: str) -> str:
+        """
+        :param slot: slot name of the expression
+        :type slot: str
+        :return: prefix of the slot names of the filter values,
+            ``{slot}_s{number}_``
+        :rtype: str
+        """
+        return f"{slot}_s{self.number}_"
+
+
+class OuterColumn(ColumnElement[Any]):
+    """
+    Placeholder of an ``OuterRef`` in the SQL of a subquery, replaced by the
+    column of the enclosing query once the subquery is put into it (see
+    ``subquery_clause``).
+    """
+
+    inherit_cache = True
+    _traverse_internals = [("path", InternalTraversal.dp_string)]
+
+    def __init__(self, path: str) -> None:
+        """
+        :param path: path of the ``OuterRef``
+        :type path: str
+        """
+        self.path = path
+        self.type = NullType()
+
+
+@compiles(OuterColumn)
+def compile_outer_column(
+    element: OuterColumn, compiler: SQLCompiler, **kwargs: Any
+) -> str:
+    """An ``OuterRef`` left in a statement has no enclosing query."""
+    raise QueryDefinitionError(
+        f"OuterRef('{element.path}') reads the query enclosing a subquery: use it "
+        f"in the filters of a queryset given to Exists() or to an __in filter"
+    )
+
+
 def is_null_case(node: Any) -> bool:
     """
     :param node: expression node
@@ -966,7 +1062,8 @@ def is_null_case(node: Any) -> bool:
 def fields_read(node: Any) -> list[str]:
     """
     Return the model's own fields an expression reads by ``F``, the fields its
-    ``When`` conditions filter and read included, for the check that an
+    ``When`` conditions filter and read included (update values take no
+    subqueries), for the check that an
     update reads no column it sets. ``Inserted`` fields and fields of related
     models are not columns of the updated row.
 
@@ -1007,7 +1104,8 @@ def expression_aggregates(
         for action in holder.actions:
             for value in (getattr(action, "lhs", None), action.filter_value):
                 yield from expression_aggregates(
-                    node=value, nested=nested or isinstance(holder, Aggregate)
+                    node=value,
+                    nested=nested or isinstance(holder, (Aggregate, Subquery)),
                 )
 
 
@@ -1211,9 +1309,9 @@ SQL_FUNCTIONS: dict[str, Callable[..., Any]] = {
 
 def expression_leaves(node: Any) -> Iterator[Any]:
     """
-    Yield the fields (``F``, ``Inserted``, ``JsonPath``) and literals of an
-    expression, left to right; ``Random()`` and aggregates, which read
-    related models only, are neither.
+    Yield the fields (``F``, ``Inserted``, ``JsonPath``, ``OuterRef``) and
+    literals of an expression, left to right; ``Random()``, aggregates and
+    subqueries, which read other rows only, are neither.
 
     :param node: expression node
     :type node: Any
@@ -1230,7 +1328,7 @@ def expression_leaves(node: Any) -> Iterator[Any]:
         for value in node._values():
             if not is_sql_constant(value=value):
                 yield from expression_leaves(node=value)
-    elif not isinstance(node, (Random, Aggregate)):
+    elif not isinstance(node, (Random, Aggregate, Subquery)):
         yield node
 
 
@@ -1257,20 +1355,20 @@ def expression_whens(node: Any) -> Iterator[When]:
         yield from expression_whens(node=node._default)
 
 
-def condition_holders(node: Any) -> Iterator[Union[When, Aggregate]]:
+def condition_holders(node: Any) -> Iterator[Union[When, Aggregate, Subquery]]:
     """
-    Yield the ``When`` branches and aggregates of an expression, the ones in
-    the values of its ``Case`` branches included, each numbered to name the
+    Yield the ``When`` branches, aggregates and subqueries of an expression,
+    the ones in the values of its ``Case`` branches included, each numbered to name the
     slots of its condition (see ``resolve_expression``). Not the ones in
     ``When`` conditions or in the filters of aggregates, which are bound with
     the filter actions holding them.
 
     :param node: expression node or a value
     :type node: Any
-    :return: branches and aggregates
-    :rtype: Iterator[Union[When, Aggregate]]
+    :return: branches, aggregates and subqueries
+    :rtype: Iterator[Union[When, Aggregate, Subquery]]
     """
-    if isinstance(node, Aggregate):
+    if isinstance(node, (Aggregate, Subquery)):
         yield node
     elif isinstance(node, Combined):
         yield from condition_holders(node=node._left)
@@ -1403,14 +1501,37 @@ def expression_key(node: Any) -> Any:
             if node.condition is not None
             else None,
         )
+    if isinstance(node, Subquery):
+        return subquery_key(node=node)
     if isinstance(node, Random):
         return ("random",)
+    if isinstance(node, OuterRef):
+        return ("outer", node._path)
     if isinstance(node, Inserted):
         return ("inserted", node._path)
     if isinstance(node, JsonPath):
         key_types = tuple(type(key) for key in node._keys)
         return ("json", node._path, key_types, node._cast_name)
     return ("f", node._path) if isinstance(node, F) else type(node)
+
+
+def subquery_key(node: Subquery) -> Any:
+    """
+    :param node: resolved subquery
+    :type node: Subquery
+    :return: the shape of its select: model, selected column, the cache keys
+        of its filter and exclude clauses (see ``clauses_cache_key``)
+    :rtype: Any
+    """
+    queryset = node._queryset
+    cache_keys = ormar.queryset.templates.clauses_cache_key
+    return (
+        "subquery",
+        queryset.model,
+        node._column,
+        cache_keys(clauses=queryset.filter_clauses),
+        cache_keys(clauses=queryset.exclude_clauses),
+    )
 
 
 def case_value_key(value: Any) -> Any:
@@ -1458,7 +1579,7 @@ def expression_literals(node: Any) -> list[Any]:
     return [
         leaf._index() if isinstance(leaf, JsonPath) else leaf
         for leaf in expression_leaves(node=node)
-        if not isinstance(leaf, (F, Inserted))
+        if not isinstance(leaf, (F, Inserted, OuterRef))
     ]
 
 
@@ -1522,6 +1643,10 @@ def expression_clause(
         return RandomFloat()
     if isinstance(node, Aggregate):
         return aggregate_clause(node=node, slot=slot)
+    if isinstance(node, Subquery):
+        return subquery_clause(node=node, slot=slot)
+    if isinstance(node, OuterRef):
+        return OuterColumn(path=node._path)
     index = index or itertools.count()
     if isinstance(node, JsonPath):
         return json_path_clause(
@@ -1724,11 +1849,11 @@ def case_clause(
 
 
 def condition_binder(
-    holder: Union[When, Aggregate], slot: Optional[str]
+    holder: Union[When, Aggregate, Subquery], slot: Optional[str]
 ) -> Optional["SlotBinder"]:
     """
-    :param holder: resolved branch or aggregate
-    :type holder: Union[When, Aggregate]
+    :param holder: resolved branch, aggregate or subquery
+    :type holder: Union[When, Aggregate, Subquery]
     :param slot: slot name of a statement template, if built for one
     :type slot: Optional[str]
     :return: binder naming the values of the holder's condition
@@ -1888,7 +2013,7 @@ class AggregateTables:
             by a nested aggregate, is kept as it is
         :rtype: Any
         """
-        if isinstance(element, Subquery):  # pragma: no cover
+        if isinstance(element, DerivedTable):  # pragma: no cover
             return element
         if isinstance(element, sqlalchemy.Column):
             table = self.replacement(table=element.table)
@@ -1936,10 +2061,29 @@ def aggregate_from(node: Aggregate) -> tuple[Any, Any]:
     paths = [path for action in node.actions for path in action.path_actions()]
     if source.target is not None:
         paths.append(source.target)
+    return paths_joined(select_from=select_from, model=source.root, paths=paths), (
+        correlated
+    )
+
+
+def paths_joined(
+    select_from: Any, model: type["Model"], paths: Iterable["QueryAction"]
+) -> Any:
+    """
+    :param select_from: table of ``model``, or a join starting with it
+    :type select_from: Any
+    :param model: model the paths start from
+    :type model: type[Model]
+    :param paths: actions each resolving a path of foreign keys
+    :type paths: Iterable[QueryAction]
+    :return: ``select_from`` outer joined with the tables of every path once,
+        aliased like in a select of ``model``
+    :rtype: Any
+    """
     joined: set[str] = set()
     for path in paths:
         joins = ormar.queryset.write_statements.forward_joins(
-            model=source.root, path=path.related_parts
+            model=model, path=path.related_parts
         )
         for alias, join in joins.items():
             if alias not in joined:
@@ -1949,7 +2093,109 @@ def aggregate_from(node: Aggregate) -> tuple[Any, Any]:
                     right=join.table,
                     onclause=sqlalchemy.and_(*join.conditions),
                 )
-    return select_from, correlated
+    return select_from
+
+
+class SubqueryTables(AggregateTables):
+    """
+    Replaces every table of a subquery by an alias of its own, so none is
+    one of the enclosing query (a model read in a subquery of itself, or a
+    relation joined in both); where a statement may not read the table it
+    writes in a subquery (MySQL error 1093), the tables of the enclosing
+    query's model by a derived table of it instead (see ``AggregateTables``).
+    """
+
+    def replacement(self, table: Any) -> Any:
+        """
+        :param table: table or alias read by the subquery
+        :type table: Any
+        :return: its replacement, the same one for every reference, None for
+            other elements
+        :rtype: Any
+        """
+        if not isinstance(table, sqlalchemy.Table) and not (
+            isinstance(table, Alias) and isinstance(table.element, sqlalchemy.Table)
+        ):
+            return None
+        if table not in self.replaced:
+            derived = self.derived and (
+                table is self.parent
+                or (isinstance(table, Alias) and table.element is self.parent)
+            )
+            self.replaced[table] = (
+                super().replacement(table=table)
+                if derived
+                else (table.element if isinstance(table, Alias) else table).alias()
+            )
+        return self.replaced[table]
+
+
+def subquery_clause(node: Subquery, slot: Optional[str]) -> Any:
+    """
+    Build the select of a resolved subquery (see ``resolve_subquery``)::
+
+        Book.objects.filter(author=OuterRef("id"), title__startswith="A")
+        # -> SELECT books_1.id FROM books AS books_1
+        #    WHERE books_1.author = authors.id AND books_1.title LIKE :p
+
+    The selected column is read from the queryset's model, the tables of its
+    filters are joined through foreign keys and its filter values named by a
+    ``SlotBinder`` with the prefix ``{slot}_s{number}_``. Every table is then
+    replaced (see ``SubqueryTables``) and each ``OuterRef`` by the column of
+    the enclosing query, which the select is correlated with.
+
+    :param node: resolved subquery
+    :type node: Subquery
+    :param slot: slot name of a statement template, if built for one
+    :type slot: Optional[str]
+    :return: SQL select of one column
+    :rtype: Any
+    """
+    queryset = node._queryset
+    model = queryset.model
+    table = model.ormar_config.table
+    binder = condition_binder(holder=node, slot=slot)
+    select_from = paths_joined(
+        select_from=table,
+        model=model,
+        paths=[path for action in node.actions for path in action.path_actions()],
+    )
+    subquery: Any = sqlalchemy.select(table.c[node._column]).select_from(select_from)
+    filter_query = ormar.queryset.queries.FilterQuery
+    subquery = filter_query(
+        filter_clauses=queryset.filter_clauses, binder=binder
+    ).apply(expr=subquery)
+    subquery = filter_query(
+        filter_clauses=queryset.exclude_clauses, exclude=True, binder=binder
+    ).apply(expr=subquery)
+    outer_config = cast(type["Model"], node.outer_model).ormar_config
+    tables = SubqueryTables(
+        root=None,
+        parent=outer_config.table,
+        derived=not outer_config.database.rules.subquery_reads_written_table,
+    )
+    subquery = replacement_traverse(obj=subquery, opts={}, replace=tables.replace)
+    if not node.outer_columns:
+        return subquery.correlate(None)
+    outer_columns = node.outer_columns
+
+    def outer_column(element: Any, **kwargs: Any) -> Any:
+        """
+        :param element: element of the subquery
+        :type element: Any
+        :param kwargs: options of the traversal
+        :type kwargs: Any
+        :return: the enclosing query's column of an ``OuterRef``, else None
+        :rtype: Any
+        """
+        if isinstance(element, OuterColumn):
+            return outer_columns[element.path].aliased_column
+        return None
+
+    subquery = replacement_traverse(obj=subquery, opts={}, replace=outer_column)
+    return subquery.correlate(
+        *{column.aliased_table for column in outer_columns.values()}
+    )
 
 
 def operand_clauses(
