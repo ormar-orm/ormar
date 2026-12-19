@@ -111,6 +111,16 @@ async def create_multiple_authors_with_books():
     Outside a transaction they run on other connections and commit at once.
     See [iterate](queries/read.md#iterate).
 
+!!!warning
+    With `asyncpg` and `native_execution=False`, tasks sharing a transaction must not
+    run statements while an `iterate()` of the transaction streams, e.g.
+    `asyncio.gather()` of two `iterate()` loops, or of a loop and a `count()`.
+    SQLAlchemy reads the rows of a stream without holding the connection, so asyncpg
+    raises `InterfaceError: another operation is in progress`.
+    Statements in the loop body of the same task are fine.
+    With native execution, the default, the stream holds the connection only while
+    it fetches a batch, and the statements of other tasks run between the batches.
+
 ## Force Rollback for Testing
 
 Transactions can be extremely useful during testing when you can apply force rollback
