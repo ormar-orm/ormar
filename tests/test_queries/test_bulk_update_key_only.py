@@ -140,3 +140,15 @@ async def test_bulk_update_of_a_key_only_model_writes_its_on_update_field():
 
             loaded = await Gauge.objects.get(id=1)
             assert (loaded.level, loaded.revision) == (3, 7)
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_keeps_the_passed_columns_list():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await Gauge.objects.create(id=1, level=3)
+            columns = ["level"]
+
+            await Gauge.objects.bulk_update([Gauge(id=1, level=4)], columns=columns)
+
+            assert columns == ["level"]
