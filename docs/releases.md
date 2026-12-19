@@ -1,5 +1,27 @@
 # Release notes
 
+## 0.38.0
+
+### 🆕 Features
+
+* **`order_by()` on expressions and raw SQL** ([#566](https://github.com/ormar-orm/ormar/issues/566))
+
+    `order_by()` takes expressions (`F`, `Func`, `Case`, arithmetic and aggregates of related rows), descending with `.desc()` and with `nulls_ordering`, and raw `sqlalchemy.text()`. An expression is computed like an annotation that is not returned. See [ordering by expressions](queries/filter-and-sort.md#ordering-by-expressions).
+
+    ```python
+    await Author.objects.order_by(ormar.Count("books").desc()).limit(10).all()
+    ```
+
+    A raw `text()` order raises `QueryDefinitionError` where the main models are limited in a subquery: `select_related()` with `limit()`, `first()`, `last()`, `get()` or `get_or_none()`. Order by an expression there.
+
+* **`sql()` and `explain()`**
+
+    `sql()` returns the select of the queryset compiled for its database with the values written in; `await explain()` returns the rows of the database's `EXPLAIN` of it. See [sql](queries/read.md#sql) and [explain](queries/read.md#explain).
+
+### 🐛 Fixes
+
+* `nulls_ordering` of `order_by()` is kept when `select_related()` with `limit()` orders the main models in a subquery; on SQLite and MySQL the limited models ignored it.
+
 ## 0.32.0
 
 ### ✨ Breaking changes

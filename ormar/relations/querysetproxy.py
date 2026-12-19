@@ -1137,6 +1137,30 @@ class QuerysetProxy(Generic[T]):
             relation=self.relation, type_=self.type_, to=self.to, qryset=queryset
         )
 
+    def sql(self) -> str:
+        """
+        Return the SQL of the select reading the related models, see
+        ``QuerySet.sql()``.
+
+        Actual call delegated to QuerySet.
+
+        :return: SQL of the select
+        :rtype: str
+        """
+        return self.queryset.sql()
+
+    async def explain(self) -> list[dict[str, Any]]:
+        """
+        Return the plan of the select reading the related models, see
+        ``QuerySet.explain()``.
+
+        Actual call delegated to QuerySet.
+
+        :return: rows of the plan
+        :rtype: list[dict[str, Any]]
+        """
+        return await self.queryset.explain()
+
     def order_by(
         self, columns: Union[list, str, "OrderAction", "RandomOrder", "Random"]
     ) -> "QuerysetProxy[T]":

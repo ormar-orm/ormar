@@ -342,6 +342,8 @@ class DialectRules:
     #: an open read blocks writes of other connections, so ``iterate()``
     #: outside a transaction reads all rows before it yields the first one
     buffered_iterate: ClassVar[bool] = False
+    #: keyword showing the plan of a statement, see ``QuerySet.explain``
+    explain_prefix: ClassVar[str] = "EXPLAIN"
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -488,6 +490,7 @@ class SqliteRules(DialectRules):
     explicit_begin = True
     subquery_reads_updated_rows = True
     buffered_iterate = True
+    explain_prefix = "EXPLAIN QUERY PLAN"
     # RETURNING came with SQLite 3.35, aiosqlite runs the stdlib sqlite3
     update_returning = sqlite3.sqlite_version_info >= (3, 35)
 
