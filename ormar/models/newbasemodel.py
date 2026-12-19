@@ -574,8 +574,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         if name != "pk" and current == previous and self.pk is not None:
             return
         key_changed = prev_hash is not None and self._rehash(prev_hash=prev_hash)
-        # a model without registered relations holds no children
-        if (key_changed or current != previous) and self._orm._relations:
+        if key_changed or current != previous:
             self._orm.refresh_children_keys()
 
     def _rehash(self, prev_hash: int) -> bool:

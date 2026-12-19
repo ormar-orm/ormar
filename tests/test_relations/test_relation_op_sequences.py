@@ -2254,6 +2254,51 @@ REGRESSION_TRAILS = {
             ),
         ],
     ),
+    # a child taken out of its parent's list by hand missed the parent's new
+    # primary key, and listing it again kept the old one: once the parent was
+    # dropped, the child read a key-only parent of the old key
+    "relisted_child_keeps_the_new_key_of_its_dropped_parent": (
+        MEMORY,
+        [
+            Step(
+                op_name="assign_list",
+                args=(
+                    Ref(model_name="Album", pk=3, twin=0),
+                    "tracks",
+                    (
+                        Ref(model_name="Track", pk=2, twin=0),
+                        Ref(model_name="Track", pk=4, twin=0),
+                    ),
+                ),
+            ),
+            Step(
+                op_name="del_first",
+                args=(
+                    Ref(model_name="Album", pk=3, twin=0),
+                    "tracks",
+                    "del_first",
+                    None,
+                ),
+            ),
+            Step(
+                op_name="change_pk_plain", args=(Ref(model_name="Album", pk=3, twin=0),)
+            ),
+            Step(
+                op_name="assign_list_move",
+                args=(
+                    Ref(model_name="Album", pk=101, twin=0),
+                    "tracks",
+                    (
+                        Ref(model_name="Track", pk=4, twin=0),
+                        Ref(model_name="Track", pk=2, twin=0),
+                    ),
+                ),
+            ),
+            Step(
+                op_name="drop_parent", args=(Ref(model_name="Album", pk=101, twin=0),)
+            ),
+        ],
+    ),
 }
 """
 Minimal trails, replayed step by step with all their operations, disabled ones
