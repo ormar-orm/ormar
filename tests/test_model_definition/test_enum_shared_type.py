@@ -119,6 +119,52 @@ def test_one_type_name_with_other_values_in_two_tables_raises():
     assert list(metadata.tables) == ["enum_shared_one"]
 
 
+class SharedSize(str, Enum):
+    SMALL = "s"
+    BIG = "b"
+
+
+def test_a_failed_model_registers_none_of_its_types():
+    metadata = sqlalchemy.MetaData()
+
+    class One(ormar.Model):
+        ormar_config = base_ormar_config.copy(
+            metadata=metadata, tablename="enum_shared_first"
+        )
+
+        id: int = ormar.Integer(primary_key=True)
+        color: SharedColor = ormar.Enum(enum_class=SharedColor)
+
+    with pytest.raises(ModelDefinitionError, match="enum_shared_second.color"):
+
+        class Two(ormar.Model):
+            ormar_config = base_ormar_config.copy(
+                metadata=metadata, tablename="enum_shared_second"
+            )
+
+            id: int = ormar.Integer(primary_key=True)
+            size: SharedSize = ormar.Enum(enum_class=SharedSize)
+            color: SharedColor = ormar.Enum(enum_class=SharedColor, store_values=True)
+
+    class TwoFixed(ormar.Model):
+        ormar_config = base_ormar_config.copy(
+            metadata=metadata, tablename="enum_shared_second"
+        )
+
+        id: int = ormar.Integer(primary_key=True)
+        size: SharedSize = ormar.Enum(enum_class=SharedSize, store_values=True)
+        color: SharedColor = ormar.Enum(
+            enum_class=SharedColor, store_values=True, enum_name="color_values"
+        )
+
+    assert sorted(metadata.tables) == ["enum_shared_first", "enum_shared_second"]
+    assert sorted(name for _, name in metadata.info["ormar_enum_types"]) == [
+        "color_values",
+        "sharedcolor",
+        "sharedsize",
+    ]
+
+
 @pytest.mark.parametrize(
     "second",
     [

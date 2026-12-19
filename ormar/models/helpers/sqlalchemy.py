@@ -550,6 +550,8 @@ def populate_config_sqlalchemy_table_if_required(config: "OrmarConfig") -> None:
         config=config
     ):
         set_constraint_names(config=config)
+        if not config.view:
+            register_enum_types(config=config)
         # a view gets its own metadata so create_all and Alembic leave it alone
         table = sqlalchemy.Table(
             config.tablename,
@@ -571,39 +573,44 @@ def populate_config_sqlalchemy_table_if_required(config: "OrmarConfig") -> None:
             schema=config.schema,
             comment=config.comment,
         )
-        register_enum_types(table=table)
         config.table = table
 
 
-def register_enum_types(table: sqlalchemy.Table) -> None:
+def register_enum_types(config: "OrmarConfig") -> None:
     """
-    Registers the database enum types of the table's columns in its metadata
+    Registers the database enum types of the model's columns in its metadata
     and checks that columns sharing a type name share its values. On
     PostgreSQL such columns share one type, so the values of the column
     created first would reject the values of the other one, e.g. one enum
     class stored by member names in one column and by values in another.
+    Runs before the table is built and registers nothing when a type clashes,
+    so a failed model leaves no trace.
 
-    :raises ModelDefinitionError: if a type name is taken with other values,
-        the table is taken out of its metadata then
-    :param table: table just added to its metadata
-    :type table: sqlalchemy.Table
+    :raises ModelDefinitionError: if a type name is taken with other values
+    :param config: OrmarConfig of the model whose table is about to be built
+    :type config: OrmarConfig
     """
-    registered = table.metadata.info.setdefault(ENUM_TYPES_KEY, {})
-    for column in table.columns:
+    registered = config.metadata.info.setdefault(ENUM_TYPES_KEY, {})
+    table_schema = config.schema or config.metadata.schema
+    found: dict[tuple[Optional[str], str], tuple[tuple[str, ...], str]] = {}
+    for column in config.columns:
         column_type = column.type
         if not isinstance(column_type, sqlalchemy.Enum) or not column_type.native_enum:
             continue
-        key = (column_type.schema, column_type.name)
-        owner = f"{table.name}.{column.name}"
-        taken = registered.setdefault(key, (tuple(column_type.enums), owner))
-        if taken[0] != tuple(column_type.enums):
-            table.metadata.remove(table)
+        schema = table_schema if column_type.inherit_schema else column_type.schema
+        key = (schema, cast(str, column_type.name))
+        labels = tuple(column_type.enums)
+        owner = f"{config.tablename}.{column.name}"
+        taken = registered.get(key) or found.setdefault(key, (labels, owner))
+        if taken[0] != labels:
             raise ormar.ModelDefinitionError(
                 f"Columns {taken[1]} and {owner} use the database enum type "
                 f"{column_type.name!r} with different values ({list(taken[0])} "
-                f"and {column_type.enums}). Pass enum_name= to ormar.Enum to give "
+                f"and {list(labels)}). Pass enum_name= to ormar.Enum to give "
                 "one of them its own type."
             )
+    for key, entry in found.items():
+        registered.setdefault(key, entry)
 
 
 def index_name_fragment(expression: Any) -> str:
