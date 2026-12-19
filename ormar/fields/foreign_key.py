@@ -756,8 +756,11 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             return (self.get_alias(),)
         return self.link.source_columns()
 
-    def construct_table_constraints(self) -> list:
+    def construct_table_constraints(self, table_name: str) -> list:
         """
+        :param table_name: name of the table of the field, unused as the
+            foreign key constraints are named by their own rules
+        :type table_name: str
         :return: the table-level items of a foreign key of several columns:
             its ``FOREIGN KEY (a, b) REFERENCES t (x, y)``, and a composite
             unique constraint / index when the field is unique / indexed;

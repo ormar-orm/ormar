@@ -4,6 +4,8 @@
 
 ### ✨ Breaking changes
 
+* A `Literal` annotation on a `String`, `Text` or integer field whose values do not fit it (e.g. `x: Literal[1] = ormar.String(max_length=5)`, `Literal[True]` on an `Integer`, or a value longer than `max_length`) raises `ModelDefinitionError`; it was silently replaced with the field type. Fix the annotation or the field. A `Literal` on other field types (`Boolean`, `Float`, `Enum`, dates, `JSON`, ...) is still ignored.
+* The `CHECK` constraints ormar adds to columns have names: `ck_<table>_<column>_in` for `Literal` fields and int enums stored by value, `ck_<table>_<column>_unsigned` for unsigned integers. The names are final: a `ck` naming convention on the metadata does not reformat them (before, such a convention raised `InvalidRequestError` at definition for unsigned and int enum fields), and names longer than the database's identifier limit are truncated with a hash suffix. Existing databases keep the names the database gave those checks (e.g. `thing_u_check` on PostgreSQL), so a later `op.drop_constraint(...)` has to use the old name; Alembic does not compare `CHECK` constraints.
 * **Fields with a literal default are NOT NULL** (announced in 0.31.0)
 
     `not_null_defaults` now defaults to `True`. A field with a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a `String` field) and no explicit `nullable` gets a `NOT NULL DEFAULT ...` column and a non-`Optional` pydantic type. `None` is rejected on init, on assignment and in FastAPI requests, and the OpenAPI schema of the field is no longer nullable. Alembic autogenerate emits `alter_column(..., nullable=False)` for existing columns: backfill their `NULL`s first, see [NOT NULL literal defaults](models/migrations.md#not-null-literal-defaults-not_null_defaults). Keep the old behaviour with `nullable=True` on the field or `not_null_defaults=False` in `OrmarConfig`; an explicit `not_null_defaults=None` now means `True`. The 0.31 `DeprecationWarning` is no longer emitted; `OrmarDefaultChangeSince031` stays importable.
@@ -45,12 +47,17 @@
 
 ### 🆕 Features
 
+* **`Literal` annotations are kept and checked in the database** ([#1579](https://github.com/ormar-orm/ormar/issues/1579))
+
+    `mode: Literal["user", "admin"] = ormar.String(max_length=10)` validates the value against the literals and adds `CHECK (mode IN ('user', 'admin'))` to the column; a `Literal` of ints works on `Integer`, `SmallInteger` and `BigInteger`, and `Optional[Literal[...]]` on nullable fields. The annotation used to be silently replaced with `str`. The OpenAPI schema lists the values as an `enum`, and mypy accepts the annotation (the field stubs return the annotated type). Alembic autogenerate does not detect `CHECK` changes, see [Literal values](fields/field-types.md#literal-values). Thanks to @MaximSrour for the request and the first version in #1580.
+
 * **Warning when an annotation disagrees with the field's nullability**
 
     The annotation of a field does not decide if it is nullable, the field parameters do. A model whose fields are annotated `Optional[T]` / `T | None` but are `NOT NULL`, or annotated `T` but are nullable (e.g. `author: Author = ormar.ForeignKey(Author)`, or a callable default without `nullable=False`), now emits one `OrmarAnnotationNullabilityWarning` (a `UserWarning`, exported from `ormar`) listing them. Nothing else changes. Make them agree by changing the annotation or by passing `nullable=`; a field whose only default is a `server_default` is not reported. Projects that run with `filterwarnings = error` (e.g. in pytest) fail at import for such models until the annotations agree or the warning is filtered. See [the annotation does not set nullability](fields/common-parameters.md#the-annotation-does-not-set-nullability).
 
 ### 🐛 Fixes
 
+* A field with `overwrite_pydantic_type` and `nullable=True` accepts `None`: the overwritten type was not made `Optional`, so `None` raised `ValidationError` (also after a dump and init).
 * An encrypted field with `nullable=True, sql_nullable=False` gets a `NOT NULL` column; the column used `nullable` and ignored `sql_nullable`.
 * `load_all(exclude=...)` with an excluded field of a related model that is not nullable, e.g. a literal default under `not_null_defaults=True`, no longer raises `ValidationError`. The related models are attached as the query loaded them instead of being dumped and validated again, so the excluded field reads `None`, as with `exclude_fields()`.
 
