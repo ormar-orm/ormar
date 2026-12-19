@@ -160,3 +160,34 @@ async def test_concurrent_connects_open_one_pool() -> None:
         assert pool_of(engine=database.engine).checkedin() == POOL_SIZE
     finally:
         await database.disconnect()
+
+
+def test_connect_lock_works_in_each_event_loop() -> None:
+    database = DatabaseConnection(ASYNC_DATABASE_URL, pool_size=POOL_SIZE)
+
+    async def contended_connect() -> bool:
+        await asyncio.gather(database.connect(), database.connect())
+        connected = database.is_connected
+        await database.disconnect()
+        return connected
+
+    assert [asyncio.run(contended_connect()) for _ in range(2)] == [True, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force_rollback", [False, True])
+async def test_disconnect_waits_for_a_running_connect(force_rollback: bool) -> None:
+    database = DatabaseConnection(
+        ASYNC_DATABASE_URL, pool_size=POOL_SIZE, force_rollback=force_rollback
+    )
+    engines: List[AsyncEngine] = []
+
+    async def connect() -> None:
+        await database.connect()
+        engines.append(database.engine)
+
+    await asyncio.gather(connect(), database.disconnect())
+    assert not database.is_connected
+    (engine,) = engines
+    assert pool_of(engine=engine).checkedin() == 0
+    assert pool_of(engine=engine).checkedout() == 0

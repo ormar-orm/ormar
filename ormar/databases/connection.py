@@ -92,7 +92,8 @@ class DatabaseConnection:
             backend_name=make_url(url).get_backend_name()
         )
         self._global_transaction: Optional[Transaction] = None
-        self._connect_lock = asyncio.Lock()
+        self._connect_lock: Optional[asyncio.Lock] = None
+        self._connect_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._native_execution = native_execution
         self.native_backend: Optional[NativeBackend] = None
         self._settings = self._resolve_settings()
@@ -159,7 +160,7 @@ class DatabaseConnection:
         the error is raised, so a retry connects again.
         """
         # a second connect() while the first one opens the pool waits for it
-        async with self._connect_lock:
+        async with self._lock_for_running_loop():
             if self._engine is None:
                 try:
                     await self._create_engines()
@@ -272,14 +273,32 @@ class DatabaseConnection:
         Disconnect from the database and dispose of the engine.
         In case of force_rollback, also roll back the global transaction.
         """
-        if self._engine is not None:
-            try:
-                if self._settings.force_rollback:
-                    assert self._global_transaction is not None
-                    await self._global_transaction.__aexit__()
-            finally:
-                # also when the rollback fails, so connect() starts over
-                await self._dispose_shielded(engines=self._forget_engines())
+        # waits for a connect() that is opening the pool
+        async with self._lock_for_running_loop():
+            if self._engine is not None:
+                try:
+                    if self._settings.force_rollback:
+                        assert self._global_transaction is not None
+                        await self._global_transaction.__aexit__()
+                finally:
+                    # also when the rollback fails, so connect() starts over
+                    await self._dispose_shielded(engines=self._forget_engines())
+
+    def _lock_for_running_loop(self) -> asyncio.Lock:
+        """
+        Return the lock ``connect()`` and ``disconnect()`` run under, one per
+        event loop: an asyncio lock used in one loop fails in another, and a
+        database created at import is often used by several (``asyncio.run``
+        called again, a loop per test).
+
+        :return: lock of the running event loop
+        :rtype: asyncio.Lock
+        """
+        loop = asyncio.get_running_loop()
+        if self._connect_lock is None or self._connect_lock_loop is not loop:
+            self._connect_lock = asyncio.Lock()
+            self._connect_lock_loop = loop
+        return self._connect_lock
 
     def _forget_engines(self) -> List[AsyncEngine]:
         """
