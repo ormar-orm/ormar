@@ -10,7 +10,7 @@
 
 * **`avg()` and `ormar.Avg` are a `float` for integer and float fields, a `Decimal` for decimal fields**
 
-    `avg()` returned a `float` on SQLite and a `Decimal` on PostgreSQL and MySQL; `ormar.Avg` in `annotate()` was always a `Decimal`, cut to 10 decimal places on SQLite and PostgreSQL, and a `float` for a `Float` field on MySQL. Both now follow the field: a `float` for an `Integer` or `Float` field, a `Decimal` with the precision the database computes for a `Decimal` field. Code that did `Decimal` arithmetic on the average of an integer field, e.g. `avg.quantize(...)`, has to wrap it in `Decimal(str(avg))`; code that wrapped it in `float()` keeps working.
+    `avg()` returned a `float` on SQLite and a `Decimal` on PostgreSQL and MySQL; `ormar.Avg` in `annotate()` was always a `Decimal`, cut to 10 decimal places on SQLite and PostgreSQL, and a `float` for a `Float` field on MySQL. Both now follow the field: a `float` for an `Integer` or `Float` field, a `Decimal` with the precision the database computes for a `Decimal` field. Arithmetic on `ormar.Avg` of an integer or float field, e.g. `Avg("items__qty") * 2`, is a `float` on every database too. As a float, the average of a `BigInteger` field beyond 2**53 loses precision. Code that did `Decimal` arithmetic on the average of an integer field, e.g. `avg.quantize(...)`, has to wrap it in `Decimal(str(avg))`; code that wrapped it in `float()` keeps working.
 
 * **`min()` and `max()` return the field's type on every database**
 

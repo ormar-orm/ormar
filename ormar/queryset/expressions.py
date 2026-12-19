@@ -951,6 +951,20 @@ class Avg(Aggregate):
     _sql_name = "avg"
 
     @classmethod
+    def _measure_column(cls, column: Any) -> Any:
+        """
+        :param column: averaged column
+        :type column: Any
+        :return: SQL ``avg``, typed as a float for an integer or float
+            column, so expressions built on it read a float on every
+            database (PostgreSQL and MySQL return a ``DECIMAL`` for integers)
+        :rtype: Any
+        """
+        if isinstance(column.type, (Integer, Float)):
+            return sqlalchemy.func.avg(column, type_=Float())
+        return sqlalchemy.func.avg(column)
+
+    @classmethod
     def _field_result_type(cls, field_type: Any) -> Optional[Callable[[Any], Any]]:
         """
         The average of an integer or float field is a ``float``: PostgreSQL

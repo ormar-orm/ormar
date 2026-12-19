@@ -254,3 +254,23 @@ async def test_aggregate_of_no_columns_raises(func_name):
     async with base_ormar_config.database:
         with pytest.raises(QueryDefinitionError, match="at least one column"):
             await getattr(Sale.objects, func_name)([])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        pytest.param(lambda: Avg("sales__items") * 2, 3.0, id="integer-times"),
+        pytest.param(lambda: Avg("sales__items") + 1, 2.5, id="integer-plus"),
+        pytest.param(lambda: Avg("sales__weight") * 2, 4.0, id="float-times"),
+        pytest.param(lambda: Avg("sales__weight") + 1, 3.0, id="float-plus"),
+    ],
+)
+async def test_arithmetic_on_average_is_a_float(expression, expected):
+    async with base_ormar_config.database:
+        rows = await (
+            Shop.objects.filter(name="corner")
+            .annotate(value=expression())
+            .values_list("value", flatten=True)
+        )
+        assert (type(rows[0]), rows[0]) == (float, expected)

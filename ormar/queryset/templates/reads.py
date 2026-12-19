@@ -8,7 +8,6 @@ seen, and the wrapped statement is what gets cached.
 """
 
 from typing import (
-    TYPE_CHECKING,
     Any,
     List,
     NamedTuple,
@@ -18,9 +17,6 @@ from typing import (
 import sqlalchemy
 from sqlalchemy.sql import Executable, visitors
 from sqlalchemy.sql.elements import BindParameter
-
-if TYPE_CHECKING:  # pragma: no cover
-    from ormar.queryset.expressions import Aggregate
 
 
 def exists_statement(select: sqlalchemy.sql.Select) -> Executable:
@@ -95,7 +91,7 @@ class AggregateColumn(NamedTuple):
 
 def aggregate_statement(
     select: sqlalchemy.sql.Select,
-    aggregate: type["Aggregate"],
+    aggregate: Any,
     columns: List[AggregateColumn],
 ) -> Executable:
     """
