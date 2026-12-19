@@ -176,46 +176,25 @@ def test_connect_lock_works_in_each_event_loop() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("force_rollback", [False, True])
-async def test_disconnect_during_connect_leaves_nothing_open(
+async def test_disconnect_stops_a_connect_that_stalls(
     monkeypatch: pytest.MonkeyPatch, force_rollback: bool
 ) -> None:
+    # the second connection never answers, the first one is open meanwhile
+    failure = ConnectFailure(mode="stall", failing_call=2)
+    failure.patch(monkeypatch=monkeypatch)
     database = DatabaseConnection(
         ASYNC_DATABASE_URL, pool_size=POOL_SIZE, force_rollback=force_rollback
     )
-    engines: List[AsyncEngine] = []
-
-    def recording_create_async_engine(*args: Any, **kwargs: Any) -> AsyncEngine:
-        engines.append(create_async_engine(*args, **kwargs))
-        return engines[-1]
-
-    monkeypatch.setattr(
-        connection_module, "create_async_engine", recording_create_async_engine
-    )
-    connected, disconnected = await asyncio.gather(
-        database.connect(), database.disconnect(), return_exceptions=True
-    )
-    assert isinstance(connected, ConnectionError)
-    assert disconnected is None
-    assert not database.is_connected
-    assert database.get_transaction_connection() is None
-    assert [pool_of(engine=engine).checkedout() for engine in engines] == [0] * len(
-        engines
-    )
-
-
-@pytest.mark.asyncio
-async def test_disconnect_stops_a_connect_that_stalls(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ConnectFailure(mode="stall", failing_call=1).patch(monkeypatch=monkeypatch)
-    database = DatabaseConnection(ASYNC_DATABASE_URL, pool_size=POOL_SIZE)
     connecting = asyncio.create_task(database.connect())
-    while database._creation is None:
-        await asyncio.sleep(0)
+    while failure.calls < 2:
+        await asyncio.sleep(0.01)
+    engine = database.engine
     await asyncio.wait_for(database.disconnect(), timeout=5)
     with pytest.raises(ConnectionError, match="disconnect\\(\\) stopped connect"):
         await connecting
     assert not database.is_connected
+    assert database.get_transaction_connection() is None
+    assert pool_of(engine=engine).checkedout() == 0
     monkeypatch.undo()
     async with database:
         assert database.is_connected
