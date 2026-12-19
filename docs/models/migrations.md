@@ -348,13 +348,23 @@ revisions like any other change.
     rounding to whole seconds until you change them by hand:
 
     ```python
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import mysql
+
     op.alter_column(
         "readings",
         "taken_at",
         type_=sa.DateTime().with_variant(mysql.DATETIME(fsp=6), "mysql", "mariadb"),
         existing_nullable=False,
+        existing_server_default=sa.text("CURRENT_TIMESTAMP(6)"),  # if it has one
     )
     ```
+
+    MySQL `MODIFY` restates the whole column, so pass `existing_server_default`
+    when the column has a server default, or the default is dropped. A
+    `CURRENT_TIMESTAMP` default must become `CURRENT_TIMESTAMP(6)` in the same
+    statement. A `DATETIME` primary key referenced by foreign keys needs the
+    referencing columns altered together with it.
 
 ### Column defaults (`compare_server_default`)
 

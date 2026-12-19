@@ -154,7 +154,8 @@ You can pass `timezone=True` for timezone aware database column.
 
 `DateTime` and `Time` keep microseconds on every database.
 MySQL and MariaDB need the precision in the column type (`DATETIME(6)`), without it they round the value to whole seconds.
-There a server default of the current time is `func.now()` or `text("CURRENT_TIMESTAMP(6)")`; `text("CURRENT_TIMESTAMP")` fails to create the table.
+For a server default of the current time use `func.now()`, which works on every database.
+On MySQL and MariaDB `text("CURRENT_TIMESTAMP")` fails to create the table; `text("CURRENT_TIMESTAMP(6)")` works there and on PostgreSQL, but not on SQLite.
 
 MySQL and SQLite store no time zone, so `timezone=True` gives back a naive datetime there.
 
