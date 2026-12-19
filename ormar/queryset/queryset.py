@@ -39,7 +39,11 @@ from ormar.queryset.actions.select_action import (
     expression_paths,
     resolve_expression,
 )
-from ormar.queryset.annotations import NO_ANNOTATIONS, Annotations
+from ormar.queryset.annotations import (
+    NO_ANNOTATIONS,
+    ORDER_ANNOTATION_PREFIX,
+    Annotations,
+)
 from ormar.queryset.clause import FilterGroup, QueryClause
 from ormar.queryset.expressions import (
     Expression,
@@ -476,13 +480,6 @@ class QuerySet(Generic[T]):
             )
         except (sqlalchemy.exc.CompileError, NotImplementedError):
             return str(select.compile(dialect=dialect))
-
-    def __str__(self) -> str:
-        """
-        :return: SQL of the select, see ``sql()``
-        :rtype: str
-        """
-        return self.sql()
 
     async def explain(self) -> list[dict[str, Any]]:
         """
@@ -1208,7 +1205,9 @@ class QuerySet(Generic[T]):
                 queryset, column = queryset._order_by_expression(order=column)
             named.append(column)
         orders_by = expand_pk_orders(
-            model_cls=self.model, columns=named, annotations=queryset._annotations
+            model_cls=self.model,
+            columns=named,
+            annotations=queryset._annotations.visible(),
         )
 
         order_bys = self.order_bys + [x for x in orders_by if x not in self.order_bys]
@@ -1218,7 +1217,8 @@ class QuerySet(Generic[T]):
         """
         Order by an expression through an annotation that only orders the
         rows and is not returned (see ``Annotations.add``), named
-        ``ormar_order_<i>``.
+        ``ormar_order_<i>``. An expression already ordered by reuses its
+        annotation.
 
         :param order: ordered expression and direction
         :type order: ExpressionOrder
@@ -1228,11 +1228,22 @@ class QuerySet(Generic[T]):
         """
         if isinstance(order.expression, Random):
             return self, order.expression
-        name = f"ormar_order_{len(self._annotations)}"
+        name = f"{ORDER_ANNOTATION_PREFIX}{len(self._annotations)}"
         queryset = self._annotate(expressions={name: order.expression}, hidden=True)
+        annotation = queryset._annotations[name]
+        ordered = next(
+            (
+                existing
+                for existing in self._annotations.values()
+                if existing.hidden and existing.key[1] == annotation.key[1]
+            ),
+            None,
+        )
+        if ordered is not None:
+            queryset, annotation = self, ordered
         return queryset, AnnotationOrderAction(
-            annotation=queryset._annotations[name],
-            order_str=f"-{name}" if order.descending else name,
+            annotation=annotation,
+            order_str=f"-{annotation.name}" if order.descending else annotation.name,
             model_cls=self.model,
             nulls_ordering=order.nulls_ordering,
         )

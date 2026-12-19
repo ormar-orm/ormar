@@ -167,11 +167,7 @@ class Expression:
         :return: ascending order by the expression, for ``order_by()``
         :rtype: ExpressionOrder
         """
-        return ExpressionOrder(
-            expression=self._node(),
-            descending=False,
-            nulls_ordering=coerce_nulls_ordering(nulls_ordering=nulls_ordering),
-        )
+        return self._order(descending=False, nulls_ordering=nulls_ordering)
 
     def desc(
         self, nulls_ordering: Optional["NullsOrdering"] = None
@@ -184,9 +180,22 @@ class Expression:
         :return: descending order by the expression, for ``order_by()``
         :rtype: ExpressionOrder
         """
+        return self._order(descending=True, nulls_ordering=nulls_ordering)
+
+    def _order(
+        self, descending: bool, nulls_ordering: Optional["NullsOrdering"]
+    ) -> "ExpressionOrder":
+        """
+        :param descending: descending order
+        :type descending: bool
+        :param nulls_ordering: optional nulls placement
+        :type nulls_ordering: Optional[NullsOrdering]
+        :return: order by the expression
+        :rtype: ExpressionOrder
+        """
         return ExpressionOrder(
             expression=self._node(),
-            descending=True,
+            descending=descending,
             nulls_ordering=coerce_nulls_ordering(nulls_ordering=nulls_ordering),
         )
 

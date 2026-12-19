@@ -5,7 +5,7 @@ import pytest_asyncio
 
 import ormar
 from tests.lifespan import init_tests
-from tests.settings import create_config
+from tests.settings import DATABASE_URL, create_config
 
 base_ormar_config = create_config()
 
@@ -44,9 +44,7 @@ async def test_sql_writes_values_in(library) -> None:
     assert "'Ann'" in sql
     assert "IN (1, 2)" in sql
     assert "DESC" in sql.upper()
-    assert str(Author.objects.filter(name="Ann").order_by("-id")) == (
-        Author.objects.filter(name="Ann").order_by("-id").sql()
-    )
+    assert "SELECT" not in str(Author.objects.filter(name="Ann"))
 
 
 @pytest.mark.asyncio
@@ -66,9 +64,19 @@ async def test_sql_keeps_parameters_it_cannot_write_in(library) -> None:
 
 @pytest.mark.asyncio
 async def test_explain_returns_plan_rows(library) -> None:
-    rows = await Author.objects.filter(name="Ann").explain()
-    assert rows
-    assert all(isinstance(row, dict) for row in rows)
+    rows = await (
+        Book.objects.select_related("author")
+        .filter(author__name="Ann")
+        .limit(2)
+        .explain()
+    )
+    backend = DATABASE_URL.split(":")[0]
+    keys = {
+        "sqlite": {"id", "parent", "notused", "detail"},
+        "postgresql": {"QUERY PLAN"},
+    }
+    assert set(rows[0]) == keys.get(backend, set(rows[0]))
+    assert "select_type" in rows[0] or backend != "mysql"
 
 
 @pytest.mark.asyncio

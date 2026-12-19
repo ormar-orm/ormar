@@ -7,6 +7,7 @@ import sqlalchemy
 import ormar
 from ormar import Count, F, Func, Random
 from ormar.exceptions import QueryDefinitionError
+from ormar.queryset.actions.order_action import OrderAction
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -167,3 +168,82 @@ def test_order_by_expression_annotation_is_hidden() -> None:
     )
     assert list(annotations) == ["written", "ormar_order_1"]
     assert annotations.names() == ["written"]
+
+
+def test_order_by_same_expression_reuses_its_annotation() -> None:
+    queryset = Author.objects.order_by(Count("books")).order_by(Count("books").desc())
+    assert list(queryset._annotations) == ["ormar_order_0"]
+
+
+@pytest.mark.parametrize(
+    "build, message",
+    [
+        pytest.param(
+            lambda: Author.objects.annotate(ormar_order_0=Count("books")),
+            "names the expressions of order_by",
+            id="reserved_prefix",
+        ),
+        pytest.param(
+            lambda: Author.objects.order_by(Count("books")).order_by("ormar_order_0"),
+            "no field, column or annotation 'ormar_order_0'",
+            id="hidden_name_in_order_by",
+        ),
+        pytest.param(
+            lambda: Book.objects.order_by(F("author__books__year")),
+            "order_by\\(\\) expressions read related models",
+            id="message_names_order_by",
+        ),
+    ],
+)
+def test_order_by_expression_names_stay_hidden(build: Any, message: str) -> None:
+    with pytest.raises(QueryDefinitionError, match=message):
+        build()
+
+
+def test_order_by_expression_hidden_name_is_not_a_values_field() -> None:
+    annotations = Author.objects.order_by(Count("books"))._annotations
+    assert annotations.split_fields(fields=["name", "ormar_order_0"]) == (
+        ["name", "ormar_order_0"],
+        [],
+    )
+
+
+@pytest.mark.asyncio
+async def test_prefetch_queryset_with_expression_order_raises(library) -> None:
+    with pytest.raises(QueryDefinitionError, match="order_by\\(\\) on expressions"):
+        await Author.objects.prefetch_related(
+            ormar.Prefetch("books", queryset=Book.objects.order_by(F("year") * -1))
+        ).all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "order, expected",
+    [
+        pytest.param(
+            OrderAction(order_str="rank", model_cls=Author, nulls_ordering="last"),
+            ["Cy", "ann"],
+            id="field",
+        ),
+        pytest.param(
+            F("rank").asc(nulls_ordering=ormar.NullsOrdering.LAST),
+            ["Cy", "ann"],
+            id="expression",
+        ),
+        pytest.param(
+            F("rank").desc(nulls_ordering=ormar.NullsOrdering.FIRST),
+            ["Bobby", "ann"],
+            id="expression_nulls_first",
+        ),
+    ],
+)
+async def test_nulls_ordering_limits_select_related(
+    library, order: Any, expected: list
+) -> None:
+    authors = (
+        await Author.objects.select_related("books")
+        .order_by([order, "-name"])
+        .limit(2)
+        .all()
+    )
+    assert [author.name for author in authors] == expected

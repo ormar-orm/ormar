@@ -357,7 +357,6 @@ async with database.transaction():
 `sql() -> str`
 
 Returns the SQL of the select `all()` runs, compiled for the database of the model, with the values written in.
-`str(queryset)` returns the same.
 
 ```python
 print(Track.objects.filter(album__name="Malibu").order_by("-position").limit(5).sql())

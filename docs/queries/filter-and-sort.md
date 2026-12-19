@@ -1140,7 +1140,10 @@ await Author.objects.order_by(sqlalchemy.text("length(authors.name) DESC")).all(
     Raw SQL is not escaped: never build it from values given by users.
     Text with bound parameters (`text(...).bindparams(...)`) raises `QueryDefinitionError`.
 
-A raw order cannot order a query limited with `select_related()`, which orders the main models in a subquery; it raises `QueryDefinitionError`.
+!!!warning
+    A raw order cannot order a query that limits the main models in a subquery: `select_related()` with `limit()`, `paginate()`, slicing, `first()`, `last()`, `get()` or `get_or_none()`.
+    Such queries raise `QueryDefinitionError`.
+    Order by an expression instead, e.g. `order_by(Func("length", F("name")).desc())`, which works everywhere.
 
 #### Controlling NULL placement with `nulls_ordering`
 

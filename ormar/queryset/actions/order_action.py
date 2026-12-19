@@ -87,7 +87,8 @@ class OrderAction(QueryAction):
         Used in limit sub queries where you need to use aggregated functions
         in order to order by columns not included in group by. For postgres bool
         field it's using bool_or function as aggregates does not work with this type
-        of columns.
+        of columns. ``nulls_ordering`` is applied to the aggregate like to the
+        column (see ``_build_order_expression``).
 
         :return: min or max function to order
         :rtype: sqlalchemy.sql.elements.TextClause
@@ -98,10 +99,11 @@ class OrderAction(QueryAction):
             field_type=config.model_fields[self.field_name].__type__,
             descending=bool(self.direction),
         )
-        suffix = " desc" if self.direction else ""
         return text(
             ", ".join(
-                f"{function}({prefix}{self.table.name}.{alias}){suffix}"
+                self._build_order_expression(
+                    f"{function}({prefix}{self.table.name}.{alias})"
+                )
                 for alias in self.field_aliases
             )
         )
@@ -345,7 +347,8 @@ class AnnotationOrderAction(OrderAction):
     def get_min_or_max(self) -> Any:
         """
         :return: the expression wrapped in the dialect's ordering aggregate,
-            as the limited sub query groups the rows by primary key
+            as the limited sub query groups the rows by primary key, after a
+            key putting ``NULL`` first or last for ``nulls_ordering``
         :rtype: Any
         """
         clause = self.annotation.clause()
@@ -354,7 +357,15 @@ class AnnotationOrderAction(OrderAction):
             descending=bool(self.direction),
         )
         ordered = getattr(sqlalchemy.func, function)(clause)
-        return ordered.desc() if self.direction else ordered
+        directed = ordered.desc() if self.direction else ordered
+        if self.nulls_ordering is None:
+            return directed
+        nulls_key = sqlalchemy.case(
+            (ordered.is_(None), sqlalchemy.literal_column(text="1")),
+            else_=sqlalchemy.literal_column(text="0"),
+        )
+        placed = nulls_key.desc() if self.nulls_ordering == "first" else nulls_key
+        return sqlalchemy.sql.expression.ClauseList(placed, directed)
 
     def get_text_clause(self) -> sqlalchemy.sql.expression.TextClause:
         """

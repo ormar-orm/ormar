@@ -17,7 +17,7 @@ from typing import (
 import sqlalchemy
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import Executable, visitors
-from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.compiler import NO_LINTING, SQLCompiler
 from sqlalchemy.sql.elements import BindParameter, ClauseElement
 
 
@@ -45,8 +45,10 @@ class Explain(Executable, ClauseElement):
 def compile_explain(element: Explain, compiler: SQLCompiler, **kwargs: Any) -> str:
     """
     Compile the select after the prefix. The select's result columns are
-    dropped, the rows are the plan, keyed by the columns the database
-    returns.
+    dropped, which forces the SQLAlchemy fallback of native execution (a
+    statement without result columns), so the rows are keyed by the columns
+    the database returns for the plan. The select is not linted for
+    cartesian products: its joins are text conditions the linter cannot see.
 
     :param element: explained statement
     :type element: Explain
@@ -57,6 +59,7 @@ def compile_explain(element: Explain, compiler: SQLCompiler, **kwargs: Any) -> s
     :return: SQL of the statement
     :rtype: str
     """
+    compiler.linting = NO_LINTING
     select = compiler.process(element.select, **kwargs)
     compiler._result_columns = []
     return f"{element.prefix} {select}"

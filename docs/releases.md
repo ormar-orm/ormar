@@ -12,9 +12,15 @@
     await Author.objects.order_by(ormar.Count("books").desc()).limit(10).all()
     ```
 
-* **`sql()`, `str(queryset)` and `explain()`**
+    A raw `text()` order raises `QueryDefinitionError` where the main models are limited in a subquery: `select_related()` with `limit()`, `first()`, `last()`, `get()` or `get_or_none()`. Order by an expression there.
 
-    `sql()` returns the select of the queryset compiled for its database with the values written in, `str(queryset)` the same; `await explain()` returns the rows of the database's `EXPLAIN` of it. See [sql](queries/read.md#sql) and [explain](queries/read.md#explain).
+* **`sql()` and `explain()`**
+
+    `sql()` returns the select of the queryset compiled for its database with the values written in; `await explain()` returns the rows of the database's `EXPLAIN` of it. See [sql](queries/read.md#sql) and [explain](queries/read.md#explain).
+
+### 🐛 Fixes
+
+* `nulls_ordering` of `order_by()` is kept when `select_related()` with `limit()` orders the main models in a subquery; on SQLite and MySQL the limited models ignored it.
 
 ## 0.32.0
 
