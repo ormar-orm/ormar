@@ -501,7 +501,11 @@ A `NULL` column matches neither lookup.
 | `contained_by` | `CAST(v AS JSONB) @> CAST(x AS JSONB)` | `JSON_CONTAINS(v, x)` | `ormar_json_contains(v, x)` |
 
 SQLite has no JSON containment, so ormar registers the `ormar_json_contains` function on its connections.
-MySQL also finds an object in an array holding it (`[{"a": 1}]` contains `{"a": 1}`), which PostgreSQL and SQLite do not.
+MySQL searches arrays at any depth: a value is contained in an array when any of its items, at any depth, contains it.
+So on MySQL `[1, [2, 3]]` contains `[3]` and `3`, `{"a": ["x", "y"]}` contains `{"a": "x"}` and `[{"a": 1}]` contains `{"a": 1}`, while PostgreSQL and SQLite find none of them.
+
+`icontains`, `startswith`, `endswith` and their case insensitive forms stay `LIKE` on the JSON text (SQLite and MySQL; PostgreSQL has no `LIKE` on `json`).
+For a substring search of the text with `contains`, compare an expression: `F("info").contains("liv")`.
 
 ### Date parts
 
