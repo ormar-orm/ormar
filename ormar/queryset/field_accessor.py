@@ -223,7 +223,7 @@ class FieldAccessor(Expression):
 
     def iexact(self, other: Any) -> FilterGroup:
         """
-        works as sql `column = <VALUE>` case-insensitive
+        works as sql `lower(column) = lower(<VALUE>)`
 
         :param other: value to check agains operator
         :type other: str

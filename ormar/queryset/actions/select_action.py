@@ -165,7 +165,7 @@ def expression_columns(
                 field = column.target_model.ormar_config.model_fields.get(
                     column.field_name
                 )
-            except (KeyError, AttributeError):
+            except (KeyError, AttributeError, QueryDefinitionError):
                 field = None
             if field is None or field.is_relation:
                 raise QueryDefinitionError(
