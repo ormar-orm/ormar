@@ -592,7 +592,8 @@ class Model(ModelRow):
         Performs update of Model instance in the database.
         Fields can be updated before or you can pass them as kwargs.
 
-        Which columns are written:
+        Which columns are written (never the ones the model was loaded
+        without, see ``fields()``, unless assigned since):
 
         * ``_columns`` given: only those (and ``onupdate`` fields),
         * nothing changed since the model was loaded or saved: all columns,
@@ -615,7 +616,8 @@ class Model(ModelRow):
         :param _partial: write only changed fields (``True``) or all columns
             (``False``), ``None`` follows ``partial_updates`` of the config
         :type _partial: Optional[bool]
-        :raises ModelPersistenceError: If the pk column is not set
+        :raises ModelPersistenceError: If the pk column is not set, or
+            ``_columns`` names a field the model was loaded without
 
         :param kwargs: list of fields to update as field=value pairs
         :type kwargs: Any
@@ -638,6 +640,14 @@ class Model(ModelRow):
 
         await self._emit_signal("pre_update", instance=self, passed_args=kwargs)
         self_fields = self._extract_model_db_fields()
+        unloaded = self._unloaded_fields()
+        if unloaded:
+            if _columns:
+                self.verify_columns_loaded(columns=_columns)
+            self_fields = self._select_update_columns(
+                self_fields=self_fields,
+                field_names=self.ormar_config.model_fields.keys() - unloaded,
+            )
         key_fields = {
             value_key
             for field in self.ormar_config.pk.fields
@@ -721,6 +731,30 @@ class Model(ModelRow):
                 stacklevel=3,
             )
         return self_fields
+
+    def verify_columns_loaded(self, columns: list[str]) -> None:
+        """
+        Checks that the columns named to be written were loaded or assigned:
+        a field the model was loaded without (``fields()``,
+        ``exclude_fields()``) holds ``None``, not the value in the database.
+
+        :param columns: field or column names to write
+        :type columns: list[str]
+        :raises ModelPersistenceError: if a named field is not loaded
+        """
+        unloaded = self._unloaded_fields()
+        if not unloaded:
+            return
+        not_loaded = unloaded.intersection(
+            self.get_column_name_from_alias(alias=name) for name in columns
+        )
+        if not_loaded:
+            raise ModelPersistenceError(
+                f"{self.get_name(lower=False)} was loaded without "
+                f"{', '.join(sorted(not_loaded))}, so it holds None instead of the "
+                "values in the database. Assign them or load() the model before "
+                "writing them."
+            )
 
     def _select_update_columns(
         self, self_fields: builtins.dict[str, Any], field_names: set[str]
@@ -904,4 +938,14 @@ class Model(ModelRow):
         # loaded: the lists assigned from the database are no edits by hand
         self._orm.forget_hand_edits()
         self._reset_change_tracking()
+        if instance.__ormar_unloaded__:
+            object.__setattr__(
+                self,
+                "__ormar_unloaded__",
+                self.__ormar_unloaded__.union(
+                    instance.__ormar_unloaded__.difference(
+                        excluded_not_null_fields or ()
+                    )
+                ),
+            )
         return self
