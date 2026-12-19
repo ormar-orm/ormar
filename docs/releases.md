@@ -1,5 +1,11 @@
 # Release notes
 
+## 0.34.0
+
+### 🐛 Fixes
+
+* A `connect()` that failed or was cancelled while it opened the pool, e.g. by a startup timeout while the server did not answer one connection, left the database half connected: `is_connected` was `True`, a retry did nothing, `force_rollback` had no transaction, so writes were committed, and `disconnect()` raised `AssertionError`. When one connection failed, the others it had opened stayed checked out until the garbage collector closed them. Now the database stays disconnected, every connection the attempt opened is closed and the first error is raised, so a retry connects. A `disconnect()` whose `force_rollback` rollback fails also leaves the database disconnected now, two `connect()` calls at once open one pool instead of two, and a `disconnect()` during a `connect()` stops it (the `connect()` raises `ConnectionError`) instead of disposing of a pool that is still being opened. See [Database connection](models/index.md) for a shorter connect timeout.
+
 ## 0.32.0
 
 ### ✨ Breaking changes
