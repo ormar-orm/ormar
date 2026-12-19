@@ -48,6 +48,9 @@ class LockTrack(ormar.Model):
     cover: Optional[LockAlbum] = ormar.ForeignKey(
         LockAlbum, nullable=True, related_name="covers"
     )
+    label: LockAlbum = ormar.ForeignKey(
+        LockAlbum, nullable=False, sql_nullable=True, related_name="labelled"
+    )
 
 
 create_test_database = init_tests(lock_config)
@@ -88,6 +91,8 @@ async def test_lock_of_related_sql_shapes() -> None:
     "of",
     [
         pytest.param("cover", id="optional_foreign_key"),
+        pytest.param("label", id="nullable_column"),
+        pytest.param("self", id="self"),
         pytest.param("tracks", id="reverse"),
         pytest.param("name", id="not_a_relation"),
         pytest.param("nope", id="unknown"),
@@ -95,7 +100,7 @@ async def test_lock_of_related_sql_shapes() -> None:
     ],
 )
 def test_lock_of_rejects(of: str) -> None:
-    with pytest.raises(QueryDefinitionError, match="required foreign keys"):
+    with pytest.raises(QueryDefinitionError, match="foreign keys required"):
         LockTrack.objects.select_for_update(of=of)
 
 
@@ -117,8 +122,10 @@ async def test_lock_of_related_rows() -> None:
         try:
             artist = await LockArtist.objects.create(name="a")
             album = await LockAlbum.objects.create(name="b", artist=artist)
-            await LockTrack.objects.create(name="t1", album=album)
-            await LockTrack.objects.create(name="t2", album=album, cover=album)
+            await LockTrack.objects.create(name="t1", album=album, label=album)
+            await LockTrack.objects.create(
+                name="t2", album=album, cover=album, label=album
+            )
             locked, release = asyncio.Event(), asyncio.Event()
 
             async def holder() -> list[LockTrack]:

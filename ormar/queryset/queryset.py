@@ -102,18 +102,22 @@ from ormar.relations.aliases import alias_for, prefixed_table
 FLAT_ROWS_CHUNK = 500
 
 
-def check_locked_relation(model: type["Model"], path: str) -> None:
+def locked_table(model: type["Model"], path: str) -> Any:
     """
-    Allow ``select_for_update(of=...)`` to lock the rows of relations reached
-    through required foreign keys only: they can be joined with an inner
-    join without changing the rows.
+    Resolve a relation of ``select_for_update(of=...)``. Only relations
+    reached through foreign keys required in the model and in the database
+    can be locked: they are joined with an inner join, which returns the same
+    rows as the outer join of ``select_related()`` only when the foreign key
+    cannot be ``NULL``.
 
     :param model: queried model
     :type model: type[Model]
     :param path: relation path, ``album`` or ``album__artist``
     :type path: str
     :raises QueryDefinitionError: if a step is not a relation, is a reverse,
-        many to many or optional relation
+        many to many or optional relation, or its column is nullable
+    :return: the table of the related model under the alias of its join
+    :rtype: Any
     """
     target = model
     for name in str(path).split("__"):
@@ -125,27 +129,14 @@ def check_locked_relation(model: type["Model"], path: str) -> None:
             or field.virtual
             or field.is_through
             or field.nullable
+            or field.sql_nullable
         ):
             raise QueryDefinitionError(
                 f"select_for_update(of=...) locks relations reached through "
-                f"required foreign keys, '{path}' is not one of "
-                f"{model.get_name(lower=False)}"
+                f"foreign keys required in the model and the database, '{path}' "
+                f"is not one of {model.get_name(lower=False)}"
             )
         target = field.to
-
-
-def locked_table(model: type["Model"], path: str) -> Any:
-    """
-    :param model: queried model
-    :type model: type[Model]
-    :param path: relation path locked by ``select_for_update(of=...)``
-    :type path: str
-    :return: the table of the related model under the alias of its join
-    :rtype: Any
-    """
-    target = model
-    for name in path.split("__"):
-        target = target.ormar_config.model_fields[name].to
     return prefixed_table(alias=alias_for(path), table=target.ormar_config.table)
 
 
@@ -1826,11 +1817,13 @@ class QuerySet(Generic[T]):
         inside a transaction; joined related models are not locked unless
         named in ``of`` and SQLite runs the query without locks.
 
-        ``of`` names relations reached through required foreign keys whose
-        rows are locked too, e.g. ``of=["album"]`` for the album of each
-        track. They are joined like ``select_related()``, with an inner join,
-        as PostgreSQL cannot lock the optional side of an outer join; a
-        required foreign key matches a row anyway.
+        ``of`` names relations reached through foreign keys required in the
+        model and the database whose rows are locked too, e.g.
+        ``of=["album", "album__artist"]``; each named relation is locked,
+        the queried rows always. They are joined like ``select_related()``,
+        with an inner join, as PostgreSQL cannot lock the optional side of an
+        outer join; a foreign key column that cannot be NULL matches a row
+        anyway.
 
         :param nowait: raise instead of waiting for rows locked by others
         :type nowait: bool
@@ -1854,7 +1847,7 @@ class QuerySet(Generic[T]):
             raise QueryDefinitionError("Use either nowait or skip_locked, not both.")
         paths = [of] if isinstance(of, str) else list(of or ())
         for path in paths:
-            check_locked_relation(model=self.model, path=path)
+            locked_table(model=self.model, path=path)
         queryset = self.select_related(related=paths) if paths else self
         return queryset.rebuild_self(
             row_lock={

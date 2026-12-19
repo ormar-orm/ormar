@@ -269,22 +269,28 @@ Options (all default to `False`):
 
 ### Locking related rows
 
-`of` names relations reached through required foreign keys (`nullable=False`).
+`of` names relations reached through required foreign keys, required in the model and in the database (`nullable=False` without `sql_nullable=True`).
 Their rows are locked together with the rows of the queried model.
+Each named relation is locked, so name every step of a path you want locked.
 
 ```python
 async with database.transaction():
-    track = await Track.objects.select_for_update(of=["album__artist"]).get(id=1)
+    track = await Track.objects.select_for_update(of=["album", "album__artist"]).get(id=1)
 # SELECT ... FROM tracks
 # JOIN albums AS t1_albums ON t1_albums.id = tracks.album
 # JOIN artists AS t2_artists ON t2_artists.id = t1_albums.artist
 # WHERE tracks.id = 1 FOR UPDATE OF tracks, t1_albums, t2_artists
 ```
 
+`of=["album__artist"]` alone locks the artist and the track, not the album.
+The rows of the queried model are always locked, so `of` takes only relations and `"self"` raises `QueryDefinitionError`.
+
 The relations are loaded like with `select_related()`.
 They are joined with an inner join, as PostgreSQL cannot lock the nullable side of an outer join.
-A required foreign key always matches a row, so the inner join returns the same rows.
-Optional foreign keys, reverse and many to many relations raise `QueryDefinitionError`.
+A foreign key column that cannot be `NULL` always matches a row, so the inner join returns the same rows.
+Optional foreign keys, foreign keys with a nullable column, reverse and many to many relations raise `QueryDefinitionError`.
+
+With `skip_locked=True` a row is skipped also when one of its related rows named in `of` is locked by another transaction.
 
 Things to know:
 
