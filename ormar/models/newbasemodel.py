@@ -1959,6 +1959,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         extra_allowed = cls.model_config.get("extra") == "allow"
         if not extra_allowed:
             fields_values.update(values)
+        # relations are set by registration below; a raw value left in the slot
+        # (a dict of a key made of foreign keys) would break the model's hash
+        for name in cls.extract_related_names() & values.keys():
+            fields_values[name] = None
         object.__setattr__(model, "__dict__", fields_values)
         model._initialize_internal_attributes()
         cls._construct_relations(model=model, values=values)
@@ -2024,6 +2028,16 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
     @classmethod
     def _construct_relations(cls: type["T"], model: "T", values: builtins.dict) -> None:
+        """
+        Builds and registers the related models passed to ``model_construct``,
+        as ``__init__`` does: a model, a key or a dict of one (a dict holding
+        only the key gives a key-only model).
+
+        :param model: model being constructed
+        :type model: T
+        :param values: values passed to ``model_construct``
+        :type values: dict
+        """
         present_relations = [
             relation for relation in cls.extract_related_names() if relation in values
         ]
@@ -2032,18 +2046,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             if not isinstance(value_to_set, list):
                 value_to_set = [value_to_set]
             relation_field = cls.ormar_config.model_fields[relation]
-            relation_value = [
-                relation_field.expand_relationship(x, model, to_register=False)
-                for x in value_to_set
-                if x is not None
-            ]
-
-            for child in relation_value:
-                model._orm.add(
-                    parent=cast("Model", child),
-                    child=cast("Model", model),
-                    field=cast("ForeignKeyField", relation_field),
-                )
+            for value in value_to_set:
+                if value is not None:
+                    relation_field.expand_relationship(
+                        value=value, child=model, to_register=True
+                    )
 
     def update_from_dict(self, value_dict: builtins.dict) -> "NewBaseModel":
         """
