@@ -14,6 +14,9 @@ from ormar.models.helpers.related_names_validation import (
 )
 from ormar.models.primary_key import build_primary_key
 
+# metadata.info key of the database enum types of the tables in the metadata
+ENUM_TYPES_KEY = "ormar_enum_types"
+
 if TYPE_CHECKING:  # pragma no cover
     from ormar import BaseField, ForeignKeyField, ManyToManyField, Model
     from ormar.models import NewBaseModel
@@ -568,7 +571,39 @@ def populate_config_sqlalchemy_table_if_required(config: "OrmarConfig") -> None:
             schema=config.schema,
             comment=config.comment,
         )
+        register_enum_types(table=table)
         config.table = table
+
+
+def register_enum_types(table: sqlalchemy.Table) -> None:
+    """
+    Registers the database enum types of the table's columns in its metadata
+    and checks that columns sharing a type name share its values. On
+    PostgreSQL such columns share one type, so the values of the column
+    created first would reject the values of the other one, e.g. one enum
+    class stored by member names in one column and by values in another.
+
+    :raises ModelDefinitionError: if a type name is taken with other values,
+        the table is taken out of its metadata then
+    :param table: table just added to its metadata
+    :type table: sqlalchemy.Table
+    """
+    registered = table.metadata.info.setdefault(ENUM_TYPES_KEY, {})
+    for column in table.columns:
+        column_type = column.type
+        if not isinstance(column_type, sqlalchemy.Enum) or not column_type.native_enum:
+            continue
+        key = (column_type.schema, column_type.name)
+        owner = f"{table.name}.{column.name}"
+        taken = registered.setdefault(key, (tuple(column_type.enums), owner))
+        if taken[0] != tuple(column_type.enums):
+            table.metadata.remove(table)
+            raise ormar.ModelDefinitionError(
+                f"Columns {taken[1]} and {owner} use the database enum type "
+                f"{column_type.name!r} with different values ({list(taken[0])} "
+                f"and {column_type.enums}). Pass enum_name= to ormar.Enum to give "
+                "one of them its own type."
+            )
 
 
 def index_name_fragment(expression: Any) -> str:

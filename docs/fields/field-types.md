@@ -273,6 +273,24 @@ country: Country = ormar.Enum(enum_class=Country, store_values=True)
 
 `store_values` and `values_callable` can't be used together.
 
+On PostgreSQL the column is a database enum type named after the enum class (`Color` gets the type `color`), and all columns of the type share it.
+Columns of one metadata that store other values under one type name raise `ModelDefinitionError` when the model is defined.
+That happens when one enum class is stored by names in one column and by values in another, or when two enum classes have the same name.
+Pass `enum_name` to give a column its own type:
+
+```python
+class Color(str, Enum):
+    RED = "r"
+    BLUE = "b"
+
+by_name: Color = ormar.Enum(enum_class=Color)  # type color: RED, BLUE
+by_value: Color = ormar.Enum(
+    enum_class=Color, store_values=True, enum_name="color_values"
+)  # type color_values: r, b
+```
+
+MySQL and SQLite have no named enum types and ignore `enum_name`.
+
 !!!note
     Alembic autogenerate does not detect changes in check constraints, so adding a member to an `int` enum stored with `store_values=True` needs a hand-written migration that replaces the constraint.
 
