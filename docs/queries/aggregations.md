@@ -478,7 +478,12 @@ await User.objects.annotate(active=Count("bookings")).values_list(
 # -> [3, 0, ...]
 ```
 
-Annotations always come after the fields, whatever order you name them in.
+With names, annotations come in the order you name them, like the fields:
+
+```python
+await User.objects.annotate(active=Count("bookings")).values_list(["active", "name"])
+# -> [(3, "Alice"), ...]
+```
 
 ### Value types
 
