@@ -1,5 +1,8 @@
+import enum
+import functools
 import itertools
-from typing import TYPE_CHECKING, Any, Optional, cast
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, cast
 
 import sqlalchemy
 from sqlalchemy import TextClause
@@ -133,11 +136,7 @@ def filter_value_of(field: Optional["BaseField"], value: Any) -> Any:
         filter_value_of(field=Item.kind, value=1)  # -> Kind(1)
         filter_value_of(field=Item.kind, value="ONE")  # -> Kind.ONE
 
-    An ormar model is replaced by the value a foreign key stores for it, or
-    by its primary key on other fields. A raw value of an enum field, a
-    member name or value, is replaced by the member, so it is bound like the
-    member (a raw int was bound as an integer, which PostgreSQL does not
-    compare with a text enum); other values stay as given.
+    See ``value_converter``.
 
     :param field: filtered field, None when the path names no field
     :type field: Optional[BaseField]
@@ -146,20 +145,93 @@ def filter_value_of(field: Optional["BaseField"], value: Any) -> Any:
     :return: value to bind
     :rtype: Any
     """
+    return value_converter(field=field)(value)
+
+
+def value_converter(field: Optional["BaseField"]) -> Callable[[Any], Any]:
+    """
+    Pick the conversion of the values compared with a field, once per field:
+    a foreign key replaces an ormar model by the value it stores for it, an
+    enum field a member's stored form, name or value by the member (a raw
+    int was bound as an integer, which PostgreSQL does not compare with a
+    text enum), and any other field a model by its primary key.
+
+    :param field: filtered field, None when the path names no field
+    :type field: Optional[BaseField]
+    :return: conversion of one value
+    :rtype: Callable[[Any], Any]
+    """
+    if (
+        field is not None
+        and field.is_relation
+        and not field.virtual
+        and not field.is_multi
+    ):
+        return functools.partial(related_key, relation=cast("ForeignKeyField", field))
+    column_type = getattr(field, "column_type", None)
+    enum_class = getattr(column_type, "enum_class", None)
+    if enum_class is None:
+        return model_key
+    return functools.partial(
+        enum_member,
+        enum_class=enum_class,
+        stored=getattr(column_type, "_object_lookup", {}),
+    )
+
+
+def model_key(value: Any) -> Any:
+    """
+    :param value: compared value
+    :type value: Any
+    :return: the primary key of an ormar model, other values as given
+    :rtype: Any
+    """
+    return value.pk if isinstance(value, ormar.Model) else value
+
+
+def related_key(value: Any, relation: "ForeignKeyField") -> Any:
+    """
+    :param value: compared value
+    :type value: Any
+    :param relation: filtered foreign key
+    :type relation: ForeignKeyField
+    :return: the value the foreign key stores for an ormar model, other
+        values as given
+    :rtype: Any
+    """
     if isinstance(value, ormar.Model):
-        if (
-            field is not None
-            and field.is_relation
-            and not field.virtual
-            and not field.is_multi
-        ):
-            return cast("ForeignKeyField", field).target_value_of(related=value)
-        return value.pk
-    enum_class = getattr(getattr(field, "column_type", None), "enum_class", None)
-    if enum_class is None or value is None or isinstance(value, enum_class):
+        return relation.target_value_of(related=value)
+    return value
+
+
+def enum_member(
+    value: Any, enum_class: type[enum.Enum], stored: Mapping[Any, Any]
+) -> Any:
+    """
+    Turn a raw value of an enum field into the member, trying the form the
+    column stores first (with ``store_values=True`` a stored value may equal
+    another member's name), then the member name, then the member value::
+
+        enum_member(value="ONE", ...)  # -> Kind.ONE (stored name)
+        enum_member(value=1, ...)  # -> Kind.ONE (value)
+
+    :param value: compared value
+    :type value: Any
+    :param enum_class: enum of the field
+    :type enum_class: type[enum.Enum]
+    :param stored: members by the string the column stores for them
+    :type stored: Mapping[Any, Any]
+    :return: the member, values no member has as given
+    :rtype: Any
+    """
+    if value is None or isinstance(value, enum_class):
         return value
-    if isinstance(value, str) and value in enum_class.__members__:
-        return enum_class[value]
+    if isinstance(value, str):
+        member = stored.get(value)
+        if member is not None:
+            return member
+        if value in enum_class.__members__:
+            return enum_class[value]
     try:
         return enum_class(value)
     except ValueError:
@@ -349,7 +421,11 @@ def comparison_clause(
     if operator == "isnull":
         return left.is_(None) if value else left.isnot(None)
     if operator == "iexact":
-        return lower_clause(value=left) == lower_clause(value=value)
+        if value is None:
+            return left.is_(None)
+        return lower_clause(value=text_clause(value=left)) == lower_clause(
+            value=text_clause(value=value)
+        )
     clause = getattr(left, FILTER_OPERATORS[operator])(value)
     if escape is not None:
         clause.modifiers["escape"] = escape
@@ -423,6 +499,25 @@ class FilterAction(QueryAction):
         """
         super().__init__(query_str=filter_str, model_cls=model_cls)
         self.expression_columns: dict[str, SelectAction] = {}
+        self._bound_value: Any = None
+        self._bound_ready = False
+        if (
+            self.field_name
+            and self.filtered_field() is None
+            and self.field_name not in self.table.columns
+        ):
+            raise QueryDefinitionError(
+                f"'{self.field_name}' is no field of "
+                f"{self.target_model.get_name(lower=False)}, named by the filter "
+                f"'{filter_str}'"
+            )
+        if self.operator in LIST_OPERATORS and not isinstance(value, Expression):
+            if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+                raise QueryDefinitionError(
+                    f"{filter_str} takes a list of values, got {value!r}"
+                )
+            # read once: a generator would be empty on the next read
+            value = list(value)
         if isinstance(value, Expression):
             if self.operator not in EXPRESSION_VALUE_OPERATORS:
                 raise QueryDefinitionError(
@@ -532,19 +627,28 @@ class FilterAction(QueryAction):
             filter(author__in=[ann, bob])  # binds [ann.pk, bob.pk]
             filter(kind=1)  # binds Kind(1), the member of the enum
 
-        ``filter_value`` itself is left untouched, so the action can be read
-        again on every call to collect the value for a cached template.
+        Computed once per action: the value is read by every call collecting
+        the values of a cached template, and a list is converted once.
 
         :return: value to bind
         :rtype: Any
         """
+        if self._bound_ready:
+            return self._bound_value
         value = self.filter_value
-        if self.operator in PATTERN_OPERATORS or isinstance(value, Expression):
-            return value
-        field = self.filtered_field()
-        if self.operator in LIST_OPERATORS:
-            return [filter_value_of(field=field, value=item) for item in value]
-        return filter_value_of(field=field, value=value)
+        if self.operator not in PATTERN_OPERATORS and not isinstance(value, Expression):
+            convert = value_converter(field=self.filtered_field())
+            if self.operator not in LIST_OPERATORS:
+                value = convert(value)
+            elif convert is model_key:
+                # the most common list, values of a plain field, is only
+                # scanned for models by the types of its items, in C
+                if any(issubclass(kind, ormar.Model) for kind in set(map(type, value))):
+                    value = [model_key(item) for item in value]
+            else:
+                value = [convert(item) for item in value]
+        self._bound_value, self._bound_ready = value, True
+        return value
 
     def filtered_field(self) -> Optional["BaseField"]:
         """

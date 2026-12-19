@@ -34,6 +34,11 @@ class FvcGrade(enum.Enum):
     GOOD = 4
 
 
+class FvcSwap(enum.Enum):
+    A = "B"
+    B = "X"
+
+
 class Country(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="fvc_countries")
 
@@ -62,6 +67,9 @@ class Book(ormar.Model):
         enum_class=FvcGrade, nullable=True, store_values=True
     )
     score: int = ormar.Integer(default=0)
+    swap: Optional[FvcSwap] = ormar.Enum(
+        enum_class=FvcSwap, nullable=True, store_values=True
+    )
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -83,6 +91,7 @@ async def library():
                 size=FvcSize.SMALL,
                 level=FvcLevel.LOW,
                 grade=FvcGrade.POOR,
+                swap=FvcSwap.A,
             )
             await Book.objects.create(
                 title="b",
@@ -91,6 +100,7 @@ async def library():
                 size=FvcSize.LARGE,
                 level=FvcLevel.HIGH,
                 grade=FvcGrade.GOOD,
+                swap=FvcSwap.B,
             )
             await Book.objects.create(title="c", author=cid)
             yield {"ann": ann, "bob": bob, "cid": cid, "PL": poland, "FR": france}
@@ -160,6 +170,10 @@ async def test_when_condition_with_models_in_a_filter_value(library):
         ({"grade": "POOR"}, ["a"]),
         ({"grade__in": [3]}, ["a"]),
         ({"kind": None}, ["c"]),
+        ({"swap": "B"}, ["a"]),
+        ({"swap": "X"}, ["b"]),
+        ({"swap": "A"}, ["a"]),
+        ({"swap__in": ["B", "X"]}, ["a", "b"]),
     ],
 )
 async def test_enum_filters_take_member_values_and_names(library, kwargs, expected):
@@ -195,3 +209,52 @@ def test_a_lookup_the_field_does_not_have_names_the_field(kwargs):
 def test_values_no_member_has_are_bound_as_given(value, expected):
     field = Book.ormar_config.model_fields["kind"]
     assert filter_value_of(field=field, value=value) == expected
+
+
+@pytest.mark.asyncio
+async def test_in_reads_a_generator_once(library):
+    names = (name for name in ["a", "c"])
+    assert await titles(queryset=Book.objects.filter(title__in=names)) == ["a", "c"]
+    authors = (author for author in [library["ann"], library["bob"]])
+    assert await titles(queryset=Book.objects.filter(author__in=authors)) == [
+        "a",
+        "b",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"kind__iexact": None}, ["c"]),
+        ({"kind__iexact": "POEM"}, ["a"]),
+        ({"score__iexact": 0}, ["a", "b", "c"]),
+        ({"title__iexact": "A"}, ["a"]),
+    ],
+)
+async def test_iexact_takes_none_and_non_text_columns(library, kwargs, expected):
+    assert await titles(queryset=Book.objects.filter(**kwargs)) == expected
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"title__in": None}, "takes a list"),
+        ({"title__in": 5}, "takes a list"),
+        ({"title__in": "ab"}, "takes a list"),
+        ({"author__bogus": 1}, "'bogus' is no field of Author"),
+        ({"bogus": 1}, "'bogus' is no field of Book"),
+        ({"bogus__name": 1}, "'bogus' is no field of Book"),
+    ],
+)
+def test_filter_definition_errors(kwargs, message):
+    with pytest.raises(QueryDefinitionError, match=message):
+        Book.objects.filter(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_models_in_a_list_of_a_plain_field_bind_their_keys(library):
+    found = await Author.objects.filter(
+        id__in=[library["ann"], library["bob"].id]
+    ).all()
+    assert sorted(author.name for author in found) == ["Ann", "Bob"]

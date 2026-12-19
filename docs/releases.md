@@ -4,13 +4,14 @@
 
 ### ✨ Breaking changes
 
-* `iexact` filters compare `lower(column) = lower(<value>)` instead of `ILIKE` (`lower(column) LIKE lower(<value>)` on SQLite and MySQL), so an index on `lower(column)` can serve them. The rows matched stay the same; `%` and `_` match themselves without an `ESCAPE` clause.
+* `iexact` filters compare `lower(column) = lower(<value>)` instead of `ILIKE` (`lower(column) LIKE lower(<value>)` on SQLite and MySQL), so an index on `lower(column)` serves them (PostgreSQL uses it). `%` and `_` match themselves without an `ESCAPE` clause, and a value holding a backslash now matches on PostgreSQL and MySQL. On MySQL `=` follows the column's collation where `LIKE` compared characters one by one: with the default collations `STRASSE` matches `straße`, and with `PAD SPACE` collations trailing spaces are ignored. `iexact=None` reads `IS NULL` like `exact`, and `iexact` works on integer and PostgreSQL native enum columns (it failed on `lower()` of them).
 
 ### 🐛 Fixes
 
 * `filter(author__in=[ann, bob])`, also in `exclude()`, `Model.field.in_()` and `When()` conditions (e.g. `Case(When(author__in=[ann], then=1))` in `update()`), binds the keys the relation stores; it raised a driver error, and on MySQL found no rows.
-* A filter on an `ormar.Enum` field takes a member's name or value, e.g. `filter(size=1)` or `filter(size__in=["SMALL", 2])`, and binds the member: a raw value found no rows on SQLite, failed on PostgreSQL (`operator does not exist`) and matched by the enum's index on MySQL.
-* A filter key whose last part is no lookup of the field, e.g. `filter(score__bogus=1)`, raises `QueryDefinitionError` naming the field instead of an `AttributeError`.
+* A filter on an `ormar.Enum` field takes a member's stored form, name or value, tried in that order, e.g. `filter(size=1)` or `filter(size__in=["SMALL", 2])`, and binds the member: a raw value found no rows on SQLite, failed on PostgreSQL (`operator does not exist`) and matched by the enum's index on MySQL.
+* A path naming no field, or going on after a field that is no relation, raises `QueryDefinitionError` naming the field: in filters (`filter(score__bogus=1)`, `filter(author__bogus=1)`, `filter(bogus__name=1)`) and in `order_by()`, `fields()` and `values()` paths, where it raised `AttributeError` or `KeyError`.
+* `__in` reads its values once: a generator found no rows. A value that is no list, e.g. `filter(name__in=None)`, raises `QueryDefinitionError` instead of `TypeError`.
 
 ## 0.32.0
 
