@@ -246,6 +246,39 @@ database = DatabaseConnection(DATABASE_URL, pool_size=20, max_overflow=10)
     to run concurrently in one process, keeping the total across all processes below
     your database's connection limit (`max_connections` in PostgreSQL).
 
+When the `DatabaseConnection` is created before its options are known, e.g. at import
+because the models bind to it while each process sizes its own pool, set them with
+`configure()` before `connect()`. It takes the same options as the constructor and
+`native_execution`. Options given again replace the earlier values, and `None` is a value
+as in the constructor. Options named in `unset` are removed, so their defaults apply
+again, e.g. `database.configure(unset=["pool_size"])`; a name that is not set raises
+`ValueError`:
+
+```python
+database = DatabaseConnection(DATABASE_URL)
+
+async def startup():
+    # asyncpg; asyncmy and aiomysql take connect_args={"connect_timeout": 5}
+    database.configure(pool_size=2, max_overflow=2, connect_args={"timeout": 5})
+    await database.connect()
+```
+
+`configure()` raises `RuntimeError` while the database is connected, as the options
+are read when the engine is created.
+
+A pool without a size takes no `pool_size`: `poolclass=NullPool` (a new connection
+per checkout, e.g. behind PgBouncer), `poolclass=StaticPool`, a `pool` instance of your
+own, and the `StaticPool` SQLAlchemy uses for SQLite `:memory:` URLs. ormar then adds
+no pool size, opens nothing up front and `iterate()` reads on the main engine.
+A `StaticPool` holds one connection that every query and transaction shares, so use
+it only for SQLite `:memory:` or code that runs one task at a time:
+
+```python
+from sqlalchemy.pool import NullPool
+
+database = DatabaseConnection(DATABASE_URL, poolclass=NullPool)
+```
+
 `connect()` opens the whole pool up front, so the first concurrent requests after
 startup don't wait for new connections. Pass `min_connections` to open fewer (at
 most `pool_size` are opened), or `min_connections=0` to open connections lazily,
@@ -275,6 +308,8 @@ on first use; `iterate_pool_size` (default 5) sets its size and its overflow, se
 [iterate](../queries/read.md#iterate). One process can open up to
 `pool_size + max_overflow + 2 * iterate_pool_size` connections (30 with the
 defaults); keep that times the number of workers below `max_connections`.
+A pool without a size has no `iterate()` pool, and `NullPool` opens one connection
+per query running at once, without a limit.
 `iterate_pool_size=0` makes `iterate()` read on the main pool instead; the queries
 in loop bodies then raise `TimeoutError` after `pool_timeout` when loops hold the
 whole main pool.

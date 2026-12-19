@@ -11,11 +11,11 @@ from typing import (
     AsyncContextManager,
     AsyncGenerator,
     AsyncIterator,
+    Iterable,
     List,
     Mapping,
     Optional,
     Set,
-    Type,
 )
 
 from sqlalchemy import event
@@ -32,7 +32,8 @@ from sqlalchemy.sql import Executable
 from sqlalchemy.util import greenlet_spawn
 
 from ormar.databases.dialects import DialectRules, rules_for
-from ormar.databases.native.adapters import ADAPTERS, DriverAdapter, select_adapter
+from ormar.databases.engine_settings import EngineSettings
+from ormar.databases.native.adapters import select_adapter
 from ormar.databases.native.adapters.base import (
     established_raw_connection,
     execute_mutex,
@@ -42,7 +43,6 @@ from ormar.databases.native.backend import NativeBackend
 from ormar.databases.native.compiler import NativeCompiler
 from ormar.databases.query_executor import QueryExecutor
 from ormar.databases.transaction import Transaction
-from ormar.fields.parsers import deserialize_json_column, serialize_json_column
 
 _transaction_connection: ContextVar[Optional[AsyncConnection]] = ContextVar(
     "_transaction_connection", default=None
@@ -70,29 +70,21 @@ class DatabaseConnection:
             asyncpg, asyncmy and aiosqlite instead of through SQLAlchemy's
             execution layer
         :param options: Additional engine options passed to
-            ``create_async_engine``; ``pool_size`` defaults to 10 and
-            ``max_overflow`` to 10. ``min_connections`` (default
-            ``pool_size``) opens that many pooled connections on
-            ``connect()`` (at most ``pool_size``), so the first concurrent
-            queries do not wait for new connections; 0 keeps the pool lazy.
-            ``iterate_pool_size`` (default 5) sizes the pool ``iterate()``
-            reads from outside a transaction, and its overflow; 0 makes
-            ``iterate()`` read on the main pool.
-            ``json_serializer`` and ``json_deserializer`` of JSON columns
-            default to orjson.
+            ``create_async_engine``, also settable later with ``configure()``.
+            A pool with a size (the default ``QueuePool``) gets
+            ``pool_size=10`` and ``max_overflow=10`` unless given.
+            ``min_connections`` (default ``pool_size``) opens that many pooled
+            connections on ``connect()`` (at most ``pool_size``), so the first
+            concurrent queries do not wait for new connections; 0 keeps the
+            pool lazy. ``iterate_pool_size`` (default 5) sizes the pool
+            ``iterate()`` reads from outside a transaction, and its overflow;
+            0 makes ``iterate()`` read on the main pool. A pool without a size
+            (``poolclass=NullPool``, ``StaticPool``, SQLite ``:memory:``) or a
+            ``pool`` instance opens nothing up front and has no ``iterate()``
+            pool. ``json_serializer`` and ``json_deserializer`` of JSON
+            columns default to orjson.
         """
-        self._force_rollback = options.pop("force_rollback", False)
         self._url = url
-        # Set reasonable pool defaults if not provided; overflow connections are
-        # closed on checkin, so pool_size should cover the usual concurrency
-        if "pool_size" not in options:
-            options["pool_size"] = 10
-        if "max_overflow" not in options:
-            options["max_overflow"] = 10
-        options.setdefault("json_serializer", serialize_json_column)
-        options.setdefault("json_deserializer", deserialize_json_column)
-        self._min_connections = options.pop("min_connections", options["pool_size"])
-        self._iterate_pool_size = options.pop("iterate_pool_size", 5)
         self._options = options
         self._engine: Optional[AsyncEngine] = None
         self._autocommit_engine: Optional[AsyncEngine] = None
@@ -100,39 +92,79 @@ class DatabaseConnection:
         self.rules: DialectRules = rules_for(
             backend_name=make_url(url).get_backend_name()
         )
-        self._autocommit_by_default = (
-            "isolation_level" not in options and self.rules.autocommit_engine
-        )
-        # the engine runs in AUTOCOMMIT, by default or set by the user, so a
-        # transaction has to switch its connection out of it
-        isolation_level = options.get("isolation_level")
-        self._engine_in_autocommit = self._autocommit_by_default or (
-            isinstance(isolation_level, str) and isolation_level.upper() == "AUTOCOMMIT"
-        )
-        #: transactions switch the driver connection's autocommit off and on
-        #: again with ``SET autocommit`` (see ``begin_transaction``)
-        self.autocommit_switch = (
-            self.rules.autocommit_switch and self._engine_in_autocommit
-        )
-        # With a native driver that can tell an idle connection apart, the
-        # pool's rollback of every returned connection is replaced by one
-        # that skips idle connections (see ``_reset_returned_connection``).
-        adapter_cls = ADAPTERS.get(make_url(url).get_driver_name())
-        self._lazy_reset_adapter: Optional[Type[DriverAdapter]] = (
-            adapter_cls
-            if native_execution
-            and adapter_cls is not None
-            and adapter_cls.lazy_pool_reset
-            and "pool_reset_on_return" not in options
-            else None
-        )
-
         self._global_transaction: Optional[Transaction] = None
         self._connect_lock: Optional[asyncio.Lock] = None
         self._connect_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._creation: Optional["asyncio.Future[None]"] = None
         self._native_execution = native_execution
         self.native_backend: Optional[NativeBackend] = None
+        self._settings = self._resolve_settings()
+
+    def configure(self, *, unset: Iterable[str] = (), **options: Any) -> None:
+        """
+        Set options of the engine before ``connect()``, the same ones the
+        constructor takes, e.g. when the instance is created at import and the
+        pool is sized per process::
+
+            database = DatabaseConnection(DATABASE_URL)  # models bind to it
+            ...
+            database.configure(pool_size=2, max_overflow=2)
+            await database.connect()
+
+        Options given again replace the earlier values; ``None`` is a value,
+        as in the constructor (e.g. ``pool_reset_on_return=None``). Options
+        named in ``unset`` are removed first, so their defaults apply again
+        (``native_execution`` goes back to True)::
+
+            database.configure(unset=["pool_size"], max_overflow=5)
+
+        :param unset: names of options to remove
+        :type unset: Iterable[str]
+        :param options: engine and ormar options, as in the constructor, and
+            ``native_execution``
+        :type options: Any
+        :raises RuntimeError: when the database is connected
+        :raises TypeError: when ``unset`` is a string
+        :raises ValueError: when ``unset`` names an option that is not set
+        """
+        if self.is_connected:
+            raise RuntimeError(
+                "configure() takes effect when the engine is created: call it "
+                "before connect(), or disconnect() first"
+            )
+        if isinstance(unset, str):
+            raise TypeError(
+                f"unset takes option names, e.g. unset=[{unset!r}], not a string"
+            )
+        unset = set(unset)
+        unknown = unset - set(self._options) - {"native_execution"}
+        if unknown:
+            raise ValueError(f"unset names options that are not set: {sorted(unknown)}")
+        if "native_execution" in unset:
+            self._native_execution = True
+        if "native_execution" in options:
+            self._native_execution = options.pop("native_execution")
+        for name in unset - {"native_execution"}:
+            del self._options[name]
+        self._options.update(options)
+        self._settings = self._resolve_settings()
+
+    def _resolve_settings(self) -> EngineSettings:
+        """Resolve the current options for the engines."""
+        return EngineSettings.resolve(
+            url=self._url,
+            options=self._options,
+            native_execution=self._native_execution,
+            rules=self.rules,
+        )
+
+    @property
+    def autocommit_switch(self) -> bool:
+        """
+        Transactions switch the driver connection's autocommit off and on
+        again with ``SET autocommit`` (see ``begin_transaction``).
+        """
+        return self._settings.autocommit_switch
 
     async def connect(self) -> None:
         """
@@ -152,7 +184,7 @@ class DatabaseConnection:
                 self._creation = creation
                 try:
                     await creation
-                    if self._force_rollback:
+                    if self._settings.force_rollback:
                         # in the caller's task, whose queries join it
                         self._global_transaction = Transaction(
                             self, force_rollback=True
@@ -171,22 +203,14 @@ class DatabaseConnection:
 
     async def _create_engines(self) -> None:
         """Create the engines, open the pool up front and begin force_rollback."""
-        engine_options = dict(self._options)
-        if self._autocommit_by_default:
-            engine_options["isolation_level"] = "AUTOCOMMIT"
-        if self._lazy_reset_adapter is not None:
-            engine_options["pool_reset_on_return"] = None
-        self._engine = create_async_engine(self._url, **engine_options)
-        # iterate() outside a transaction holds its connection for the
-        # whole loop: a pool of its own keeps the queries of the loop
-        # body from waiting for connections loops hold
-        # (SQLite reads its rows at once, ``iterate_pool_size=0`` reads on
-        # the main pool)
-        if self._iterate_pool_size and not self.rules.buffered_iterate:
-            engine_options["pool_size"] = self._iterate_pool_size
-            engine_options["max_overflow"] = self._iterate_pool_size
-            self._iterate_engine = create_async_engine(self._url, **engine_options)
-        if self._lazy_reset_adapter is not None:
+        # options edited since (``_options``) apply too
+        settings = self._settings = self._resolve_settings()
+        self._engine = create_async_engine(self._url, **settings.engine_options)
+        if settings.iterate_options is not None:
+            self._iterate_engine = create_async_engine(
+                self._url, **settings.iterate_options
+            )
+        if settings.lazy_reset_adapter is not None:
             for engine in filter(None, (self._engine, self._iterate_engine)):
                 event.listen(
                     engine.sync_engine, "reset", self._reset_returned_connection
@@ -198,7 +222,7 @@ class DatabaseConnection:
         # still work.
         self._autocommit_engine = (
             self._engine
-            if self._autocommit_by_default
+            if settings.autocommit_by_default
             else self._engine.execution_options(isolation_level="AUTOCOMMIT")
         )
 
@@ -243,8 +267,9 @@ class DatabaseConnection:
         # SQLAlchemy just closed needs no second rollback.
         if not reset_state.asyncio_safe or reset_state.transaction_was_reset:
             return
-        assert self._lazy_reset_adapter is not None
-        if self._lazy_reset_adapter.needs_rollback_on_return(dbapi_connection):
+        adapter = self._settings.lazy_reset_adapter
+        assert adapter is not None
+        if adapter.needs_rollback_on_return(dbapi_connection):
             dbapi_connection.rollback()
 
     async def _open_min_connections(self) -> None:
@@ -257,7 +282,7 @@ class DatabaseConnection:
         is returned before its error is raised, so none stays checked out.
         """
         assert self._engine is not None
-        count = min(self._min_connections, self._options["pool_size"])
+        count = self._settings.min_connections
         if count > 0:
             async with AsyncExitStack() as stack:
                 try:
@@ -283,7 +308,7 @@ class DatabaseConnection:
         async with self._lock_for_running_loop():
             if self._engine is not None:
                 try:
-                    if self._force_rollback:
+                    if self._settings.force_rollback:
                         assert self._global_transaction is not None
                         await self._global_transaction.__aexit__()
                 finally:
@@ -392,7 +417,7 @@ class DatabaseConnection:
         :param conn: connection checked out from the main engine
         :type conn: AsyncConnection
         """
-        if self._autocommit_by_default:  # pragma: no cover
+        if self._settings.autocommit_by_default:  # pragma: no cover
             await conn.execution_options(
                 isolation_level=conn.dialect.default_isolation_level
             )
@@ -422,8 +447,9 @@ class DatabaseConnection:
         :return: the begun transaction
         :rtype: AsyncTransaction
         """
-        leaves_autocommit = self.rules.explicit_begin or self.autocommit_switch
-        if self._engine_in_autocommit and not leaves_autocommit:
+        settings = self._settings
+        leaves_autocommit = self.rules.explicit_begin or settings.autocommit_switch
+        if settings.engine_in_autocommit and not leaves_autocommit:
             await connection.execution_options(
                 isolation_level=connection.dialect.default_isolation_level
             )
@@ -432,7 +458,7 @@ class DatabaseConnection:
         # autobegin.
         if self.rules.explicit_begin:
             await connection.exec_driver_sql("BEGIN")
-        elif self.autocommit_switch:
+        elif settings.autocommit_switch:
             await connection.exec_driver_sql("SET autocommit=0")
         # Natively executed statements bypass SQLAlchemy, whose asyncpg
         # adapter only starts the transaction on its own first statement.
@@ -560,7 +586,7 @@ class DatabaseConnection:
         :type raise_errors: bool
         """
         try:
-            if self.autocommit_switch and not connection.invalidated:
+            if self._settings.autocommit_switch and not connection.invalidated:
                 await self._restore_autocommit(
                     connection=connection, rollback=not ended
                 )

@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 
 import anyio
 import pytest
@@ -366,7 +367,11 @@ async def test_failed_autocommit_restore_still_releases(monkeypatch, raise_error
         raise BeginFailed()
 
     async with database:
-        monkeypatch.setattr(database, "autocommit_switch", True)
+        monkeypatch.setattr(
+            database,
+            "_settings",
+            dataclasses.replace(database._settings, autocommit_switch=True),
+        )
         monkeypatch.setattr(database, "_restore_autocommit", fail)
         connection = await database.engine.connect().__aenter__()
         if raise_errors:
