@@ -1217,8 +1217,7 @@ class QuerySet(Generic[T]):
         """
         Order by an expression through an annotation that only orders the
         rows and is not returned (see ``Annotations.add``), named
-        ``ormar_order_<i>``. An expression already ordered by reuses its
-        annotation.
+        ``ormar_order_<i>``.
 
         :param order: ordered expression and direction
         :type order: ExpressionOrder
@@ -1231,16 +1230,6 @@ class QuerySet(Generic[T]):
         name = f"{ORDER_ANNOTATION_PREFIX}{len(self._annotations)}"
         queryset = self._annotate(expressions={name: order.expression}, hidden=True)
         annotation = queryset._annotations[name]
-        ordered = next(
-            (
-                existing
-                for existing in self._annotations.values()
-                if existing.hidden and existing.key[1] == annotation.key[1]
-            ),
-            None,
-        )
-        if ordered is not None:
-            queryset, annotation = self, ordered
         return queryset, AnnotationOrderAction(
             annotation=annotation,
             order_str=f"-{annotation.name}" if order.descending else annotation.name,

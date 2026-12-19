@@ -170,9 +170,12 @@ def test_order_by_expression_annotation_is_hidden() -> None:
     assert annotations.names() == ["written"]
 
 
-def test_order_by_same_expression_reuses_its_annotation() -> None:
-    queryset = Author.objects.order_by(Count("books")).order_by(Count("books").desc())
-    assert list(queryset._annotations) == ["ormar_order_0"]
+@pytest.mark.asyncio
+async def test_order_by_expressions_differing_in_constants(library) -> None:
+    titles = await Book.objects.order_by(
+        [Func("abs", F("year") - 2000), Func("abs", F("year") - 1990)]
+    ).values_list("title", flatten=True)
+    assert titles == ["a1", "c2", "c3", "b1", "c1", "a2"]
 
 
 @pytest.mark.parametrize(
