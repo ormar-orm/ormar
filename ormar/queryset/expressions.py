@@ -182,8 +182,8 @@ class Comparable:
         Func("lower", F("town")).icontains("war")
         Coalesce(F("nick"), F("name")).in_(["ann", "bob"])
 
-    Values are literals or expressions; ``like`` lookups (``iexact``,
-    ``contains``, ``startswith``, ...) take strings, escaped and wrapped in
+    Values are literals or expressions; ``like`` lookups (``contains``,
+    ``startswith``, ...) take strings, escaped and wrapped in
     ``%`` like in ``filter(name__icontains=...)``, or expressions, wrapped in
     ``%`` in SQL with the wildcards of their value escaped, so it matches
     literally (``in_()`` takes a list of literals only)::
@@ -239,7 +239,7 @@ class Comparable:
         return self._compare(operator="in", value=other)
 
     def iexact(self, other: Any) -> "FilterGroup":
-        """SQL ``expression = other`` case-insensitive"""
+        """SQL ``lower(expression) = lower(other)``"""
         return self._compare(operator="iexact", value=other)
 
     def contains(self, other: Any) -> "FilterGroup":

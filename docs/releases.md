@@ -1,5 +1,17 @@
 # Release notes
 
+## 0.37.0
+
+### ✨ Breaking changes
+
+* `iexact` filters compare `lower(column) = lower(<value>)` instead of `ILIKE` (`lower(column) LIKE lower(<value>)` on SQLite and MySQL), so an index on `lower(column)` can serve them. The rows matched stay the same; `%` and `_` match themselves without an `ESCAPE` clause.
+
+### 🐛 Fixes
+
+* `filter(author__in=[ann, bob])`, also in `exclude()`, `Model.field.in_()` and `When()` conditions (e.g. `Case(When(author__in=[ann], then=1))` in `update()`), binds the keys the relation stores; it raised a driver error, and on MySQL found no rows.
+* A filter on an `ormar.Enum` field takes a member's name or value, e.g. `filter(size=1)` or `filter(size__in=["SMALL", 2])`, and binds the member: a raw value found no rows on SQLite, failed on PostgreSQL (`operator does not exist`) and matched by the enum's index on MySQL.
+* A filter key whose last part is no lookup of the field, e.g. `filter(score__bogus=1)`, raises `QueryDefinitionError` naming the field instead of an `AttributeError`.
+
 ## 0.32.0
 
 ### ✨ Breaking changes

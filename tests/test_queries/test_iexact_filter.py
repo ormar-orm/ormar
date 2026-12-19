@@ -72,19 +72,28 @@ async def test_iexact_does_not_treat_like_wildcards_as_wildcards(tracks):
 
 
 @pytest.mark.asyncio
-async def test_iexact_with_and_without_wildcards_get_their_own_statements(tracks):
+async def test_iexact_values_with_and_without_wildcards_share_one_statement(tracks):
     template_cache_for(model_cls=Track).clear()
 
     def template(**kwargs):
         return Track.objects.filter(**kwargs).build_select_template()
 
     plain = template(name__iexact="abc")
-    escaped = template(name__iexact="a_c")
-    assert escaped.statement is not plain.statement
-    assert template(name__iexact="b%").statement is escaped.statement
-    assert template(name__iexact="xyz").statement is plain.statement
+    assert template(name__iexact="a_c").statement is plain.statement
+    assert template(name__iexact="b%").statement is plain.statement
     assert await names(queryset=Track.objects.filter(name__iexact="abc")) == ["abc"]
     assert await names(queryset=Track.objects.filter(name__iexact="a_c")) == [
         "A_C",
         "a_c",
     ]
+
+
+@pytest.mark.asyncio
+async def test_iexact_compares_lower_of_both_sides(tracks):
+    sql = str(
+        Track.objects.filter(name__iexact="Ab")
+        .build_select_expression()
+        .compile(compile_kwargs={"literal_binds": True})
+    )
+    assert "lower(iex_tracks.name) = lower('Ab')" in sql
+    assert "LIKE" not in sql.upper()

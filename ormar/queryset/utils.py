@@ -501,6 +501,7 @@ def get_relationship_alias_model_and_str(
     :type related_parts: Union[list, list[str]]
     :param source_model: model from which relation starts
     :type source_model: type[Model]
+    :raises QueryDefinitionError: if a part of the path is not a relation
     :return: table prefix, target model, relation string and is through flag
     :rtype: tuple[str, type["Model"], str, bool]
     """
@@ -510,6 +511,12 @@ def get_relationship_alias_model_and_str(
     table_path_parts: list[str] = []
     for relation in related_parts[:]:
         related_field = target_model.ormar_config.model_fields[relation]
+        if not related_field.is_relation:
+            raise QueryDefinitionError(
+                f"'{relation}' is a field of {target_model.get_name(lower=False)}, "
+                f"not a relation: '{'__'.join(related_parts)}' has to be a "
+                f"relation path, check the lookup name after the field"
+            )
         if related_field.is_through:
             is_through = True
             implicit_relation = resolve_implicit_through_relation(
