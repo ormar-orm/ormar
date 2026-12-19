@@ -196,7 +196,7 @@ Send for `Model.update()` method.
 
 !!!note
     The relation signals below are sent by `add()` and `remove()` of a relation.
-    Editing a relation list by hand (`append()`, `del`, `pop()` ...) sends none, also when `save_related()` saves the edit.
+    Editing a relation list by hand (`append()`, `del`, `pop()` ..., or assigning a many to many list, `post.tags = [tag]`) sends none, also when `save_related()` saves the edit.
 
 ### pre_relation_add
 
