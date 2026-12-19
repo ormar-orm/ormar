@@ -1,5 +1,6 @@
 from typing import Any, Callable, ForwardRef, Optional
 
+import pydantic
 import pytest
 
 import ormar
@@ -372,7 +373,17 @@ def test_self_reference_related_name_taken_raises(
         Node.update_forward_refs()
 
 
-def test_related_name_taken_by_pydantic_field_raises() -> None:
+@pytest.mark.parametrize(
+    "related_name, taken_by",
+    [
+        ("nick", "field"),
+        ("_secret", "private attribute"),
+        ("label", "computed field"),
+    ],
+)
+def test_related_name_taken_by_pydantic_member_raises(
+    related_name: str, taken_by: str
+) -> None:
     config = create_config()
 
     class Author(ormar.Model):
@@ -380,14 +391,26 @@ def test_related_name_taken_by_pydantic_field_raises() -> None:
 
         id: int = ormar.Integer(primary_key=True)
         nick: Optional[str] = None
+        _secret: str = pydantic.PrivateAttr(default="s")
 
-    with pytest.raises(ModelDefinitionError, match="the field 'nick' on model Author"):
+        @pydantic.computed_field  # type: ignore[prop-decorator]
+        @property
+        def label(self) -> str:
+            return f"author {self.id}"
+
+    with pytest.raises(
+        ModelDefinitionError,
+        match=f"the {taken_by} '{related_name}' on model Author",
+    ):
 
         class Book(ormar.Model):
             ormar_config = config.copy(tablename="books")
 
             id: int = ormar.Integer(primary_key=True)
-            author = ormar.ForeignKey(Author, related_name="nick")
+            author = ormar.ForeignKey(Author, related_name=related_name)
+
+    author = Author(id=1)
+    assert (author._secret, author.label) == ("s", "author 1")
 
 
 @pytest.mark.parametrize("related_name", ["helper", "_related_names"])
