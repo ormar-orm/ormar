@@ -117,7 +117,8 @@ class ParentKey:
         :type parent: Any
         """
         self.field = field
-        self.value: Any = field.parent_key(parent=parent)
+        self.value: Any = None
+        self.refresh(parent=parent)
 
     def refresh(self, parent: Any) -> None:
         """
@@ -770,7 +771,7 @@ class Relation(Generic[T]):
         """
         field = self._relation_field()
         if not field.virtual:
-            self._parent_key = parent._orm.parent_key(field=field)
+            self._parent_key = parent._orm.key_cell(field=field)
 
     def _restore_parent(self) -> bool:
         """
