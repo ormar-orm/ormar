@@ -47,6 +47,8 @@ import pytest
 
 import ormar
 from ormar.fields.relation_kind import FORWARD_ONE_TO_ONE
+from ormar.relations.hand_edits import HandEdits
+from ormar.relations.utils import referent
 from tests.allocation_counters import frozen_heap
 from tests.lifespan import init_tests
 from tests.model_zoo import (
@@ -111,13 +113,15 @@ REVERSE_LISTS = (
 )
 """Reverse foreign key lists, as ``(owner model, field name)``."""
 
-RELATION_LISTS = (
-    *REVERSE_LISTS,
+MANY_TO_MANY_LISTS = (
     (Post, "tags"),
     (Tag, "posts"),
     (Course, "students"),
     (Student, "courses"),
 )
+"""Many to many lists, both sides, as ``(owner model, field name)``."""
+
+RELATION_LISTS = (*REVERSE_LISTS, *MANY_TO_MANY_LISTS)
 """Every relation list changed by the operations: reverse and many to many."""
 
 INITIAL_ROWS = {
@@ -247,6 +251,9 @@ class World:
         # owner and item of each growing in-memory list change that put in an
         # instance the list did not list
         self.put_in_unlisted: list[tuple[weakref.ref, weakref.ref]] = []
+        # owner, list name and item of each many to many assignment not saved
+        # by the owner yet
+        self.assigned: list[tuple[weakref.ref, str, weakref.ref]] = []
 
     def hold(self, models: list[ormar.Model]) -> None:
         """
@@ -273,6 +280,27 @@ class World:
             held for held in self.held_by_class[type(model)] if held is not model
         ]
         self.held_ids.discard(id(model))
+
+    def take_assigned(self, owner: ormar.Model) -> list[tuple[str, ormar.Model]]:
+        """
+        :param owner: instance about to be saved
+        :type owner: ormar.Model
+        :return: ``(list name, item)`` of the items assigned to a many to many
+            list of the owner and still listed by it; their records are taken
+            out, as the save writes them
+        :rtype: list[tuple[str, ormar.Model]]
+        """
+        taken = [entry for entry in self.assigned if entry[0]() is owner]
+        self.assigned = [entry for entry in self.assigned if entry not in taken]
+        return [
+            (list_name, item)
+            for _, list_name, item_ref in taken
+            if (item := item_ref()) is not None
+            and any(
+                model is item
+                for model in held_models(model=owner, relation_name=list_name)
+            )
+        ]
 
     def is_listed_in_memory(self, model: ormar.Model) -> bool:
         """
@@ -886,6 +914,66 @@ async def assign_list(
     :rtype: list[ormar.Model]
     """
     setattr(owner, list_name, list(children))
+    return []
+
+
+def many_to_many_assign_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(owner, list name, items)`` to assign a many to many list, the
+        items of distinct rows the owner row does not list, and not linked to
+        it through other instances
+    :rtype: list[tuple]
+    """
+    candidates: list[tuple] = []
+    for owner_cls, list_name in MANY_TO_MANY_LISTS:
+        index = LinkIndex(world=world, model_cls=owner_cls, field_name=list_name)
+        first_of_each_row: dict = {}
+        for item in world.instances(
+            model_cls=owner_cls.ormar_config.model_fields[list_name].to
+        ):
+            first_of_each_row.setdefault(row_key(model=item), item)
+        for owner in world.instances(model_cls=owner_cls):
+            listed = listed_by_row(owner=owner, list_name=list_name)
+            items = [
+                item
+                for row, item in first_of_each_row.items()
+                if row not in listed and index.is_fresh(model=owner, related=item)
+            ]
+            if items:
+                sample = world.rng.sample(items, k=min(2, len(items)))
+                candidates.append((owner, list_name, tuple(sample)))
+    return candidates
+
+
+async def assign_many_to_many(
+    world: World, owner: ormar.Model, list_name: str, items: tuple
+) -> list[ormar.Model]:
+    """
+    Assign a many to many list in memory: both sides list each other, and
+    ``save_related()`` of the owner writes the through rows. A new primary key
+    of an item does not reach the list of the owner, as after a growing list
+    change (see ``change_pk_listed_in_memory``).
+
+    :param world: world of the sequence
+    :type world: World
+    :param owner: instance owning the relation list
+    :type owner: ormar.Model
+    :param list_name: name of the relation list
+    :type list_name: str
+    :param items: items to put in the list
+    :type items: tuple
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    setattr(owner, list_name, list(items))
+    world.listed_in_memory.update(
+        (id(model), weakref.ref(model)) for model in (owner, *items)
+    )
+    world.assigned.extend(
+        (weakref.ref(owner), list_name, weakref.ref(item)) for item in items
+    )
     return []
 
 
@@ -1647,7 +1735,14 @@ async def save_related(world: World, owner: ormar.Model) -> list[ormar.Model]:
         if any(model is owner for model in ends)
         for model in ends
     }
+    added = [*listed_additions(owner=owner), *world.take_assigned(owner=owner)]
     await owner.save_related()
+    unlinked = [
+        (list_name, item.pk)
+        for list_name, item in added
+        if item.pk not in await stored_pks(owner=owner, list_name=list_name)
+    ]
+    assert unlinked == [], f"save_related() left {unlinked} without a through row"
     # every edit is written or overtaken: none is kept for a later save
     assert hand_edited_lists(model=owner) == []
     world.hold(models=[owner])
@@ -1665,6 +1760,40 @@ async def save_related(world: World, owner: ormar.Model) -> list[ormar.Model]:
         if parent_keys(item=item, owner=owner)
         and not holds_other_parent(item=item, owner=owner)
     ]
+
+
+def listed_additions(owner: ormar.Model) -> list[tuple[str, ormar.Model]]:
+    """
+    :param owner: held instance
+    :type owner: ormar.Model
+    :return: ``(list name, item)`` of the items put into a many to many list
+        of the owner by hand or by an assignment, still listed by it
+    :rtype: list[tuple[str, ormar.Model]]
+    """
+    return [
+        (list_name, item)
+        for owner_cls, list_name in MANY_TO_MANY_LISTS
+        if isinstance(owner, owner_cls)
+        and (items := owner._orm.hand_edited_list(name=list_name)) is not None
+        for addition in list(cast(HandEdits, items.relation.hand_edits).added.values())
+        if (item := referent(value=addition.entry)) is not None
+        and any(
+            model is item for model in held_models(model=owner, relation_name=list_name)
+        )
+    ]
+
+
+async def stored_pks(owner: ormar.Model, list_name: str) -> set[Any]:
+    """
+    :param owner: saved instance
+    :type owner: ormar.Model
+    :param list_name: name of a many to many list
+    :type list_name: str
+    :return: keys of the rows the owner row is linked to through the list
+    :rtype: set[Any]
+    """
+    stored = await type(owner).objects.select_related(list_name).get(pk=owner.pk)
+    return {item.pk for item in getattr(stored, list_name)}
 
 
 def parent_keys(item: ormar.Model, owner: ormar.Model) -> list[str]:
@@ -1863,6 +1992,11 @@ OPS = (
         run=assign_list,
         disabled=TWIN_MOVES,
     ),
+    Op(
+        name="assign_many_to_many",
+        candidates=many_to_many_assign_candidates,
+        run=assign_many_to_many,
+    ),
     *(
         Op(
             name=mutation_name,
@@ -1988,6 +2122,22 @@ ENABLED_OPS = tuple(
 )
 
 REGRESSION_TRAILS = {
+    # a saved tag given to a post by ``post.tags = [tag]`` got no through row
+    # from ``post.save_related()``
+    "assign_many_to_many_then_save": (
+        DATABASE,
+        [
+            Step(
+                op_name="assign_many_to_many",
+                args=(
+                    Ref(model_name="Post", pk=1, twin=0),
+                    "tags",
+                    (Ref(model_name="Tag", pk=1, twin=0),),
+                ),
+            ),
+            Step(op_name="save_related", args=(Ref(model_name="Post", pk=1, twin=0),)),
+        ],
+    ),
     # a child listed by its parent and then given that parent again held it
     # strongly, as the list held the child: a cycle
     "reattach_listed_child_to_its_parent": (

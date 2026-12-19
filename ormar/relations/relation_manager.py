@@ -217,6 +217,14 @@ class RelationsManager:
             return None
         return cast(RelationProxy, relation.get())
 
+    def forget_hand_edits(self) -> None:
+        """
+        Drops the edits made by hand to every relation list, so
+        ``save_related()`` writes none of them.
+        """
+        for relation in self._relations.values():
+            relation.hand_edits = None
+
     def _get(self, name: str) -> Optional[Relation]:
         """
         Return the ``Relation`` for ``name``, building it on first access.
