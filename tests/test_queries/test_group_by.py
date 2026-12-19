@@ -366,3 +366,11 @@ def test_group_by_changes_the_statement_cache_key() -> None:
         )
     }
     assert len(keys) == 6
+
+
+@pytest.mark.asyncio
+async def test_group_by_prefetch_queryset_raises(library) -> None:
+    with pytest.raises(QueryDefinitionError, match="group_by"):
+        await Author.objects.prefetch_related(
+            ormar.Prefetch("books", queryset=Book.objects.group_by("year"))
+        ).all()
