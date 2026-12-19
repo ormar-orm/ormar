@@ -330,8 +330,8 @@ You can overwrite related model field name by providing `related_name` parameter
     the `related_name` for you. Therefore, in that situation you **have to** provide `related_name`
     for all but one (one can be default and generated) or all related fields.
 
-The `related_name` has to be free on the related model.
-A column, a relation declared there or any other attribute of the model, like a method or `save`, takes the name.
+The `related_name` has to be free on the related model, also when ormar generates it from the model name.
+A column, a pydantic field, a relation declared there or any other attribute of the model, like a method or `save`, takes the name.
 Such a relation raises `ModelDefinitionError` when the model is defined.
 
 ```python
