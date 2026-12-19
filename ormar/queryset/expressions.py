@@ -240,6 +240,10 @@ class Comparable:
         """SQL ``expression IN (<values>)``"""
         return self._compare(operator="in", value=other)
 
+    def not_in(self, other: Any) -> "FilterGroup":
+        """SQL ``expression NOT IN (<values>)``"""
+        return self._compare(operator="not_in", value=other)
+
     def iexact(self, other: Any) -> "FilterGroup":
         """SQL ``lower(expression) = lower(other)``"""
         return self._compare(operator="iexact", value=other)

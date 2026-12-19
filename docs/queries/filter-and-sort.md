@@ -83,7 +83,21 @@ A trailing operator name is always the operator, filter a field named like one
        * can be written as`album__name__icontains='mal'`
 *  **in** - sql ` column IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__in=['Malibu', 'Barclay']`
+       * `None` in the list is left out, as it matches no row; filter `NULL` with `isnull`
        * or with a queryset, `album__in=Album.objects.filter(year=1990)`, see [subqueries](#subqueries)
+*  **not_in** - sql ` column NOT IN (<VALUE1>, <VALUE2>, ...)`
+       * can be written as`album__name__not_in=['Malibu', 'Barclay']`, or with a queryset
+       * rows with `NULL` in the column never match, like with `ne`
+       * `None` in the list is left out, as with `in`; an empty list matches every row, `NULL` ones too
+       * a subquery that selects a `NULL` makes `NOT IN` match no row at all, filter the `NULL`s out of the queryset
+*  **range** - sql `column BETWEEN <LOW> AND <HIGH>`, both ends included
+       * can be written as`position__range=(1, 3)`
+       * reversed ends, `(3, 1)`, match nothing
+       * on a datetime field date ends stop at midnight of the last day, use `played_at__date__range=(start, end)` for whole days
+*  **regex** - the column matches a regular expression, sql `column ~ <PATTERN>`
+       * can be written as`album__name__regex=r'^Mal'`, see [regular expressions](#regular-expressions)
+*  **iregex** - like `regex`, ignoring case
+       * can be written as`album__name__iregex=r'^mal'`
 *  **isnull** - sql `column IS NULL` (and sql `column IS NOT NULL`) 
       * can be written as`album__name__isnull=True` (isnotnull `album__name__isnull=False`)
 *  **gt** - sql `column > <VALUE>` (greater than)
@@ -102,6 +116,10 @@ A trailing operator name is always the operator, filter a field named like one
        * can be written as`album__name__endswith='ibu'`
 *  **iendswith** - sql `column LIKE '%<VALUE>'` (case insensitive)
        * can be written as`album__name__iendswith='IBU'` 
+*  **year**, **month**, **day**, **week_day**, **iso_week_day**, **hour**, **minute**, **second**, **date** -
+   a part of a date, time or datetime field, compared like a field of its own
+       * can be written as`released__year=1990` or with another operator `released__year__gte=1990`,
+         see [date parts](#date-parts)
     
 A value is compared the way the field stores it. A model given for a relation is
 replaced by the key the relation stores, also in `in` lists and in `When()`
@@ -155,6 +173,12 @@ Product.objects.filter(
 *  **in** - sql ` column IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as `Track.album.name << ['Malibu', 'Barclay']`
        * can be written as `Track.album.name.in_(['Malibu', 'Barclay'])`
+*  **not_in** - sql ` column NOT IN (<VALUE1>, <VALUE2>, ...)`
+       * can be written as `Track.album.name.not_in(['Malibu', 'Barclay'])`
+*  **range** - sql `column BETWEEN <LOW> AND <HIGH>`
+       * can be written as `Track.position.range(1, 3)`
+*  **regex** / **iregex** - the column matches a regular expression
+       * can be written as `Track.album.name.regex(r'^Mal')` or `.iregex(r'^mal')`
 *  **isnull** - sql `column IS NULL` (and sql `column IS NOT NULL`) 
        * can be written as `Track.album.name >> None`
        * can be written as `Track.album.name.isnull(True)`
@@ -444,6 +468,68 @@ Keys are non-negative array indexes or strings without `"`, `\`, `{`, `}`, comma
 control characters, without surrounding whitespace and other than `null`, which the
 JSON path syntax of some database does not read literally. A JSON path is read
 only: it cannot be the target of `update()`, which writes whole columns.
+
+### Date parts
+
+A filter on a date, time or datetime field can read a part of it, compared with any operator:
+
+```python
+# WHERE albums.released >= '1990-01-01' AND albums.released < '1991-01-01'
+await Album.objects.filter(released__year=1990).all()
+
+# WHERE EXTRACT(month FROM albums.released) IN (6, 7, 8)
+
+await Album.objects.filter(released__month__in=[6, 7, 8]).all()
+await Album.objects.filter(released__year__range=(1990, 1999)).all()
+await Track.objects.filter(album__released__week_day=1).all()
+
+# the date of a datetime, compared with a date
+await Play.objects.filter(played_at__date=datetime.date(2024, 5, 1)).all()
+```
+
+The parts are integers, `date` is a date:
+
+* a date field has `year`, `month`, `day`, `week_day` and `iso_week_day`;
+* a time field has `hour`, `minute` and `second`;
+* a datetime field has all of them and `date`.
+
+`week_day` counts from 1 for Sunday to 7 for Saturday on every database,
+`iso_week_day` from 1 for Monday to 7 for Sunday (ISO 8601).
+`second` drops the fraction of a second.
+PostgreSQL reads the parts of a datetime with a time zone in the time zone of the session.
+SQLite and MySQL store the wall-clock time without its offset, so the parts are those of the stored time.
+
+`year` compared with `=`, `gt`, `gte`, `lt` or `lte`, and `date` compared with `=`, are written as bounds of the column itself, so an index on the column serves them.
+The other parts and operators read the part with a function, which an index on the column cannot serve; index the expression when such a filter has to be fast.
+
+### Regular expressions
+
+`regex` and `iregex` match when a regular expression finds a match anywhere in the value, anchor it with `^` and `$` to match the whole value:
+
+```python
+# PostgreSQL: WHERE albums.name ~ '^The '
+await Album.objects.filter(name__regex=r"^The ").all()
+await Album.objects.filter(Album.name.iregex(r"live|unplugged")).all()
+```
+
+The expression is in the syntax of the database: ARE (advanced regular expressions) on PostgreSQL, ICU on MySQL 8 and Python's `re` on SQLite.
+Simple expressions read the same on all three, these do not:
+
+| | PostgreSQL | MySQL | SQLite |
+|---|---|---|---|
+| `[[:upper:]]` class | yes | yes | no, `[A-Z]` |
+| word boundary | `\y` (`\b` is a backspace) | `\b` | `\b` |
+| `.` matches a newline | yes | no | no |
+| invalid pattern | error | error | error ("user-defined function raised exception") |
+
+On SQLite the `regexp()` function comes from SQLAlchemy, which registers it on every connection.
+MySQL needs version 8 (`REGEXP_LIKE`); MariaDB is not supported for these lookups.
+A pattern of `None` raises `QueryDefinitionError`, filter missing values with `isnull`.
+
+| | PostgreSQL | MySQL | SQLite |
+|---|---|---|---|
+| `regex` | `x ~ p` | `REGEXP_LIKE(x, p, 'c')` | `x REGEXP p` |
+| `iregex` | `x ~* p` | `REGEXP_LIKE(x, p, 'i')` | `x REGEXP '(?i)' \|\| p` |
 
 ### Subqueries
 
