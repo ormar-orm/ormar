@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union, cast
 from weakref import proxy
 
-from ormar.relations.relation import RELATION_TYPE_BY_KIND, Relation
+from ormar.relations.relation import RELATION_TYPE_BY_KIND, ParentKey, Relation
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.fields import ForeignKeyField
@@ -12,6 +12,11 @@ class RelationsManager:
     """
     Manages relations on a Model, each Model has it's own instance.
     """
+
+    # keys of the owner stored by the children referring to it weakly, one per
+    # foreign key (see ``parent_key``); a class default, so a model no child
+    # refers to weakly does not store it
+    _parent_keys: Optional[dict["ForeignKeyField", ParentKey]] = None
 
     def __init__(
         self,
@@ -121,18 +126,33 @@ class RelationsManager:
         if relation is not None:
             relation.unlink(child=child)
 
+    def parent_key(self, field: "ForeignKeyField") -> ParentKey:
+        """
+        :param field: foreign key of a child referring to the owner weakly
+        :type field: ForeignKeyField
+        :return: the key of the owner shared by the children of ``field``,
+            built on first use
+        :rtype: ParentKey
+        """
+        keys = self._parent_keys
+        if keys is None:
+            keys = self._parent_keys = {}
+        key = keys.get(field)
+        if key is None:
+            key = keys[field] = ParentKey(field=field, parent=self.owner)
+        return key
+
     def refresh_children_keys(self) -> None:
         """
         Passes the new key of the owner (its primary key, or a field a
-        ``to_field`` foreign key references) to the loaded children that refer
-        to it weakly, so they keep the current key once the owner is dropped.
+        ``to_field`` foreign key references) to the children that refer to it
+        weakly, listed or not, so they keep the current key once the owner is
+        dropped.
         """
-        field_map = self._field_map
-        for name, relation in self._relations.items():
-            field = field_map[name]
-            # only reverse relations hold children
-            if field.virtual:
-                relation.refresh_children_keys(field=field)
+        if self._parent_keys is not None:
+            owner = self.owner
+            for key in self._parent_keys.values():
+                key.refresh(parent=owner)
 
     def remove(
         self, name: str, child: Union["NewBaseModel", type["NewBaseModel"]]
