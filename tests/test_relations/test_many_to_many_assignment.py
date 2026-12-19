@@ -276,6 +276,11 @@ async def added(post: Post) -> Post:
     return post
 
 
+async def loaded_all(post: Post) -> Post:
+    loaded = await Post.objects.get(id=1)
+    return await loaded.load_all()
+
+
 async def unpickled(post: Post) -> Post:
     return pickle.loads(pickle.dumps(post))
 
@@ -285,6 +290,7 @@ LOADS = {
     "prefetch_related": prefetched,
     "queryset_proxy": loaded_through_the_relation,
     "add": added,
+    "load_all": loaded_all,
     "pickle": unpickled,
 }
 

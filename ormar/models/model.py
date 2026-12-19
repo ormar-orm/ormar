@@ -891,5 +891,7 @@ class Model(ModelRow):
             else None
         )
         self.update_from_dict(instance.model_dump(exclude=excluded_not_null_fields))
+        # loaded: the lists assigned from the database are no edits by hand
+        self._orm.forget_hand_edits()
         self._reset_change_tracking()
         return self
