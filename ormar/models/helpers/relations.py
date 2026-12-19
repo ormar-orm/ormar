@@ -367,7 +367,8 @@ def relation_serializer(field_name: str) -> Callable:
 
 def reference_of(related: Any) -> Any:
     """
-    :param related: a related model, or the dict a key-only one is dumped to
+    :param related: a related model, or the key-only pydantic model a related
+        model holding only its key is passed as (see ``key_only_serialized``)
     :type related: Any
     :return: the values the model is referenced by (see ``reference_dict``),
         other values as they are
@@ -426,9 +427,18 @@ def as_key_only(related: Any, key_only: type[BaseModel]) -> Any:
     held = related.__dict__.keys() & related.extract_db_own_fields()
     if not held - related.extract_through_names() <= key_fields:
         return related
-    return key_only.model_construct(
-        **{name: getattr(related, name) for name in key_fields}
-    )
+    values = {}
+    for name in key_fields:
+        value = getattr(related, name)
+        if getattr(value, "__pk_only__", False):
+            # a key field that is itself a key-only related model (a primary
+            # key made of a foreign key) is given as its own key-only model
+            value = as_key_only(
+                related=value,
+                key_only=related.ormar_config.model_fields[name].to_key_only,
+            )
+        values[name] = value
+    return key_only.model_construct(**values)
 
 
 def add_field_serializer_for_reverse_relations(

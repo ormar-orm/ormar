@@ -18,6 +18,16 @@
     await album.save_related()  # the track's album is now NULL in the database
     ```
 
+* **FastAPI responses and `TypeAdapter` dump a related model holding only its key as its key**
+
+    A related model that holds only its key, e.g. the author of a book loaded without `select_related("author")`, `Book(author=1)` or `Author(books=[{"id": 2}])`, is now serialized by a FastAPI `response_model` and `TypeAdapter` as `model_dump()` shows it. Its back references are no longer included, so clients that read them get only the key. Use `select_related()` to return the related model in full.
+
+    ```python
+    book = await Book.objects.get(id=1)  # author not selected
+    TypeAdapter(Book).dump_python(book)["author"]
+    # {"id": 1}  (was {"id": 1, "books": [{"id": 1, "author": {"id": 1}, ...}]})
+    ```
+
 * **A ForwardRef foreign key has the same pydantic annotation and JSON/OpenAPI schema as a concrete one**
 
     After `update_forward_refs()` the pydantic field of a foreign key declared with a `ForwardRef` is the one a foreign key to a concrete model gets: `Union[Target, <key type>, PkOnlyTarget]`, plus `None` when nullable. Its JSON and OpenAPI schema changes from `{"$ref": "Target"}` to `anyOf` of the target, the key and its key-only model, so clients generated from the old schema see the new type.
