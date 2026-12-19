@@ -1738,10 +1738,13 @@ def twin_lists_added_child(world: World, owner: ormar.Model) -> bool:
         if items is None:
             continue
         back_name = owner_cls.ormar_config.model_fields[list_name].get_related_name()
-        for addition in list(cast(HandEdits, items.relation.hand_edits).added.values()):
-            child = referent(value=addition.entry)
-            if child is None:
-                continue
+        added = cast(HandEdits, items.relation.hand_edits).added.values()
+        children = [
+            child
+            for addition in list(added)
+            if (child := referent(value=addition.entry)) is not None
+        ]
+        for child in children:
             for parent in held_models(model=child, relation_name=back_name):
                 if any(
                     twin is not parent
