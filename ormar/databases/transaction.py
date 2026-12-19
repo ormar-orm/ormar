@@ -8,9 +8,36 @@ from typing import TYPE_CHECKING, Optional, Type
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncTransaction
 
 from ormar.databases.query_executor import cut_stream
+from ormar.exceptions import TransactionInterruptedError
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.databases.connection import DatabaseConnection
+
+
+INTERRUPTED = (
+    "A statement of this transaction was interrupted (cancelled or timed out), so "
+    "its connection was closed and the transaction was rolled back. Leave the "
+    "transaction block and run its work again in a new transaction."
+)
+
+
+def ensure_usable(connection: AsyncConnection) -> None:
+    """
+    Raise ``TransactionInterruptedError`` for the connection of a transaction
+    one of whose statements was interrupted, which closed the connection and
+    rolled the transaction back::
+
+        async with database.transaction():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(slow_query(), timeout=1)
+            await Album.objects.count()  # TransactionInterruptedError
+
+    :param connection: connection of the task's transaction
+    :type connection: AsyncConnection
+    :raises TransactionInterruptedError: when the connection was invalidated
+    """
+    if connection.invalidated:
+        raise TransactionInterruptedError(INTERRUPTED)
 
 
 class Transaction:
@@ -79,6 +106,7 @@ class Transaction:
                 self._database.set_transaction_connection(connection)
         else:
             # Nested transaction - use savepoint
+            ensure_usable(connection=outer)
             self._connection = outer
             cut_stream(connection=outer)
             self._transaction = await outer.begin_nested()
@@ -94,20 +122,27 @@ class Transaction:
         """Exit transaction context."""
         assert self._connection is not None and self._transaction is not None
         commit = exc_type is None and not self._force_rollback
+        # a lost transaction cannot commit: it is rolled back and released,
+        # then the commit fails
+        interrupted = commit and self._connection.invalidated
+        if interrupted:
+            commit = False
         if self._nested:
             cut_stream(connection=self._connection)
             if commit:
                 await self._transaction.commit()
             else:
                 await self._transaction.rollback()
-            return
-        try:
-            await self._database.finish_transaction(
-                connection=self._connection,
-                transaction=self._transaction,
-                commit=commit,
-                raise_errors=exc_type is None,
-            )
-        finally:
-            if self._engine is None:
-                self._database.set_transaction_connection(None)
+        else:
+            try:
+                await self._database.finish_transaction(
+                    connection=self._connection,
+                    transaction=self._transaction,
+                    commit=commit,
+                    raise_errors=exc_type is None,
+                )
+            finally:
+                if self._engine is None:
+                    self._database.set_transaction_connection(None)
+        if interrupted:
+            raise TransactionInterruptedError(INTERRUPTED)
