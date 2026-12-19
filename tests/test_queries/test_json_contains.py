@@ -114,6 +114,7 @@ async def test_json_containment_values_share_a_statement(notes):
         ({"meta__contains": None}, "isnull"),
         ({"meta__contains": F("meta")}, "not None or an expression"),
         ({"name__contained_by": ["a"]}, "lookup of ormar.JSON fields"),
+        ({"name__json_contains": ["a"]}, "not a relation"),
     ],
 )
 def test_json_containment_errors(kwargs, message):
@@ -140,6 +141,19 @@ def test_json_containment_errors(kwargs, message):
         (True, 1, False),
         (1, [1], False),
         (None, None, True),
+        ([1, [2, 3]], [3], False),
+        ([1, [2, 3]], [[3]], True),
+        ([1, [2, 3]], 3, False),
+        ({"a": ["x", "y"]}, {"a": "x"}, False),
+        ({"a": ["x", "y"]}, {"a": ["x"]}, True),
+        ("a", ["a"], False),
+        ([1], ["1"], False),
+        ([1], [True], False),
+        ({"a": {"b": [1, 2]}}, {"a": {}}, True),
+        ([1, 2], [], True),
+        ([None, 1], [None], True),
+        ([[1, 2], [3]], [[1, 3]], False),
+        ([1, 1], [1, 1, 1], True),
     ],
 )
 def test_json_value_contains(target, candidate, expected):
@@ -179,3 +193,40 @@ def test_only_sqlite_connections_get_functions():
         "ormar_json_contains": (2, json_contains, True)
     }
     assert other_connection.functions == {}
+
+
+# pairs all three databases agree on; MySQL also searches arrays at any depth
+# (``[1, [2, 3]]`` contains ``[3]`` there)
+DATABASE_CASES = [
+    ({"a": 1, "b": 2}, {"a": 1}),
+    ([1, [2, 3]], [[3]]),
+    ({"a": ["x", "y"]}, {"a": ["x"]}),
+    ([{"a": 1, "b": 2}], [{"a": 1}]),
+    (["a", "b"], "a"),
+    ([1], ["1"]),
+    ({"a": 1}, {"a": "1"}),
+    ([1], [True]),
+    ({"a": 1}, {"a": 1.0}),
+    ({"a": {"b": [1, 2]}}, {"a": {"b": [2]}}),
+    ({"a": 1}, {}),
+    ([1, 2], []),
+    ({"a": None}, {"a": None}),
+    ([None, 1], [None]),
+    ([[1, 2], [3]], [[1, 3]]),
+    ([1, 1], [1, 1, 1]),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored, candidate", DATABASE_CASES)
+async def test_database_containment_matches_json_value_contains(
+    notes, stored, candidate
+):
+    note = await Note.objects.create(name="probe", meta=stored)
+    probe = Note.objects.filter(id=note.id)
+    assert await probe.filter(meta__contains=candidate).exists() is (
+        json_value_contains(target=stored, candidate=candidate)
+    )
+    assert await probe.filter(meta__contained_by=candidate).exists() is (
+        json_value_contains(target=candidate, candidate=stored)
+    )

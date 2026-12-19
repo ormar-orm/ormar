@@ -311,12 +311,31 @@ def json_value_contains(target: Any, candidate: Any) -> bool:
         json_value_contains(target={"a": 1, "b": 2}, candidate={"a": 1})  # True
         json_value_contains(target=[1, 2, 3], candidate=[3, 1])  # True
         json_value_contains(target=["a", "b"], candidate="a")  # True
-        json_value_contains(target=[{"a": 1}], candidate={"a": 1})  # False
+        json_value_contains(target=[1, [2, 3]], candidate=[3])  # False
+        json_value_contains(target={"a": ["x"]}, candidate={"a": "x"})  # False
 
-    An object contains the keys of the candidate with values containing the
-    candidate's values; an array contains every item of a candidate array in
-    some item, and a scalar candidate as an item; scalars are equal values of
-    the same JSON type (``true`` is no ``1``).
+    A scalar candidate of an array target is read as an array of it, at the
+    top level only; then the values compare strictly (see
+    ``json_strictly_contains``).
+
+    :param target: value searched in
+    :type target: Any
+    :param candidate: value searched for
+    :type candidate: Any
+    :return: whether the target contains the candidate
+    :rtype: bool
+    """
+    if isinstance(target, list) and not isinstance(candidate, (dict, list)):
+        candidate = [candidate]
+    return json_strictly_contains(target=target, candidate=candidate)
+
+
+def json_strictly_contains(target: Any, candidate: Any) -> bool:
+    """
+    An object contains an object whose keys it has, with values containing
+    the candidate's values; an array contains an array whose every item some
+    of its items contains; scalars contain equal values of the same JSON type
+    (``true`` is no ``1``). Values of different kinds contain nothing.
 
     :param target: value searched in
     :type target: Any
@@ -327,22 +346,16 @@ def json_value_contains(target: Any, candidate: Any) -> bool:
     """
     if isinstance(target, dict):
         return isinstance(candidate, dict) and all(
-            key in target and json_value_contains(target=target[key], candidate=value)
+            key in target
+            and json_strictly_contains(target=target[key], candidate=value)
             for key, value in candidate.items()
         )
     if isinstance(target, list):
-        if isinstance(candidate, list):
-            return all(
-                any(
-                    json_value_contains(target=item, candidate=wanted)
-                    for item in target
-                )
-                for wanted in candidate
+        return isinstance(candidate, list) and all(
+            any(
+                json_strictly_contains(target=item, candidate=wanted) for item in target
             )
-        return not isinstance(candidate, dict) and any(
-            json_value_contains(target=item, candidate=candidate)
-            for item in target
-            if not isinstance(item, (dict, list))
+            for wanted in candidate
         )
     return (
         not isinstance(candidate, (dict, list))

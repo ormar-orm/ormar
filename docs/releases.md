@@ -10,7 +10,7 @@
 
 ### ✨ Breaking changes
 
-* `contains` on an `ormar.JSON` field is JSON containment instead of `LIKE` on the JSON text; a string value matches an array item equal to it (`tags__contains="live"`), not a substring of the stored JSON.
+* `contains` on an `ormar.JSON` field is JSON containment instead of `LIKE` on the JSON text, on SQLite and MySQL (PostgreSQL raised an error before). A string value matches an array item equal to it (`tags__contains="live"`), not a substring of the stored JSON. To keep the text search, compare an expression, `filter(F("data").contains("liv"))`, or use `icontains`; `icontains`, `startswith` and `endswith` on JSON fields are still `LIKE` on the text.
 * `iexact` filters compare `lower(column) = lower(<value>)` instead of `ILIKE` (`lower(column) LIKE lower(<value>)` on SQLite and MySQL), so an index on `lower(column)` serves them (PostgreSQL uses it). `%` and `_` match themselves without an `ESCAPE` clause, and a value holding a backslash now matches on PostgreSQL and MySQL. On MySQL `=` follows the column's collation where `LIKE` compared characters one by one: with the default collations `STRASSE` matches `straße`, and with `PAD SPACE` collations trailing spaces are ignored. `iexact=None` reads `IS NULL` like `exact`, and `iexact` works on integer and PostgreSQL native enum columns (it failed on `lower()` of them).
 
 ### 🐛 Fixes

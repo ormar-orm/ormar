@@ -14,6 +14,7 @@ from sqlalchemy.sql.elements import BindParameter
 from sqlalchemy.types import NullType
 
 import ormar  # noqa: I100, I202
+from ormar.databases.dialects import SQLITE_JSON_CONTAINS
 from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.actions.query_action import QueryAction, join_paths
 from ormar.queryset.actions.select_action import (
@@ -61,9 +62,7 @@ FILTER_OPERATORS = {
     "range": "between",
     "regex": "regex",
     "iregex": "iregex",
-    "contained_by": "json_contained_by",
-    "json_contains": "json_contains",
-    "json_contained_by": "json_contained_by",
+    "contained_by": "contained_by",
     "gt": "__gt__",
     "gte": "__ge__",
     "lt": "__lt__",
@@ -104,8 +103,6 @@ COMPARISON_OPERATORS = {
     "between": sql_operators.between_op,
     "regex": sql_operators.regexp_match_op,
     "iregex": sql_operators.regexp_match_op,
-    "json_contains": sql_operators.eq,
-    "json_contained_by": sql_operators.eq,
     "__gt__": sql_operators.gt,
     "__ge__": sql_operators.ge,
     "__lt__": sql_operators.lt,
@@ -148,7 +145,7 @@ LIST_OPERATORS = ("in", "not_in")
 # operators whose value is no value of the field: patterns and flags
 PATTERN_OPERATORS = (*LIKE_OPERATORS, "isnull", "regex", "iregex")
 # lookups of ``ormar.JSON`` fields by the filter operator naming them
-JSON_LOOKUPS = {"contains": "json_contains", "contained_by": "json_contained_by"}
+JSON_LOOKUPS = ("contains", "contained_by")
 # parts of dates, times and timestamps filtered like fields of their own
 # (``published__year=2020``), by the types of the fields they are read from
 CALENDAR_PARTS = ("year", "month", "day", "week_day", "iso_week_day")
@@ -432,11 +429,6 @@ def comparison_bind(
     :return: bind parameter
     :rtype: BindParameter
     """
-    if operator in JSON_LOOKUPS.values():
-        # JSON compares a string with a path, bind the value as a document
-        return BindParameter(
-            key=key, value=value, unique=key is None, type_=compared_type
-        )
     return BindParameter(
         key=key,
         value=value,
@@ -508,10 +500,6 @@ def comparison_clause(
         return left.exists()
     if operator == "range":
         return left.between(*value)
-    if operator in JSON_LOOKUPS.values():
-        return json_contains_clause(
-            left=left, value=value, contained_by=operator == "json_contained_by"
-        )
     if operator in ("regex", "iregex"):
         return regex_clause(left=left, pattern=value, insensitive=operator == "iregex")
     clause = getattr(left, FILTER_OPERATORS[operator])(value)
@@ -581,7 +569,7 @@ def json_contains_clause(left: Any, value: Any, contained_by: bool) -> Any:
         default=sqlalchemy.cast(expression=target, type_=jsonb).op(
             opstring="@>", return_type=sqlalchemy.Boolean()
         )(sqlalchemy.cast(expression=candidate, type_=jsonb)),
-        sqlite=sqlalchemy.func.ormar_json_contains(
+        sqlite=getattr(sqlalchemy.func, SQLITE_JSON_CONTAINS)(
             target, candidate, type_=sqlalchemy.Boolean()
         ),
         mysql=sqlalchemy.func.json_contains(
@@ -768,6 +756,8 @@ class FilterAction(QueryAction):
 
     # filter operator, ``exact`` when the key names none
     operator: str
+    # the filter is JSON containment of an ``ormar.JSON`` field
+    json_lookup: bool = False
     # part of a date, time or timestamp field the filter reads (see
     # ``date_part_of``), None to read the field
     date_part: Optional[str] = None
@@ -804,14 +794,14 @@ class FilterAction(QueryAction):
                 f"{self.target_model.get_name(lower=False)}, named by the filter "
                 f"'{filter_str}'"
             )
-        if self.operator in JSON_LOOKUPS and self.filters_json():
-            if value is None or isinstance(value, Expression):
-                raise QueryDefinitionError(
-                    f"{self.query_str} takes a JSON value, not None or an "
-                    f"expression; filter missing values with __isnull"
-                )
-            self.operator = JSON_LOOKUPS[self.operator]
-        elif self.operator == "contained_by":
+        # contains of a JSON field is JSON containment, not LIKE
+        self.json_lookup = self.operator in JSON_LOOKUPS and self.filters_json()
+        if self.json_lookup and (value is None or isinstance(value, Expression)):
+            raise QueryDefinitionError(
+                f"{self.query_str} takes a JSON value, not None or an "
+                f"expression; filter missing values with __isnull"
+            )
+        if self.operator == "contained_by" and not self.json_lookup:
             raise QueryDefinitionError(
                 f"{self.query_str}: contained_by is a lookup of ormar.JSON fields"
             )
@@ -988,7 +978,7 @@ class FilterAction(QueryAction):
         ormar model instance
         """
         self.has_escaped_character = False
-        if self.operator not in LIKE_OPERATORS:
+        if self.operator not in LIKE_OPERATORS or self.json_lookup:
             return
         if isinstance(self.filter_value, ormar.Model):
             raise QueryDefinitionError(
@@ -1202,6 +1192,18 @@ class FilterAction(QueryAction):
         :rtype: sqlalchemy.sql.elements.TextClause
         """
         value = self.bound_value()
+        if self.json_lookup:
+            return json_contains_clause(
+                left=self.aliased_column,
+                # bound as a JSON document: JSON reads a string as a path
+                value=BindParameter(
+                    key=binder.slots[id(self)] if binder is not None else None,
+                    value=value,
+                    unique=binder is None,
+                    type_=self.column.type,
+                ),
+                contained_by=self.operator == "contained_by",
+            )
         filter_value = value
         if isinstance(value, Expression):
             filter_value = expression_clause(
