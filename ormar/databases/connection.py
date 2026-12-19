@@ -113,7 +113,8 @@ class DatabaseConnection:
 
         Options given again replace the earlier values; ``None`` is a value,
         as in the constructor (e.g. ``pool_reset_on_return=None``). Options
-        named in ``unset`` are removed first, so their defaults apply again::
+        named in ``unset`` are removed first, so their defaults apply again
+        (``native_execution`` goes back to True)::
 
             database.configure(unset=["pool_size"], max_overflow=5)
 
@@ -123,16 +124,28 @@ class DatabaseConnection:
             ``native_execution``
         :type options: Any
         :raises RuntimeError: when the database is connected
+        :raises TypeError: when ``unset`` is a string
+        :raises ValueError: when ``unset`` names an option that is not set
         """
         if self.is_connected:
             raise RuntimeError(
                 "configure() takes effect when the engine is created: call it "
                 "before connect(), or disconnect() first"
             )
+        if isinstance(unset, str):
+            raise TypeError(
+                f"unset takes option names, e.g. unset=[{unset!r}], not a string"
+            )
+        unset = set(unset)
+        unknown = unset - set(self._options) - {"native_execution"}
+        if unknown:
+            raise ValueError(f"unset names options that are not set: {sorted(unknown)}")
+        if "native_execution" in unset:
+            self._native_execution = True
         if "native_execution" in options:
             self._native_execution = options.pop("native_execution")
-        for name in unset:
-            self._options.pop(name, None)
+        for name in unset - {"native_execution"}:
+            del self._options[name]
         self._options.update(options)
         self._settings = self._resolve_settings()
 

@@ -162,7 +162,7 @@ async def test_configure_native_execution() -> None:
 
 def test_configure_unset_removes_an_option() -> None:
     database = DatabaseConnection(POSTGRES, pool_size=3, max_overflow=1)
-    database.configure(unset=["pool_size", "not_given"], max_overflow=2)
+    database.configure(unset=["pool_size"], max_overflow=2)
     assert "pool_size" not in database._options
     assert database._settings.engine_options["pool_size"] == 10
     assert database._settings.engine_options["max_overflow"] == 2
@@ -183,3 +183,25 @@ def test_configure_none_is_a_value_as_in_the_constructor(option: str) -> None:
 def test_database_of_a_dialect_not_installed_is_created() -> None:
     database = DatabaseConnection("postgresql+nosuchdriver://user:pass@localhost/db")
     assert database._settings.engine_options["pool_size"] == 10
+
+
+@pytest.mark.parametrize(
+    "unset, error",
+    [
+        ("pool_size", TypeError),
+        (["pool_sise"], ValueError),
+        (["max_overflow"], ValueError),
+    ],
+    ids=["string", "misspelled", "not-set"],
+)
+def test_configure_unset_rejects_mistakes(unset: Any, error: type) -> None:
+    database = DatabaseConnection(POSTGRES, pool_size=3)
+    with pytest.raises(error):
+        database.configure(unset=unset)
+    assert database._options["pool_size"] == 3
+
+
+def test_configure_unset_native_execution_restores_the_default() -> None:
+    database = DatabaseConnection(POSTGRES, native_execution=False)
+    database.configure(unset=["native_execution"])
+    assert database._native_execution is True

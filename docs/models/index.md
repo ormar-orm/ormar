@@ -251,7 +251,8 @@ because the models bind to it while each process sizes its own pool, set them wi
 `configure()` before `connect()`. It takes the same options as the constructor and
 `native_execution`. Options given again replace the earlier values, and `None` is a value
 as in the constructor. Options named in `unset` are removed, so their defaults apply
-again, e.g. `database.configure(unset=["pool_size"])`:
+again, e.g. `database.configure(unset=["pool_size"])`; a name that is not set raises
+`ValueError`:
 
 ```python
 database = DatabaseConnection(DATABASE_URL)
