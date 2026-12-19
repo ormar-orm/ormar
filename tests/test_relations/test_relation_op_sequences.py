@@ -1690,7 +1690,9 @@ def save_related_candidates(world: World, twin_linked: bool) -> list[tuple]:
     :param world: world of the sequence
     :type world: World
     :param twin_linked: take the owners whose row, or the row of an item of
-        their edited links, has other held instances, instead of the others
+        their edited links, has other held instances, or with a child put
+        into a reverse list by hand that a twin of its current parent lists,
+        instead of the others
     :type twin_linked: bool
     :return: ``(owner,)`` of every held instance with a relation list edited
         by hand since it was loaded or saved
@@ -1706,11 +1708,52 @@ def save_related_candidates(world: World, twin_linked: bool) -> list[tuple]:
         (owner,)
         for owner in owners.values()
         if twin_linked
-        == any(
-            has_twin(world=world, model=model)
-            for model in (owner, *edited_items(world=world, owner=owner))
+        == (
+            any(
+                has_twin(world=world, model=model)
+                for model in (owner, *edited_items(world=world, owner=owner))
+            )
+            or twin_lists_added_child(world=world, owner=owner)
         )
     ]
+
+
+def twin_lists_added_child(world: World, owner: ormar.Model) -> bool:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param owner: held instance with a relation list edited by hand
+    :type owner: ormar.Model
+    :return: whether a child put into a reverse list of the owner by hand is
+        listed by another held instance of the row of its current parent, so
+        linking it to the owner leaves that instance listing it
+    :rtype: bool
+    """
+    for owner_cls, list_name in REVERSE_LISTS:
+        items = (
+            owner._orm.hand_edited_list(name=list_name)
+            if isinstance(owner, owner_cls)
+            else None
+        )
+        if items is None:
+            continue
+        back_name = owner_cls.ormar_config.model_fields[list_name].get_related_name()
+        for addition in list(cast(HandEdits, items.relation.hand_edits).added.values()):
+            child = referent(value=addition.entry)
+            if child is None:
+                continue
+            for parent in held_models(model=child, relation_name=back_name):
+                if any(
+                    twin is not parent
+                    and row_key(model=twin) == row_key(model=parent)
+                    and any(
+                        model is child
+                        for model in held_models(model=twin, relation_name=list_name)
+                    )
+                    for twin in world.instances(model_cls=type(parent))
+                ):
+                    return True
+    return False
 
 
 async def save_related(world: World, owner: ormar.Model) -> list[ormar.Model]:

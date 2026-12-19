@@ -1,11 +1,11 @@
-from typing import TYPE_CHECKING, Any, cast
+from __future__ import annotations
 
+from typing import Any, cast
+
+import ormar
+from ormar.fields import BaseField
 from ormar.models.descriptors.descriptors import RelationDescriptor
-
-if TYPE_CHECKING:  # pragma: no cover
-    from ormar import Model
-    from ormar.fields import BaseField
-    from ormar.relations.relation_proxy import RelationProxy
+from ormar.relations.relation_proxy import RelationProxy
 
 
 class ManyToManyDescriptor(RelationDescriptor):
@@ -16,7 +16,7 @@ class ManyToManyDescriptor(RelationDescriptor):
     ``post.tags.append(tag)``.
     """
 
-    def __set__(self, instance: "Model", value: Any) -> None:
+    def __set__(self, instance: ormar.Model, value: Any) -> None:
         """
         Assigns the relation and records the items it puts into the list.
 
@@ -29,17 +29,17 @@ class ManyToManyDescriptor(RelationDescriptor):
         super().__set__(instance=instance, value=value)
         self._items(instance=instance).note_assigned(listed_before=listed)
 
-    def _items(self, instance: "Model") -> "RelationProxy":
+    def _items(self, instance: ormar.Model) -> RelationProxy:
         """
         :param instance: owner of the relation
         :type instance: Model
         :return: the current list of the relation
         :rtype: RelationProxy
         """
-        return cast("RelationProxy", instance._orm.get(self.name))
+        return cast(RelationProxy, instance._orm.get(self.name))
 
 
-def relation_descriptor(name: str, field: "BaseField") -> RelationDescriptor:
+def relation_descriptor(name: str, field: BaseField) -> RelationDescriptor:
     """
     :param name: name of the relation field
     :type name: str
