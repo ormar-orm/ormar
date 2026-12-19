@@ -63,6 +63,28 @@ class Article(ormar.Model):
     topics = ormar.ManyToMany(Topic, related_name="articles")
 
 
+class Member(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kor_members")
+
+    tenant_id: int = ormar.Integer(primary_key=True)
+    login: str = ormar.String(max_length=20, primary_key=True)
+    name: str = ormar.String(max_length=20, default="member")
+
+
+class Profile(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kor_profiles")
+
+    member: Member = ormar.ForeignKey(Member, primary_key=True, related_name="profiles")
+    bio: str = ormar.String(max_length=20, default="bio")
+
+
+class Avatar(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kor_avatars")
+
+    id: int = ormar.Integer(primary_key=True)
+    profile: Optional[Profile] = ormar.ForeignKey(Profile, related_name="avatars")
+
+
 app = FastAPI()
 
 
@@ -78,6 +100,12 @@ def track_with_renamed_key_only_album() -> Track:
 
 
 BUILDS = [
+    pytest.param(lambda: Avatar(id=1, profile=(1, "a")), "profile", id="fk_to_fk_pk"),
+    pytest.param(
+        lambda: Avatar(id=1, profile={"member": {"tenant_id": 1, "login": "a"}}),
+        "profile",
+        id="fk_to_fk_pk_dict",
+    ),
     pytest.param(
         track_with_renamed_key_only_album, "album", id="key_only_with_a_field_set"
     ),
