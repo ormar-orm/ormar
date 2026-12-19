@@ -236,7 +236,7 @@ await Post.objects.values_list(["category__name", "name"])
 A relation name (like `category` when its fields are selected) keeps its columns together at its place, in the order the model declares them.
 A dict of fields gives the order of its keys.
 A set has no order, so its fields come in the order the model declares them.
-Columns you did not name, like the through model columns of a many-to-many path or fields selected by an earlier `fields()` call, come after the named ones.
+Columns you did not name, like the through model columns of a many-to-many path or fields selected by an earlier `fields()` call, come after the named ones, the latter in the order of those calls.
 Without `fields` the values follow the `fields()` calls of the queryset in the same way, in the order of the calls.
 Without either the values come in the order the model declares the fields, followed by the annotations.
 

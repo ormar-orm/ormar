@@ -145,6 +145,8 @@ async def test_fields_selected_earlier_come_after_named_ones():
     async with base_ormar_config.database:
         rows = await Novel.objects.fields(["pages"]).values_list(["title", "id"])
         assert rows == [("Dune", 1, 100)]
+        rows = await Novel.objects.fields(["pages", "title"]).values_list(["id"])
+        assert rows == [(1, 100, "Dune")]
 
 
 @pytest.mark.asyncio

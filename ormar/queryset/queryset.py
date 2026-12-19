@@ -1251,9 +1251,8 @@ class QuerySet(Generic[T]):
             column_names=list(rows[0].keys()) if model_columns else [],  # type: ignore
             annotation_names=annotation_names,
             field_order=field_positions(
-                groups=requested_groups(fields=fields)
-                if fields
-                else self._excludable.include_groups
+                groups=requested_groups(fields=fields or ())
+                + list(self._excludable.include_groups)
             ),
         )
         result = extract_values(rows=rows, columns=columns, as_dict=_as_dict)
