@@ -1959,6 +1959,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         extra_allowed = cls.model_config.get("extra") == "allow"
         if not extra_allowed:
             fields_values.update(values)
+        # relations are set by registration below; a raw value left in the slot
+        # (a dict of a key made of foreign keys) would break the model's hash
+        for name in cls.extract_related_names() & values.keys():
+            fields_values[name] = None
         object.__setattr__(model, "__dict__", fields_values)
         model._initialize_internal_attributes()
         cls._construct_relations(model=model, values=values)

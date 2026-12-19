@@ -4,7 +4,18 @@ import pytest
 
 import ormar
 from tests.lifespan import init_tests
-from tests.model_zoo import Album, Label, Order, OrderLine, Post, Sticker, Track
+from tests.model_zoo import (
+    Album,
+    Course,
+    Enrollment,
+    Label,
+    Order,
+    OrderLine,
+    Post,
+    Sticker,
+    Student,
+    Track,
+)
 from tests.relation_invariants import RelationReport, check_relations
 from tests.settings import create_config
 
@@ -107,6 +118,19 @@ async def test_init_and_construct_has_same_effect_with_m2m():
             Order,
             {"tenant_id": 1, "number": 7, "lines": [{"id": 2}]},
             id="composite_reverse",
+        ),
+        pytest.param(
+            Enrollment,
+            {"student": {"id": 1}, "course": {"id": 2}},
+            id="key_of_foreign_key_dicts",
+        ),
+        pytest.param(
+            Enrollment, {"student": 1, "course": 2}, id="key_of_foreign_key_values"
+        ),
+        pytest.param(
+            Enrollment,
+            {"student": Student(id=1), "course": Course(id=2)},
+            id="key_of_foreign_key_models",
         ),
     ],
 )
