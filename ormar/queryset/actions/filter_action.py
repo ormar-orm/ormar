@@ -1,6 +1,7 @@
 import enum
 import functools
 import itertools
+import weakref
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, cast
 
@@ -643,7 +644,11 @@ class FilterAction(QueryAction):
             elif convert is model_key:
                 # the most common list, values of a plain field, is only
                 # scanned for models by the types of its items, in C
-                if any(issubclass(kind, ormar.Model) for kind in set(map(type, value))):
+                # (models in relation lists are weak proxies, ``ProxyType``)
+                if any(
+                    kind in weakref.ProxyTypes or issubclass(kind, ormar.Model)
+                    for kind in set(map(type, value))
+                ):
                     value = [model_key(item) for item in value]
             else:
                 value = [convert(item) for item in value]

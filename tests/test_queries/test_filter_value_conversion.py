@@ -1,4 +1,5 @@
 import enum
+import weakref
 from typing import Optional
 
 import pytest
@@ -258,3 +259,11 @@ async def test_models_in_a_list_of_a_plain_field_bind_their_keys(library):
         id__in=[library["ann"], library["bob"].id]
     ).all()
     assert sorted(author.name for author in found) == ["Ann", "Bob"]
+
+
+@pytest.mark.asyncio
+async def test_models_of_a_relation_list_bind_their_keys(library):
+    book = await Book.objects.select_related("author").get(title="a")
+    books = list(book.author.books)
+    assert any(isinstance(item, weakref.ProxyType) for item in books)
+    assert await titles(queryset=Book.objects.filter(id__in=books)) == ["a"]
