@@ -2502,9 +2502,14 @@ class QuerySet(Generic[T]):
         as a list of string names.
 
         A model holding only some fields, like a key-only related model,
-        writes only the columns it holds, as its ``update()`` does.
+        writes only the columns it holds (and its ``onupdate`` fields), as its
+        ``update()`` does; one holding none of them is skipped. Models holding
+        different columns are written by one statement per set of columns, so
+        with the same pk passed twice the statements run in the order of the
+        column sets, not of the list.
 
-        Bulk operations do not send signals.
+        No per-model signals are sent; ``post_bulk_update`` is sent once with
+        all the passed models, the skipped ones included.
 
         :param objects: list of ormar models
         :type objects: list[Model]
@@ -2518,12 +2523,15 @@ class QuerySet(Generic[T]):
         ready_objects = []
         persisted_keys: list[Any] = []
         key = self.model_config.pk
-        if not columns:
-            columns = list(
+        columns = (
+            list(columns)
+            if columns
+            else list(
                 self.model.extract_db_own_fields().union(
                     self.model.extract_related_names()
                 )
             )
+        )
 
         for field in key.fields:
             if field not in columns:
