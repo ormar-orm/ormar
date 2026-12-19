@@ -116,7 +116,7 @@ A trailing operator name is always the operator, filter a field named like one
        * can be written as`album__name__endswith='ibu'`
 *  **iendswith** - sql `column LIKE '%<VALUE>'` (case insensitive)
        * can be written as`album__name__iendswith='IBU'` 
-*  **year**, **month**, **day**, **week_day**, **hour**, **minute**, **second**, **date** -
+*  **year**, **month**, **day**, **week_day**, **iso_week_day**, **hour**, **minute**, **second**, **date** -
    a part of a date, time or datetime field, compared like a field of its own
        * can be written as`released__year=1990` or with another operator `released__year__gte=1990`,
          see [date parts](#date-parts)
@@ -489,11 +489,12 @@ await Play.objects.filter(played_at__date=datetime.date(2024, 5, 1)).all()
 
 The parts are integers, `date` is a date:
 
-* a date field has `year`, `month`, `day` and `week_day`;
+* a date field has `year`, `month`, `day`, `week_day` and `iso_week_day`;
 * a time field has `hour`, `minute` and `second`;
 * a datetime field has all of them and `date`.
 
-`week_day` counts from 1 for Sunday to 7 for Saturday on every database.
+`week_day` counts from 1 for Sunday to 7 for Saturday on every database,
+`iso_week_day` from 1 for Monday to 7 for Sunday (ISO 8601).
 `second` drops the fraction of a second.
 PostgreSQL reads the parts of a datetime with a time zone in the time zone of the session.
 SQLite and MySQL store the wall-clock time without its offset, so the parts are those of the stored time.

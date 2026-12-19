@@ -142,7 +142,7 @@ LIST_OPERATORS = ("in", "not_in")
 PATTERN_OPERATORS = (*LIKE_OPERATORS, "isnull", "regex", "iregex")
 # parts of dates, times and timestamps filtered like fields of their own
 # (``published__year=2020``), by the types of the fields they are read from
-CALENDAR_PARTS = ("year", "month", "day", "week_day")
+CALENDAR_PARTS = ("year", "month", "day", "week_day", "iso_week_day")
 CLOCK_PARTS = ("hour", "minute", "second")
 DATE_PARTS = {
     datetime.date: CALENDAR_PARTS,
@@ -628,6 +628,9 @@ def date_part_clause(column: Any, part: str) -> Any:
                      fraction there)
         week_day     1 (Sunday) to 7 (Saturday): EXTRACT(dow FROM x) + 1,
                      DAYOFWEEK(x) on MySQL
+        iso_week_day 1 (Monday) to 7 (Sunday): EXTRACT(isodow FROM x),
+                     WEEKDAY(x) + 1 on MySQL, (STRFTIME('%w', x) + 6) % 7 + 1
+                     on SQLite
         date         CAST(x AS DATE), DATE(x) on SQLite
 
     :param column: filtered column in the aliased table of its join
@@ -642,6 +645,13 @@ def date_part_clause(column: Any, part: str) -> Any:
         return dialect_clause(
             default=sqlalchemy.cast(expression=column, type_=sqlalchemy.Date()),
             sqlite=sqlalchemy.func.date(column, type_=sqlalchemy.Date()),
+        )
+    if part == "iso_week_day":
+        sunday_first = sqlalchemy.extract("dow", column)
+        return dialect_clause(
+            default=sqlalchemy.extract("isodow", column),
+            sqlite=(sunday_first + 6) % 7 + 1,
+            mysql=sqlalchemy.func.weekday(column, type_=sqlalchemy.Integer()) + 1,
         )
     if part == "week_day":
         return dialect_clause(
