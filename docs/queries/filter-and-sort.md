@@ -502,7 +502,7 @@ Some limits keep the SQL portable:
 On MySQL a subquery reads the enclosing query's table from a derived table, as MySQL rejects a `delete()` or `update()` reading the table it writes (error 1093).
 MySQL merges it back into the query of a read, so reads pay nothing; a `delete()` or `update()` materializes it.
 
-`exclude(album__in=queryset)` and `not_in` are `NOT IN`: when the queryset selects a `NULL`, no row matches, as `x NOT IN (1, NULL)` is never true.
+`exclude(album__in=queryset)` is `NOT IN`: when the queryset selects a `NULL`, no row matches, as `x NOT IN (1, NULL)` is never true.
 Exclude the `NULL`s in the queryset, e.g. `Album.objects.filter(label__isnull=False).fields("label")`, or use `exclude(Exists(...))`.
 
 ### exclude
