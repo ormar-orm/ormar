@@ -421,10 +421,11 @@ def reverse_field_not_already_registered(model_field: "ForeignKeyField") -> bool
     The name has to be free on the related model or hold the other side of
     this relation: the reverse field when the relation is a forward one, the
     forward field when it is a reverse one. It is taken by a column, a
-    pydantic field, a relation of the same side, a through model shortcut, any
-    other attribute (e.g. a method like ``save``) or the other side of a
-    relation with another model. A relation descriptor inherited from a parent
-    model that has no field on the related model counts as free.
+    pydantic field, a private attribute, a computed field, a relation of the
+    same side, a through model shortcut, any other attribute (e.g. a method
+    like ``save``) or the other side of a relation with another model. A
+    relation descriptor inherited from a parent model that has no field on the
+    related model counts as free.
 
     :raises ModelDefinitionError: if the name is taken on the related model
     :param model_field: original relation ForeignKey field
@@ -439,6 +440,10 @@ def reverse_field_not_already_registered(model_field: "ForeignKeyField") -> bool
         attribute = inspect.getattr_static(target, related_name, NOT_FOUND)
         if related_name in target.model_fields:
             taken_by = f"field '{related_name}'"
+        elif related_name in target.__private_attributes__:
+            taken_by = f"private attribute '{related_name}'"
+        elif related_name in target.__pydantic_decorators__.computed_fields:
+            taken_by = f"computed field '{related_name}'"
         elif attribute is NOT_FOUND or isinstance(attribute, RelationDescriptor):
             return True
         else:
