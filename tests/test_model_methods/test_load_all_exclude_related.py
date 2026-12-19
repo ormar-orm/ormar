@@ -223,6 +223,18 @@ async def test_load_all_keeps_unsaved_when_an_excluded_field_keeps_its_value():
 
 
 @pytest.mark.asyncio
+async def test_load_all_keeps_saved_when_an_excluded_field_keeps_a_saved_value():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_library()
+            author = await Author.objects.get()
+            await author.load_all(exclude="rank")
+            assert author.rank == 3
+            assert author.saved
+            assert await author.save_related() == 0
+
+
+@pytest.mark.asyncio
 async def test_save_related_after_load_all_writes_nothing():
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
