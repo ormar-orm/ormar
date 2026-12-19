@@ -341,28 +341,21 @@ class Query:
 
     def _project_values(self, columns: list[Any]) -> sqlalchemy.sql.Select:
         """
-        Select only the columns ``values()`` returns, each combination once,
-        in a derived table; ordered by the orders of ``order_by()`` on
-        returned columns and then limited outside of it, as a ``DISTINCT``
-        select can be ordered only by the selected expressions::
+        Select only the columns ``values()`` returns in a derived table, each
+        combination once for ``distinct()``, grouped by the ``group_by()``
+        fields and annotations; filtered by ``having()``, ordered by the
+        orders of ``order_by()`` on returned columns and limited outside of
+        it, as a ``DISTINCT`` or grouped select can be ordered only by the
+        selected expressions and ``HAVING`` cannot read the labels::
 
             SELECT ormar_values.name FROM (
                 SELECT DISTINCT authors.name AS name FROM authors WHERE <filters>
             ) AS ormar_values ORDER BY ormar_values.name DESC LIMIT 10
 
-        Example::
-
-            # Author.objects.filter(books__year__gt=2000).distinct()
-            #     .order_by("-name").limit(10).values_list("name", flatten=True)
-            self._project_values(columns=[authors_name, ...])
-            # -> SELECT ormar_values.name FROM (
-            #        SELECT DISTINCT authors.name AS name FROM authors
-            #        LEFT OUTER JOIN books AS t75e414b1b9_books
-            #            ON t75e414b1b9_books.author=authors.id
-            #        WHERE t75e414b1b9_books.year > ?
-            #    ) AS ormar_values ORDER BY ormar_values.name desc
-            #    LIMIT ? OFFSET ?
-            # rows: ["Bob", "Ann"]
+            SELECT ormar_values.country, ormar_values.books FROM (
+                SELECT authors.country AS country, count(authors.id) AS books
+                FROM authors WHERE <filters> GROUP BY authors.country
+            ) AS ormar_values WHERE ormar_values.books > :ormar_h0
 
         :param columns: labelled columns and annotations of the select
         :type columns: list[Any]
@@ -372,7 +365,7 @@ class Query:
         :rtype: sqlalchemy.sql.selectable.Select
         """
         request = cast(ValuesRequest, self.shape.values)
-        returned = values_column_map(
+        column_map = values_column_map(
             model_cls=self.model_cls,
             select_related=self._select_related,
             excludable=self.excludable,
@@ -382,7 +375,23 @@ class Query:
             ),
             annotation_names=request.annotation_names,
         )
-        labels = dict.fromkeys(label for label, _ in returned.names)
+        returned_labels = [label for label, _ in column_map.names]
+        key_labels = [
+            label for action in self.shape.group_by for label in action.result_labels()
+        ]
+        hidden = {
+            label
+            for action in self.shape.group_by
+            if action.query_str in request.hidden_paths
+            for label in action.result_labels()
+        }
+        if self.shape.grouped:
+            grouped = {*key_labels, *self.annotations}
+            returned_labels = [label for label in returned_labels if label in grouped]
+        returned = [label for label in returned_labels if label not in hidden]
+        labels = dict.fromkeys(returned_labels)
+        if self.shape.grouped:
+            labels.update(dict.fromkeys([*key_labels, *self.annotations]))
         rules = self.model_cls.ormar_config.database.rules
         by_label = {
             column.key: rules.comparable_column(column=column) for column in columns
@@ -391,18 +400,31 @@ class Query:
         inner = self._apply_row_filters(
             inner.select_from(cast("FromClauseRole", self.select_from))
         )
-        derived = inner.distinct().subquery(name="ormar_values")
-        expr = sqlalchemy.sql.select(*derived.c)
-        source = self.model_cls.ormar_config.database.dialect.identifier_preparer.quote(
-            "ormar_values"
+        quote = self.model_cls.ormar_config.database.dialect.identifier_preparer.quote
+        if self.shape.grouped:
+            inner = inner.group_by(
+                *(by_label[label] for label in key_labels),
+                *(
+                    sqlalchemy.literal_column(text=quote(name))
+                    for name in self.shape.group_annotations
+                ),
+            )
+        if self.shape.distinct:
+            inner = inner.distinct()
+        derived = inner.subquery(name="ormar_values")
+        expr = sqlalchemy.sql.select(
+            *(derived.c[label] for label in dict.fromkeys(returned))
         )
+        for condition in self.shape.having:
+            expr = expr.where(condition.clause(column=derived.c[condition.label]))
+        source = quote("ormar_values")
         for order in self.order_columns or []:
             missing = [label for label in order.result_labels() if label not in labels]
             if missing:
                 raise QueryDefinitionError(
-                    f"distinct() values are ordered by the returned fields only, "
-                    f"order_by('{order.query_str}') orders by a field values() "
-                    f"does not return"
+                    f"distinct() values and groups are ordered by the fields and "
+                    f"annotations they return, order_by('{order.query_str}') orders "
+                    f"by another field"
                 )
             expr = expr.order_by(order.projected_clause(source=source))
         expr = LimitQuery(limit_count=self.limit_count, binder=self.binder).apply(

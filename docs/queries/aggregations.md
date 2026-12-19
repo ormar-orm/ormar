@@ -9,6 +9,7 @@ Currently 6 aggregation functions are supported.
 * `avg(columns) -> Any`
 * `min(columns) -> Any`
 * `max(columns) -> Any`
+* `group_by(columns) -> QuerySet` and `having(**conditions) -> QuerySet`, see [grouping](#grouping)
 
 
 * `QuerysetProxy`
@@ -517,6 +518,78 @@ await User.objects.filter(Count("bookings") > 3).all()
 * With `select_related()` of a reverse relation each model appears in several
   rows, all with the same value; the model keeps it once.
 
+## Grouping
+
+`group_by(columns: Union[str, list[str]]) -> QuerySet`
+
+`having(**conditions) -> QuerySet`
+
+`group_by()` groups the rows by fields of the model and of models reached through foreign keys.
+Aggregates given to `annotate()` after it aggregate the rows of each group.
+`values()` and `values_list()` return one row per group.
+
+```python
+await (
+    Book.objects.group_by("author__name")
+    .annotate(books=Count("id"), newest=Max("year"))
+    .order_by("-books")
+    .values()
+)
+# [{"author__name": "Ann", "books": 2, "newest": 2010},
+#  {"author__name": "Cid", "books": 1, "newest": 1991}]
+
+# SELECT ormar_values.t_name, ormar_values.books, ormar_values.newest FROM (
+#     SELECT t_authors.name AS t_name, count(books.id) AS books,
+#            max(books.year) AS newest
+#     FROM books LEFT OUTER JOIN authors AS t_authors ON t_authors.id = books.author
+#     GROUP BY t_authors.name
+# ) AS ormar_values ORDER BY ormar_values.books DESC
+```
+
+After `group_by()` the path of an aggregate names a field of the queried rows, also through foreign keys.
+`Count("id")` counts the rows of the group, `Count("author__id", distinct=True)` the distinct authors, `Sum("author__fee")` adds up a field of the author.
+Aggregates of reverse and many to many relations raise `QueryDefinitionError`; group the related model's queryset instead.
+
+Aggregates can be combined in expressions, like `Count("id") * 2` or `Case(When(year__gt=2000, then=Count("id")), default=0)`.
+Fields read outside of an aggregate have to be grouping fields.
+
+`having()` keeps the groups matching its conditions, on grouping fields and annotations.
+It takes the operators `exact`, `ne`, `gt`, `gte`, `lt`, `lte`, `in` and `isnull`.
+
+```python
+await (
+    Book.objects.group_by("author__name")
+    .annotate(books=Count("id"))
+    .having(books__gt=1)
+    .values_list("author__name", flatten=True)
+)
+# ["Ann", "Bob"]
+```
+
+An annotation added before `group_by()` groups the rows when `group_by()` names it.
+
+```python
+await (
+    Book.objects.annotate(decade=Func("floor", F("year") * 0.1))
+    .group_by("decade")
+    .annotate(books=Count("id"))
+    .values()
+)
+# one row per decade: [{"decade": 199, "books": 1}, {"decade": 200, "books": 3}, ...]
+```
+
+Without names `values()` returns the grouping fields and all annotations.
+With names it returns only them, and the names can only be grouping fields and annotations.
+
+`order_by()` takes grouping fields and annotations; without it the groups come in no particular order.
+`count()` returns the number of groups and `exists()` checks if there is one.
+
+Filters select the rows before they are grouped.
+A filter on a reverse or many to many relation joins its rows, so a row matching several related rows is aggregated once for each of them, as in SQL.
+`distinct(on=...)` keeps its rows before they are grouped too.
+
+Grouped querysets return no models: `all()`, `get()`, `iterate()`, the aggregate methods, `update()` and `delete()` raise `QueryDefinitionError`.
+
 ## QuerysetProxy methods
 
 When access directly the related `ManyToMany` field as well as `ReverseForeignKey`
@@ -529,6 +602,11 @@ select related etc related models directly from parent model.
 
 Works exactly the same as [annotate](#annotations) above but annotates the related
 models: `await club.users.annotate(active=Count("bookings")).all()`.
+
+### group_by and having
+
+Work exactly the same as [group_by and having](#grouping) above but group the
+related models: `await author.books.group_by("year").annotate(books=Count("id")).values()`.
 
 ### count
 

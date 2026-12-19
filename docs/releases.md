@@ -13,6 +13,14 @@
     await Book.objects.distinct(on="author").order_by("-year").all()
     ```
 
+* **`group_by()` and `having()`** ([#266](https://github.com/ormar-orm/ormar/issues/266))
+
+    `group_by()` groups the rows by fields and annotations for `values()` and `values_list()`; aggregates given to `annotate()` after it aggregate the rows of each group, and `having()` keeps the groups matching its conditions. `count()` returns the number of groups. See [grouping](queries/aggregations.md#grouping).
+
+    ```python
+    await Book.objects.group_by("author__name").annotate(books=Count("id")).having(books__gt=1).values()
+    ```
+
 ## 0.32.0
 
 ### ✨ Breaking changes

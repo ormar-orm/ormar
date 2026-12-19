@@ -194,11 +194,15 @@ Instead of ormar models return raw data in form list of dictionaries or tuples.
 
 * `count(distinct: bool = True) -> int`
 * `exists() -> bool`
+* `group_by(columns) -> QuerySet`
+* `having(**conditions) -> QuerySet`
 
 
 * `QuerysetProxy`
     * `QuerysetProxy.count(distinct=True)` method
     * `QuerysetProxy.exists()` method
+    * `QuerysetProxy.group_by(columns)` method
+    * `QuerysetProxy.having(**conditions)` method
 
 !!!tip
     To read more about any or all of those functions visit [aggregations](./aggregations.md) section.

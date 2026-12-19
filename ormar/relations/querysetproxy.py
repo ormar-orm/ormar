@@ -1168,6 +1168,39 @@ class QuerysetProxy(Generic[T]):
             relation=self.relation, type_=self.type_, to=self.to, qryset=queryset
         )
 
+    def group_by(self, columns: Union[str, list[str]]) -> "QuerysetProxy[T]":
+        """
+        Group the related rows by fields and annotations, for ``values()``
+        and ``values_list()`` returning one row per group.
+
+        Actual call delegated to QuerySet.
+
+        :param columns: grouping fields and annotation names
+        :type columns: Union[str, list[str]]
+        :return: QuerysetProxy
+        :rtype: QuerysetProxy
+        """
+        queryset = self.queryset.group_by(columns=columns)
+        return self.__class__(
+            relation=self.relation, type_=self.type_, to=self.to, qryset=queryset
+        )
+
+    def having(self, **conditions: Any) -> "QuerysetProxy[T]":
+        """
+        Keep the groups of ``group_by()`` matching the conditions.
+
+        Actual call delegated to QuerySet.
+
+        :param conditions: ``<name>__<operator>`` and the compared value
+        :type conditions: Any
+        :return: QuerysetProxy
+        :rtype: QuerysetProxy
+        """
+        queryset = self.queryset.having(**conditions)
+        return self.__class__(
+            relation=self.relation, type_=self.type_, to=self.to, qryset=queryset
+        )
+
     def order_by(
         self, columns: Union[list, str, "OrderAction", "RandomOrder", "Random"]
     ) -> "QuerysetProxy[T]":

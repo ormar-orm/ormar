@@ -230,7 +230,9 @@ async def test_distinct_values_of_many_to_many_without_through(library) -> None:
 
 @pytest.mark.asyncio
 async def test_distinct_values_order_by_field_not_returned_raises(library) -> None:
-    with pytest.raises(QueryDefinitionError, match="ordered by the returned fields"):
+    with pytest.raises(
+        QueryDefinitionError, match="ordered by the fields and annotations"
+    ):
         await Author.objects.distinct().order_by("name").values("city")
 
 
