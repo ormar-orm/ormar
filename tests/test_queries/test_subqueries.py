@@ -116,6 +116,18 @@ async def names(queryset):
             ["Bob"],
         ),
         (
+            Book.objects.filter(
+                title__in=Author.objects.exclude_fields("publisher").fields(
+                    ["id", "name"]
+                )
+            ),
+            ["Bob"],
+        ),
+        (
+            Book.objects.filter(title__in=Author.objects.exclude_fields(["publisher"])),
+            ["Bob"],
+        ),
+        (
             Book.objects.filter(author__id__in=Author.objects.exclude(name="Ann")),
             ["b1"],
         ),
@@ -148,6 +160,22 @@ async def test_in_takes_a_queryset(library, queryset, expected):
     "queryset, expected",
     [
         (Author.objects.filter(Exists(books_by())), ["Ann", "Bob"]),
+        (
+            Author.objects.filter(
+                Exists(Book.objects.filter(author=OuterRef("pk"), score__gt=4))
+            ),
+            ["Ann"],
+        ),
+        (
+            Book.objects.filter(
+                Exists(
+                    Author.objects.filter(
+                        id=OuterRef("author__pk"), publisher__name="South"
+                    )
+                )
+            ),
+            ["b1"],
+        ),
         (Author.objects.filter(Exists(books_by(score__gt=4))), ["Ann"]),
         (Author.objects.exclude(Exists(books_by())), ["Cid"]),
         (Author.objects.filter(~Exists(books_by())), ["Cid"]),
@@ -351,6 +379,16 @@ def test_subquery_definition_errors(build, message):
             lambda: Author.objects.filter(Exists(books_by(title=OuterRef("nope")))),
             "OuterRef",
         ),
+        (
+            lambda: Line.objects.filter(
+                Exists(Order.objects.filter(tenant_id=OuterRef("order__pk")))
+            ),
+            "composite primary key",
+        ),
+        (
+            lambda: Author.objects.filter(Exists(books_by(title=OuterRef("name__pk")))),
+            "OuterRef",
+        ),
     ],
 )
 def test_subquery_resolution_errors(build, message):
@@ -388,3 +426,20 @@ async def test_awaited_values_list_is_no_filter_value(library):
 def test_querysets_are_not_iterable():
     with pytest.raises(TypeError):
         list(Book.objects)
+
+
+@pytest.mark.asyncio
+async def test_relations_of_an_instance_are_subqueries(library):
+    ann = await Author.objects.get(name="Ann")
+    assert await names(
+        queryset=Book.objects.filter(id__in=ann.books.filter(score__gt=2))
+    ) == ["a1"]
+    assert await names(
+        queryset=Author.objects.filter(Exists(ann.books.filter(score__gt=2)))
+    ) == ["Ann", "Bob", "Cid"]
+    assert (
+        await names(
+            queryset=Author.objects.filter(Exists(ann.books.filter(score__gt=20)))
+        )
+        == []
+    )

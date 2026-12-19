@@ -1,9 +1,8 @@
 import enum
 import functools
-import inspect
 import itertools
 import weakref
-from collections.abc import Iterable
+from collections.abc import Coroutine, Iterable
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, cast
 
 import sqlalchemy
@@ -37,6 +36,7 @@ from ormar.queryset.expressions import (
     numbered_nodes,
     slot_literals,
 )
+from ormar.relations.querysetproxy import QuerysetProxy
 
 if TYPE_CHECKING:  # pragma: nocover
     from ormar import ForeignKeyField, Model
@@ -616,7 +616,8 @@ class FilterAction(QueryAction):
 
     def subquery_of(self, value: Any) -> Any:
         """
-        Turn a queryset value into the subquery reading it, selecting the
+        Turn a queryset value (also of a relation, ``author.books``) into the
+        subquery reading it, selecting the
         column a foreign key references, or for other fields the column the
         queryset picks (see ``selected_column``)::
 
@@ -631,16 +632,18 @@ class FilterAction(QueryAction):
         :return: the subquery of a queryset, other values as given
         :rtype: Any
         """
-        if inspect.iscoroutine(value):
-            value.close()
-            raise QueryDefinitionError(
-                "A coroutine is no filter value: values() and values_list() run "
-                "their query, give __in the queryset narrowed by fields() instead"
-            )
+        if isinstance(value, QuerysetProxy):
+            value = value.queryset
         if not isinstance(value, ormar.QuerySet):
+            if self.operator in LIST_OPERATORS and isinstance(value, Coroutine):
+                value.close()
+                raise QueryDefinitionError(
+                    "A coroutine is no filter value: values() and values_list() "
+                    "run their query, give __in the queryset narrowed by fields()"
+                )
             return value
-        # the filtered field of a keyword filter, none for an expression
-        field = FilterAction.filtered_field(self)
+        # an expression filter compares no field
+        field = self.filtered_field() if self.field_name else None
         if field is None or not field.is_relation:
             return Subquery(queryset=value)
         if field.virtual or field.is_multi:

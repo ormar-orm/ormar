@@ -499,34 +499,74 @@ def resolve_subquery(
         duplicate._column = selected_column(queryset=queryset)
     duplicate.outer_model = model
     duplicate.outer_columns = {
-        path: field_column(path=path, model=model, name="OuterRef", foreign_key=True)
+        path: field_column(
+            path=pk_path(path=path, model=model),
+            model=model,
+            name="OuterRef",
+            foreign_key=True,
+        )
         for path in outer_ref_paths(actions=duplicate.actions)
     }
     return duplicate
+
+
+def pk_path(path: str, model: type["Model"]) -> str:
+    """
+    :param path: field path, ``pk`` naming the primary key of the model it
+        ends at (``OuterRef("pk")``, ``OuterRef("author__pk")``)
+    :type path: str
+    :param model: model the path starts from
+    :type model: type[Model]
+    :raises QueryDefinitionError: if ``pk`` names a primary key of several
+        columns
+    :return: the path with ``pk`` replaced by the primary key field
+    :rtype: str
+    """
+    *relations, last = path.split("__")
+    if last != "pk":
+        return path
+    target = model
+    for relation in relations:
+        field = target.ormar_config.model_fields.get(relation)
+        if field is None or not field.is_relation:
+            return path
+        target = field.to
+    key = target.ormar_config.pk
+    if key.is_composite:
+        raise QueryDefinitionError(
+            f"OuterRef('{path}') names the composite primary key of "
+            f"{target.get_name(lower=False)}: name one of its fields"
+        )
+    return "__".join([*relations, key.fields[0]])
 
 
 def selected_column(queryset: Any) -> str:
     """
     :param queryset: queryset read as a subquery
     :type queryset: QuerySet
-    :raises QueryDefinitionError: if ``fields()`` keeps several fields or a
-        relation, or the primary key has several columns
+    :raises QueryDefinitionError: if ``fields()`` and ``exclude_fields()``
+        keep several fields or a relation, or the primary key has several
+        columns
     :return: database name of the column the subquery selects: the one field
-        or foreign key ``fields()`` keeps besides the primary key, else the
-        primary key
+        or foreign key ``fields()`` and ``exclude_fields()`` keep besides the
+        primary key, else the primary key
     :rtype: str
     """
     model = queryset.model
     key = model.ormar_config.pk
-    names = [
-        name
-        for name in queryset._excludable.get(model_cls=model).include
-        if name not in key.fields
-    ]
+    excludable = queryset._excludable.get(model_cls=model)
+    names = []
+    if excludable.include or excludable.exclude:
+        kept = excludable.include or model.extract_db_own_fields()
+        names = sorted(
+            name
+            for name in kept
+            if name not in key.fields and name not in excludable.exclude
+        )
     if len(names) > 1:
         raise QueryDefinitionError(
-            f"A queryset read as a subquery selects one column, fields() keeps "
-            f"{sorted(names)} of {model.get_name(lower=False)}"
+            f"A queryset read as a subquery selects one column, fields() and "
+            f"exclude_fields() keep {names} of {model.get_name(lower=False)}"
         )
     if names:
         field = model.ormar_config.model_fields[names[0]]

@@ -15,6 +15,7 @@ from ormar.queryset.actions.filter_action import (
     split_filter_key,
 )
 from ormar.queryset.expressions import ExpressionFilter, Subquery
+from ormar.relations.querysetproxy import QuerysetProxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import ForeignKeyField, Model
@@ -218,12 +219,15 @@ class Exists(FilterGroup):
 
     def __init__(self, queryset: Any) -> None:
         """
-        :param queryset: the queryset whose rows are looked for; its filters
+        :param queryset: the queryset whose rows are looked for (also of a
+            relation, ``author.books``); its filters
             read related models through foreign keys only, it takes no limit
             or offset
         :type queryset: QuerySet
         :raises QueryDefinitionError: if the argument is not a queryset
         """
+        if isinstance(queryset, QuerysetProxy):
+            queryset = queryset.queryset
         if not isinstance(queryset, ormar.QuerySet):
             raise QueryDefinitionError(
                 f"Exists() takes a queryset, e.g. Model.objects.filter(...), got "
@@ -232,7 +236,13 @@ class Exists(FilterGroup):
         super().__init__(
             _expression_filters=[
                 ExpressionFilter(
-                    lhs=Subquery(queryset=queryset), operator="exists", value=True
+                    # any column will do, the first of the primary key
+                    lhs=Subquery(
+                        queryset=queryset,
+                        column=queryset.model.ormar_config.pk.column_aliases()[0],
+                    ),
+                    operator="exists",
+                    value=True,
                 )
             ]
         )
