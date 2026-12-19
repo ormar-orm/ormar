@@ -10,7 +10,8 @@ from typing import Any, AsyncIterator, Dict, cast
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
-from sqlalchemy import exc
+from sqlalchemy import event, exc
+from sqlalchemy.engine import Engine
 from sqlalchemy.pool import QueuePool
 
 import ormar
@@ -127,8 +128,15 @@ async def test_failed_checkout_raises_sqlalchemy_error(
         ({"native_execution": False}, False),
         ({"isolation_level": ISOLATION_LEVEL}, IS_POSTGRES),
         ({"isolation_level": "AUTOCOMMIT"}, True),
+        ({"execution_options": {"isolation_level": ISOLATION_LEVEL}}, IS_POSTGRES),
     ],
-    ids=["default", "sqlalchemy-path", "isolation-level", "autocommit"],
+    ids=[
+        "default",
+        "sqlalchemy-path",
+        "isolation-level",
+        "autocommit",
+        "isolation-level-execution-option",
+    ],
 )
 @pytest.mark.asyncio
 async def test_which_setups_check_out_on_their_own(
@@ -146,3 +154,61 @@ def test_only_asyncpg_statements_autocommit_outside_a_transaction() -> None:
         name: adapter.autocommits_outside_transaction
         for name, adapter in ADAPTERS.items()
     } == {"asyncpg": True, "asyncmy": False, "aiosqlite": False}
+
+
+@pytest.mark.usefixtures("gadgets")
+@pytest.mark.asyncio
+async def test_write_with_isolation_level_execution_option_is_committed() -> None:
+    configured = DatabaseConnection(
+        ASYNC_DATABASE_URL,
+        min_connections=0,
+        execution_options={"isolation_level": ISOLATION_LEVEL},
+    )
+    async with configured:
+        async with configured.get_query_executor() as executor:
+            await executor.execute(
+                query=Gadget.ormar_config.table.insert().values(id=2, name="second")
+            )
+    # read on another pool
+    assert await Gadget.objects.count() == 2
+
+
+def connected(calls: list) -> Any:
+    def on_engine_connect(connection: Any) -> None:
+        calls.append(connection)
+
+    return on_engine_connect
+
+
+async def query_with_listener(target: Any, before_connect: bool) -> list:
+    calls: list = []
+    listener = connected(calls=calls)
+    configured = DatabaseConnection(ASYNC_DATABASE_URL, min_connections=0)
+    if before_connect:
+        event.listen(target, "engine_connect", listener)
+    try:
+        async with configured:
+            if not before_connect:
+                target = target or configured.engine.sync_engine
+                event.listen(target, "engine_connect", listener)
+            async with configured.get_query_executor() as executor:
+                await executor.fetch_val(query=sa.select(sa.literal(1)))
+                assert executor._connection is not None
+    finally:
+        event.remove(target, "engine_connect", listener)
+    return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target, before_connect",
+    [(None, False), (Engine, True), (Engine, False)],
+    ids=["engine-after-connect", "class-before-connect", "class-after-connect"],
+)
+async def test_engine_connect_listener_keeps_the_sqlalchemy_connection(
+    target: Any, before_connect: bool
+) -> None:
+    assert (
+        len(await query_with_listener(target=target, before_connect=before_connect))
+        == 1
+    )

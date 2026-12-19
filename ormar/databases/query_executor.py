@@ -49,15 +49,11 @@ Result = TypeVar("Result")
 
 # MySQL connections with an iterate() result still being read, each with the
 # token of the iterator reading it (see ``QueryExecutor._yield_rows``)
-OPEN_STREAMS: Dict[Optional[AsyncConnection], object] = {}
+OPEN_STREAMS: Dict[AsyncConnection, object] = {}
 
 
-def cut_stream(connection: Optional[AsyncConnection]) -> None:
-    """
-    Cut the iterate() stream open on a connection a statement runs on (a
-    checked out pool connection without an SQLAlchemy connection, None, has
-    none).
-    """
+def cut_stream(connection: AsyncConnection) -> None:
+    """Cut the iterate() stream open on a connection a statement runs on."""
     OPEN_STREAMS.pop(connection, None)
 
 
@@ -75,6 +71,8 @@ def checkout_raw_connection(engine: Engine) -> PoolProxiedConnection:
     try:
         return engine.raw_connection()
     except engine.dialect.loaded_dbapi.Error as error:
+        # private SQLAlchemy API, the one ``Connection()`` raises with; guarded
+        # in test_sqlalchemy_internals.py, check it on SQLAlchemy upgrades
         Connection._handle_dbapi_exception_noconnection(
             e=error, dialect=engine.dialect, engine=engine
         )
@@ -343,7 +341,10 @@ class QueryExecutor:
         """
         bound = self._bind(query=query, params=params)
         token = object()
-        connection = await self._sa_connection()
+        # ormar iterates only on connections of a transaction, never on a
+        # checked out pool connection
+        connection = self._connection
+        assert connection is not None
         if self._unbuffered_streams:
             # held before the statement runs, so a statement that runs after
             # it on another task always cuts it
@@ -438,6 +439,7 @@ class QueryExecutor:
 
     def _raise_if_cut(self, token: object) -> None:
         """Raise when a statement cut the stream of the token."""
+        assert self._connection is not None
         if OPEN_STREAMS.get(self._connection) is not token:
             raise IterateInterruptedError(
                 "Another statement ran on this MySQL connection while iterate() "
@@ -448,6 +450,7 @@ class QueryExecutor:
 
     def _release_stream(self, token: object) -> None:
         """Forget the stream of the token, if the connection still holds it."""
+        assert self._connection is not None
         if OPEN_STREAMS.get(self._connection) is token:
             del OPEN_STREAMS[self._connection]
 
@@ -526,7 +529,8 @@ class QueryExecutor:
         """
         assert self._native is not None
         raw = await self._raw_connection()
-        cut_stream(connection=self._connection)
+        if self._connection is not None:
+            cut_stream(connection=self._connection)
         try:
             return await method(raw, payload)
         except self._native.adapter.driver_errors as error:

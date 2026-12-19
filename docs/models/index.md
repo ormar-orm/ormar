@@ -318,8 +318,10 @@ Other drivers (`aiopg`, `aiomysql`) always use SQLAlchemy's execution layer.
 Because natively executed statements bypass SQLAlchemy's engine, engine events such as
 `before_cursor_execute` and SQL logging with `echo=True` do not see them. Queries outside
 of a transaction also take their connection straight from the pool, without an SQLAlchemy
-`Connection`, so the engine's `engine_connect` event does not fire for them; pool events
-(`connect`, `checkout`, `checkin`, `reset`) still do. A statement ormar runs through
+`Connection`. Pool events (`connect`, `checkout`, `checkin`, `reset`) still fire for them.
+When the engine has `engine_connect` listeners (e.g. a `SET search_path` per tenant), on
+the engine or on the `Engine` class, queries open the `Connection` again so the listeners
+run, also for listeners added after `connect()`. A statement ormar runs through
 SQLAlchemy (e.g. a raw `text()` query of the query executor) opens the `Connection` as
 before. On MySQL and SQLite this applies when the engine runs in AUTOCOMMIT, the default;
 with an `isolation_level` of your own every query gets a `Connection` as before. To go back

@@ -81,6 +81,14 @@ class DatabaseConnection:
         """
         self._force_rollback = options.pop("force_rollback", False)
         self._url = url
+        # an isolation level among the engine's execution options would be set
+        # on every connection after the AUTOCOMMIT of standalone queries, so it
+        # is the engine's isolation level (where it applies to the same
+        # connections, and below the AUTOCOMMIT view)
+        execution_options = dict(options.get("execution_options") or {})
+        if "isolation_level" in execution_options:
+            options["isolation_level"] = execution_options.pop("isolation_level")
+            options["execution_options"] = execution_options
         # Set reasonable pool defaults if not provided; overflow connections are
         # closed on checkin, so pool_size should cover the usual concurrency
         if "pool_size" not in options:
@@ -590,7 +598,13 @@ class DatabaseConnection:
             # round-trip.
             assert self._autocommit_engine is not None
             native = self.native_backend
-            if native is not None and native.pooled_queries:
+            # engine_connect listeners (e.g. SET search_path per tenant) run
+            # only on an SQLAlchemy connection, so they keep getting one
+            if (
+                native is not None
+                and native.pooled_queries
+                and not self.engine.sync_engine.dispatch.engine_connect
+            ):
                 executor = await QueryExecutor.checkout(
                     engine=self._autocommit_engine,
                     native=native,
@@ -706,7 +720,7 @@ class DatabaseConnection:
 
 
 def build_native_backend(
-    dialect: Dialect, enabled: bool, autocommit: bool = False
+    dialect: Dialect, enabled: bool, autocommit: bool
 ) -> Optional[NativeBackend]:
     """
     Build the native backend for the dialect's driver.
