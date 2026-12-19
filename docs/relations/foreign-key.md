@@ -277,6 +277,7 @@ department.courses[-1].department  # department, also in the database
 
 The order of the list is not saved, so `sort()` and `reverse()` write nothing.
 A department given to a course since the edit wins: a removed course given another department, or an added course given another department, keeps that department.
+Loading an added course again, with `await course.load()` or `load_all()`, counts as giving it a department too: it keeps the department the database holds, as a load drops unsaved edits.
 A removed course set to no department in memory, `course.department = None`, is stored without one.
 A removed course dropped before the save is unlinked by its key.
 

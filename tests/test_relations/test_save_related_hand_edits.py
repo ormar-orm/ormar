@@ -1214,3 +1214,17 @@ async def test_child_whose_old_album_changed_its_key_moves(database, dropped):
 
     assert (await stored_tracks())[1] == 2
     assert track.album.id == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", ["load", "load_all"])
+async def test_child_loaded_again_after_append_keeps_its_stored_album(database, reload):
+    album = await loaded_album()
+    other = await Album.objects.select_related("tracks").get(id=2)
+    track = album.tracks[0]
+    other.tracks.append(track)
+    await getattr(track, reload)()
+
+    await other.save_related()
+
+    assert (await stored_tracks())[1] == 1
