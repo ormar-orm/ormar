@@ -13,7 +13,11 @@ import sqlalchemy
 
 import ormar
 from ormar.exceptions import QueryDefinitionError
-from ormar.queryset.actions.filter_action import FILTER_OPERATORS
+from ormar.queryset.actions.filter_action import (
+    FilterAction,
+    comparison_clause,
+    split_filter_key,
+)
 from ormar.queryset.actions.order_action import (
     RANDOM_ORDER,
     OrderAction,
@@ -33,14 +37,14 @@ class ValuesRequest:
     :ivar annotation_names: returned annotations, in order
     :ivar model_columns: fields of the models are returned, not only
         annotations
-    :ivar hidden_paths: ``group_by()`` fields grouping the rows but not
-        returned
+    :ivar group_paths: ``group_by()`` fields returned, the others group the
+        rows without being returned
     """
 
     exclude_through: bool
     annotation_names: tuple[str, ...]
     model_columns: bool
-    hidden_paths: tuple[str, ...] = ()
+    group_paths: tuple[str, ...] = ()
 
 
 #: operators ``having()`` takes, after ``__``
@@ -68,30 +72,44 @@ class HavingCondition:
     value: Any
     slot: str
 
+    @property
+    def binds(self) -> bool:
+        """
+        :return: the value is bound as a parameter: not for ``isnull`` and
+            ``None``, which compile to ``IS [NOT] NULL``
+        :rtype: bool
+        """
+        return self.operator != "isnull" and self.value is not None
+
     def clause(self, column: Any) -> Any:
         """
         :param column: the column of the grouped select
         :type column: Any
-        :return: the condition on the column, its value bound as ``slot``
+        :return: the condition on the column like ``filter()`` builds it, its
+            value bound as ``slot``
         :rtype: Any
         """
-        if self.operator == "isnull":
-            return column.is_(None) if self.value else column.is_not(None)
-        bound = sqlalchemy.bindparam(
-            key=self.slot,
-            value=self.value,
-            type_=column.type,
-            expanding=self.operator == "in",
+        value = (
+            sqlalchemy.bindparam(
+                key=self.slot,
+                value=self.value,
+                type_=column.type,
+                expanding=self.operator == "in",
+            )
+            if self.binds
+            else self.value
         )
-        return getattr(column, FILTER_OPERATORS[self.operator])(bound)
+        return comparison_clause(
+            left=column, operator=self.operator, value=value, escape=None
+        )
 
     def cache_key(self) -> tuple:
         """
         :return: what changes the SQL of the condition
         :rtype: tuple
         """
-        nulls = bool(self.value) if self.operator == "isnull" else None
-        return self.label, self.operator, nulls
+        written = None if self.binds else bool(self.value)
+        return self.label, self.operator, written
 
 
 @dataclass(frozen=True)
@@ -154,7 +172,7 @@ class SelectShape:
         return {
             condition.slot: condition.value
             for condition in self.having
-            if condition.operator != "isnull"
+            if condition.binds
         }
 
     @property
@@ -222,10 +240,16 @@ class SelectShape:
         :param annotation_names: grouping annotations
         :type annotation_names: Iterable[str]
         :raises QueryDefinitionError: if a field is not a field of the model
-            or of a model reached through foreign keys
+            or of a model reached through foreign keys, or the rows are
+            grouped already
         :return: the shape grouping the rows by the fields and annotations
         :rtype: SelectShape
         """
+        if self.grouped:
+            raise QueryDefinitionError(
+                "group_by() can be called once per queryset, name all the "
+                "grouping fields in one call"
+            )
         return replace(
             self,
             group_by=field_actions(
@@ -236,9 +260,14 @@ class SelectShape:
         )
 
     def with_having(
-        self, conditions: dict[str, Any], annotation_names: Iterable[str]
+        self,
+        model_cls: type["ormar.Model"],
+        conditions: dict[str, Any],
+        annotation_names: Iterable[str],
     ) -> "SelectShape":
         """
+        :param model_cls: queried model
+        :type model_cls: type[Model]
         :param conditions: ``having()`` arguments, ``<name>__<operator>``
         :type conditions: dict[str, Any]
         :param annotation_names: annotations of the queryset
@@ -254,11 +283,16 @@ class SelectShape:
         annotations = set(annotation_names)
         having = list(self.having)
         for argument, value in conditions.items():
-            name, _, operator = argument.rpartition("__")
+            operator, parts = split_filter_key(key=argument)
+            name = "__".join(parts)
             if operator not in HAVING_OPERATORS:
-                name, operator = argument, "exact"
+                raise QueryDefinitionError(
+                    f"having({argument}=...): '{operator}' is not one of "
+                    f"{', '.join(HAVING_OPERATORS)}"
+                )
             if name in labels and len(labels[name]) == 1:
                 label = labels[name][0]
+                value = field_value(model_cls=model_cls, name=name, value=value)
             elif name in annotations:
                 label = name
             else:
@@ -383,3 +417,24 @@ def field_path_actions(
 
 #: shape of a queryset without ``distinct()``
 PLAIN_SHAPE = SelectShape()
+
+
+def field_value(model_cls: type["ormar.Model"], name: str, value: Any) -> Any:
+    """
+    Convert a ``having()`` value of a ``group_by()`` field like ``filter()``
+    does: a model becomes the value its foreign key stores.
+
+    :param model_cls: queried model
+    :type model_cls: type[Model]
+    :param name: field path
+    :type name: str
+    :param value: compared value, a list of them for ``in``
+    :type value: Any
+    :return: the value to compare
+    :rtype: Any
+    """
+    if isinstance(value, (list, tuple, set)):
+        return [
+            field_value(model_cls=model_cls, name=name, value=item) for item in value
+        ]
+    return FilterAction(filter_str=name, value=value, model_cls=model_cls).bound_value()

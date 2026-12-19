@@ -940,7 +940,7 @@ class GroupAggregate(Function):
 
         Count("id")  # -> count(books.id)
         Sum("author__fee")  # -> sum(t_authors.fee)
-        Count("author", distinct=True)  # -> count(DISTINCT books.author)
+        Count("author__id", distinct=True)  # -> count(DISTINCT t_authors.id)
     """
 
     def __init__(self, aggregate: Aggregate, model: type["Model"]) -> None:
@@ -1026,8 +1026,8 @@ def ungrouped_fields(node: Any) -> list[str]:
     """
     :param node: resolved expression node or a literal
     :type node: Any
-    :return: paths of the fields the expression reads outside of the
-        aggregates of a grouped queryset
+    :return: paths of the fields the expression and the conditions of its
+        ``When`` branches read outside of the aggregates of a grouped queryset
     :rtype: list[str]
     """
     if isinstance(node, GroupAggregate):
@@ -1042,7 +1042,16 @@ def ungrouped_fields(node: Any) -> list[str]:
         ]
     if isinstance(node, Case):
         return [
-            path for value in node._values() for path in ungrouped_fields(node=value)
+            *(
+                "__".join([*action.related_parts, action.field_name])
+                for when in node._whens
+                for action in when.actions
+            ),
+            *(
+                path
+                for value in node._values()
+                for path in ungrouped_fields(node=value)
+            ),
         ]
     return [node._path] if isinstance(node, (F, JsonPath)) else []
 

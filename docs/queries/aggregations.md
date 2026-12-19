@@ -550,11 +550,12 @@ After `group_by()` the path of an aggregate names a field of the queried rows, a
 `Count("id")` counts the rows of the group, `Count("author__id", distinct=True)` the distinct authors, `Sum("author__fee")` adds up a field of the author.
 Aggregates of reverse and many to many relations raise `QueryDefinitionError`; group the related model's queryset instead.
 
-Aggregates can be combined in expressions, like `Count("id") * 2` or `Case(When(year__gt=2000, then=Count("id")), default=0)`.
-Fields read outside of an aggregate have to be grouping fields.
+Aggregates can be combined in expressions, like `Count("id") * 2`, or with `Case` on grouping fields: `group_by("year").annotate(recent=Case(When(year__gt=2000, then=Count("id")), default=0))`.
+Fields read outside of an aggregate, also in `When` conditions, have to be grouping fields.
 
 `having()` keeps the groups matching its conditions, on grouping fields and annotations.
 It takes the operators `exact`, `ne`, `gt`, `gte`, `lt`, `lte`, `in` and `isnull`.
+Values are compared like in `filter()`: `having(author=None)` keeps the group without an author, `having(author=ann)` compares the author's key.
 
 ```python
 await (
@@ -586,6 +587,9 @@ With names it returns only them, and the names can only be grouping fields and a
 
 Filters select the rows before they are grouped.
 A filter on a reverse or many to many relation joins its rows, so a row matching several related rows is aggregated once for each of them, as in SQL.
+`select_related()` of a reverse or many to many relation repeats the rows the same way before they are grouped.
+`group_by()` is called once per queryset: name all grouping fields in one call, a second call raises `QueryDefinitionError`.
+On PostgreSQL `JSON` fields are grouped as `jsonb`, as `json` values cannot be compared.
 `distinct(on=...)` keeps its rows before they are grouped too.
 
 Grouped querysets return no models: `all()`, `get()`, `iterate()`, the aggregate methods, `update()` and `delete()` raise `QueryDefinitionError`.

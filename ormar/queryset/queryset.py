@@ -1345,7 +1345,9 @@ class QuerySet(Generic[T]):
         """
         return self.rebuild_self(
             shape=self._shape.with_having(
-                conditions=conditions, annotation_names=self._annotations
+                model_cls=self.model,
+                conditions=conditions,
+                annotation_names=self._annotations,
             )
         )
 
@@ -1476,16 +1478,16 @@ class QuerySet(Generic[T]):
         """
         queryset, names, model_columns = self, list(self._annotations), True
         model_fields = None
-        hidden_paths: tuple[str, ...] = ()
+        group_paths: tuple[str, ...] = ()
         if fields:
             model_fields, names = self._annotations.split_fields(fields=fields)
             model_columns = model_fields is not None
         if self._shape.grouped:
-            hidden_paths = self._hidden_group_paths(
+            group_paths = self._returned_group_paths(
                 fields=fields, model_fields=model_fields
             )
             model_fields = self._shape.group_paths
-            model_columns = len(model_fields) > len(hidden_paths)
+            model_columns = bool(group_paths)
         if fields or self._shape.grouped:
             queryset = self.fields(
                 columns=model_fields or list(self.model_config.pk.fields)
@@ -1504,7 +1506,7 @@ class QuerySet(Generic[T]):
                 exclude_through=exclude_through,
                 annotation_names=tuple(names),
                 model_columns=model_columns,
-                hidden_paths=hidden_paths,
+                group_paths=group_paths,
             )
         )
         if fields:
@@ -1518,20 +1520,20 @@ class QuerySet(Generic[T]):
             queryset=queryset, annotation_names=names, model_columns=model_columns
         )
 
-    def _hidden_group_paths(self, fields: Any, model_fields: Any) -> tuple[str, ...]:
+    def _returned_group_paths(self, fields: Any, model_fields: Any) -> tuple[str, ...]:
         """
         :param fields: ``fields`` of ``values()``
         :type fields: Any
         :param model_fields: the model's fields named in it, None if none
         :type model_fields: Any
         :raises QueryDefinitionError: if a field is not a ``group_by()`` field
-        :return: the ``group_by()`` fields not returned, all of them when
-            only annotations are named, none when no fields are named
+        :return: the ``group_by()`` fields returned: all of them when no
+            fields are named, else the named ones
         :rtype: tuple[str, ...]
         """
         group_paths = self._shape.group_paths
         if not fields:
-            return ()
+            return tuple(group_paths)
         requested = [model_fields] if isinstance(model_fields, str) else model_fields
         ungrouped = [name for name in requested or () if name not in group_paths]
         if ungrouped:
@@ -1539,7 +1541,7 @@ class QuerySet(Generic[T]):
                 f"values() of a grouped queryset returns its group_by() fields "
                 f"and annotations, {ungrouped} are not grouped"
             )
-        return tuple(path for path in group_paths if path not in (requested or ()))
+        return tuple(path for path in group_paths if path in (requested or ()))
 
     async def values_list(
         self,
