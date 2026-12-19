@@ -16,7 +16,13 @@ import sqlalchemy
 from pydantic import BaseModel
 
 from ormar.exceptions import QueryDefinitionError
-from ormar.fields.link import NOT_SCALAR, column_value, key_value
+from ormar.fields.link import (
+    NOT_SCALAR,
+    ColumnReader,
+    column_value,
+    field_reader,
+    key_value,
+)
 from ormar.queryset.templates.slots import PK_SLOT
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -39,6 +45,8 @@ class KeyLayout:
     :ivar bind_slots: names of the bind parameters of the key columns
     :ivar multi_column_positions: positions of the key fields stored in
         several columns (foreign keys to several columns)
+    :ivar shared_column_readers: per column several key fields share, the
+        readers of the column out of each of those fields
     """
 
     key: "PrimaryKey"
@@ -47,6 +55,7 @@ class KeyLayout:
     simple: bool
     bind_slots: tuple[str, ...]
     multi_column_positions: tuple[int, ...]
+    shared_column_readers: tuple[tuple[ColumnReader, ...], ...]
 
 
 def not_scalar(parts: tuple[Any, ...]) -> bool:
@@ -163,10 +172,13 @@ class PrimaryKey(abc.ABC):
         """
         model_fields = self.owner.ormar_config.model_fields
         field_columns = [model_fields[field].column_aliases() for field in self.fields]
-        column_fields: dict[str, str] = {}
+        fields_of_columns: dict[str, list[str]] = {}
         for field, columns in zip(self.fields, field_columns):
             for column in columns:
-                column_fields.setdefault(column, field)
+                fields_of_columns.setdefault(column, []).append(field)
+        column_fields = {
+            column: fields[0] for column, fields in fields_of_columns.items()
+        }
         column_aliases = tuple(column_fields)
         return KeyLayout(
             key=self,
@@ -179,6 +191,14 @@ class PrimaryKey(abc.ABC):
                 position
                 for position, columns in enumerate(field_columns)
                 if len(columns) > 1
+            ),
+            shared_column_readers=tuple(
+                tuple(
+                    field_reader(name=field, field=model_fields[field], column=column)
+                    for field in fields
+                )
+                for column, fields in fields_of_columns.items()
+                if len(fields) > 1
             ),
         )
 
@@ -637,6 +657,11 @@ class CompositeKey(PrimaryKey):
                 if isinstance(part, (tuple, list)) and len(part) != len(
                     self.owner.ormar_config.model_fields[field].column_aliases()
                 ):
+                    raise self.mismatch_error(value=value)
+            for readers in self.layout().shared_column_readers:
+                values = [read(value) for read in readers]
+                given = [part for part in values if part is not None]
+                if any(part != given[0] for part in given[1:]):
                     raise self.mismatch_error(value=value)
             return self.column_parts(data=value)
         layout = self.layout()

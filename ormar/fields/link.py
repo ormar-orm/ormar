@@ -321,13 +321,25 @@ class RelationLink:
         """
         if related is None:
             parts: tuple[Any, ...] = (None,) * len(self.pairs)
+        elif self.targets_key and self.is_key_value(related=related):
+            parts = self.target.ormar_config.pk.flat_parts(value=related)
         elif isinstance(related, (BaseModel, dict)):
             parts = tuple([read(related) for read in self.target_readers])
-        elif self.targets_key:
-            parts = self.target.ormar_config.pk.flat_parts(value=related)
         else:
             parts = key_parts(value=related, size=len(self.pairs))
         return dict(zip(self.source_keys(), parts))
+
+    def is_key_value(self, related: Any) -> bool:
+        """
+        :param related: related value given for a link that ``targets_key``
+        :type related: Any
+        :return: whether the value is a key of the target: a raw value or a
+            dict of exactly the key fields (not a model or a dict of a model)
+        :rtype: bool
+        """
+        if isinstance(related, dict):
+            return related.keys() == set(self.target.ormar_config.pk.fields)
+        return not isinstance(related, BaseModel)
 
     @cached_property
     def targets_key(self) -> bool:

@@ -101,6 +101,13 @@ WRONG_MEMBERSHIP_KEYS = [
     pytest.param((1, "alice", 2, 9), id="too_long"),
     pytest.param((1, (1, "alice", "x"), 2), id="member_key_too_long"),
     pytest.param(((1,), "alice", 2), id="column_tuple"),
+    pytest.param((1, (2, "alice"), 2), id="shared_column_mismatch_key"),
+    pytest.param(
+        (1, {"tenant_id": 2, "login": "alice"}, 2), id="shared_column_mismatch_dict"
+    ),
+    pytest.param(
+        (1, Member(tenant_id=2, login="alice"), 2), id="shared_column_mismatch_model"
+    ),
 ]
 
 
@@ -240,3 +247,43 @@ async def test_filter_on_columns_other_than_the_key_with_a_wrong_value_raises(
 
             with pytest.raises(QueryDefinitionError, match="one value per column"):
                 await Stock.objects.filter(product=key).all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param(
+            lambda key: Shift.objects.filter(membership=key).all(), id="filter"
+        ),
+        pytest.param(lambda key: Membership.objects.get(pk=key), id="get"),
+    ],
+)
+async def test_key_dict_with_a_mismatched_shared_column_raises(query: Any) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_rows()
+
+            with pytest.raises(QueryDefinitionError, match="give one value per column"):
+                await query({"tenant_id": 1, "member": (2, "alice"), "team": 2})
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param((1,), id="too_short"),
+        pytest.param((1, "ab", 3), id="too_long"),
+    ],
+)
+def test_init_on_columns_other_than_the_key_with_a_wrong_value_raises(
+    key: Any,
+) -> None:
+    with pytest.raises(QueryDefinitionError, match="one value per column"):
+        Stock(id=1, product=key)
+
+
+def test_init_on_columns_other_than_the_key_takes_their_values() -> None:
+    stock = Stock(id=1, product=(1, "ab"))
+
+    assert stock.product is not None
+    assert (stock.product.tenant_id, stock.product.sku) == (1, "ab")
