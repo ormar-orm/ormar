@@ -52,6 +52,11 @@ from ormar.queryset.expressions import (
 from ormar.queryset.prefetch import Prefetch
 from ormar.queryset.queries.prefetch_query import PrefetchQuery
 from ormar.queryset.queries.query import Query, matched_rows_clause
+from ormar.queryset.queries.select_shape import (
+    PLAIN_SHAPE,
+    SelectShape,
+    ValuesRequest,
+)
 from ormar.queryset.templates import (
     PKS_SLOT,
     AggregateColumn,
@@ -151,6 +156,7 @@ class QuerySet(Generic[T]):
         prefetch_querysets: Optional[dict[str, "QuerySet"]] = None,
         row_lock: Optional[dict[str, bool]] = None,
         annotations: Optional[Annotations] = None,
+        shape: Optional[SelectShape] = None,
     ) -> None:
         self.proxy_source_model = proxy_source_model
         self.model_cls = model_cls
@@ -169,6 +175,7 @@ class QuerySet(Generic[T]):
         )
         self.row_lock = row_lock or {}
         self._annotations: Annotations = annotations or NO_ANNOTATIONS
+        self._shape: SelectShape = shape or PLAIN_SHAPE
 
     @property
     def model_config(self) -> "OrmarConfig":
@@ -210,6 +217,7 @@ class QuerySet(Generic[T]):
         prefetch_querysets: Optional[dict[str, "QuerySet"]] = None,
         row_lock: Optional[dict[str, bool]] = None,
         annotations: Optional[Annotations] = None,
+        shape: Optional[SelectShape] = None,
     ) -> "QuerySet":
         """
         Method that returns new instance of queryset based on passed params,
@@ -224,6 +232,7 @@ class QuerySet(Generic[T]):
             "reverse_result": "_reverse_result",
             "prefetch_querysets": "_prefetch_querysets",
             "annotations": "_annotations",
+            "shape": "_shape",
         }
         passed_args = locals()
 
@@ -248,6 +257,7 @@ class QuerySet(Generic[T]):
             prefetch_querysets=replace_if_none("prefetch_querysets"),
             row_lock=replace_if_none("row_lock"),
             annotations=replace_if_none("annotations"),
+            shape=replace_if_none("shape"),
         )
 
     async def _prefetch_related_models(
@@ -443,6 +453,7 @@ class QuerySet(Generic[T]):
             limit_count=limit if limit is not None else self.limit_count,
             binder=binder,
             annotations=self._annotations,
+            shape=self._shape,
         )
         exp = qry.build_select_expression()
         if self.row_lock:
@@ -495,7 +506,7 @@ class QuerySet(Generic[T]):
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
-        if wrap is not None and self._annotations:
+        if wrap is not None and self._annotations and not self._shape.distinct_on:
             return self._without_annotations().build_select_template(
                 variant=variant,
                 limit=limit,
@@ -604,9 +615,17 @@ class QuerySet(Generic[T]):
         :type statement: type[WriteStatement]
         :param values: updated values by column name (empty for delete)
         :type values: dict
+        :raises QueryDefinitionError: if the queryset keeps rows with
+            ``distinct(on=...)``, which writes do not apply
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
+        if self._shape.distinct_on:
+            raise QueryDefinitionError(
+                "update() and delete() do not apply distinct(on=...), select "
+                "the kept rows with values_list('pk', flatten=True) and filter "
+                "by them instead"
+            )
         actions = canonical_actions(
             filter_clauses=self.filter_clauses, exclude_clauses=self.exclude_clauses
         )
@@ -702,6 +721,7 @@ class QuerySet(Generic[T]):
         * ``limit_raw_sql`` - limit on raw rows instead of main models
         * ``row_lock`` - the ``select_for_update`` options
         * annotations - see ``Annotations.cache_key``
+        * distinct rows and projected values - see ``SelectShape.cache_key``
 
         Any new queryset option that changes the built SQL has to be added
         here; the cross check of the test suite fails when one is missing.
@@ -729,6 +749,7 @@ class QuerySet(Generic[T]):
             self.limit_sql_raw,
             tuple(self.row_lock.items()),
             self._annotations.cache_key(),
+            self._shape.cache_key(),
         )
 
     def filter(  # noqa: A003
@@ -1169,6 +1190,48 @@ class QuerySet(Generic[T]):
         )
         return self.rebuild_self(annotations=annotations, select_related=select_related)
 
+    def distinct(self, on: Union[str, list[str], None] = None) -> "QuerySet[T]":
+        """
+        Keep distinct rows.
+
+        Without ``on`` ``values()`` and ``values_list()`` return each
+        combination of the returned values once, e.g. rows repeated by a
+        filter on a reverse relation::
+
+            await (
+                Author.objects.filter(books__year__gt=2000)
+                .distinct()
+                .values_list("name", flatten=True)
+            )
+            # -> ["Ann", "Bob"]
+
+        Models are always returned once, so ``all()``, ``get()`` and
+        ``count()`` do not change.
+
+        With ``on`` the queryset keeps one row per combination of the given
+        fields: the first one in the order of ``order_by()``, e.g. the newest
+        book of each author::
+
+            await Book.objects.distinct(on=["author"]).order_by("-year").all()
+
+        The fields belong to the model or to models reached through foreign
+        keys, which are joined like in ``select_related()``.
+
+        :param on: fields keeping one row per combination of their values
+        :type on: Union[str, list[str], None]
+        :raises QueryDefinitionError: if a field is not a field of the model
+            or of a model reached through foreign keys
+        :return: QuerySet
+        :rtype: QuerySet
+        """
+        shape = self._shape.with_distinct(model_cls=self.model, on=on)
+        return self.rebuild_self(
+            shape=shape,
+            select_related=join_paths(
+                select_related=self._select_related, paths=shape.distinct_on
+            ),
+        )
+
     def _without_annotations(self) -> "QuerySet[T]":
         """
         :return: the queryset without annotations and the orders by them,
@@ -1219,10 +1282,17 @@ class QuerySet(Generic[T]):
             source_model=self.model,
             select_related=queryset._select_related,
         )
+        shape = queryset._shape.with_values(
+            request=ValuesRequest(
+                exclude_through=exclude_through,
+                annotation_names=tuple(annotation_names),
+                model_columns=model_columns,
+            )
+        )
         projected = (
             queryset
-            if excludable is queryset._excludable
-            else queryset.rebuild_self(excludable=excludable)
+            if excludable is queryset._excludable and shape is queryset._shape
+            else queryset.rebuild_self(excludable=excludable, shape=shape)
         )
         template = projected.build_select_template()
         async with self.model_config.database.get_query_executor() as executor:

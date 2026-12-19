@@ -1137,6 +1137,24 @@ class QuerysetProxy(Generic[T]):
             relation=self.relation, type_=self.type_, to=self.to, qryset=queryset
         )
 
+    def distinct(self, on: Union[str, list[str], None] = None) -> "QuerysetProxy[T]":
+        """
+        Keep distinct related rows: distinct values in ``values()``, or one
+        row per combination of the ``on`` fields, the first in the order of
+        ``order_by()``.
+
+        Actual call delegated to QuerySet.
+
+        :param on: fields keeping one row per combination of their values
+        :type on: Union[str, list[str], None]
+        :return: QuerysetProxy
+        :rtype: QuerysetProxy
+        """
+        queryset = self.queryset.distinct(on=on)
+        return self.__class__(
+            relation=self.relation, type_=self.type_, to=self.to, qryset=queryset
+        )
+
     def order_by(
         self, columns: Union[list, str, "OrderAction", "RandomOrder", "Random"]
     ) -> "QuerysetProxy[T]":

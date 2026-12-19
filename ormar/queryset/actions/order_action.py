@@ -126,6 +126,41 @@ class OrderAction(QueryAction):
             )
         )
 
+    def result_labels(self) -> tuple[str, ...]:
+        """
+        :return: labels of the ordered columns in the select, ``<alias>_<column>``
+            for a joined table (see ``prefixed_columns``)
+        :rtype: tuple[str, ...]
+        """
+        prefix = f"{self.table_prefix}_" if self.table_prefix else ""
+        return tuple(f"{prefix}{alias}" for alias in self.field_aliases)
+
+    def projected_clause(self, source: str) -> sqlalchemy.sql.expression.TextClause:
+        """
+        :param source: quoted name of a derived table holding the select's
+            columns under their labels
+        :type source: str
+        :return: the order reading the columns of the derived table
+        :rtype: sqlalchemy.sql.elements.TextClause
+        """
+        quoter = self.source_model.ormar_config.database.dialect.identifier_preparer
+        return order_text_clause(
+            ", ".join(
+                self._build_order_expression(f"{source}.{quoter.quote(label)}")
+                for label in self.result_labels()
+            )
+        )
+
+    def unlabelled_clause(self, clause: Any) -> Any:
+        """
+        :param clause: the clause of this order in the select
+        :type clause: Any
+        :return: the clause ordering a subquery reading the same tables,
+            where the select's labels are not defined
+        :rtype: Any
+        """
+        return clause
+
     def _build_order_expression(self, full_column: str) -> str:
         """
         Builds the final ORDER BY expression for a fully-qualified column,
@@ -247,6 +282,22 @@ class RandomOrderAction(OrderAction):
         """
         return order_text_clause(self._random_order())
 
+    def result_labels(self) -> tuple[str, ...]:
+        """
+        :return: no labels, a random order reads no column
+        :rtype: tuple[str, ...]
+        """
+        return ()
+
+    def projected_clause(self, source: str) -> sqlalchemy.sql.expression.TextClause:
+        """
+        :param source: quoted name of a derived table, unused
+        :type source: str
+        :return: the random function of the database dialect
+        :rtype: sqlalchemy.sql.elements.TextClause
+        """
+        return self.get_text_clause()
+
 
 class AnnotationOrderAction(OrderAction):
     """
@@ -302,6 +353,23 @@ class AnnotationOrderAction(OrderAction):
         return order_text_clause(
             self._build_order_expression(quoter.quote(self.annotation.name))
         )
+
+    def result_labels(self) -> tuple[str, ...]:
+        """
+        :return: the name of the annotation, its label in the select
+        :rtype: tuple[str, ...]
+        """
+        return (self.annotation.name,)
+
+    def unlabelled_clause(self, clause: Any) -> Any:
+        """
+        :param clause: the clause ordering the select by the label
+        :type clause: Any
+        :return: the expression itself with the direction
+        :rtype: Any
+        """
+        ordered = self.annotation.clause()
+        return ordered.desc() if self.direction else ordered
 
     def check_if_filter_apply(self, target_model: type["Model"], alias: str) -> bool:
         """

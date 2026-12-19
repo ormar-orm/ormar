@@ -4,6 +4,7 @@ Following methods allow you to execute a query but instead of returning ormar mo
 
 * `values(fields = None, exclude_through = False) -> list[dict]`
 * `values_list(fields = None, exclude_through = False, flatten = False) -> list`
+* `distinct(on = None) -> QuerySet`
 
 
 * `QuerysetProxy`
@@ -21,6 +22,7 @@ Following methods allow you to execute a query but instead of returning ormar mo
     Note that each entry in a result list is one to one reflection of a query result row. 
     Since rows are not parsed if you have one-to-many or many-to-many relation expect 
     duplicated columns values in result entries if one parent row have multiple related rows. 
+    Call [distinct()](#distinct) to get each combination of values once.
 
 
 ## values
@@ -377,6 +379,45 @@ await Role.objects.fields({"name", "id"}).values_list(flatten=True)
 roles = await Role.objects.fields("name").values_list(flatten=True)
 assert roles == ["admin", "editor"]
 ```
+
+## distinct
+
+`distinct(on: Union[str, list[str], None] = None) -> QuerySet`
+
+Call `distinct()` before `values()` or `values_list()` to get each combination of the returned values once.
+
+```python
+await Author.objects.filter(books__year__gt=2000).values_list("name", flatten=True)
+# ["Ann", "Ann", "Bob"]
+
+await Author.objects.filter(books__year__gt=2000).distinct().values_list(
+    "name", flatten=True
+)
+# ["Ann", "Bob"]
+```
+
+The database removes the duplicates before the rows are ordered and limited.
+
+```python
+await Author.objects.distinct().order_by("-city").limit(10).values("city")
+# SELECT ormar_values.city FROM (
+#     SELECT DISTINCT authors.city AS city FROM authors
+# ) AS ormar_values ORDER BY ormar_values.city DESC LIMIT 10
+```
+
+Without `order_by()` the rows come in no particular order.
+The default order by primary key is not applied, as the key is not returned.
+
+`order_by()` can name only returned fields and annotations, other names raise `QueryDefinitionError`.
+
+```python
+await Author.objects.distinct().order_by("name").values("city")
+# QueryDefinitionError: distinct() values are ordered by the returned fields only
+```
+
+Models are always returned once, so `distinct()` does not change `all()`, `get()` or `count()`.
+
+To keep one row per group, e.g. the newest book of each author, use `distinct(on=...)`, see [filtering and sorting](./filter-and-sort.md#distinct-on).
 
 ## QuerysetProxy methods
 
