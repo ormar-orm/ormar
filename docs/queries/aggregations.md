@@ -44,6 +44,7 @@ await Book.objects.sum("author__rating")  # 10, once per book
 Each value has the type of its field, the same on every database.
 A `sum` of an `Integer` field is an `int`, of a `Float` field a `float` and of a `Decimal` field a `Decimal`.
 An `avg` of an `Integer` or `Float` field is a `float`, of a `Decimal` field a `Decimal`.
+As a float, the average of a `BigInteger` field beyond 2**53 loses precision.
 The database computes it, so its precision is the database's: MySQL averages integers to 4 decimal places and a `Decimal` field to 4 places more than the field has.
 A `min` and a `max` have the type of the field, e.g. a `date` for a `Date` field.
 
