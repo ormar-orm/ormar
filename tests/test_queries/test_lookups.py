@@ -306,5 +306,6 @@ async def test_year_of_an_aware_timestamp_ignores_the_client_time_zone(
             queryset=Event.objects.filter(stamp__date__in=[datetime.date(2024, 1, 1)])
         )
     finally:
-        monkeypatch.delenv("TZ")
+        # restore the TZ the process had, then make the process read it
+        monkeypatch.undo()
         time.tzset()
