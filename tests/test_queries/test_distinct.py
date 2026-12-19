@@ -7,7 +7,7 @@ from sqlalchemy.dialects import postgresql
 
 import ormar
 from ormar import Count
-from ormar.databases.dialects import PostgresRules
+from ormar.databases.dialects import DialectRules, PostgresRules
 from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.actions.order_action import OrderAction
 from tests.lifespan import init_tests
@@ -514,3 +514,8 @@ async def test_distinct_on_values_return_each_kept_row_once(
     library, build: Any, expected: list
 ) -> None:
     assert await build() == expected
+
+
+def test_other_databases_compare_json_as_it_is() -> None:
+    column = sqlalchemy.column("extra", type_=sqlalchemy.JSON()).label("extra")
+    assert DialectRules(backend_name="mysql").comparable_column(column=column) is column
