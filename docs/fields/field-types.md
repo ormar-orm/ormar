@@ -140,7 +140,7 @@ You can use either `length` and `precision` parameters or `max_digits` and `deci
 
 You can pass `timezone=True` for timezone aware database column.
 
-* Sqlalchemy column: `sqlalchemy.Time`  
+* Sqlalchemy column: `sqlalchemy.Time`, `TIME(6)` on MySQL and MariaDB  
 * Type (used for pydantic): `datetime.time` 
 
 ### DateTime
@@ -149,8 +149,14 @@ You can pass `timezone=True` for timezone aware database column.
 
 You can pass `timezone=True` for timezone aware database column.
 
-* Sqlalchemy column: `sqlalchemy.DateTime`  
+* Sqlalchemy column: `sqlalchemy.DateTime`, `DATETIME(6)` on MySQL and MariaDB  
 * Type (used for pydantic): `datetime.datetime` 
+
+`DateTime` and `Time` keep microseconds on every database.
+MySQL and MariaDB need the precision in the column type (`DATETIME(6)`), without it they round the value to whole seconds.
+There a server default of the current time is `func.now()` or `text("CURRENT_TIMESTAMP(6)")`; `text("CURRENT_TIMESTAMP")` fails to create the table.
+
+MySQL and SQLite store no time zone, so `timezone=True` gives back a naive datetime there.
 
 ### JSON
 

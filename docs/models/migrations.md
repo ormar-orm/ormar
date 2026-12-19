@@ -341,6 +341,21 @@ revisions like any other change.
     for the full list of caveats (some dialect-specific type swaps still need a custom
     `compare_type` callable).
 
+!!!warning
+    Alembic does not see the precision of MySQL `DATETIME` and `TIME` columns, even
+    with `compare_type=True`. Since ormar 0.32 `DateTime` and `Time` are
+    `DATETIME(6)` and `TIME(6)` on MySQL and MariaDB; tables created before keep
+    rounding to whole seconds until you change them by hand:
+
+    ```python
+    op.alter_column(
+        "readings",
+        "taken_at",
+        type_=sa.DateTime().with_variant(mysql.DATETIME(fsp=6), "mysql", "mariadb"),
+        existing_nullable=False,
+    )
+    ```
+
 ### Column defaults (`compare_server_default`)
 
 Since 0.31.0 a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a
