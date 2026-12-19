@@ -335,7 +335,7 @@ A large result is then held in memory; read it in pages with `limit()` and `offs
 
 ## select_for_update
 
-`select_for_update(nowait: bool = False, skip_locked: bool = False, read: bool = False, no_key: bool = False) -> QuerySet`
+`select_for_update(nowait: bool = False, skip_locked: bool = False, read: bool = False, no_key: bool = False, of: Union[str, list[str], None] = None) -> QuerySet`
 
 Locks the rows of the main model read by the query until the end of the transaction
 (`SELECT ... FOR UPDATE`). It has to be used inside a transaction.

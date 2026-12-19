@@ -1,5 +1,18 @@
 # Release notes
 
+## 0.38.0
+
+### 🆕 Features
+
+* **`select_for_update(of=[...])` locks related rows**
+
+    `of` names relations reached through required foreign keys whose rows are locked together with the queried rows (`FOR UPDATE OF tracks, <albums alias>`). They are loaded like with `select_related()` and joined with an inner join, as PostgreSQL cannot lock the nullable side of an outer join. See [locking related rows](transactions.md#locking-related-rows).
+
+    ```python
+    async with database.transaction():
+        track = await Track.objects.select_for_update(of=["album"]).get(id=1)
+    ```
+
 ## 0.32.0
 
 ### ✨ Breaking changes

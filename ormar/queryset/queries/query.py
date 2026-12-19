@@ -32,6 +32,9 @@ class Query:
     cached as a statement template.
 
     ``annotations`` are selected after the columns, each under its name.
+
+    ``inner_joins`` are the relation paths joined with an inner join instead
+    of an outer one, the related rows ``select_for_update(of=...)`` locks.
     """
 
     def __init__(  # noqa CFQ002
@@ -47,6 +50,7 @@ class Query:
         limit_raw_sql: bool,
         binder: Optional["SlotBinder"] = None,
         annotations: Optional["Annotations"] = None,
+        inner_joins: frozenset[str] = frozenset(),
     ) -> None:
         self.query_offset = offset
         self.limit_count = limit_count
@@ -69,6 +73,7 @@ class Query:
         self.limit_raw_sql = limit_raw_sql
         self.binder = binder
         self.annotations = annotations or NO_ANNOTATIONS
+        self.inner_joins = inner_joins
 
     def _init_sorted_orders(self) -> None:
         """
@@ -220,6 +225,7 @@ class Query:
                 relation_name=related,
                 relation_str=related,
                 related_models=remainder,
+                inner_joins=self.inner_joins,
             )
 
             (
