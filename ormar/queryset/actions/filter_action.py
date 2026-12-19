@@ -4,7 +4,7 @@ import functools
 import itertools
 import weakref
 from collections.abc import Coroutine, Iterable
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence, cast
 
 import sqlalchemy
 from sqlalchemy import TextClause
@@ -142,19 +142,18 @@ LIST_OPERATORS = ("in", "not_in")
 PATTERN_OPERATORS = (*LIKE_OPERATORS, "isnull", "regex", "iregex")
 # parts of dates, times and timestamps filtered like fields of their own
 # (``published__year=2020``), by the types of the fields they are read from
+CALENDAR_PARTS = ("year", "month", "day", "week_day")
+CLOCK_PARTS = ("hour", "minute", "second")
 DATE_PARTS = {
-    datetime.date: ("year", "month", "day", "week_day"),
-    datetime.datetime: (
-        "year",
-        "month",
-        "day",
-        "week_day",
-        "hour",
-        "minute",
-        "second",
-        "date",
-    ),
-    datetime.time: ("hour", "minute", "second"),
+    datetime.date: CALENDAR_PARTS,
+    datetime.datetime: (*CALENDAR_PARTS, *CLOCK_PARTS, "date"),
+    datetime.time: CLOCK_PARTS,
+}
+# operators of ``year`` (and of ``date`` on a timestamp, ``exact`` only)
+# written as bounds of the bare column, so an index on it can be used
+BOUNDED_PART_OPERATORS = {
+    "year": ("exact", "gt", "gte", "lt", "lte"),
+    "date": ("exact",),
 }
 ALL_DATE_PARTS = frozenset(part for parts in DATE_PARTS.values() for part in parts)
 
@@ -410,8 +409,7 @@ def comparison_bind(
     the one of ``column <op> value``: typed after ``compared_type`` (its bind
     processing for dates, JSON, enums and so on) and expanding for ``in``
     and ``not_in``, rendering one placeholder per item of the list given on
-    each call. ``range`` binds its two ends, named ``{key}_0`` and
-    ``{key}_1``.
+    each call (``range`` binds its ends with ``range_binds``).
 
     :param key: name of the parameter, None for an anonymous one
     :type key: Optional[str]
@@ -425,16 +423,6 @@ def comparison_bind(
     :return: bind parameter
     :rtype: BindParameter
     """
-    if operator == "range":
-        return tuple(  # type: ignore[return-value]
-            comparison_bind(
-                key=None if key is None else f"{key}_{index}",
-                value=item,
-                operator="gte",
-                compared_type=compared_type,
-            )
-            for index, item in enumerate(value)
-        )
     return BindParameter(
         key=key,
         value=value,
@@ -443,6 +431,36 @@ def comparison_bind(
         _compared_to_operator=COMPARISON_OPERATORS[FILTER_OPERATORS[operator]],
         _compared_to_type=compared_type,
     )
+
+
+def range_binds(
+    key: Optional[str], values: Sequence[Any], compared_type: Any
+) -> list[Optional[BindParameter]]:
+    """
+    Bind the two ends of a range, named ``{key}_0`` and ``{key}_1``; an end
+    given as None is left out (bounds of a date part, see
+    ``FilterAction.column_bounds``).
+
+    :param key: name of the action's slot, None for anonymous parameters
+    :type key: Optional[str]
+    :param values: lower and upper end
+    :type values: Sequence[Any]
+    :param compared_type: type the ends are compared to
+    :type compared_type: Any
+    :return: bind parameters of the ends, None for a missing end
+    :rtype: list[Optional[BindParameter]]
+    """
+    return [
+        None
+        if value is None
+        else comparison_bind(
+            key=None if key is None else f"{key}_{index}",
+            value=value,
+            operator="gte",
+            compared_type=compared_type,
+        )
+        for index, value in enumerate(values)
+    ]
 
 
 def comparison_clause(
@@ -507,7 +525,6 @@ def regex_clause(left: Any, pattern: Any, insensitive: bool) -> Any:
     :return: SQL condition
     :rtype: Any
     """
-    match_type = sql_string(text="i" if insensitive else "c")
     return ormar.queryset.expressions.DialectClause(
         default=left.regexp_match(pattern, flags="i" if insensitive else None),
         sqlite=(
@@ -515,9 +532,7 @@ def regex_clause(left: Any, pattern: Any, insensitive: bool) -> Any:
             if insensitive
             else None
         ),
-        mysql=sqlalchemy.func.regexp_like(
-            left, pattern, match_type, type_=sqlalchemy.Boolean()
-        ),
+        mysql=left.regexp_match(pattern, flags="i" if insensitive else "c"),
     )
 
 
@@ -682,6 +697,11 @@ class FilterAction(QueryAction):
                 f"'{filter_str}'"
             )
         value = self.subquery_of(value=value)
+        if self.operator in ("regex", "iregex") and value is None:
+            raise QueryDefinitionError(
+                f"{self.query_str} takes a pattern, not None: filter missing "
+                f"values with __isnull"
+            )
         if self.operator == "range" and not (
             isinstance(value, (list, tuple))
             and len(value) == 2
@@ -888,6 +908,7 @@ class FilterAction(QueryAction):
             filter(author__in=[ann, bob])  # binds [ann.pk, bob.pk]
             filter(kind=1)  # binds Kind(1), the member of the enum
             filter(author__range=(ann, bob))  # binds (ann.pk, bob.pk)
+            filter(score__in=[1, None])  # binds [1]
 
         Computed once per action: the value is read by every call collecting
         the values of a cached template, and a list is converted once.
@@ -904,6 +925,9 @@ class FilterAction(QueryAction):
                 value = tuple(convert(item) for item in value)
             elif self.operator not in LIST_OPERATORS:
                 value = convert(value)
+            elif None in value:
+                # a NULL item matches no row in IN and no row at all in NOT IN
+                value = [convert(item) for item in value if item is not None]
             elif convert is model_key:
                 # the most common list, values of a plain field, is only
                 # scanned for models by the types of its items, in C
@@ -975,9 +999,61 @@ class FilterAction(QueryAction):
         """
         if not self.binds_slot():
             return {}
-        if self.operator == "range":
-            return slot_literals(literals=list(self.bound_value()), slot=slot)
+        ends = self.range_ends()
+        if ends is not None:
+            return {
+                f"{slot}_{index}": end
+                for index, end in enumerate(ends)
+                if end is not None
+            }
         return expression_params(value=self.bound_value(), slot=slot)
+
+    def range_ends(self) -> Optional[tuple[Any, Any]]:
+        """
+        Return the ends a bound value is compared with: the two of ``range``,
+        or the bounds of the bare column a ``year`` or ``date`` lookup is
+        written as, so an index on the column can be used::
+
+            filter(day__year=2020)  # -> (date(2020, 1, 1), date(2021, 1, 1))
+            filter(day__year__lt=2020)  # -> (None, date(2020, 1, 1))
+            filter(at__date=date(2020, 5, 3))
+            # -> (datetime(2020, 5, 3), datetime(2020, 5, 4))
+
+        The lower end is inclusive, the upper exclusive for the bounds,
+        inclusive for ``range``.
+
+        :return: lower and upper end, None for a missing end; None when the
+            value is no range
+        :rtype: Optional[tuple[Any, Any]]
+        """
+        if self.operator == "range":
+            return cast(tuple[Any, Any], self.bound_value())
+        if self.operator not in BOUNDED_PART_OPERATORS.get(self.date_part or "", ()):
+            return None
+        value = self.bound_value()
+        if isinstance(value, Expression):
+            return None
+        field_type = cast("BaseField", self.filtered_field()).__type__
+        if self.date_part == "year":
+            start, end = (
+                datetime.date(int(value), 1, 1),
+                datetime.date(int(value) + 1, 1, 1),
+            )
+        else:
+            start = value.date() if isinstance(value, datetime.datetime) else value
+            end = start + datetime.timedelta(days=1)
+        if field_type is datetime.datetime:
+            start, end = (
+                datetime.datetime.combine(start, datetime.time.min),
+                datetime.datetime.combine(end, datetime.time.min),
+            )
+        return {
+            "exact": (start, end),
+            "gt": (end, None),
+            "gte": (start, None),
+            "lt": (None, start),
+            "lte": (None, end),
+        }[self.operator]
 
     def get_text_clause(
         self, binder: Optional["SlotBinder"] = None, inserted: Any = None
@@ -1008,8 +1084,17 @@ class FilterAction(QueryAction):
             )
             filter_value = like_value_clause(value=filter_value, operator=self.operator)
         elif self.binds_slot():
+            ends = self.range_ends()
+            if ends is not None and self.operator != "range":
+                return self.bounds_clause(binder=binder, ends=ends)
             filter_value = (
-                binder.bind(action=self, value=value)
+                range_binds(
+                    key=binder.slots[id(self)] if binder is not None else None,
+                    values=value,
+                    compared_type=self.compared_type(),
+                )
+                if ends is not None
+                else binder.bind(action=self, value=value)
                 if binder is not None
                 else comparison_bind(
                     key=None,
@@ -1023,6 +1108,29 @@ class FilterAction(QueryAction):
             operator=self.operator,
             value=filter_value,
             escape=self.escape_character(),
+        )
+
+    def bounds_clause(
+        self, binder: Optional["SlotBinder"], ends: tuple[Any, Any]
+    ) -> Any:
+        """
+        :param binder: names the bound ends for statement templates, if given
+        :type binder: Optional[SlotBinder]
+        :param ends: lower (inclusive) and upper (exclusive) bound of the bare
+            column, None for a missing one (see ``range_ends``)
+        :type ends: tuple[Any, Any]
+        :return: the column compared with its bounds
+        :rtype: Any
+        """
+        lower, upper = range_binds(
+            key=binder.slots[id(self)] if binder is not None else None,
+            values=ends,
+            compared_type=self.column.type,
+        )
+        column = self.aliased_column
+        return sqlalchemy.and_(
+            *([] if lower is None else [column >= lower]),
+            *([] if upper is None else [column < upper]),
         )
 
 

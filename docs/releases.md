@@ -4,7 +4,7 @@
 
 ### ✨ Features
 
-* New lookups: `not_in` (`score__not_in=[1, 2]`, also with a queryset), `range` (`score__range=(1, 5)`, SQL `BETWEEN`), `regex` and `iregex`, and date parts of date, time and datetime fields: `year`, `month`, `day`, `week_day`, `hour`, `minute`, `second` and `date`, chained with an operator (`released__year__gte=1990`). `Model.field.not_in()`, `range()`, `regex()` and `iregex()` are their Python style forms, `F(...).not_in()` the one of expressions.
+* New lookups: `not_in` (`score__not_in=[1, 2]`, also with a queryset), `range` (`score__range=(1, 5)`, SQL `BETWEEN`), `regex` and `iregex`, and date parts of date, time and datetime fields: `year`, `month`, `day`, `week_day`, `hour`, `minute`, `second` and `date`, chained with an operator (`released__year__gte=1990`); `year` and `date` comparisons are written as bounds of the column, so its index is used. `None` in an `in` or `not_in` list is left out. `Model.field.not_in()`, `range()`, `regex()` and `iregex()` are their Python style forms, `F(...).not_in()` the one of expressions.
 * Subqueries in filters: `__in` takes a queryset (`filter(author__in=Author.objects.filter(name__startswith="A"))`, `filter(title__in=Author.objects.fields("name"))`), and `ormar.Exists(queryset)` with `ormar.OuterRef("field")` filters by a correlated `EXISTS`, negated by `exclude()` or `~`. See [subqueries](queries/filter-and-sort.md#subqueries).
 
 ### ✨ Breaking changes
