@@ -299,6 +299,10 @@ All `Models` passed need to have primary key column populated.
 You can also select which fields to update by passing `columns` list as a list of string
 names.
 
+A model loaded with `fields()` or `exclude_fields()` writes only the columns it was
+loaded with and the ones assigned since. Naming any other column in `columns` raises
+`ModelPersistenceError`.
+
 ```python hl_lines="8"
 # continuing the example from bulk_create
 # update objects
