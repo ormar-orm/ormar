@@ -678,6 +678,17 @@ You can build the dictionary yourself or get it from existing model with `model_
 --8<-- "../docs_src/relations/docs001.py"
 ```
 
+A dict holding only the key of the related model gives a key-only model, like the key itself.
+`save_related()` does not write it, so the other columns of its row stay as they are.
+A key field that is itself a foreign key can be given by its key, a dict of its key or a model:
+
+```python
+widget = Widget(settings={"profile": {"member": {"tenant_id": 1, "login": "alice"}}})
+widget = Widget(settings={"profile": (1, "alice")})  # the same key-only Settings
+```
+
+A dict with other fields builds a full model, and `save_related()` writes all its columns.
+
 ### None
 
 Finally you can explicitly set it to None (default behavior if no value passed).

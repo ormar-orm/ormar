@@ -470,6 +470,18 @@ assert category.postcategory is None
 assert category.posts[0].postcategory is not None
 ```
 
+A dict with the key of a related model and its through field links the model by its key and keeps the values of the through model.
+The other columns of the related row are not written:
+
+```python
+post = await Post(
+    title="a", categories=[{"id": 1, "postcategory": {"sort_order": 2}}]
+).save()
+await post.save_related()  # links category 1 with sort_order=2, leaves its row as is
+```
+
+A through model dumped with its key, e.g. from `model_dump()` of a loaded post, links a new post without that key, so the link gets a key of its own.
+
 Through field can be used for filtering the data.
 ```python
 post = (

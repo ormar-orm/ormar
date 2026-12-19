@@ -1,0 +1,231 @@
+from typing import Any, Callable, Optional
+
+import pytest
+
+import ormar
+from tests.lifespan import init_tests
+from tests.settings import create_config
+
+base_ormar_config = create_config()
+
+
+class Member(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kod_members")
+
+    tenant_id: int = ormar.Integer(primary_key=True)
+    login: str = ormar.String(max_length=20, primary_key=True)
+
+
+class Profile(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kod_profiles")
+
+    member: Member = ormar.ForeignKey(Member, primary_key=True, related_name="profiles")
+    bio: Optional[str] = ormar.String(max_length=20, nullable=True)
+
+
+class Settings(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kod_settings")
+
+    profile: Profile = ormar.ForeignKey(
+        Profile, primary_key=True, related_name="settings"
+    )
+    theme: str = ormar.String(max_length=10, default="dark")
+
+
+class Widget(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kod_widgets")
+
+    id: int = ormar.Integer(primary_key=True)
+    settings: Optional[Settings] = ormar.ForeignKey(Settings, related_name="widgets")
+
+
+class Category(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kod_categories")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: Optional[str] = ormar.String(max_length=20, nullable=True)
+    hits: int = ormar.Integer(default=0)
+
+
+class PostCategory(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kod_posts_categories")
+
+    id: int = ormar.Integer(primary_key=True)
+    sort_order: Optional[int] = ormar.Integer(nullable=True)
+
+
+class Post(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kod_posts")
+
+    id: int = ormar.Integer(primary_key=True)
+    title: str = ormar.String(max_length=20)
+    categories = ormar.ManyToMany(Category, through=PostCategory)
+
+
+create_test_database = init_tests(base_ormar_config)
+
+MEMBER = {"tenant_id": 1, "login": "alice"}
+
+SETTINGS_KEYS = [
+    pytest.param({"profile": {"member": MEMBER}}, id="nested_dicts"),
+    pytest.param({"profile": {"member": (1, "alice")}}, id="nested_key"),
+    pytest.param({"profile": (1, "alice")}, id="key"),
+    pytest.param({"profile": Profile(member=Member(**MEMBER))}, id="model"),
+    pytest.param({"profile": {"member": MEMBER}, "widgets": []}, id="empty_relation"),
+]
+
+CATEGORY_KEYS = [
+    pytest.param({"id": 1, "postcategory": {"sort_order": 7}}, id="through"),
+    pytest.param({"id": 1, "postcategory": None}, id="through_none"),
+]
+
+
+def through_of(category: Category) -> Optional[PostCategory]:
+    """The through model a related category holds."""
+    return category.postcategory  # type: ignore[attr-defined]
+
+
+WAYS_TO_SET = [
+    pytest.param(lambda key: Widget(id=1, settings=key), id="init"),
+    pytest.param(
+        lambda key: Widget.model_validate({"id": 1, "settings": key}),
+        id="model_validate",
+    ),
+    pytest.param(lambda key: setattr_settings(key=key), id="setattr"),
+    pytest.param(
+        lambda key: Widget(id=1).update_from_dict({"settings": key}),
+        id="update_from_dict",
+    ),
+]
+
+
+def setattr_settings(key: Any) -> Widget:
+    """Sets the settings of a new widget by assignment."""
+    widget = Widget(id=1)
+    widget.settings = key
+    return widget
+
+
+@pytest.mark.parametrize("set_settings", WAYS_TO_SET)
+@pytest.mark.parametrize("key", SETTINGS_KEYS)
+def test_dict_of_a_key_holding_a_foreign_key_builds_a_key_only_model(
+    key: dict, set_settings: Callable[[Any], Widget]
+) -> None:
+    widget = set_settings(key)
+
+    assert widget.settings is not None
+    assert widget.settings.__pk_only__
+    assert widget.settings.pk == (1, "alice")
+
+
+def test_json_dict_of_a_key_holding_a_foreign_key_builds_a_key_only_model() -> None:
+    widget = Widget.model_validate_json(
+        '{"id": 1, "settings": {"profile": {"member": [1, "alice"]}}}'
+    )
+
+    assert widget.settings is not None
+    assert widget.settings.__pk_only__
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(
+            {"profile": {"member": MEMBER, "bio": "hi"}}, id="key_part_full_dict"
+        ),
+        pytest.param({"profile": {"member": MEMBER}, "theme": "x"}, id="other_field"),
+    ],
+)
+def test_dict_with_other_values_builds_a_full_model(value: dict) -> None:
+    widget = Widget(id=1, settings=value)
+
+    assert widget.settings is not None
+    assert not widget.settings.__pk_only__
+
+
+@pytest.mark.parametrize("value", CATEGORY_KEYS)
+def test_many_to_many_dict_with_the_through_field_builds_a_key_only_model(
+    value: dict,
+) -> None:
+    category = Post(title="a", categories=[value]).categories[0]
+
+    assert category.__pk_only__
+    assert category.name is None
+
+
+def test_key_only_model_keeps_the_through_values() -> None:
+    category = Post(
+        title="a", categories=[{"id": 1, "postcategory": {"sort_order": 7}}]
+    ).categories[0]
+
+    through = through_of(category=category)
+    assert through is not None
+    assert through.sort_order == 7
+
+
+def test_many_to_many_dict_with_other_fields_builds_a_full_model() -> None:
+    category = Post(
+        title="a",
+        categories=[{"id": 1, "name": "x", "postcategory": {"sort_order": 7}}],
+    ).categories[0]
+
+    assert not category.__pk_only__
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_all", [False, True])
+@pytest.mark.parametrize("key", SETTINGS_KEYS[:3])
+async def test_save_related_keeps_the_columns_of_a_model_given_by_its_key(
+    key: dict, save_all: bool
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            member = await Member.objects.create(tenant_id=1, login="alice")
+            profile = await Profile.objects.create(member=member, bio="hi")
+            await Settings.objects.create(profile=profile, theme="light")
+
+            widget = await Widget(id=1, settings=key).save()
+            await widget.save_related(follow=True, save_all=save_all)
+
+            settings = await Settings.objects.select_related("profile").get()
+            assert (settings.theme, settings.profile.bio) == ("light", "hi")
+            assert await Widget.objects.filter(settings=(1, "alice")).count() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_all", [False, True])
+async def test_save_related_links_a_model_given_with_through_values(
+    save_all: bool,
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await Category.objects.create(id=1, name="news", hits=5)
+
+            post = await Post(
+                title="a", categories=[{"id": 1, "postcategory": {"sort_order": 7}}]
+            ).save()
+            await post.save_related(follow=True, save_all=save_all)
+
+            category = await Category.objects.get(id=1)
+            links = await PostCategory.objects.all()
+            assert (category.name, category.hits) == ("news", 5)
+            assert [link.sort_order for link in links] == [7]
+
+
+@pytest.mark.asyncio
+async def test_full_dump_links_a_new_owner_without_the_old_link_key() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            category = await Category.objects.create(id=1, name="news", hits=5)
+            post = await Post.objects.create(title="a")
+            await post.categories.add(category, sort_order=3)
+            loaded = await Post.objects.select_related("categories").get()
+            dump = loaded.model_dump(exclude={"id"})
+
+            copy = await Post(**{**dump, "title": "b"}).save()
+            await copy.save_related(follow=True)
+
+            links = await PostCategory.objects.order_by("id").all()
+            assert [link.sort_order for link in links] == [3, 3]
+            assert links[0].id != links[1].id
+            assert (await Category.objects.get(id=1)).name == "news"
