@@ -931,6 +931,131 @@ class Max(Aggregate):
     _sql_name = "max"
 
 
+class GroupAggregate(Function):
+    """
+    Aggregate of the rows of each group of a grouped queryset (see
+    ``QuerySet.group_by``), made of an ``Aggregate`` given to ``annotate()``
+    after ``group_by()``. Its path names a field of the queried model or of a
+    model reached through foreign keys, read like ``F``::
+
+        Count("id")  # -> count(books.id)
+        Sum("author__fee")  # -> sum(t_authors.fee)
+        Count("author__id", distinct=True)  # -> count(DISTINCT t_authors.id)
+    """
+
+    def __init__(self, aggregate: Aggregate, model: type["Model"]) -> None:
+        """
+        :param aggregate: aggregate as given
+        :type aggregate: Aggregate
+        :param model: queried model
+        :type model: type[Model]
+        :raises QueryDefinitionError: if the aggregate has ``filter()`` or
+            ``exclude()`` conditions
+        """
+        name = type(aggregate).__name__
+        if aggregate.condition is not None:
+            raise QueryDefinitionError(
+                f"{name}('{aggregate._path}') after group_by() aggregates the rows "
+                f"of each group, filter the queryset instead of the aggregate"
+            )
+        self._aggregate = aggregate
+        self._model = model
+        distinct = " distinct" if aggregate._distinct else ""
+        self._sql_name = f"{aggregate._sql_name}{distinct}"
+        self._arguments = (F(path=aggregate._path),)
+
+    def _result_type(self) -> Optional[type]:
+        """
+        :return: ``int`` for a sum of an integer field, as MySQL returns it as
+            a ``DECIMAL``, else None
+        :rtype: Optional[type]
+        """
+        if not isinstance(self._aggregate, Sum):
+            return None
+        target = ormar.queryset.actions.select_action.SelectAction(
+            select_str=self._aggregate._path, model_cls=self._model
+        )
+        return int if target.get_target_field_type() is int else None
+
+    def measure(self, column: Any) -> Any:
+        """
+        :param column: aggregated column
+        :type column: Any
+        :return: SQL aggregate function of the column
+        :rtype: Any
+        """
+        return self._aggregate._measure(column=column)
+
+
+def group_aggregates(node: Any, model: type["Model"]) -> Any:
+    """
+    Copy an expression given to ``annotate()`` after ``group_by()`` with its
+    aggregates made aggregates of the group's rows (see ``GroupAggregate``).
+
+    :param node: expression node or a literal
+    :type node: Any
+    :param model: queried model
+    :type model: type[Model]
+    :return: the copied node
+    :rtype: Any
+    """
+    if isinstance(node, Aggregate):
+        return GroupAggregate(aggregate=node, model=model)
+    if isinstance(node, Combined):
+        combined = copy.copy(node)
+        combined._left = group_aggregates(node=node._left, model=model)
+        combined._right = group_aggregates(node=node._right, model=model)
+        return combined
+    if isinstance(node, Function):
+        function = copy.copy(node)
+        function._arguments = tuple(
+            group_aggregates(node=argument, model=model) for argument in node._arguments
+        )
+        return function
+    if isinstance(node, Case):
+        case = copy.copy(node)
+        case._whens = [copy.copy(when) for when in node._whens]
+        for when in case._whens:
+            when.then = group_aggregates(node=when.then, model=model)
+        case._default = group_aggregates(node=node._default, model=model)
+        return case
+    return node
+
+
+def ungrouped_fields(node: Any) -> list[str]:
+    """
+    :param node: resolved expression node or a literal
+    :type node: Any
+    :return: paths of the fields the expression and the conditions of its
+        ``When`` branches read outside of the aggregates of a grouped queryset
+    :rtype: list[str]
+    """
+    if isinstance(node, GroupAggregate):
+        return []
+    if isinstance(node, Combined):
+        return [*ungrouped_fields(node=node._left), *ungrouped_fields(node=node._right)]
+    if isinstance(node, Function):
+        return [
+            path
+            for argument in node._arguments
+            for path in ungrouped_fields(node=argument)
+        ]
+    if isinstance(node, Case):
+        return [
+            *(
+                "__".join([*action.related_parts, action.field_name])
+                for when in node._whens
+                for action in when.actions
+            ),
+            *(
+                path
+                for value in node._values()
+                for path in ungrouped_fields(node=value)
+            ),
+        ]
+    return [node._path] if isinstance(node, (F, JsonPath)) else []
+
+
 def is_null_case(node: Any) -> bool:
     """
     :param node: expression node
@@ -1614,6 +1739,8 @@ def function_clause(
         )
         for position, argument in enumerate(node._arguments)
     ]
+    if isinstance(node, GroupAggregate):
+        return node.measure(column=arguments[0])
     dialect_function = SQL_FUNCTIONS.get(node._sql_name.lower())
     if dialect_function is not None:
         if node._type is None:
