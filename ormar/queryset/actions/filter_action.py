@@ -1,5 +1,6 @@
 import enum
 import functools
+import inspect
 import itertools
 import weakref
 from collections.abc import Iterable
@@ -25,6 +26,7 @@ from ormar.queryset.expressions import (
     F,
     Func,
     Function,
+    Subquery,
     condition_params,
     expression_clause,
     expression_key,
@@ -411,7 +413,7 @@ def comparison_clause(
     :param operator: filter operator
     :type operator: str
     :param value: compared value or bind parameter; for ``isnull`` whether the
-        expression is null
+        expression is null; for ``exists`` (``left`` is a subquery) True
     :type value: Any
     :param escape: ``ESCAPE`` character of the ``LIKE`` wildcards in the
         value, None when nothing is escaped
@@ -427,6 +429,8 @@ def comparison_clause(
         return lower_clause(value=text_clause(value=left)) == lower_clause(
             value=text_clause(value=value)
         )
+    if operator == "exists":
+        return left.exists()
     clause = getattr(left, FILTER_OPERATORS[operator])(value)
     if escape is not None:
         clause.modifiers["escape"] = escape
@@ -512,7 +516,20 @@ class FilterAction(QueryAction):
                 f"{self.target_model.get_name(lower=False)}, named by the filter "
                 f"'{filter_str}'"
             )
-        if self.operator in LIST_OPERATORS and not isinstance(value, Expression):
+        value = self.subquery_of(value=value)
+        if isinstance(value, Subquery):
+            if self.operator not in LIST_OPERATORS:
+                raise QueryDefinitionError(
+                    f"A queryset is compared by __in, not by '{self.operator}'"
+                )
+        elif isinstance(value, Expression):
+            if self.operator not in EXPRESSION_VALUE_OPERATORS:
+                raise QueryDefinitionError(
+                    f"Expression values take comparison and like filters, not "
+                    f"'{self.operator}': in takes a list of values or a "
+                    f"queryset, isnull a bool"
+                )
+        elif self.operator in LIST_OPERATORS:
             if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
                 raise QueryDefinitionError(
                     f"{filter_str} takes a list of values, got {value!r}"
@@ -520,16 +537,56 @@ class FilterAction(QueryAction):
             # read once: a generator would be empty on the next read
             value = list(value)
         if isinstance(value, Expression):
-            if self.operator not in EXPRESSION_VALUE_OPERATORS:
-                raise QueryDefinitionError(
-                    f"Expression values take comparison and like filters, not "
-                    f"'{self.operator}': in takes a list of values, isnull a bool"
-                )
             value, self.expression_columns = resolve_expression(
                 node=value._node(), model=model_cls, upsert=upsert
             )
         self.filter_value = value
         self._escape_characters_in_clause()
+
+    def subquery_of(self, value: Any) -> Any:
+        """
+        Turn a queryset value into the subquery reading it, selecting the
+        column a foreign key references, or for other fields the column the
+        queryset picks (see ``selected_column``)::
+
+            filter(author__in=Author.objects.filter(name="Ann"))
+            # -> WHERE books.author IN (SELECT authors_1.id FROM authors ...)
+
+        :param value: filter value
+        :type value: Any
+        :raises QueryDefinitionError: for a coroutine (an awaited
+            ``values_list()``), or a queryset of another model than the
+            foreign key's or compared with a reverse or many to many relation
+        :return: the subquery of a queryset, other values as given
+        :rtype: Any
+        """
+        if inspect.iscoroutine(value):
+            value.close()
+            raise QueryDefinitionError(
+                "A coroutine is no filter value: values() and values_list() run "
+                "their query, give __in the queryset narrowed by fields() instead"
+            )
+        if not isinstance(value, ormar.QuerySet):
+            return value
+        # the filtered field of a keyword filter, none for an expression
+        field = FilterAction.filtered_field(self)
+        if field is None or not field.is_relation:
+            return Subquery(queryset=value)
+        if field.virtual or field.is_multi:
+            raise QueryDefinitionError(
+                f"{self.query_str} compares a reverse or many to many relation "
+                f"with a queryset: compare its key, e.g. "
+                f"{self.field_name}__id__in=<queryset>"
+            )
+        relation = cast("ForeignKeyField", field)
+        if value.model.ormar_config.table is not relation.to.ormar_config.table:
+            raise QueryDefinitionError(
+                f"{self.query_str} takes a queryset of "
+                f"{relation.to.get_name(lower=False)}, got one of "
+                f"{value.model.get_name(lower=False)}"
+            )
+        (pair,) = relation.link.pairs
+        return Subquery(queryset=value, column=pair.target_column)
 
     def value_paths(self) -> list[QueryAction]:
         """
