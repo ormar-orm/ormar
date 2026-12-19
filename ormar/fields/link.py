@@ -14,9 +14,15 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, cast
 
 from pydantic import BaseModel
 
+from ormar.exceptions import QueryDefinitionError
+
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.fields import BaseField, ForeignKeyField
     from ormar.models import Model
+
+
+# values that are not a single column value
+NOT_SCALAR = (tuple, list, dict, BaseModel)
 
 
 def qualified_fk_reference(target: type["Model"], column_alias: str) -> str:
@@ -59,10 +65,22 @@ def key_parts(value: Any, size: int) -> tuple[Any, ...]:
     :type value: Any
     :param size: number of key columns
     :type size: int
+    :raises QueryDefinitionError: if a key of several columns is not a tuple or
+        list of one single value per column
     :return: key parts in key order
     :rtype: tuple[Any, ...]
     """
-    return (value,) if size == 1 else tuple(value)
+    if size == 1:
+        return (value,)
+    if (
+        not isinstance(value, (tuple, list))
+        or len(value) != size
+        or any(isinstance(part, NOT_SCALAR) for part in value)
+    ):
+        raise QueryDefinitionError(
+            f"A key of {size} columns needs one value per column, got {value!r}"
+        )
+    return tuple(value)
 
 
 def key_from_json(value: Any) -> Any:
@@ -305,9 +323,23 @@ class RelationLink:
             parts: tuple[Any, ...] = (None,) * len(self.pairs)
         elif isinstance(related, (BaseModel, dict)):
             parts = tuple([read(related) for read in self.target_readers])
+        elif self.targets_key:
+            parts = self.target.ormar_config.pk.flat_parts(value=related)
         else:
             parts = key_parts(value=related, size=len(self.pairs))
         return dict(zip(self.source_keys(), parts))
+
+    @cached_property
+    def targets_key(self) -> bool:
+        """
+        :return: whether the link is stored in several columns that reference
+            the primary key of the target, so a raw value is the target's key
+        :rtype: bool
+        """
+        return (
+            len(self.pairs) > 1
+            and self.target_columns() == self.target.ormar_config.pk.column_aliases()
+        )
 
     @cached_property
     def source_readers(self) -> tuple[ColumnReader, ...]:

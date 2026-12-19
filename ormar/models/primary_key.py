@@ -16,14 +16,12 @@ import sqlalchemy
 from pydantic import BaseModel
 
 from ormar.exceptions import QueryDefinitionError
-from ormar.fields.link import column_value, key_value
+from ormar.fields.link import NOT_SCALAR, column_value, key_value
 from ormar.queryset.templates.slots import PK_SLOT
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.fields import ForeignKeyField
     from ormar.models import Model, NewBaseModel
-
-NOT_SCALAR = (tuple, list, dict, BaseModel)
 
 
 @dataclass(frozen=True)
@@ -39,6 +37,8 @@ class KeyLayout:
         own (no foreign key of several columns, no shared column), so the
         key value has one part per key field
     :ivar bind_slots: names of the bind parameters of the key columns
+    :ivar multi_column_positions: positions of the key fields stored in
+        several columns (foreign keys to several columns)
     """
 
     key: "PrimaryKey"
@@ -46,6 +46,7 @@ class KeyLayout:
     column_fields: tuple[str, ...]
     simple: bool
     bind_slots: tuple[str, ...]
+    multi_column_positions: tuple[int, ...]
 
 
 def not_scalar(parts: tuple[Any, ...]) -> bool:
@@ -174,6 +175,11 @@ class PrimaryKey(abc.ABC):
             simple=len(column_aliases) == len(self.fields)
             and all(len(columns) == 1 for columns in field_columns),
             bind_slots=self.slot_names(count=len(column_aliases)),
+            multi_column_positions=tuple(
+                position
+                for position, columns in enumerate(field_columns)
+                if len(columns) > 1
+            ),
         )
 
     def slot_names(self, count: int) -> tuple[str, ...]:
@@ -576,7 +582,13 @@ class CompositeKey(PrimaryKey):
         Turn a key value given as a tuple/list of the key columns or as a dict
         of exactly the key fields into the raw value of each key column
         (related models in relation parts replaced by the values they are
-        referenced by).
+        referenced by). A tuple/list with one item per key field, where each
+        foreign key stored in several columns is given as its own key, a dict
+        or a model, is read as that dict::
+
+            Membership key (tenant_id, member -> Member, team):
+            (1, "alice", "core")           -> (1, "alice", "core")
+            (1, (1, "alice"), "core")      -> (1, "alice", "core")
 
         :raises QueryDefinitionError: if the value does not match the key or a
             column gets a tuple, list, dict or model instead of a single value
@@ -585,10 +597,29 @@ class CompositeKey(PrimaryKey):
         :return: the value of each key column, in key order
         :rtype: tuple[Any, ...]
         """
+        if self.is_field_tuple(value=value):
+            value = dict(zip(self.fields, value))
         parts = self.split_value(value=value)
         if not_scalar(parts=parts):
             raise self.mismatch_error(value=value)
         return parts
+
+    def is_field_tuple(self, value: Any) -> bool:
+        """
+        :param value: key value
+        :type value: Any
+        :return: whether the value is a tuple/list with one item per key
+            field, each foreign key stored in several columns given as its own
+            key, a dict or a model (not as the column it adds to the key)
+        :rtype: bool
+        """
+        positions = self.layout().multi_column_positions
+        return (
+            bool(positions)
+            and isinstance(value, (tuple, list))
+            and len(value) == len(self.fields)
+            and all(isinstance(value[position], NOT_SCALAR) for position in positions)
+        )
 
     def split_value(self, value: Any) -> tuple[Any, ...]:
         """

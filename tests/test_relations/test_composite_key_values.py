@@ -1,0 +1,242 @@
+from typing import Any, Optional
+
+import pytest
+
+import ormar
+from ormar.exceptions import QueryDefinitionError
+from tests.lifespan import init_tests
+from tests.settings import create_config
+
+base_ormar_config = create_config()
+
+
+class Member(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_members")
+
+    tenant_id: int = ormar.Integer(primary_key=True)
+    login: str = ormar.String(max_length=20, primary_key=True)
+
+
+class Team(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_teams")
+
+    id: int = ormar.Integer(primary_key=True)
+
+
+class Membership(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_memberships")
+
+    tenant_id: int = ormar.Integer(primary_key=True)
+    member: Member = ormar.ForeignKey(
+        Member,
+        primary_key=True,
+        columns={"tenant_id": "tenant_id", "login": "member_login"},
+        related_name="memberships",
+    )
+    team: Team = ormar.ForeignKey(Team, primary_key=True, related_name="memberships")
+
+
+class Shift(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_shifts")
+
+    id: int = ormar.Integer(primary_key=True)
+    membership: Membership = ormar.ForeignKey(Membership, related_name="shifts")
+
+
+class Profile(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_profiles")
+
+    member: Member = ormar.ForeignKey(Member, primary_key=True, related_name="profiles")
+
+
+class Settings(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_settings")
+
+    profile: Profile = ormar.ForeignKey(
+        Profile, primary_key=True, related_name="settings"
+    )
+
+
+class Widget(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_widgets")
+
+    id: int = ormar.Integer(primary_key=True)
+    settings: Settings = ormar.ForeignKey(Settings, related_name="widgets")
+
+
+class Product(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        tablename="ckv_products",
+        constraints=[ormar.UniqueColumns("tenant_id", "sku")],
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+    tenant_id: int = ormar.Integer()
+    sku: str = ormar.String(max_length=10)
+
+
+class Stock(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_stock")
+
+    id: int = ormar.Integer(primary_key=True)
+    product: Optional[Product] = ormar.ForeignKey(
+        Product, to_field=["tenant_id", "sku"], related_name="stock"
+    )
+
+
+create_test_database = init_tests(base_ormar_config)
+
+MEMBERSHIP_KEY = (1, "alice", 2)
+
+MEMBERSHIP_KEYS = [
+    pytest.param(MEMBERSHIP_KEY, id="flat"),
+    pytest.param((1, (1, "alice"), 2), id="member_key"),
+    pytest.param([1, [1, "alice"], 2], id="json_lists"),
+    pytest.param((1, {"tenant_id": 1, "login": "alice"}, 2), id="member_dict"),
+    pytest.param((1, Member(tenant_id=1, login="alice"), Team(id=2)), id="models"),
+]
+
+WRONG_MEMBERSHIP_KEYS = [
+    pytest.param((1, "alice"), id="too_short"),
+    pytest.param((1, "alice", 2, 9), id="too_long"),
+    pytest.param((1, (1, "alice", "x"), 2), id="member_key_too_long"),
+    pytest.param(((1,), "alice", 2), id="column_tuple"),
+]
+
+
+async def create_rows() -> None:
+    """Creates one membership with a shift and one widget with its chain."""
+    member = await Member.objects.create(tenant_id=1, login="alice")
+    team = await Team.objects.create(id=2)
+    membership = await Membership.objects.create(tenant_id=1, member=member, team=team)
+    await Shift.objects.create(id=1, membership=membership)
+    profile = await Profile.objects.create(member=member)
+    settings = await Settings.objects.create(profile=profile)
+    await Widget.objects.create(id=1, settings=settings)
+    product = await Product.objects.create(id=1, tenant_id=1, sku="ab")
+    await Stock.objects.create(id=1, product=product)
+
+
+@pytest.mark.parametrize("key", MEMBERSHIP_KEYS)
+def test_init_takes_the_key(key: Any) -> None:
+    shift = Shift(id=1, membership=key)
+
+    assert shift.membership.__pk_only__
+    assert shift.membership.pk == MEMBERSHIP_KEY
+
+
+@pytest.mark.parametrize("key", MEMBERSHIP_KEYS)
+def test_setattr_takes_the_key(key: Any) -> None:
+    shift = Shift(id=1, membership=(3, "bob", 4))
+    shift.membership = key
+
+    assert shift.membership.pk == MEMBERSHIP_KEY
+
+
+def test_validate_json_takes_the_key_with_nested_lists() -> None:
+    shift = Shift.model_validate_json('{"id": 1, "membership": [1, [1, "alice"], 2]}')
+
+    assert shift.membership.pk == MEMBERSHIP_KEY
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param(((1, "alice"),), id="field_key"),
+        pytest.param((1, "alice"), id="flat"),
+    ],
+)
+def test_init_takes_the_key_of_a_key_made_of_a_foreign_key(key: Any) -> None:
+    widget = Widget(id=1, settings=key)
+
+    assert widget.settings.pk == (1, "alice")
+
+
+@pytest.mark.parametrize("key", WRONG_MEMBERSHIP_KEYS)
+def test_init_with_a_wrong_key_raises(key: Any) -> None:
+    with pytest.raises(QueryDefinitionError, match="give one value per column"):
+        Shift(id=1, membership=key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", MEMBERSHIP_KEYS)
+async def test_filters_take_the_key(key: Any) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_rows()
+
+            assert [
+                shift.id for shift in await Shift.objects.filter(membership=key).all()
+            ] == [1]
+            assert await Shift.objects.filter(membership__in=[key]).count() == 1
+            assert await Shift.objects.exclude(membership=key).count() == 0
+            assert (await Membership.objects.get(pk=key)).pk == MEMBERSHIP_KEY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", WRONG_MEMBERSHIP_KEYS)
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param(
+            lambda key: Shift.objects.filter(membership=key).all(), id="filter"
+        ),
+        pytest.param(
+            lambda key: Shift.objects.filter(membership__in=[key]).all(), id="in"
+        ),
+        pytest.param(lambda key: Membership.objects.get(pk=key), id="get"),
+    ],
+)
+async def test_filters_with_a_wrong_key_raise(key: Any, query: Any) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_rows()
+
+            with pytest.raises(QueryDefinitionError, match="give one value per column"):
+                await query(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param(((1, "alice"),), id="field_key"),
+        pytest.param((1, "alice"), id="flat"),
+    ],
+)
+async def test_filter_takes_the_key_of_a_key_made_of_a_foreign_key(key: Any) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_rows()
+
+            assert await Widget.objects.filter(settings=key).count() == 1
+
+
+@pytest.mark.asyncio
+async def test_filter_on_columns_other_than_the_key_takes_their_values() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_rows()
+
+            assert await Stock.objects.filter(product=(1, "ab")).count() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param((1,), id="too_short"),
+        pytest.param((1, "ab", 3), id="too_long"),
+        pytest.param((1, ("ab",)), id="column_tuple"),
+        pytest.param(1, id="scalar"),
+    ],
+)
+async def test_filter_on_columns_other_than_the_key_with_a_wrong_value_raises(
+    key: Any,
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_rows()
+
+            with pytest.raises(QueryDefinitionError, match="one value per column"):
+                await Stock.objects.filter(product=key).all()
