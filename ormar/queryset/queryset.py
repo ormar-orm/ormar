@@ -9,6 +9,7 @@ from typing import (
     Generic,
     Iterable,
     Literal,
+    NamedTuple,
     Optional,
     Sequence,
     TypeVar,
@@ -48,6 +49,7 @@ from ormar.queryset.expressions import (
     expression_params,
     fields_read,
     other_rows_fields_read,
+    ungrouped_fields,
 )
 from ormar.queryset.prefetch import Prefetch
 from ormar.queryset.queries.prefetch_query import PrefetchQuery
@@ -132,6 +134,20 @@ if TYPE_CHECKING:  # pragma no cover
     from ormar.models.ormar_config import OrmarConfig
 else:
     T = TypeVar("T", bound="Model")
+
+
+class ValuesQuery(NamedTuple):
+    """
+    Queryset run by ``values()``, see ``QuerySet._values_queryset``.
+
+    :ivar queryset: queryset selecting the returned columns
+    :ivar annotation_names: returned annotations, in order
+    :ivar model_columns: fields of the models are returned
+    """
+
+    queryset: "QuerySet"
+    annotation_names: list[str]
+    model_columns: bool
 
 
 class QuerySet(Generic[T]):
@@ -506,13 +522,18 @@ class QuerySet(Generic[T]):
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
-        if wrap is not None and self._annotations and not self._shape.distinct_on:
+        if wrap is not None and self._annotations and not self._shape:
             return self._without_annotations().build_select_template(
                 variant=variant,
                 limit=limit,
                 offset=offset,
                 order_bys=order_bys,
                 wrap=wrap,
+            )
+        if self._shape.grouped and not self._shape.projects_values:
+            raise QueryDefinitionError(
+                "group_by() querysets return their groups with values() and "
+                "values_list(), count() and exists(), not models or aggregates"
             )
         if self.row_lock:
             if wrap is not None:
@@ -534,6 +555,8 @@ class QuerySet(Generic[T]):
         )
         if self._annotations:
             params.update(self._annotations.params())
+        if self._shape.having:
+            params.update(self._shape.params())
         key = self.select_cache_key(
             variant=variant, limit=limit, offset=offset, order_bys=order_bys
         )
@@ -616,15 +639,15 @@ class QuerySet(Generic[T]):
         :param values: updated values by column name (empty for delete)
         :type values: dict
         :raises QueryDefinitionError: if the queryset keeps rows with
-            ``distinct(on=...)``, which writes do not apply
+            ``distinct(on=...)`` or groups them, which writes do not apply
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
-        if self._shape.distinct_on:
+        if self._shape.distinct_on or self._shape.grouped:
             raise QueryDefinitionError(
-                "update() and delete() do not apply distinct(on=...), select "
-                "the kept rows with values_list('pk', flatten=True) and filter "
-                "by them instead"
+                "update() and delete() do not apply distinct(on=...) or "
+                "group_by(), select the rows with values_list('pk', flatten=True) "
+                "and filter by them instead"
             )
         actions = canonical_actions(
             filter_clauses=self.filter_clauses, exclude_clauses=self.exclude_clauses
@@ -1183,7 +1206,23 @@ class QuerySet(Generic[T]):
         :return: QuerySet
         :rtype: QuerySet
         """
-        annotations = self._annotations.add(model=self.model, expressions=expressions)
+        grouped = self._shape.grouped
+        annotations = self._annotations.add(
+            model=self.model, expressions=expressions, grouped=grouped
+        )
+        if grouped:
+            group_paths = self._shape.group_paths
+            for name in expressions:
+                ungrouped = [
+                    path
+                    for path in ungrouped_fields(node=annotations[name].node)
+                    if path not in group_paths
+                ]
+                if ungrouped:
+                    raise QueryDefinitionError(
+                        f"annotate({name}=...) after group_by() reads {ungrouped} "
+                        f"outside of an aggregate, which are not group_by() fields"
+                    )
         select_related = join_paths(
             select_related=self._select_related,
             paths=(path for name in expressions for path in annotations[name].paths()),
@@ -1232,6 +1271,84 @@ class QuerySet(Generic[T]):
             ),
         )
 
+    def group_by(self, columns: Union[str, list[str]]) -> "QuerySet[T]":
+        """
+        Group the rows by fields and annotations, for ``values()`` and
+        ``values_list()`` returning one row per group::
+
+            await (
+                Book.objects.group_by("author__name")
+                .annotate(books=ormar.Count("id"), newest=ormar.Max("year"))
+                .having(books__gt=1)
+                .order_by("-books")
+                .values()
+            )
+            # -> [{"author__name": "Ann", "books": 2, "newest": 2010}]
+
+        The fields belong to the model or to models reached through foreign
+        keys, which are joined like in ``select_related()``. Annotations
+        added before ``group_by()`` have to be named in it, they group the
+        rows too. Aggregates given to ``annotate()`` after ``group_by()``
+        aggregate the rows of each group: ``Count("id")`` counts them,
+        ``Sum("price")`` adds up a field, also of a model reached through
+        foreign keys.
+
+        :param columns: grouping fields and annotation names
+        :type columns: Union[str, list[str]]
+        :raises QueryDefinitionError: if a name is not a field of the model or
+            of a model reached through foreign keys, or an annotation is not
+            named
+        :return: QuerySet
+        :rtype: QuerySet
+        """
+        names = [columns] if isinstance(columns, str) else list(columns)
+        if not names:
+            raise QueryDefinitionError("group_by() takes at least one field")
+        annotation_names = [name for name in names if name in self._annotations]
+        ungrouped = [name for name in self._annotations if name not in names]
+        if ungrouped:
+            raise QueryDefinitionError(
+                f"group_by(): the annotations {ungrouped} are not grouped, "
+                f"name them in group_by() or annotate() them after it"
+            )
+        shape = self._shape.with_group_by(
+            model_cls=self.model,
+            names=[name for name in names if name not in self._annotations],
+            annotation_names=annotation_names,
+        )
+        return self.rebuild_self(
+            shape=shape,
+            select_related=join_paths(
+                select_related=self._select_related, paths=shape.group_by
+            ),
+        )
+
+    def having(self, **conditions: Any) -> "QuerySet[T]":
+        """
+        Keep the groups of ``group_by()`` matching the conditions, on its
+        fields and annotations, joined with the conditions of earlier calls
+        by AND::
+
+            Book.objects.group_by("author").annotate(books=Count("id")).having(
+                books__gte=2, author__in=[1, 2]
+            )
+
+        The operators are ``exact`` (the default), ``ne``, ``gt``, ``gte``,
+        ``lt``, ``lte``, ``in`` and ``isnull``.
+
+        :param conditions: ``<name>__<operator>`` and the compared value
+        :type conditions: Any
+        :raises QueryDefinitionError: if the queryset is not grouped or a name
+            is neither a ``group_by()`` field nor an annotation
+        :return: QuerySet
+        :rtype: QuerySet
+        """
+        return self.rebuild_self(
+            shape=self._shape.with_having(
+                conditions=conditions, annotation_names=self._annotations
+            )
+        )
+
     def _without_annotations(self) -> "QuerySet[T]":
         """
         :return: the queryset without annotations and the orders by them,
@@ -1277,28 +1394,11 @@ class QuerySet(Generic[T]):
         :param fields: field name or list of field names to extract from db
         :type fields:  Union[list, str, set, dict]
         """
-        queryset, annotation_names, model_columns = self._values_queryset(fields=fields)
-        excludable = queryset._excludable.with_projection_exclusions(
-            source_model=self.model,
-            select_related=queryset._select_related,
+        values_query = self._values_queryset(
+            fields=fields, exclude_through=exclude_through
         )
-        shape = queryset._shape.with_values(
-            request=ValuesRequest(
-                exclude_through=exclude_through,
-                annotation_names=tuple(annotation_names),
-                model_columns=model_columns,
-            )
-        )
-        if fields:
-            shape = shape.with_values_joins(
-                select_related=queryset._select_related,
-                read_paths=queryset._read_relation_paths(),
-            )
-        projected = (
-            queryset
-            if excludable is queryset._excludable and shape is queryset._shape
-            else queryset.rebuild_self(excludable=excludable, shape=shape)
-        )
+        projected = values_query.queryset
+        annotation_names = values_query.annotation_names
         template = projected.build_select_template()
         async with self.model_config.database.get_query_executor() as executor:
             rows = await executor.fetch_all(template.statement, template.params)
@@ -1306,10 +1406,14 @@ class QuerySet(Generic[T]):
             return []
         columns = values_column_map(
             model_cls=self.model,
-            select_related=queryset._select_related,
-            excludable=excludable,
+            select_related=projected._select_related,
+            excludable=projected._excludable,
             exclude_through=exclude_through,
-            column_names=list(rows[0].keys()) if model_columns else [],  # type: ignore
+            column_names=(
+                list(rows[0].keys())  # type: ignore
+                if values_query.model_columns
+                else []
+            ),
             annotation_names=annotation_names,
         )
         result = extract_values(rows=rows, columns=columns, as_dict=_as_dict)
@@ -1347,34 +1451,95 @@ class QuerySet(Generic[T]):
             ),
         }
 
-    def _values_queryset(self, fields: Any) -> tuple["QuerySet[T]", list[str], bool]:
+    def _values_queryset(self, fields: Any, exclude_through: bool) -> ValuesQuery:
         """
         Split the ``fields`` of ``values()`` into the model's fields and the
         names of annotations, and return the queryset selecting those fields
         with the relations they read joined. A queryset returning only
-        annotations selects only the primary key of the model.
+        annotations selects only the primary key of the model. Fields of
+        relations not named are left out of the selected columns (see
+        ``ExcludableItems.with_projection_exclusions``).
+
+        A grouped queryset returns its ``group_by()`` fields and annotations
+        and the annotations named in ``fields``, all of them when none is
+        named.
 
         :param fields: field name, list, set or dict of fields, None for all
         :type fields: Any
+        :param exclude_through: through models are not returned
+        :type exclude_through: bool
+        :raises QueryDefinitionError: if a grouped queryset is asked for a
+            field it is not grouped by
         :return: the queryset, the names of the returned annotations and
             whether fields of the models are returned
-        :rtype: tuple[QuerySet, list[str], bool]
+        :rtype: ValuesQuery
         """
         queryset, names, model_columns = self, list(self._annotations), True
+        model_fields = None
+        hidden_paths: tuple[str, ...] = ()
         if fields:
             model_fields, names = self._annotations.split_fields(fields=fields)
             model_columns = model_fields is not None
+        if self._shape.grouped:
+            hidden_paths = self._hidden_group_paths(
+                fields=fields, model_fields=model_fields
+            )
+            model_fields = self._shape.group_paths
+            model_columns = len(model_fields) > len(hidden_paths)
+        if fields or self._shape.grouped:
             queryset = self.fields(
-                columns=model_fields
-                if model_columns
-                else list(self.model_config.pk.fields)
+                columns=model_fields or list(self.model_config.pk.fields)
             )
         missing_joins = queryset._excludable.included_relation_paths().difference(
             queryset._select_related
         )
         if missing_joins:
             queryset = queryset.select_related(related=sorted(missing_joins))
-        return queryset, names, model_columns
+        excludable = queryset._excludable.with_projection_exclusions(
+            source_model=self.model,
+            select_related=queryset._select_related,
+        )
+        shape = queryset._shape.with_values(
+            request=ValuesRequest(
+                exclude_through=exclude_through,
+                annotation_names=tuple(names),
+                model_columns=model_columns,
+                hidden_paths=hidden_paths,
+            )
+        )
+        if fields:
+            shape = shape.with_values_joins(
+                select_related=queryset._select_related,
+                read_paths=queryset._read_relation_paths(),
+            )
+        if excludable is not queryset._excludable or shape is not queryset._shape:
+            queryset = queryset.rebuild_self(excludable=excludable, shape=shape)
+        return ValuesQuery(
+            queryset=queryset, annotation_names=names, model_columns=model_columns
+        )
+
+    def _hidden_group_paths(self, fields: Any, model_fields: Any) -> tuple[str, ...]:
+        """
+        :param fields: ``fields`` of ``values()``
+        :type fields: Any
+        :param model_fields: the model's fields named in it, None if none
+        :type model_fields: Any
+        :raises QueryDefinitionError: if a field is not a ``group_by()`` field
+        :return: the ``group_by()`` fields not returned, all of them when
+            only annotations are named, none when no fields are named
+        :rtype: tuple[str, ...]
+        """
+        group_paths = self._shape.group_paths
+        if not fields:
+            return ()
+        requested = [model_fields] if isinstance(model_fields, str) else model_fields
+        ungrouped = [name for name in requested or () if name not in group_paths]
+        if ungrouped:
+            raise QueryDefinitionError(
+                f"values() of a grouped queryset returns its group_by() fields "
+                f"and annotations, {ungrouped} are not grouped"
+            )
+        return tuple(path for path in group_paths if path not in (requested or ()))
 
     async def values_list(
         self,
@@ -1416,7 +1581,7 @@ class QuerySet(Generic[T]):
         :return: result of the check
         :rtype: bool
         """
-        template = self.build_select_template(
+        template = self._grouped_or_self().build_select_template(
             variant=("exists",), wrap=exists_statement
         )
         async with self.model_config.database.get_query_executor() as executor:
@@ -1435,23 +1600,38 @@ class QuerySet(Generic[T]):
         (including extra rows for `one-to-many` or `many-to-many`
         left `select_related` table joins).
         `False` is the legacy (buggy) behavior for workflows that depend on it.
+        A queryset grouped with `group_by()` returns the number of its groups.
 
         :param distinct: flag if the primary table rows should be distinct or not
 
         :return: number of rows
         :rtype: int
         """
+        queryset = self._grouped_or_self()
+        distinct = distinct and queryset is self
         wrap = functools.partial(
             count_statement,
             distinct=distinct,
             pk_column_names=self.model_config.pk.column_aliases(),
         )
-        template = self.build_select_template(variant=("count", distinct), wrap=wrap)
+        template = queryset.build_select_template(
+            variant=("count", distinct), wrap=wrap
+        )
         async with self.model_config.database.get_query_executor() as executor:
             result = await executor.fetch_val(
                 query=template.statement, params=template.params
             )
             return int(result) if result is not None else 0
+
+    def _grouped_or_self(self) -> "QuerySet[T]":
+        """
+        :return: for a grouped queryset the queryset of its ``values()``,
+            one row per group, else this queryset
+        :rtype: QuerySet
+        """
+        if not self._shape.grouped:
+            return self
+        return self._values_queryset(fields=None, exclude_through=False).queryset
 
     async def _query_aggr_function(self, func_name: str, columns: list) -> Any:
         """

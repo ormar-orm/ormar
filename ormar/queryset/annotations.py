@@ -33,6 +33,7 @@ from ormar.queryset.expressions import (
     expression_clause,
     expression_key,
     expression_params,
+    group_aggregates,
 )
 from ormar.queryset.utils import is_model_name
 
@@ -119,12 +120,18 @@ def check_annotation_name(
 
 
 def resolve_annotation(
-    name: str, expression: Any, model: type["ormar.Model"], index: int
+    name: str,
+    expression: Any,
+    model: type["ormar.Model"],
+    index: int,
+    grouped: bool = False,
 ) -> Annotation:
     """
     Resolve an expression of ``annotate()`` from the queried model. Its
     fields and the conditions of its ``When`` branches read related models
-    only through foreign keys, so each row keeps one value.
+    only through foreign keys, so each row keeps one value. On a grouped
+    queryset its aggregates aggregate the rows of each group (see
+    ``GroupAggregate``).
 
     :param name: name of the annotation
     :type name: str
@@ -134,6 +141,8 @@ def resolve_annotation(
     :type model: type[Model]
     :param index: position of the annotation on the queryset
     :type index: int
+    :param grouped: the queryset is grouped with ``group_by()``
+    :type grouped: bool
     :raises QueryDefinitionError: if the value is not an expression or reads
         a related model through a reverse or many to many relation
     :return: resolved annotation
@@ -144,14 +153,21 @@ def resolve_annotation(
             f"annotate({name}=...) takes an expression (Count(), F(), Func(), "
             f"Case()...), not {type(expression).__name__}"
         )
-    node, columns = resolve_expression(node=expression._node(), model=model)
+    node = expression._node()
+    if grouped:
+        node = group_aggregates(node=node, model=model)
+    node, columns = resolve_expression(node=node, model=model)
     for path, column in columns.items():
         check_condition_path(
             model=column.source_model,
             path=column.related_parts,
             upsert=False,
             owner=f"annotate({name}=...) expressions",
-            hint=f"; aggregate F('{path}') with Count(), Sum()...",
+            hint=(
+                "; group the queryset of the related model instead"
+                if grouped
+                else f"; aggregate F('{path}') with Count(), Sum()..."
+            ),
         )
     slot = f"{ANNOTATION_SLOT_PREFIX}{index}"
     return Annotation(
@@ -197,13 +213,18 @@ class Annotations(Mapping[str, Annotation]):
         return len(self._items)
 
     def add(
-        self, model: type["ormar.Model"], expressions: Mapping[str, Any]
+        self,
+        model: type["ormar.Model"],
+        expressions: Mapping[str, Any],
+        grouped: bool = False,
     ) -> "Annotations":
         """
         :param model: queried model
         :type model: type[Model]
         :param expressions: expressions by annotation name
         :type expressions: Mapping[str, Any]
+        :param grouped: the queryset is grouped with ``group_by()``
+        :type grouped: bool
         :raises QueryDefinitionError: if a name is taken (see
             ``check_annotation_name``) or an expression is not allowed (see
             ``resolve_annotation``)
@@ -214,7 +235,11 @@ class Annotations(Mapping[str, Annotation]):
         for name, expression in expressions.items():
             check_annotation_name(name=name, model=model, annotations=items)
             items[name] = resolve_annotation(
-                name=name, expression=expression, model=model, index=len(items)
+                name=name,
+                expression=expression,
+                model=model,
+                index=len(items),
+                grouped=grouped,
             )
         return Annotations(items=items.values())
 

@@ -1,15 +1,19 @@
 """
 Shape of a queryset's select beyond its columns, filters and orders: which
-rows it keeps (``distinct()``, ``distinct(on=...)``) and, for ``values()``,
-which columns it returns. ``Query.build_select_expression`` is the one place
-turning a shape into SQL.
+rows it keeps (``distinct()``, ``distinct(on=...)``), how it groups them
+(``group_by()``, ``having()``) and, for ``values()``, which columns it
+returns. ``Query.build_select_expression`` is the one place turning a shape
+into SQL.
 """
 
 from dataclasses import dataclass, replace
-from typing import Iterable, Optional, Union
+from typing import Any, Iterable, Optional, Union
+
+import sqlalchemy
 
 import ormar
 from ormar.exceptions import QueryDefinitionError
+from ormar.queryset.actions.filter_action import FILTER_OPERATORS
 from ormar.queryset.actions.order_action import (
     RANDOM_ORDER,
     OrderAction,
@@ -29,11 +33,65 @@ class ValuesRequest:
     :ivar annotation_names: returned annotations, in order
     :ivar model_columns: fields of the models are returned, not only
         annotations
+    :ivar hidden_paths: ``group_by()`` fields grouping the rows but not
+        returned
     """
 
     exclude_through: bool
     annotation_names: tuple[str, ...]
     model_columns: bool
+    hidden_paths: tuple[str, ...] = ()
+
+
+#: operators ``having()`` takes, after ``__``
+HAVING_OPERATORS = ("exact", "ne", "gt", "gte", "lt", "lte", "in", "isnull")
+
+#: prefix of the slot names of ``having()`` values, ``ormar_h{i}``
+HAVING_SLOT_PREFIX = "ormar_h"
+
+
+@dataclass(frozen=True)
+class HavingCondition:
+    """
+    Condition of ``having()`` on a column of a grouped select::
+
+        having(books__gt=1)  # -> HavingCondition("books", "gt", 1, "ormar_h0")
+
+    :ivar label: label of the column in the grouped select
+    :ivar operator: one of ``HAVING_OPERATORS``
+    :ivar value: compared value
+    :ivar slot: name of the bound value
+    """
+
+    label: str
+    operator: str
+    value: Any
+    slot: str
+
+    def clause(self, column: Any) -> Any:
+        """
+        :param column: the column of the grouped select
+        :type column: Any
+        :return: the condition on the column, its value bound as ``slot``
+        :rtype: Any
+        """
+        if self.operator == "isnull":
+            return column.is_(None) if self.value else column.is_not(None)
+        bound = sqlalchemy.bindparam(
+            key=self.slot,
+            value=self.value,
+            type_=column.type,
+            expanding=self.operator == "in",
+        )
+        return getattr(column, FILTER_OPERATORS[self.operator])(bound)
+
+    def cache_key(self) -> tuple:
+        """
+        :return: what changes the SQL of the condition
+        :rtype: tuple
+        """
+        nulls = bool(self.value) if self.operator == "isnull" else None
+        return self.label, self.operator, nulls
 
 
 @dataclass(frozen=True)
@@ -47,8 +105,11 @@ class SelectShape:
     :ivar distinct: ``values()`` returns each combination of values once
     :ivar distinct_on: fields whose combination keeps one row, the first in
         the order of ``order_by()``
-    :ivar values: what ``values()`` returns, set by it on a distinct
-        queryset only
+    :ivar group_by: fields grouping the rows of ``values()``
+    :ivar group_annotations: names of the annotations grouping the rows
+    :ivar having: conditions on the groups
+    :ivar values: what ``values()`` returns, set by it on a distinct or
+        grouped queryset only
     :ivar values_joins: relations ``values()`` of a ``distinct(on=...)``
         queryset joins, the ones its fields and orders read; None to join
         all of them
@@ -56,6 +117,9 @@ class SelectShape:
 
     distinct: bool = False
     distinct_on: tuple[OrderAction, ...] = ()
+    group_by: tuple[OrderAction, ...] = ()
+    group_annotations: tuple[str, ...] = ()
+    having: tuple[HavingCondition, ...] = ()
     values: Optional[ValuesRequest] = None
     values_joins: Optional[tuple[str, ...]] = None
 
@@ -64,7 +128,34 @@ class SelectShape:
         :return: the shape changes the select
         :rtype: bool
         """
-        return self.distinct or bool(self.distinct_on)
+        return self.distinct or bool(self.distinct_on) or self.grouped
+
+    @property
+    def grouped(self) -> bool:
+        """
+        :return: the rows are grouped with ``group_by()``
+        :rtype: bool
+        """
+        return bool(self.group_by or self.group_annotations)
+
+    @property
+    def group_paths(self) -> list[str]:
+        """
+        :return: the grouping fields by path
+        :rtype: list[str]
+        """
+        return [action.query_str for action in self.group_by]
+
+    def params(self) -> dict[str, Any]:
+        """
+        :return: values of the ``having()`` conditions, by slot name
+        :rtype: dict[str, Any]
+        """
+        return {
+            condition.slot: condition.value
+            for condition in self.having
+            if condition.operator != "isnull"
+        }
 
     @property
     def projects_values(self) -> bool:
@@ -84,6 +175,9 @@ class SelectShape:
         return (
             self.distinct,
             tuple(action.query_str for action in self.distinct_on),
+            tuple(self.group_paths),
+            self.group_annotations,
+            tuple(condition.cache_key() for condition in self.having),
             self.values,
             self.values_joins,
         )
@@ -103,19 +197,84 @@ class SelectShape:
         :return: the shape keeping distinct rows
         :rtype: SelectShape
         """
-        names = [on] if isinstance(on, str) else list(on or ())
-        actions = tuple(
-            action
-            for name in names
-            for action in distinct_on_actions(model_cls=model_cls, name=name)
-        )
+        actions = field_actions(model_cls=model_cls, names=on, owner="distinct(on=...)")
         shape = replace(self, distinct=not actions, distinct_on=actions)
-        if self and shape.cache_key() != self.cache_key():
+        if (
+            self.distinct or self.distinct_on
+        ) and shape.cache_key() != self.cache_key():
             raise QueryDefinitionError(
                 "distinct() and distinct(on=...) can be called once per queryset, "
                 "with the same fields when repeated"
             )
         return shape
+
+    def with_group_by(
+        self,
+        model_cls: type["ormar.Model"],
+        names: Iterable[str],
+        annotation_names: Iterable[str],
+    ) -> "SelectShape":
+        """
+        :param model_cls: queried model
+        :type model_cls: type[Model]
+        :param names: grouping fields
+        :type names: Iterable[str]
+        :param annotation_names: grouping annotations
+        :type annotation_names: Iterable[str]
+        :raises QueryDefinitionError: if a field is not a field of the model
+            or of a model reached through foreign keys
+        :return: the shape grouping the rows by the fields and annotations
+        :rtype: SelectShape
+        """
+        return replace(
+            self,
+            group_by=field_actions(
+                model_cls=model_cls, names=names, owner="group_by()"
+            ),
+            group_annotations=tuple(annotation_names),
+            having=(),
+        )
+
+    def with_having(
+        self, conditions: dict[str, Any], annotation_names: Iterable[str]
+    ) -> "SelectShape":
+        """
+        :param conditions: ``having()`` arguments, ``<name>__<operator>``
+        :type conditions: dict[str, Any]
+        :param annotation_names: annotations of the queryset
+        :type annotation_names: Iterable[str]
+        :raises QueryDefinitionError: if the queryset is not grouped, a name
+            is not a grouping field or annotation, or an operator is unknown
+        :return: the shape with the conditions added to the earlier ones
+        :rtype: SelectShape
+        """
+        if not self.grouped:
+            raise QueryDefinitionError("having() filters the groups of group_by()")
+        labels = {action.query_str: action.result_labels() for action in self.group_by}
+        annotations = set(annotation_names)
+        having = list(self.having)
+        for argument, value in conditions.items():
+            name, _, operator = argument.rpartition("__")
+            if operator not in HAVING_OPERATORS:
+                name, operator = argument, "exact"
+            if name in labels and len(labels[name]) == 1:
+                label = labels[name][0]
+            elif name in annotations:
+                label = name
+            else:
+                raise QueryDefinitionError(
+                    f"having({argument}=...): '{name}' is neither a group_by() "
+                    f"field of one column nor an annotation"
+                )
+            having.append(
+                HavingCondition(
+                    label=label,
+                    operator=operator,
+                    value=value,
+                    slot=f"{HAVING_SLOT_PREFIX}{len(having)}",
+                )
+            )
+        return replace(self, having=tuple(having))
 
     def with_values(self, request: ValuesRequest) -> "SelectShape":
         """
@@ -125,7 +284,9 @@ class SelectShape:
             this shape if it keeps all columns
         :rtype: SelectShape
         """
-        return replace(self, values=request) if self.distinct else self
+        if self.distinct or self.grouped:
+            return replace(self, values=request)
+        return self
 
     def with_values_joins(
         self, select_related: list[str], read_paths: Iterable[str]
@@ -152,44 +313,70 @@ class SelectShape:
         )
 
 
-def distinct_on_actions(model_cls: type["ormar.Model"], name: str) -> list[OrderAction]:
+def field_actions(
+    model_cls: type["ormar.Model"], names: Union[str, Iterable[str], None], owner: str
+) -> tuple[OrderAction, ...]:
     """
-    Resolve a field of ``distinct(on=...)``: ``author``, ``author__country``,
-    ``pk`` (expanded into the key fields).
+    Resolve the fields of ``distinct(on=...)`` or ``group_by()``: ``author``,
+    ``author__country``, ``pk`` (expanded into the key fields).
 
+    :param model_cls: queried model
+    :type model_cls: type[Model]
+    :param names: field paths
+    :type names: Union[str, Iterable[str], None]
+    :param owner: the call taking the fields, for error messages
+    :type owner: str
+    :raises QueryDefinitionError: if a name is not a field path, is
+        prefixed with ``-`` or ``?``, or follows a reverse or many to many
+        relation
+    :return: order actions of their columns, ascending
+    :rtype: tuple[OrderAction, ...]
+    """
+    names = [names] if isinstance(names, str) else list(names or ())
+    return tuple(
+        action
+        for name in names
+        for action in field_path_actions(model_cls=model_cls, name=name, owner=owner)
+    )
+
+
+def field_path_actions(
+    model_cls: type["ormar.Model"], name: str, owner: str
+) -> list[OrderAction]:
+    """
     :param model_cls: queried model
     :type model_cls: type[Model]
     :param name: field path
     :type name: str
-    :raises QueryDefinitionError: if the name is not a field path, is
-        prefixed with ``-`` or ``?``, or follows a reverse or many to many
-        relation
-    :return: order actions of its columns, ascending
+    :param owner: the call taking the field, for error messages
+    :type owner: str
+    :raises QueryDefinitionError: see ``field_actions``
+    :return: order actions of the columns of the field, ascending
     :rtype: list[OrderAction]
     """
     if not isinstance(name, str) or not name or name[0] in ("-", RANDOM_ORDER):
         raise QueryDefinitionError(
-            f"distinct(on=...) takes field names, not {name!r}; "
-            f"the order of the kept row comes from order_by()"
+            f"{owner} takes field names, not {name!r}; "
+            f"the order of the rows comes from order_by()"
         )
     try:
         actions = order_actions_for(order_str=name, model_cls=model_cls)
     except KeyError as error:
         raise QueryDefinitionError(
-            f"distinct(on=...): '{name}' follows no relation of "
+            f"{owner}: '{name}' follows no relation of "
             f"{model_cls.get_name(lower=False)} ({error})"
         ) from error
     for action in actions:
         if action.field_name not in action.target_model.ormar_config.model_fields:
             raise QueryDefinitionError(
-                f"distinct(on=...): {action.target_model.get_name(lower=False)} "
+                f"{owner}: {action.target_model.get_name(lower=False)} "
                 f"has no field '{action.field_name}'"
             )
         check_condition_path(
             model=model_cls,
             path=[*action.related_parts, action.field_name],
             upsert=False,
-            owner="distinct(on=...) fields",
+            owner=f"{owner} fields",
         )
     return actions
 
