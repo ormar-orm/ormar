@@ -418,3 +418,11 @@ def test_distinct_changes_the_statement_cache_key() -> None:
         )
     }
     assert len(keys) == 4
+
+
+@pytest.mark.asyncio
+async def test_distinct_prefetch_queryset_raises(library) -> None:
+    with pytest.raises(QueryDefinitionError, match="distinct"):
+        await Author.objects.prefetch_related(
+            ormar.Prefetch("books", queryset=Book.objects.distinct(on="year"))
+        ).all()
