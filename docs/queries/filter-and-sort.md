@@ -79,6 +79,9 @@ A trailing operator name is always the operator, filter a field named like one
       * `None` reads `column IS NULL`
 *  **contains** - sql `column LIKE '%<VALUE>%'`
        * can be written as`album__name__contains='Mal'`
+       * on an `ormar.JSON` field JSON containment, see [JSON containment](#json-containment)
+*  **contained_by** - JSON containment of an `ormar.JSON` field in the value
+       * can be written as`info__contained_by={'genre': 'rock', 'year': 1990}`
 *  **icontains** - sql `column LIKE '%<VALUE>%'` (case insensitive)
        * can be written as`album__name__icontains='mal'`
 *  **in** - sql ` column IN (<VALUE1>, <VALUE2>, ...)`
@@ -468,6 +471,37 @@ Keys are non-negative array indexes or strings without `"`, `\`, `{`, `}`, comma
 control characters, without surrounding whitespace and other than `null`, which the
 JSON path syntax of some database does not read literally. A JSON path is read
 only: it cannot be the target of `update()`, which writes whole columns.
+
+### JSON containment
+
+On an `ormar.JSON` field `contains` matches when the stored JSON contains the value, and `contained_by` when the value contains the stored JSON:
+
+```python
+# PostgreSQL: WHERE CAST(albums.info AS JSONB) @> CAST('{"genre": "rock"}' AS JSONB)
+await Album.objects.filter(info__contains={"genre": "rock"}).all()
+
+# arrays contain every listed item, in any order
+await Album.objects.filter(info__contains={"tags": ["live"]}).all()
+
+# a scalar is contained in an array holding it
+await Album.objects.filter(tags__contains="live").all()
+
+await Album.objects.filter(info__contained_by={"genre": "rock", "year": 1990}).all()
+await Album.objects.filter(Album.info.contains({"genre": "rock"})).all()
+```
+
+An object contains the keys of the value with values containing the value's values.
+An array contains every item of an array value in one of its items.
+Scalars match equal values of the same JSON type, so `true` does not match `1`.
+A `NULL` column matches neither lookup.
+
+| | PostgreSQL | MySQL | SQLite |
+|---|---|---|---|
+| `contains` | `CAST(x AS JSONB) @> CAST(v AS JSONB)` | `JSON_CONTAINS(x, v)` | `ormar_json_contains(x, v)` |
+| `contained_by` | `CAST(v AS JSONB) @> CAST(x AS JSONB)` | `JSON_CONTAINS(v, x)` | `ormar_json_contains(v, x)` |
+
+SQLite has no JSON containment, so ormar registers the `ormar_json_contains` function on its connections.
+MySQL also finds an object in an array holding it (`[{"a": 1}]` contains `{"a": 1}`), which PostgreSQL and SQLite do not.
 
 ### Date parts
 

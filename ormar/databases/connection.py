@@ -147,8 +147,9 @@ class DatabaseConnection:
                 engine_options["pool_size"] = self._iterate_pool_size
                 engine_options["max_overflow"] = self._iterate_pool_size
                 self._iterate_engine = create_async_engine(self._url, **engine_options)
-            if self._lazy_reset_adapter is not None:
-                for engine in filter(None, (self._engine, self._iterate_engine)):
+            for engine in filter(None, (self._engine, self._iterate_engine)):
+                event.listen(engine.sync_engine, "connect", self._prepare_connection)
+                if self._lazy_reset_adapter is not None:
                     event.listen(
                         engine.sync_engine, "reset", self._reset_returned_connection
                     )
@@ -184,6 +185,20 @@ class DatabaseConnection:
                     self, force_rollback=self._force_rollback
                 )
                 await self._global_transaction.__aenter__()
+
+    def _prepare_connection(
+        self, dbapi_connection: Any, connection_record: Any
+    ) -> None:
+        """
+        Pool ``connect`` listener preparing every new connection (see
+        ``DialectRules.prepare_connection``).
+
+        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
+        :type dbapi_connection: Any
+        :param connection_record: pool record of the connection
+        :type connection_record: Any
+        """
+        self.rules.prepare_connection(dbapi_connection=dbapi_connection)
 
     def _reset_returned_connection(
         self,

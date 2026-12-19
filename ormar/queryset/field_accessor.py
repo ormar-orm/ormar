@@ -295,6 +295,19 @@ class FieldAccessor(Expression):
         """
         return self._select_operator(op="iregex", other=other)
 
+    def contained_by(self, other: Any) -> FilterGroup:
+        """
+        works on ``ormar.JSON`` fields as JSON containment of the column in
+        the value, sql `CAST(column AS JSONB) <@ CAST(<VALUE> AS JSONB)` on
+        PostgreSQL
+
+        :param other: JSON value containing the column
+        :type other: Any
+        :return: FilterGroup for operator
+        :rtype: ormar.queryset.clause.FilterGroup
+        """
+        return self._select_operator(op="contained_by", other=other)
+
     def iexact(self, other: Any) -> FilterGroup:
         """
         Compare case-insensitively, as SQL ``lower(column) = lower(<VALUE>)``,
@@ -315,10 +328,11 @@ class FieldAccessor(Expression):
 
     def contains(self, other: Any) -> FilterGroup:
         """
-        works as sql `column LIKE '%<VALUE>%'`
+        works as sql `column LIKE '%<VALUE>%'`, on ``ormar.JSON`` fields as
+        JSON containment of the value in the column
 
         :param other: value to check agains operator
-        :type other: str
+        :type other: Any
         :return: FilterGroup for operator
         :rtype: ormar.queryset.clause.FilterGroup
         """
