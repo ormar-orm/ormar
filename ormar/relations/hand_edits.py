@@ -23,13 +23,13 @@ class HandRemoval(NamedTuple):
 class HandAddition(NamedTuple):
     """
     A model put into a relation list by hand: a weak reference to it, as the
-    list holds it as long as it is listed, and the values of its foreign key
-    to the owner's model when it was put there (None for many to many lists),
-    so a later explicit move wins.
+    list holds it as long as it is listed, and a weak reference to the parent
+    its foreign key held when it was put there (None when it held none, and
+    for many to many lists), so a parent given to it later wins.
     """
 
     entry: Any
-    parent_values: Optional[dict[str, Any]]
+    parent: Any
 
 
 class HandAction(Enum):
@@ -114,9 +114,7 @@ class HandEdits:
             return None
         return record
 
-    def note_added(
-        self, model: Any, entry: Any, parent_values: Optional[dict[str, Any]]
-    ) -> None:
+    def note_added(self, model: Any, entry: Any, parent: Any) -> None:
         """
         Records ``model`` put into the list by hand, in place of its removal.
 
@@ -124,14 +122,18 @@ class HandEdits:
         :type model: Any
         :param entry: entry of the model in the list
         :type entry: Any
-        :param parent_values: values of its foreign key to the owner's model
-        :type parent_values: Optional[dict[str, Any]]
+        :param parent: the parent its foreign key holds, None for none
+        :type parent: Any
         """
         self._free(records=self.removed, model=model)
         self._free(records=self.added, model=model)
         self.added[id(model)] = HandAddition(
             entry=entry if type(entry) in ProxyTypes else weak_proxy(model),
-            parent_values=parent_values,
+            parent=(
+                parent
+                if parent is None or type(parent) in ProxyTypes
+                else weak_proxy(parent)
+            ),
         )
 
     def note_removed(self, model: Any, entry: Any, linked: bool) -> None:

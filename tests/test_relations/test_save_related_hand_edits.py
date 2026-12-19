@@ -864,12 +864,12 @@ def stale_removal(record: HandEdits, model: FakeModel) -> None:
     record.removed[id(model)] = HandRemoval(
         entry=weakref.proxy(FakeModel()), linked=True, row_key=0, pk=None
     )
-    record.note_added(model=model, entry=model, parent_values=None)
+    record.note_added(model=model, entry=model, parent=None)
 
 
 def stale_addition(record: HandEdits, model: FakeModel) -> None:
     record.added[id(model)] = HandAddition(
-        entry=weakref.proxy(FakeModel()), parent_values=None
+        entry=weakref.proxy(FakeModel()), parent=None
     )
     record.note_removed(model=model, entry=model, linked=True)
 
@@ -1196,3 +1196,21 @@ async def test_key_only_child_removed_and_dropped_is_unlinked_by_its_key(databas
     assert await album.save_related() == 1
 
     assert (await Song.objects.get(id=2)).album is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dropped", [False, True])
+async def test_child_whose_old_album_changed_its_key_moves(database, dropped):
+    album = await loaded_album()
+    other = await Album.objects.select_related("tracks").get(id=2)
+    track = album.tracks.pop(0)
+    other.tracks.append(track)
+    album.id = 101
+    if dropped:
+        del album
+        gc.collect()
+
+    await other.save_related()
+
+    assert (await stored_tracks())[1] == 2
+    assert track.album.id == 2

@@ -571,11 +571,7 @@ class RelationProxy(Generic[T], list[T]):
             record.note_added(
                 model=model,
                 entry=entry,
-                parent_values=(
-                    None
-                    if name is None or model.__dict__.get(name) is None
-                    else self._parent_values(model=model)
-                ),
+                parent=None if name is None else self._held_parent(model=model),
             )
 
     def _lists_model(self, model: Any) -> bool:
@@ -606,34 +602,32 @@ class RelationProxy(Generic[T], list[T]):
             self._to.ormar_config.model_fields[self.related_field_name],
         )
 
-    def _parent_values(self, model: Any) -> Optional[dict[str, Any]]:
+    def _held_parent(self, model: Any) -> Any:
         """
         :param model: child listed in a reverse foreign key list
         :type model: Any
-        :return: the values of the foreign key of ``model`` to the owner's
-            model, None when it holds no parent
-        :rtype: Optional[dict[str, Any]]
+        :return: the parent the foreign key relation of ``model`` holds, a
+            model or a weak proxy to one (maybe dropped), or None; no relation
+            is built for a child without one
+        :rtype: Any
         """
-        parent = self._parent_of(model=model)
-        if parent is None:
-            return None
-        return self._child_field().link.values_for(related=parent)
+        relation = model._orm._relations.get(self.related_field_name)
+        return None if relation is None else relation.related_models
 
     def _parent_of(self, model: Any) -> Any:
         """
-        Reads the parent of a reverse child from its ``__dict__``, so no
-        relation is built for a child without one; a dropped weak parent is
-        read through the relation, which restores it from its key.
+        Reads the parent of a reverse child (see ``_held_parent``); a dropped
+        weak parent is read through the relation, which restores it from its
+        key.
 
         :param model: child listed in a reverse foreign key list
         :type model: Any
         :return: the parent the foreign key of ``model`` holds, or None
         :rtype: Any
         """
-        name = self.related_field_name
-        parent = getattr(model, "__dict__", {}).get(name)
+        parent = self._held_parent(model=model)
         if type(parent) in WEAK_PROXY_TYPES and referent(value=parent) is None:
-            parent = getattr(model, name)
+            parent = getattr(model, self.related_field_name)
         return parent
 
     def _links_owner(self, model: Any) -> bool:
@@ -1406,14 +1400,38 @@ class RelationProxy(Generic[T], list[T]):
         model = referent(value=addition.entry)
         if model is None or not self._lists_model(model=model):
             return HandAction.KEEP
-        if self.type_ == ormar.RelationType.REVERSE:
-            parent_values = self._parent_values(model=model)
-            # a parent set since the model was put into the list wins
-            if self._points_at_owner(model=model) or (
-                parent_values is not None and parent_values != addition.parent_values
-            ):
-                return HandAction.KEEP
+        if self.type_ == ormar.RelationType.REVERSE and (
+            self._points_at_owner(model=model)
+            or self._given_parent_since(model=model, addition=addition)
+        ):
+            return HandAction.KEEP
         return HandAction.LINK
+
+    def _given_parent_since(self, model: Any, addition: "HandAddition") -> bool:
+        """
+        Tells a parent given to ``model`` since it was put into the list by
+        hand, which wins over the edit, by the parent instance, not by its
+        key: a key changed since is still the same parent.
+
+        :param model: child put into the list by hand
+        :type model: Any
+        :param addition: record of the child
+        :type addition: HandAddition
+        :return: whether the foreign key of ``model`` holds another parent
+            than the one it held then
+        :rtype: bool
+        """
+        current = self._parent_of(model=model)
+        if current is None:
+            return False
+        if addition.parent is None:
+            return True
+        held = referent(value=addition.parent)
+        if held is not None:
+            return referent(value=current) is not held
+        # the parent held then was dropped: a key-only parent restored from
+        # its key is still that parent
+        return not current.__pk_only__
 
     async def plan_hand_edits(self) -> HandEditsPlan:
         """
