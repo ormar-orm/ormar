@@ -151,6 +151,20 @@ assert len(categories) == 1
 ```
 
 
+### Editing the list by hand
+
+As for a [foreign key][editing-the-list-by-hand], editing the list in place is discouraged; use `add()` and `remove()`.
+As a safety net, `save_related()` saves such edits, without relation signals.
+A category removed from `post.categories` loses its through model row, and `category.posts` no longer lists the post.
+A category put into the list gets a through model row, also when it is saved already.
+The row gets the [through fields][through-fields] the category carries, e.g. `category.postcategory = {"sort_order": 1}`.
+
+```python
+del post.categories[0]
+post.categories.append(await Category.objects.get(name="News"))
+await post.save_related()
+```
+
 ## Through Model
 
 Optionally if you want to add additional fields you can explicitly create and pass
@@ -609,3 +623,5 @@ To read which methods of QuerySet are available read below [querysetproxy][query
 [fields]: ./queries.md#fields
 [exclude_fields]: ./queries.md#exclude_fields
 [order_by]: ./queries.md#order_by
+[editing-the-list-by-hand]: ./foreign-key.md#editing-the-list-by-hand
+[through-fields]: #through-fields

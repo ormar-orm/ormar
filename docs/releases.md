@@ -9,6 +9,15 @@
 * A child given to its parent by its key, e.g. `Album(id=1, name="a", tracks=[{"id": 2}]).tracks[0]` or `tracks=[2]`, dumps its parent: `model_dump()` and `model_dump_json()` give `{"id": 2, "album": {"id": 1, "name": "a"}}` instead of `{"id": 2}`. The parent is nested as a full child dumps it, without its list of children, and a pk-only model dumps any foreign key it holds a model for, also after `load()`.
 * A filter on a `UUID` field with `uuid_format="string"` given a string that is no UUID, e.g. `filter(ref="nope")`, raises `ValueError`, as the default hex format does; it returned no rows.
 
+* **`save_related()` saves the edits made by hand to reverse foreign key and many to many lists**
+
+    Editing a relation list by hand is discouraged: use `add()` and `remove()`, which write the change at once and send the relation signals. As a safety net for such edits, `save_related()` now saves them. Before, it ignored a child removed from a list by hand and linked a child put into it only when the child was not saved yet, with a `NULL` foreign key. Now `del album.tracks[0]`, `pop()`, a slice delete or `*= 0` unlink the track (its foreign key becomes `NULL`) or delete the through model row, and `append()`, `insert()`, `extend()`, `+=` and item assignment link the child; a new child is inserted already linked, after its own relations under `follow=True`, and a many to many item gets the through model fields it carries. Edits by hand send no relation signals (`pre_relation_add`, `post_relation_add`, `pre_relation_remove`, `post_relation_remove`); the save signals of the written rows are sent as usual. A removed child dropped before the save is unlinked by its key, without its update signals. The order of the list is not saved, and loading the relation again (`all()`, `get()` ...) drops the edits not saved yet. A parent given to the child after the edit wins over it. A removed child whose foreign key is required makes `save_related()` raise `ModelPersistenceError` before anything is written; to move it by hand between two lists, save the list that gets it first. Code that edits a list only to show it filtered should filter `copy.copy(album.tracks)` instead.
+
+    ```python
+    del album.tracks[0]
+    await album.save_related()  # the track's album is now NULL in the database
+    ```
+
 * **A ForwardRef foreign key has the same pydantic annotation and JSON/OpenAPI schema as a concrete one**
 
     After `update_forward_refs()` the pydantic field of a foreign key declared with a `ForwardRef` is the one a foreign key to a concrete model gets: `Union[Target, <key type>, PkOnlyTarget]`, plus `None` when nullable. Its JSON and OpenAPI schema changes from `{"$ref": "Target"}` to `anyOf` of the target, the key and its key-only model, so clients generated from the old schema see the new type. FastAPI responses of such a model now list the related model's back-reference, as they already did for concrete foreign keys.
@@ -41,6 +50,10 @@
 * `TypeAdapter` and a FastAPI `response_model` give `null` for the `-1` placeholder of a required relation of a pk-only model, instead of dumping the placeholder with its relations.
 * `await author.books.clear()` unlinks the books already loaded, as `remove()` does: a kept book reads `book.author` as `None`, and a many to many `tag.posts` no longer lists the post.
 * `post.tags.append(tag)` followed by `await post.tags.remove(tag)` no longer raises `ValueError` when `tag.posts` was never read.
+* `await shelf.books.remove(book)` on a required foreign key, and `await shelf.books.clear()` of a shelf with books, raise `ModelPersistenceError` before anything changes. Before, `remove()` took the book out of the list and set `book.shelf` to `None`, then failed with a misleading message, and `clear()` failed in the database.
+* `await album.tracks.remove(track)` of a key-only track, e.g. one given as `Album(id=1, tracks=[{"id": 2}])`, writes only its foreign key; it overwrote its other columns with empty values.
+* `save_related(save_all=True)` of a many to many item whose through model fields are set, e.g. `post.tags[0].posttag = {"sort": 5}`, saves them; it failed with `UPDATE ... SET id=NULL`.
+* `await album.tracks.remove(track)` of a track removed from the list by hand unlinks it, as `save_related()` would; it raised `NoMatch`.
 * A `UUID` field takes the UUID as a string in any form (dashed, hex, uppercase, `{...}`, `urn:uuid:`) in `filter()`, `exclude()`, `__in`, `get()` and `update()`: the default hex format raised `AttributeError`, the string format found no rows and `update()` stored the string as given. `contains()` and `startswith()` (and their `i` variants) match the stored form, so `ref__contains="5678-9abc"` finds the row in both formats; on the hex format they raised.
 
 * **`iterate()` on MySQL raises instead of silently stopping when another query cuts it**

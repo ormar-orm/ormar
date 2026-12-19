@@ -252,7 +252,8 @@ course.saved  # False
 ### Editing the list by hand
 
 The list of related models is a python list, so you can edit it in place.
-Such an edit changes only the list in memory: it does not save anything and does not link or unlink a child.
+Editing it by hand is discouraged: use `add()` and `remove()` to change the relation, as they write it at once and send the relation signals.
+An edit by hand changes only the list in memory: it does not link or unlink a child right away.
 
 ```python
 del department.courses[0]  # the course keeps its department
@@ -260,6 +261,35 @@ department.courses.insert(0, course)  # course.department is not set
 department.courses.sort(key=lambda course: course.name)
 department.courses += [course]
 ```
+
+As a safety net, `save_related()` saves these edits.
+A course removed from the list is unlinked: its row stays, with the department set to `NULL`.
+A course put into the list is linked to the department, and a new course is inserted with it.
+
+```python
+removed = department.courses[0]
+del department.courses[0]
+department.courses.append(Course(course_name="new"))
+await department.save_related()
+removed.department  # None, and NULL in the database
+department.courses[-1].department  # department, also in the database
+```
+
+The order of the list is not saved, so `sort()` and `reverse()` write nothing.
+A department given to a course since the edit wins: a removed course given another department, or an added course given another department, keeps that department.
+Loading an added course again, with `await course.load()` or `load_all()`, counts as giving it a department too: it keeps the department the database holds, as a load drops unsaved edits.
+A removed course set to no department in memory, `course.department = None`, is stored without one.
+A removed course dropped before the save is unlinked by its key.
+
+!!!warning
+    Edits by hand send no relation signals: `pre_relation_add`, `post_relation_add`, `pre_relation_remove` and `post_relation_remove` are sent only by `add()` and `remove()`.
+    The `pre_save` and `pre_update` signals of the courses `save_related()` writes are sent as for any save, except for a removed course dropped before the save: its row is unlinked by its key, without its update signals.
+
+A removed course whose foreign key is required makes `save_related()` raise `ModelPersistenceError` before anything is written; delete it with `remove(course, keep_reversed=False)` or move it to another department instead.
+To move such a course by hand from one department's list to another's, save the department that gets it first: `save_related()` of the other one then finds the course moved and leaves it.
+
+!!!tip
+    To show a filtered list without changing the relation, filter a copy of it: `copy.copy(department.courses)` is a plain list.
 
 Membership checks and relation changes follow the edited list.
 
@@ -269,8 +299,9 @@ course in department.courses  # -> True
 await department.courses.remove(course)  # removes this course
 ```
 
-Loading the relation again, e.g. with `await department.courses.all()`, replaces the edited list with the models from the database.
-Use `add()`, `remove()` or the foreign key of the child to change the relation itself.
+Loading the relation again, e.g. with `await department.courses.all()`, replaces the edited list with the models from the database, and the edits not saved yet are dropped.
+Use `add()`, `remove()` or the foreign key of the child to change the relation in the database at once.
+`remove()` also takes a course removed from the list by hand and not saved since.
 
 !!!warning
     A model put into the list by hand, and not linked to its owner, does not tell the list when its primary key changes.

@@ -466,6 +466,11 @@ class Model(ModelRow):
         if the instances are not already saved.
         By default saves only the directly related ones.
 
+        Edits made by hand to the lists of reverse and many to many relations
+        it visits are saved too: a child removed from a list is unlinked (a
+        reverse child keeps its row, with the foreign key set to None), and a
+        child put into a list is linked. Order is not saved.
+
         If follow=True is set it saves also related models of related models.
 
         To not get stuck in an infinite loop as related models also keep a relation
@@ -493,6 +498,8 @@ class Model(ModelRow):
         :param update_count: internal parameter for recursive calls -
         number of updated instances
         :type update_count: int
+        :raises ModelPersistenceError: when a child removed from a list by
+            hand has a required foreign key, before anything is written
         :return: number of updated/saved models
         :rtype: int
         """
@@ -515,6 +522,15 @@ class Model(ModelRow):
                 for field in fields_to_visit
                 if not field.virtual and not field.is_multi
             }
+            post_save = fields_to_visit - pre_save
+            edited_lists = [
+                edited
+                for field in post_save
+                if (edited := self._orm.hand_edited_list(name=field.name)) is not None
+            ]
+            plans = [
+                (edited, await edited.plan_hand_edits()) for edited in edited_lists
+            ]
 
             update_count = await self._update_relation_list(
                 fields_list=pre_save,
@@ -532,7 +548,10 @@ class Model(ModelRow):
                 update_count=update_count,
             )
 
-            post_save = fields_to_visit - pre_save
+            for edited, plan in plans:
+                update_count += await edited.save_hand_edits(
+                    plan=plan, save_all=save_all
+                )
 
             update_count = await self._update_relation_list(
                 fields_list=post_save,
