@@ -248,6 +248,60 @@ class RandomOrderAction(OrderAction):
         return order_text_clause(self._random_order())
 
 
+class RawOrderAction(OrderAction):
+    """
+    Orders the rows of the queried model by raw SQL, created for
+    ``order_by(sqlalchemy.text("length(name) DESC"))``. The text is written
+    into the query as it is, so it must not hold values from users. Like an
+    order on the model's own field it replaces the default primary key order.
+    """
+
+    def __init__(self, clause: sqlalchemy.TextClause, model_cls: type["Model"]) -> None:
+        """
+        :param clause: raw ORDER BY expression
+        :type clause: sqlalchemy.TextClause
+        :param model_cls: queried model
+        :type model_cls: type[Model]
+        :raises QueryDefinitionError: if the text binds parameters
+        """
+        if clause._bindparams:
+            raise QueryDefinitionError(
+                "order_by() takes raw SQL without bound parameters, write the "
+                "values into the text or order by an expression"
+            )
+        self.clause = clause
+        super().__init__(order_str=clause.text, model_cls=model_cls)
+
+    def _split_value_into_parts(self, order_str: str) -> None:
+        self.field_name = ""
+        self.related_parts = []
+
+    def get_field_name_text(self) -> str:
+        """
+        :return: the raw text, which keys the ordering of the limited sub
+            query of the main model
+        :rtype: str
+        """
+        return self.clause.text
+
+    def get_min_or_max(self) -> sqlalchemy.sql.expression.TextClause:
+        """
+        :raises QueryDefinitionError: always, raw SQL cannot be aggregated
+            in the limited sub query of ``select_related()``
+        """
+        raise QueryDefinitionError(
+            "order_by() with raw SQL cannot order a limited query with "
+            "select_related(), order by an expression instead"
+        )
+
+    def get_text_clause(self) -> sqlalchemy.sql.expression.TextClause:
+        """
+        :return: the raw ORDER BY expression
+        :rtype: sqlalchemy.sql.elements.TextClause
+        """
+        return self.clause
+
+
 class AnnotationOrderAction(OrderAction):
     """
     Orders the rows of the queried model by an annotation, created for
@@ -258,7 +312,11 @@ class AnnotationOrderAction(OrderAction):
     """
 
     def __init__(
-        self, annotation: "Annotation", order_str: str, model_cls: type["Model"]
+        self,
+        annotation: "Annotation",
+        order_str: str,
+        model_cls: type["Model"],
+        nulls_ordering: Optional[str] = None,
     ) -> None:
         """
         :param annotation: ordered annotation
@@ -267,9 +325,14 @@ class AnnotationOrderAction(OrderAction):
         :type order_str: str
         :param model_cls: queried model
         :type model_cls: type[Model]
+        :param nulls_ordering: optional nulls placement, ``"first"`` or
+            ``"last"``
+        :type nulls_ordering: Optional[str]
         """
         self.annotation = annotation
-        super().__init__(order_str=order_str, model_cls=model_cls)
+        super().__init__(
+            order_str=order_str, model_cls=model_cls, nulls_ordering=nulls_ordering
+        )
 
     def get_field_name_text(self) -> str:
         """
@@ -436,13 +499,14 @@ def expand_pk_orders(
     """
     Turn an ``order_by`` list into order actions, expanding ``pk`` orders (also
     after relations and from ``Model.pk.asc()`` / ``Model.rel.pk.desc()``) into
-    the primary key fields with :func:`order_actions_for` and names of
-    annotations into their orders (see :func:`named_orders`).
+    the primary key fields with :func:`order_actions_for`, names of
+    annotations into their orders (see :func:`named_orders`) and raw SQL into
+    a :class:`RawOrderAction`.
 
     :param model_cls: ordered model
     :type model_cls: type[Model]
-    :param columns: order strings, ``OrderAction``, ``RandomOrder`` or
-        ``Random`` instances
+    :param columns: order strings, ``OrderAction``, ``RandomOrder``,
+        ``Random`` or ``sqlalchemy.TextClause`` instances
     :type columns: list[Any]
     :param annotations: annotations of the queryset, by name
     :type annotations: Optional[Mapping[str, Annotation]]
@@ -455,6 +519,8 @@ def expand_pk_orders(
     for column in columns:
         if isinstance(column, (RandomOrder, Random)):
             expanded.append(RandomOrderAction(model_cls=model_cls))
+        elif isinstance(column, sqlalchemy.TextClause):
+            expanded.append(RawOrderAction(clause=column, model_cls=model_cls))
         elif isinstance(column, str):
             expanded.extend(
                 named_orders(

@@ -11,6 +11,8 @@ Following methods allow you to load data from the database.
 * `last_or_none(*args, **kwargs) -> Optional[Model]`
 * `all(*args, **kwargs) -> list[Optional[Model]]`
 * `iterate(*args, **kwargs) -> AsyncGenerator[Model]`
+* `sql() -> str`
+* `explain() -> list[dict]`
 
 
 * `Model`
@@ -349,6 +351,38 @@ async with database.transaction():
 
 !!!tip
     Options and caveats are described in [transactions](../transactions.md#row-locks-with-select_for_update).
+
+## sql
+
+`sql() -> str`
+
+Returns the SQL of the select `all()` runs, compiled for the database of the model, with the values written in.
+`str(queryset)` returns the same.
+
+```python
+print(Track.objects.filter(album__name="Malibu").order_by("-position").limit(5).sql())
+# SELECT tracks.id AS id, tracks.name AS name, ...
+# FROM tracks LEFT OUTER JOIN albums AS t3d2_albums ON t3d2_albums.id = tracks.album
+# WHERE t3d2_albums.name = 'Malibu' ORDER BY tracks.position DESC LIMIT 5
+```
+
+It is meant for reading and debugging, the database gets the values as bound parameters.
+Values the dialect cannot write as SQL, e.g. JSON, leave all values as placeholders.
+The database has to be connected.
+
+## explain
+
+`explain() -> list[dict]`
+
+Returns the plan the database makes for the select `all()` runs.
+The rows are those of `EXPLAIN` on PostgreSQL and MySQL and of `EXPLAIN QUERY PLAN` on SQLite, as dictionaries keyed by the columns the database returns.
+
+```python
+await Track.objects.filter(name="The Bird").explain()
+# PostgreSQL: [{"QUERY PLAN": "Seq Scan on tracks  (cost=...)"},
+#              {"QUERY PLAN": "  Filter: ((name)::text = 'The Bird'::text)"}]
+# SQLite: [{"id": 2, "parent": 0, "notused": 0, "detail": "SCAN tracks"}]
+```
 
 ## Model methods
 

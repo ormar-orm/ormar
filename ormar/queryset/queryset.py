@@ -43,6 +43,7 @@ from ormar.queryset.annotations import NO_ANNOTATIONS, Annotations
 from ormar.queryset.clause import FilterGroup, QueryClause
 from ormar.queryset.expressions import (
     Expression,
+    ExpressionOrder,
     Random,
     expression_key,
     expression_params,
@@ -55,6 +56,7 @@ from ormar.queryset.queries.query import Query, matched_rows_clause
 from ormar.queryset.templates import (
     PKS_SLOT,
     AggregateColumn,
+    Explain,
     SlotBinder,
     StatementTemplate,
     aggregate_statement,
@@ -448,6 +450,60 @@ class QuerySet(Generic[T]):
         if self.row_lock:
             exp = exp.with_for_update(of=self.table, **self.row_lock)
         return exp
+
+    def sql(self) -> str:
+        """
+        Return the SQL of the select ``all()`` runs, compiled for the
+        queryset's database, with the values written in::
+
+            Author.objects.filter(name="Ann").order_by("-id").sql()
+            # SELECT authors.id, authors.name FROM authors
+            # WHERE authors.name = 'Ann' ORDER BY authors.id DESC
+
+        It is meant for reading and debugging: values of types the dialect
+        cannot write as SQL literals (e.g. JSON) leave every value as a
+        placeholder of the driver, and the database runs the statement with
+        bound values. Building the select needs a connected database.
+
+        :return: SQL of the select
+        :rtype: str
+        """
+        select = self.build_select_expression()
+        dialect = self.model_config.database.dialect
+        try:
+            return str(
+                select.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+            )
+        except (sqlalchemy.exc.CompileError, NotImplementedError):
+            return str(select.compile(dialect=dialect))
+
+    def __str__(self) -> str:
+        """
+        :return: SQL of the select, see ``sql()``
+        :rtype: str
+        """
+        return self.sql()
+
+    async def explain(self) -> list[dict[str, Any]]:
+        """
+        Return the plan the database makes for the select ``all()`` runs:
+        the rows of ``EXPLAIN`` on PostgreSQL and MySQL, of ``EXPLAIN QUERY
+        PLAN`` on SQLite, as dictionaries keyed by the columns the database
+        returns::
+
+            await Author.objects.filter(name="Ann").explain()
+            # PostgreSQL: [{"QUERY PLAN": "Seq Scan on authors ..."}, ...]
+
+        :return: rows of the plan
+        :rtype: list[dict[str, Any]]
+        """
+        database = self.model_config.database
+        statement = Explain(
+            select=self.build_select_expression(), prefix=database.rules.explain_prefix
+        )
+        async with database.get_query_executor() as executor:
+            rows = await executor.fetch_all(statement)
+        return [dict(row) for row in rows]
 
     def build_select_template(
         self,
@@ -1083,7 +1139,16 @@ class QuerySet(Generic[T]):
         return self.fields(columns=columns, slot="exclude")
 
     def order_by(
-        self, columns: Union[list, str, OrderAction, RandomOrder, Random]
+        self,
+        columns: Union[
+            list,
+            str,
+            OrderAction,
+            RandomOrder,
+            Expression,
+            ExpressionOrder,
+            sqlalchemy.TextClause,
+        ],
     ) -> "QuerySet[T]":
         """
         With `order_by()` you can order the results from database based on your
@@ -1116,21 +1181,61 @@ class QuerySet(Generic[T]):
         To sort by an annotation provide its name, after the ``annotate()``
         call adding it
 
+        To sort by an expression provide it (``F("a") + F("b")``,
+        ``Func("lower", F("name"))``, ``Count("books")``), ``.desc()`` on it
+        for descending order; it is computed like an annotation that is not
+        returned
+
+        To sort by raw SQL provide ``sqlalchemy.text("...")``, written into
+        the query as it is, so never with values from users
+
         :param columns: columns by which models should be sorted
         :type columns: Union[list, str]
         :raises QueryDefinitionError: if a name without relations is neither
-            a field nor an annotation
+            a field nor an annotation, an expression is not allowed in
+            ``annotate()`` or raw SQL binds parameters
         :return: QuerySet
         :rtype: QuerySet
         """
         if not isinstance(columns, list):
             columns = [columns]
+        queryset = self
+        named = []
+        for column in columns:
+            if isinstance(column, Expression) and not isinstance(column, Random):
+                column = column.asc()
+            if isinstance(column, ExpressionOrder):
+                queryset, column = queryset._order_by_expression(order=column)
+            named.append(column)
         orders_by = expand_pk_orders(
-            model_cls=self.model, columns=columns, annotations=self._annotations
+            model_cls=self.model, columns=named, annotations=queryset._annotations
         )
 
         order_bys = self.order_bys + [x for x in orders_by if x not in self.order_bys]
-        return self.rebuild_self(order_bys=order_bys)
+        return queryset.rebuild_self(order_bys=order_bys)
+
+    def _order_by_expression(self, order: ExpressionOrder) -> tuple["QuerySet[T]", Any]:
+        """
+        Order by an expression through an annotation that only orders the
+        rows and is not returned (see ``Annotations.add``), named
+        ``ormar_order_<i>``.
+
+        :param order: ordered expression and direction
+        :type order: ExpressionOrder
+        :return: the queryset with the annotation and the order by it, or a
+            random order for ``Random()``
+        :rtype: tuple[QuerySet, Any]
+        """
+        if isinstance(order.expression, Random):
+            return self, order.expression
+        name = f"ormar_order_{len(self._annotations)}"
+        queryset = self._annotate(expressions={name: order.expression}, hidden=True)
+        return queryset, AnnotationOrderAction(
+            annotation=queryset._annotations[name],
+            order_str=f"-{name}" if order.descending else name,
+            model_cls=self.model,
+            nulls_ordering=order.nulls_ordering,
+        )
 
     def annotate(self, **expressions: Any) -> "QuerySet[T]":
         """
@@ -1162,7 +1267,21 @@ class QuerySet(Generic[T]):
         :return: QuerySet
         :rtype: QuerySet
         """
-        annotations = self._annotations.add(model=self.model, expressions=expressions)
+        return self._annotate(expressions=expressions, hidden=False)
+
+    def _annotate(self, expressions: dict[str, Any], hidden: bool) -> "QuerySet[T]":
+        """
+        :param expressions: expressions by annotation name
+        :type expressions: dict[str, Any]
+        :param hidden: the annotations only order the rows
+        :type hidden: bool
+        :return: the queryset with the annotations added and the relations
+            they read joined
+        :rtype: QuerySet
+        """
+        annotations = self._annotations.add(
+            model=self.model, expressions=expressions, hidden=hidden
+        )
         select_related = join_paths(
             select_related=self._select_related,
             paths=(path for name in expressions for path in annotations[name].paths()),
@@ -1269,7 +1388,7 @@ class QuerySet(Generic[T]):
             whether fields of the models are returned
         :rtype: tuple[QuerySet, list[str], bool]
         """
-        queryset, names, model_columns = self, list(self._annotations), True
+        queryset, names, model_columns = self, self._annotations.names(), True
         if fields:
             model_fields, names = self._annotations.split_fields(fields=fields)
             model_columns = model_fields is not None

@@ -15,8 +15,51 @@ from typing import (
 )
 
 import sqlalchemy
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import Executable, visitors
-from sqlalchemy.sql.elements import BindParameter
+from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.elements import BindParameter, ClauseElement
+
+
+class Explain(Executable, ClauseElement):
+    """
+    The plan of a select: ``EXPLAIN <select>``, ``EXPLAIN QUERY PLAN`` on
+    SQLite (see ``DialectRules.explain_prefix``), run by
+    ``QuerySet.explain()``.
+    """
+
+    inherit_cache = False
+
+    def __init__(self, select: sqlalchemy.sql.Select, prefix: str) -> None:
+        """
+        :param select: explained select
+        :type select: sqlalchemy.sql.Select
+        :param prefix: keyword showing the plan
+        :type prefix: str
+        """
+        self.select = select
+        self.prefix = prefix
+
+
+@compiles(Explain)
+def compile_explain(element: Explain, compiler: SQLCompiler, **kwargs: Any) -> str:
+    """
+    Compile the select after the prefix. The select's result columns are
+    dropped, the rows are the plan, keyed by the columns the database
+    returns.
+
+    :param element: explained statement
+    :type element: Explain
+    :param compiler: compiler of the dialect
+    :type compiler: SQLCompiler
+    :param kwargs: compiler options
+    :type kwargs: Any
+    :return: SQL of the statement
+    :rtype: str
+    """
+    select = compiler.process(element.select, **kwargs)
+    compiler._result_columns = []
+    return f"{element.prefix} {select}"
 
 
 def exists_statement(select: sqlalchemy.sql.Select) -> Executable:

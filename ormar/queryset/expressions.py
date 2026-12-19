@@ -90,9 +90,10 @@ from ormar.exceptions import QueryDefinitionError
 if TYPE_CHECKING:  # pragma: no cover
     from ormar import ForeignKeyField, ManyToManyField, Model
     from ormar.queryset.actions.filter_action import FilterAction
+    from ormar.queryset.actions.order_action import OrderAction
     from ormar.queryset.actions.query_action import QueryAction
     from ormar.queryset.actions.select_action import SelectAction
-    from ormar.queryset.clause import FilterGroup
+    from ormar.queryset.clause import FilterGroup, NullsOrdering
     from ormar.queryset.templates import SlotBinder
 
 AggregateT = TypeVar("AggregateT", bound="Aggregate")
@@ -154,6 +155,71 @@ class Expression:
     def __mul__(self, other: Any) -> "Combined":
         """SQL ``expression * other``"""
         return self._combine(op=operator.mul, other=other)
+
+    def asc(
+        self, nulls_ordering: Optional["NullsOrdering"] = None
+    ) -> Union["OrderAction", "ExpressionOrder"]:
+        """
+        :param nulls_ordering: optional nulls placement, ``NullsOrdering.FIRST``
+            or ``NullsOrdering.LAST``
+        :type nulls_ordering: Optional[NullsOrdering]
+        :raises ValueError: if ``nulls_ordering`` is not a ``NullsOrdering``
+        :return: ascending order by the expression, for ``order_by()``
+        :rtype: ExpressionOrder
+        """
+        return ExpressionOrder(
+            expression=self._node(),
+            descending=False,
+            nulls_ordering=coerce_nulls_ordering(nulls_ordering=nulls_ordering),
+        )
+
+    def desc(
+        self, nulls_ordering: Optional["NullsOrdering"] = None
+    ) -> Union["OrderAction", "ExpressionOrder"]:
+        """
+        :param nulls_ordering: optional nulls placement, ``NullsOrdering.FIRST``
+            or ``NullsOrdering.LAST``
+        :type nulls_ordering: Optional[NullsOrdering]
+        :raises ValueError: if ``nulls_ordering`` is not a ``NullsOrdering``
+        :return: descending order by the expression, for ``order_by()``
+        :rtype: ExpressionOrder
+        """
+        return ExpressionOrder(
+            expression=self._node(),
+            descending=True,
+            nulls_ordering=coerce_nulls_ordering(nulls_ordering=nulls_ordering),
+        )
+
+
+def coerce_nulls_ordering(nulls_ordering: Optional["NullsOrdering"]) -> Optional[str]:
+    """
+    :param nulls_ordering: nulls placement of an order
+    :type nulls_ordering: Optional[NullsOrdering]
+    :raises ValueError: if the value is not a ``NullsOrdering``
+    :return: ``"first"``, ``"last"`` or None
+    :rtype: Optional[str]
+    """
+    if nulls_ordering is None:
+        return None
+    if not isinstance(nulls_ordering, ormar.queryset.clause.NullsOrdering):
+        raise ValueError("Invalid option for ordering nulls values.")
+    return nulls_ordering.value
+
+
+class ExpressionOrder(NamedTuple):
+    """
+    Order by an expression, made by ``Expression.asc()`` and ``desc()``::
+
+        order_by(Func("lower", F("name")).desc())
+
+    :ivar expression: ordered expression
+    :ivar descending: descending order
+    :ivar nulls_ordering: ``"first"``, ``"last"`` or None
+    """
+
+    expression: Expression
+    descending: bool
+    nulls_ordering: Optional[str] = None
 
 
 class ExpressionFilter(NamedTuple):

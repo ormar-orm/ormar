@@ -1,0 +1,169 @@
+from typing import Any, Optional
+
+import pytest
+import pytest_asyncio
+import sqlalchemy
+
+import ormar
+from ormar import Count, F, Func, Random
+from ormar.exceptions import QueryDefinitionError
+from tests.lifespan import init_tests
+from tests.settings import create_config
+
+base_ormar_config = create_config()
+
+
+class Author(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="oex_authors")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=20)
+    rank: Optional[int] = ormar.Integer(nullable=True)
+
+
+class Book(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="oex_books")
+
+    id: int = ormar.Integer(primary_key=True)
+    title: str = ormar.String(max_length=20)
+    year: int = ormar.Integer()
+    author: Optional[Author] = ormar.ForeignKey(Author, related_name="books")
+
+
+create_test_database = init_tests(base_ormar_config)
+
+
+@pytest_asyncio.fixture()
+async def library():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            ann = await Author.objects.create(name="ann", rank=2)
+            bob = await Author.objects.create(name="Bobby", rank=None)
+            cid = await Author.objects.create(name="Cy", rank=1)
+            for title, year, author in (
+                ("a1", 2000, ann),
+                ("a2", 2010, ann),
+                ("b1", 2005, bob),
+                ("c1", 1991, cid),
+                ("c2", 1999, cid),
+                ("c3", 1995, cid),
+            ):
+                await Book.objects.create(title=title, year=year, author=author)
+            yield
+
+
+def names(queryset: Any) -> Any:
+    return queryset.values_list("name", flatten=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "order, expected",
+    [
+        pytest.param(Func("lower", F("name")), ["ann", "Bobby", "Cy"], id="function"),
+        pytest.param(
+            Func("lower", F("name")).desc(), ["Cy", "Bobby", "ann"], id="desc"
+        ),
+        pytest.param(Count("books").desc(), ["Cy", "ann", "Bobby"], id="aggregate"),
+        pytest.param(
+            [Count("books"), "-name"], ["Bobby", "ann", "Cy"], id="with_field_order"
+        ),
+        pytest.param(
+            F("rank").asc(nulls_ordering=ormar.NullsOrdering.FIRST),
+            ["Bobby", "Cy", "ann"],
+            id="nulls_first",
+        ),
+        pytest.param(
+            (F("rank") * -1).desc(nulls_ordering=ormar.NullsOrdering.LAST),
+            ["Cy", "ann", "Bobby"],
+            id="arithmetic_nulls_last",
+        ),
+        pytest.param(
+            sqlalchemy.text("length(name) DESC"), ["Bobby", "ann", "Cy"], id="raw_sql"
+        ),
+    ],
+)
+async def test_order_by_expression(library, order: Any, expected: list) -> None:
+    assert await names(Author.objects.order_by(order)) == expected
+
+
+@pytest.mark.asyncio
+async def test_order_by_expression_of_related_model(library) -> None:
+    titles = await Book.objects.order_by(
+        [Func("lower", F("author__name")).desc(), "year"]
+    ).values_list("title", flatten=True)
+    assert titles == ["c1", "c3", "c2", "b1", "a1", "a2"]
+
+
+@pytest.mark.asyncio
+async def test_order_by_random_expression_order(library) -> None:
+    assert sorted(await names(Author.objects.order_by(Random().desc()))) == [
+        "Bobby",
+        "Cy",
+        "ann",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_order_by_expression_is_not_returned(library) -> None:
+    ordered = Author.objects.order_by(Count("books").desc())
+    author = await ordered.first()
+    assert author.name == "Cy"
+    assert dict(ormar.annotations_of(author)) == {}
+    assert await ordered.values(["name"]) == [
+        {"name": "Cy"},
+        {"name": "ann"},
+        {"name": "Bobby"},
+    ]
+    assert list((await ordered.limit(1).values())[0]) == ["id", "name", "rank"]
+    assert await ordered.count() == 3
+
+
+@pytest.mark.asyncio
+async def test_order_by_expression_limits_select_related(library) -> None:
+    authors = (
+        await Author.objects.select_related("books")
+        .order_by(Count("books").desc())
+        .limit(1)
+        .all()
+    )
+    assert [(author.name, len(author.books)) for author in authors] == [("Cy", 3)]
+
+
+@pytest.mark.asyncio
+async def test_order_by_expression_keeps_statements_apart(library) -> None:
+    by_name = await names(Author.objects.order_by(Func("lower", F("name"))))
+    by_count = await names(Author.objects.order_by(Count("books")))
+    assert by_name == ["ann", "Bobby", "Cy"]
+    assert by_count == ["Bobby", "ann", "Cy"]
+
+
+@pytest.mark.asyncio
+async def test_order_by_raw_sql_with_limited_select_related_raises(library) -> None:
+    with pytest.raises(QueryDefinitionError, match="raw SQL cannot order"):
+        await (
+            Author.objects.select_related("books")
+            .order_by(sqlalchemy.text("oex_authors.name"))
+            .limit(1)
+            .all()
+        )
+
+
+def test_order_by_raw_sql_with_parameters_raises() -> None:
+    with pytest.raises(QueryDefinitionError, match="without bound parameters"):
+        Author.objects.order_by(sqlalchemy.text("name = :name").bindparams(name="a"))
+
+
+def test_order_by_expression_rejects_invalid_nulls_ordering() -> None:
+    with pytest.raises(ValueError, match="Invalid option"):
+        F("rank").desc(nulls_ordering="last")  # type: ignore[arg-type]
+
+
+def test_order_by_expression_annotation_is_hidden() -> None:
+    annotations = (
+        Author.objects.annotate(written=Count("books"))
+        .order_by(Count("books"))
+        ._annotations
+    )
+    assert list(annotations) == ["written", "ormar_order_1"]
+    assert annotations.names() == ["written"]

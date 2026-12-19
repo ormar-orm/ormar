@@ -52,6 +52,8 @@ class Annotation(NamedTuple):
     :ivar params: values it binds, by slot name (see ``expression_params``)
     :ivar convert: converts a value returned by the database where drivers
         differ (see ``Expression._result_type``), None to keep it
+    :ivar hidden: the annotation only orders the rows (see
+        ``QuerySet.order_by``), it is not returned
     """
 
     name: str
@@ -61,6 +63,7 @@ class Annotation(NamedTuple):
     key: tuple
     params: dict[str, Any]
     convert: Optional[Callable[[Any], Any]]
+    hidden: bool = False
 
     def clause(self) -> Any:
         """
@@ -197,13 +200,19 @@ class Annotations(Mapping[str, Annotation]):
         return len(self._items)
 
     def add(
-        self, model: type["ormar.Model"], expressions: Mapping[str, Any]
+        self,
+        model: type["ormar.Model"],
+        expressions: Mapping[str, Any],
+        hidden: bool = False,
     ) -> "Annotations":
         """
         :param model: queried model
         :type model: type[Model]
         :param expressions: expressions by annotation name
         :type expressions: Mapping[str, Any]
+        :param hidden: the annotations only order the rows, they are not
+            returned
+        :type hidden: bool
         :raises QueryDefinitionError: if a name is taken (see
             ``check_annotation_name``) or an expression is not allowed (see
             ``resolve_annotation``)
@@ -215,7 +224,7 @@ class Annotations(Mapping[str, Annotation]):
             check_annotation_name(name=name, model=model, annotations=items)
             items[name] = resolve_annotation(
                 name=name, expression=expression, model=model, index=len(items)
-            )
+            )._replace(hidden=hidden)
         return Annotations(items=items.values())
 
     def cache_key(self) -> tuple:
@@ -231,6 +240,16 @@ class Annotations(Mapping[str, Annotation]):
         :rtype: dict[str, Any]
         """
         return self._params
+
+    def names(self) -> list[str]:
+        """
+        :return: names of the returned annotations, without the ones only
+            ordering the rows
+        :rtype: list[str]
+        """
+        return [
+            name for name, annotation in self._items.items() if not annotation.hidden
+        ]
 
     def columns(self) -> list[Any]:
         """
@@ -251,6 +270,7 @@ class Annotations(Mapping[str, Annotation]):
         return {
             name: annotation.value(row[name])
             for name, annotation in self._items.items()
+            if not annotation.hidden
         }
 
     def attach(
