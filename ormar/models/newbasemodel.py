@@ -451,8 +451,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         """
         instance = cls.__new__(cls)
         instance._initialize_internal_attributes()
-        if excluded:
-            object.__setattr__(instance, "__ormar_unloaded__", excluded)
         relation_fields = cls.ormar_config.model_fields
         through = {
             name: values.pop(name) for name in cls._row_through_names if name in values
@@ -487,6 +485,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             relation_fields[name].expand_relationship(
                 value=model, child=instance, to_register=True
             )
+        if excluded:
+            object.__setattr__(instance, "__ormar_unloaded__", excluded)
         if cls._json_fields and cls.ormar_config.partial_updates:
             instance._snapshot_json_fields()
         return instance
@@ -973,6 +973,19 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         if not unloaded or not self.__setattr_fields__:
             return unloaded
         return unloaded - self.__setattr_fields__
+
+    def _mark_loaded(self, name: str) -> None:
+        """
+        Marks a field the model was loaded without as holding a set value,
+        e.g. a foreign key set from the other side of the relation
+        (``author.books = [book]``), so writes do not skip it.
+
+        :param name: name of the field
+        :type name: str
+        """
+        object.__setattr__(
+            self, "__ormar_unloaded__", self.__ormar_unloaded__.difference((name,))
+        )
 
     def _changed_fields(self) -> set[str]:
         """

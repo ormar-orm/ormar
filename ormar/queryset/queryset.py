@@ -2542,9 +2542,17 @@ class QuerySet(Generic[T]):
         ready_objects = []
         persisted_keys: list[Any] = []
         key = self.model_config.pk
+        onupdate_fields = self.model._onupdate_fields
         if columns:
+            # ``on_update`` fields get their value below, like in ``update()``
+            written = [
+                name
+                for name in columns
+                if self.model.get_column_name_from_alias(alias=name)
+                not in onupdate_fields
+            ]
             for obj in objects:
-                obj.verify_columns_loaded(columns=columns)
+                obj.verify_columns_loaded(columns=written)
         columns = (
             list(columns)
             if columns
@@ -2559,7 +2567,6 @@ class QuerySet(Generic[T]):
             if field not in columns:
                 columns.append(field)
 
-        onupdate_fields = self.model._onupdate_fields
         for field_name in onupdate_fields:
             if field_name not in columns:
                 columns.append(field_name)

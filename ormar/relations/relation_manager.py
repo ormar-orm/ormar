@@ -93,6 +93,13 @@ class RelationsManager:
         """
         back_relation = parent._orm._get(field.get_related_name())
         owner_relation = child._orm._get(field.name)
+        # the model storing the foreign key holds the set value, also when it
+        # was loaded without the key (see ``_unloaded_fields``)
+        key_owner = parent if field.virtual else child
+        if key_owner.__ormar_unloaded__:
+            key_owner._mark_loaded(
+                name=field.get_related_name() if field.virtual else field.name
+            )
         held = False
         if back_relation is not None and not field.virtual:
             held = back_relation.add(child=child, weak=True)

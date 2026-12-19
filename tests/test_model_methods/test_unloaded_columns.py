@@ -232,17 +232,38 @@ async def test_bulk_update_of_models_with_only_key_loaded_writes_nothing() -> No
         assert (await Note.objects.get(id=1)).text == "a"
 
 
+async def stamp_update(stamped: Stamped) -> None:
+    await stamped.update()
+
+
+async def stamp_update_columns(stamped: Stamped) -> None:
+    await stamped.update(_columns=["changed_at"])
+
+
+async def stamp_bulk_update(stamped: Stamped) -> None:
+    await Stamped.objects.bulk_update([stamped])
+
+
+async def stamp_bulk_update_columns(stamped: Stamped) -> None:
+    await Stamped.objects.bulk_update([stamped], columns=["changed_at"])
+
+
+STAMP_WRITES = {
+    "update": stamp_update,
+    "update_columns": stamp_update_columns,
+    "bulk_update": stamp_bulk_update,
+    "bulk_update_columns": stamp_bulk_update_columns,
+}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bulk", [False, True], ids=["update", "bulk_update"])
-async def test_unloaded_on_update_field_is_written(bulk: bool) -> None:
+@pytest.mark.parametrize("write", STAMP_WRITES)
+async def test_unloaded_on_update_field_is_written(write: str) -> None:
     async with base_ormar_config.database:
         await Stamped.objects.delete(each=True)
         await Stamped(id=1, name="a", status="open").save()
         stamped = await Stamped.objects.fields(["id"]).get(id=1)
-        if bulk:
-            await Stamped.objects.bulk_update([stamped])
-        else:
-            await stamped.update()
+        await STAMP_WRITES[write](stamped)
         saved = await Stamped.objects.get(id=1)
         assert (saved.name, saved.status, saved.changed_at) == (
             "a",
@@ -525,3 +546,31 @@ async def test_foreign_key_filled_by_selected_model_is_loaded() -> None:
         assert saved.book is not None
         assert saved.author is not None
         assert (saved.text, saved.book.pk, saved.author.pk) == ("b", 1, 1)
+
+
+async def reverse_list(book: Book, author: Author) -> None:
+    author.books = [book]
+    await book.update()
+
+
+async def reverse_init(book: Book, author: Author) -> None:
+    await Author(id=3, name="C", books=[book]).save_related(save_all=True)
+
+
+REVERSE_SETS = {"list": reverse_list, "init": reverse_init}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("assign", REVERSE_SETS)
+async def test_unloaded_foreign_key_set_from_reverse_side_is_written(
+    assign: str,
+) -> None:
+    async with base_ormar_config.database:
+        await seed()
+        other = await Author(id=2, name="Bob").save()
+        book = await Book.objects.fields(["id", "title"]).get(id=1)
+        await REVERSE_SETS[assign](book, other)
+        expected = 2 if assign != "init" else 3
+        assert book.author is not None
+        assert book.author.pk == expected
+        assert await book_row() == {**FULL_ROW, "author": expected}

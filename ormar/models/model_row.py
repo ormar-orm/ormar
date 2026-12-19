@@ -280,6 +280,8 @@ class ModelRow(NewBaseModel):
         mappings = plan.column_mappings
         foreign_keys = plan.foreign_key_names
         read_pk = cast(Callable[[Mapping[str, Any]], Any], plan.read_pk_from_item)
+        # rows of the main model only: no related model fills a foreign key
+        excluded = plan.not_read_field_names
         seen: set[Any] = set()
         instances: list["Model"] = []
         for row in rows:
@@ -294,7 +296,10 @@ class ModelRow(NewBaseModel):
                 cls._share_pk_only_models(
                     plan=plan, item=item, registry=registry, position=(None, "")
                 )
-            instance = cast("Model", cls.construct_row_instance(plan=plan, item=item))
+            instance = cast(
+                "Model",
+                cls.construct_row_instance(plan=plan, item=item, excluded=excluded),
+            )
             object.__setattr__(instance, "_orm_saved", True)
             object.__setattr__(instance, "_orm_persisted", True)
             object.__setattr__(instance, "__ormar_excludable__", excludable)
@@ -389,7 +394,7 @@ class ModelRow(NewBaseModel):
 
     @classmethod
     def construct_row_instance(
-        cls, plan: RowExtractionPlan, item: dict[str, Any]
+        cls, plan: RowExtractionPlan, item: dict[str, Any], excluded: frozenset[str]
     ) -> "ModelRow":
         """
         Build the model instance of one row.
@@ -408,14 +413,12 @@ class ModelRow(NewBaseModel):
         :type plan: RowExtractionPlan
         :param item: field values of the row
         :type item: dict[str, Any]
+        :param excluded: fields the row does not hold (see
+            ``RowExtractionPlan.excluded_from``)
+        :type excluded: frozenset[str]
         :return: model instance
         :rtype: ModelRow
         """
-        excluded = (
-            plan.excluded_from(item=item)
-            if plan.unread_relation_names
-            else plan.excluded_field_names
-        )
         if (
             plan.holds_required_fields and cls.__dict__.get("_trusted_rows")
         ) or cls.constructs_from_row(item=item):
@@ -534,7 +537,15 @@ class ModelRow(NewBaseModel):
             plan.read_pk_from_item is not None
             and plan.read_pk_from_item(item) is not None
         ):
-            instance = cast("Model", cls.construct_row_instance(plan=plan, item=item))
+            excluded = (
+                plan.excluded_from(item=item)
+                if related_models and plan.unread_relation_names
+                else plan.not_read_field_names
+            )
+            instance = cast(
+                "Model",
+                cls.construct_row_instance(plan=plan, item=item, excluded=excluded),
+            )
             instance.set_save_status(True)
             if key is not None:
                 registry.instances[key] = instance  # type: ignore[union-attr]
@@ -845,7 +856,7 @@ class ModelRow(NewBaseModel):
         plan = model_cls.get_or_build_row_plan(table_prefix, excludable, plan_cache)
         child_dict = model_cls.apply_row_plan(plan, row, {})
         child = model_cls._construct_with_excluded(  # type: ignore
-            plan.excluded_from(item=child_dict), **child_dict
+            plan.not_read_field_names, **child_dict
         )
         return child
 
