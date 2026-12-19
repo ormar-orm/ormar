@@ -84,6 +84,12 @@ async def names(queryset):
         ({"name__regex": "^a"}, []),
         ({"name__regex": "_[0-9]$"}, ["Gamma_1"]),
         ({"name__iregex": "^(a|B)"}, ["Alpha", "beta"]),
+        ({"score__in": [1, None]}, ["Alpha"]),
+        ({"score__not_in": [1, None]}, ["Gamma_1", "beta"]),
+        ({"score__in": [None]}, []),
+        ({"day__not_in": []}, ["Alpha", "Gamma_1", "beta"]),
+        ({"day__not_in": [None]}, ["Alpha", "Gamma_1", "beta"]),
+        ({"score__range": (5, 1)}, []),
         ({"venue__name__iregex": "^h"}, ["Alpha"]),
     ],
 )
@@ -115,6 +121,15 @@ async def test_lookups(events, kwargs, expected):
         ({"venue__opened__year": 1999}, ["Alpha"]),
         ({"day__year": F("score") + 2019}, ["Alpha"]),
         ({"day__year__isnull": True}, ["Gamma_1"]),
+        ({"day__year__gt": 2020}, ["beta"]),
+        ({"day__year__gte": 2021}, ["beta"]),
+        ({"day__year__lt": 2021}, ["Alpha"]),
+        ({"day__year__lte": 2020}, ["Alpha"]),
+        ({"day__year__ne": 2020}, ["beta"]),
+        ({"starts__year__lt": 2021}, ["Alpha"]),
+        ({"starts__year__lte": 2021}, ["Alpha", "beta"]),
+        ({"starts__date": datetime.datetime(2020, 5, 3, 22, 0)}, ["Alpha"]),
+        ({"starts__date__gte": datetime.date(2021, 12, 31)}, ["beta"]),
     ],
 )
 async def test_date_parts(events, kwargs, expected):
@@ -175,6 +190,8 @@ async def test_lookups_share_statements_by_shape(events):
         ({"score__range": (1, None)}, "two ends"),
         ({"score__range": 5}, "two ends"),
         ({"score__range": (F("score"), 3)}, "two ends"),
+        ({"name__regex": None}, "isnull"),
+        ({"name__iregex": None}, "isnull"),
         ({"day__hour": 1}, "no part of the date field"),
         ({"doors__year": 1}, "no part of the time field"),
         ({"day__date": datetime.date(2020, 1, 1)}, "no part of the date field"),
@@ -193,3 +210,41 @@ async def test_exists_on_a_filtered_relation_of_an_instance(events):
     assert not await hall.events.filter(score=5).exists()
     assert await hall.events.filter(day__year=2020).exists()
     assert not await hall.events.exclude(name="Alpha").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs, sql, params",
+    [
+        (
+            {"day__year": 2020},
+            "lk_events.day >= :ormar_p0_0 AND lk_events.day < :ormar_p0_1",
+            {
+                "ormar_p0_0": datetime.date(2020, 1, 1),
+                "ormar_p0_1": datetime.date(2021, 1, 1),
+            },
+        ),
+        (
+            {"starts__year__gt": 2020},
+            "lk_events.starts >= :ormar_p0_0",
+            {"ormar_p0_0": datetime.datetime(2021, 1, 1)},
+        ),
+        (
+            {"day__year__lt": 2020},
+            "lk_events.day < :ormar_p0_1",
+            {"ormar_p0_1": datetime.date(2020, 1, 1)},
+        ),
+        (
+            {"starts__date": datetime.date(2020, 5, 3)},
+            "lk_events.starts >= :ormar_p0_0 AND lk_events.starts < :ormar_p0_1",
+            {
+                "ormar_p0_0": datetime.datetime(2020, 5, 3),
+                "ormar_p0_1": datetime.datetime(2020, 5, 4),
+            },
+        ),
+    ],
+)
+async def test_year_and_date_compare_the_bare_column(events, kwargs, sql, params):
+    template = Event.objects.filter(**kwargs).build_select_template()
+    assert sql in str(template.statement)
+    assert template.params == params
