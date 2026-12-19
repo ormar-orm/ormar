@@ -95,6 +95,7 @@ class DatabaseConnection:
         self._global_transaction: Optional[Transaction] = None
         self._connect_lock: Optional[asyncio.Lock] = None
         self._connect_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._creation: Optional["asyncio.Future[None]"] = None
         self._native_execution = native_execution
         self.native_backend: Optional[NativeBackend] = None
         self._settings = self._resolve_settings()
@@ -159,16 +160,33 @@ class DatabaseConnection:
         Either the database ends up connected or nothing of the attempt is
         left: when opening the connections up front fails, or ``connect()`` is
         cancelled (e.g. by a startup timeout), the engines are disposed and
-        the error is raised, so a retry connects again.
+        the error is raised, so a retry connects again. A ``disconnect()``
+        meanwhile stops it: ``connect()`` then raises ``ConnectionError``.
         """
         # a second connect() while the first one opens the pool waits for it
         async with self._lock_for_running_loop():
             if self._engine is None:
+                # in a task of its own, which disconnect() cancels
+                creation = asyncio.ensure_future(self._create_engines())
+                self._creation = creation
                 try:
-                    await self._create_engines()
-                except BaseException:
+                    await creation
+                    if self._settings.force_rollback:
+                        # in the caller's task, whose queries join it
+                        self._global_transaction = Transaction(
+                            self, force_rollback=True
+                        )
+                        await self._global_transaction.__aenter__()
+                except BaseException as error:
                     await self._dispose_shielded(engines=self._forget_engines())
+                    current = asyncio.current_task()
+                    if creation.cancelled() and not (current and current.cancelling()):
+                        raise ConnectionError(
+                            "disconnect() stopped connect() while it opened the pool"
+                        ) from error
                     raise
+                finally:
+                    self._creation = None
 
     async def _create_engines(self) -> None:
         """Create the engines, open the pool up front and begin force_rollback."""
@@ -209,11 +227,6 @@ class DatabaseConnection:
                 cursor.close()
 
         await self._open_min_connections()
-
-        if settings.force_rollback:
-            assert self._global_transaction is None
-            self._global_transaction = Transaction(self, force_rollback=True)
-            await self._global_transaction.__aenter__()
 
     def _reset_returned_connection(
         self,
@@ -275,7 +288,10 @@ class DatabaseConnection:
         Disconnect from the database and dispose of the engine.
         In case of force_rollback, also roll back the global transaction.
         """
-        # waits for a connect() that is opening the pool
+        # stops a connect() that is opening the pool (it may wait for a
+        # connection that never answers), then waits for it to clean up
+        if self._creation is not None:
+            self._creation.cancel()
         async with self._lock_for_running_loop():
             if self._engine is not None:
                 try:
