@@ -41,6 +41,11 @@ class QuerysetProxy(Generic[T]):
     of through Models for m2m relations.
     """
 
+    # ``__getitem__`` slices, so without this a queryset would be iterable
+    # through the sequence protocol, endlessly: ``list(queryset)`` and
+    # ``x in queryset`` raise TypeError instead (rows are read with ``all()``)
+    __iter__ = None
+
     if TYPE_CHECKING:  # pragma no cover
         relation: "Relation"
 

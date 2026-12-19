@@ -83,6 +83,7 @@ A trailing operator name is always the operator, filter a field named like one
        * can be written as`album__name__icontains='mal'`
 *  **in** - sql ` column IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__in=['Malibu', 'Barclay']`
+       * or with a queryset, `album__in=Album.objects.filter(year=1990)`, see [subqueries](#subqueries)
 *  **isnull** - sql `column IS NULL` (and sql `column IS NOT NULL`) 
       * can be written as`album__name__isnull=True` (isnotnull `album__name__isnull=False`)
 *  **gt** - sql `column > <VALUE>` (greater than)
@@ -443,6 +444,66 @@ Keys are non-negative array indexes or strings without `"`, `\`, `{`, `}`, comma
 control characters, without surrounding whitespace and other than `null`, which the
 JSON path syntax of some database does not read literally. A JSON path is read
 only: it cannot be the target of `update()`, which writes whole columns.
+
+### Subqueries
+
+An `__in` filter takes a queryset, read as a subquery in the same statement.
+A foreign key is compared with the column it references, so the queryset is one of the related model:
+
+```python
+# WHERE tracks.album IN (SELECT albums_1.id FROM albums AS albums_1
+#                        WHERE albums_1.year = 1990)
+await Track.objects.filter(album__in=Album.objects.filter(year=1990)).all()
+```
+
+Any other field is compared with the primary key of the queryset's model, or with the one field `fields()` and `exclude_fields()` keep.
+It is the lazy form of `values_list("name", flatten=True)`, which runs its query when awaited:
+
+```python
+# WHERE tracks.name IN (SELECT albums_1.name FROM albums AS albums_1)
+await Track.objects.filter(name__in=Album.objects.fields("name")).all()
+```
+
+`ormar.Exists(queryset)` holds when the queryset finds a row.
+`ormar.OuterRef("field")` in the queryset's filters reads a field of the query around it, so the subquery is computed per row:
+
+```python
+from ormar import Exists, OuterRef
+
+# albums with a track longer than 300 seconds
+# WHERE EXISTS (SELECT tracks_1.id FROM tracks AS tracks_1
+#               WHERE tracks_1.album = albums.id AND tracks_1.length > 300)
+await Album.objects.filter(
+    Exists(Track.objects.filter(album=OuterRef("id"), length__gt=300))
+).all()
+
+# albums without tracks: NOT EXISTS
+await Album.objects.exclude(Exists(Track.objects.filter(album=OuterRef("id")))).all()
+await Album.objects.filter(~Exists(Track.objects.filter(album=OuterRef("id")))).all()
+
+# combined like other conditions, also in When()
+await Album.objects.filter(
+    ormar.or_(Exists(Track.objects.filter(album=OuterRef("id"))), year=1990)
+).all()
+```
+
+`OuterRef` names a field or a foreign key of the enclosing query's model, also of a related model (`OuterRef("band__name")`), which is joined there; `pk` names the primary key (`OuterRef("pk")`).
+A relation of an instance is a queryset too: `Exists(album.tracks.filter(length__gt=300))`.
+A subquery nested in a subquery reads the query one level up.
+Subqueries work in `filter()`, `exclude()`, `get()`, `count()`, `exists()`, `delete()`, the filters of `update()` and in `When()` conditions and aggregate filters of reads.
+
+Some limits keep the SQL portable:
+
+* the queryset's filters read related models through foreign keys only; for a reverse or many to many relation, nest another `Exists()`;
+* the queryset takes no `limit()` or `offset()`, and its ordering is not used;
+* a subquery selects one column, so a composite primary key is compared part by part;
+* `update()` values and upserts take no subqueries in their `When()` conditions; filter the updated rows instead.
+
+On MySQL a subquery reads the enclosing query's table from a derived table, as MySQL rejects a `delete()` or `update()` reading the table it writes (error 1093).
+MySQL merges it back into the query of a read, so reads pay nothing; a `delete()` or `update()` materializes it.
+
+`exclude(album__in=queryset)` is `NOT IN`: when the queryset selects a `NULL`, no row matches, as `x NOT IN (1, NULL)` is never true.
+Exclude the `NULL`s in the queryset, e.g. `Album.objects.filter(label__isnull=False).fields("label")`, or use `exclude(Exists(...))`.
 
 ### exclude
 

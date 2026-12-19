@@ -2,6 +2,10 @@
 
 ## 0.37.0
 
+### ✨ Features
+
+* Subqueries in filters: `__in` takes a queryset (`filter(author__in=Author.objects.filter(name__startswith="A"))`, `filter(title__in=Author.objects.fields("name"))`), and `ormar.Exists(queryset)` with `ormar.OuterRef("field")` filters by a correlated `EXISTS`, negated by `exclude()` or `~`; a relation of an instance (`author.books.filter(...)`) is taken as a queryset too. See [subqueries](queries/filter-and-sort.md#subqueries).
+
 ### ✨ Breaking changes
 
 * `iexact` filters compare `lower(column) = lower(<value>)` instead of `ILIKE` (`lower(column) LIKE lower(<value>)` on SQLite and MySQL), so an index on `lower(column)` serves them (PostgreSQL uses it). `%` and `_` match themselves without an `ESCAPE` clause, and a value holding a backslash now matches on PostgreSQL and MySQL. On MySQL `=` follows the column's collation where `LIKE` compared characters one by one: with the default collations `STRASSE` matches `straße`, and with `PAD SPACE` collations trailing spaces are ignored. `iexact=None` reads `IS NULL` like `exact`, and `iexact` works on integer and PostgreSQL native enum columns (it failed on `lower()` of them).
@@ -12,6 +16,7 @@
 * A filter on an `ormar.Enum` field takes a member's stored form, name or value, tried in that order, e.g. `filter(size=1)` or `filter(size__in=["SMALL", 2])`, and binds the member: a raw value found no rows on SQLite, failed on PostgreSQL (`operator does not exist`) and matched by the enum's index on MySQL.
 * A path naming no field, or going on after a field that is no relation, raises `QueryDefinitionError` naming the field: in filters (`filter(score__bogus=1)`, `filter(author__bogus=1)`, `filter(bogus__name=1)`) and in `order_by()`, `fields()` and `values()` paths, where it raised `AttributeError` or `KeyError`.
 * `__in` reads its values once: a generator found no rows. A value that is no list, e.g. `filter(name__in=None)`, raises `QueryDefinitionError` instead of `TypeError`.
+* A queryset given as a filter value, e.g. `filter(author__in=Author.objects.filter(...))`, hung forever: querysets were iterable through their slicing. `list(queryset)` and `x in queryset` now raise `TypeError`.
 
 ## 0.32.0
 

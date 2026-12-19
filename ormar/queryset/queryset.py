@@ -134,6 +134,11 @@ class QuerySet(Generic[T]):
     Main class to perform database queries, exposed on each model as objects attribute.
     """
 
+    # ``__getitem__`` slices, so without this a queryset would be iterable
+    # through the sequence protocol, endlessly: ``list(queryset)`` and
+    # ``x in queryset`` raise TypeError instead (rows are read with ``all()``)
+    __iter__ = None
+
     def __init__(  # noqa CFQ002
         self,
         model_cls: Optional[type["T"]] = None,

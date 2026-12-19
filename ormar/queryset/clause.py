@@ -14,11 +14,12 @@ from ormar.queryset.actions.filter_action import (
     KeyNullFilterAction,
     split_filter_key,
 )
+from ormar.queryset.expressions import ExpressionFilter, Subquery
+from ormar.relations.querysetproxy import QuerysetProxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import ForeignKeyField, Model
     from ormar.models.primary_key import PrimaryKey
-    from ormar.queryset.expressions import ExpressionFilter
     from ormar.queryset.templates import SlotBinder
 
 
@@ -199,6 +200,54 @@ class FilterGroup:
         return clause
 
 
+class Exists(FilterGroup):
+    """
+    Condition holding when a queryset finds a row, SQL ``EXISTS``, taken by
+    ``filter()``, ``exclude()`` and ``get()``, composed with ``ormar.and_()``,
+    ``ormar.or_()`` and ``~`` and usable as a ``When()`` condition. The
+    queryset's filters compare with fields of the enclosing query through
+    ``OuterRef``::
+
+        Author.objects.filter(
+            ormar.Exists(Book.objects.filter(author=ormar.OuterRef("id"), year=2020))
+        )
+        # -> WHERE EXISTS (SELECT books_1.id FROM books AS books_1
+        #                  WHERE books_1.author = authors.id
+        #                  AND books_1.year = :ormar_p0_s0_0)
+        Author.objects.exclude(ormar.Exists(...))  # NOT EXISTS
+    """
+
+    def __init__(self, queryset: Any) -> None:
+        """
+        :param queryset: the queryset whose rows are looked for (also of a
+            relation, ``author.books``); its filters
+            read related models through foreign keys only, it takes no limit
+            or offset
+        :type queryset: QuerySet
+        :raises QueryDefinitionError: if the argument is not a queryset
+        """
+        if isinstance(queryset, QuerysetProxy):
+            queryset = queryset.queryset
+        if not isinstance(queryset, ormar.QuerySet):
+            raise QueryDefinitionError(
+                f"Exists() takes a queryset, e.g. Model.objects.filter(...), got "
+                f"{type(queryset).__name__}"
+            )
+        super().__init__(
+            _expression_filters=[
+                ExpressionFilter(
+                    # any column will do, the first of the primary key
+                    lhs=Subquery(
+                        queryset=queryset,
+                        column=queryset.model.ormar_config.pk.column_aliases()[0],
+                    ),
+                    operator="exists",
+                    value=True,
+                )
+            ]
+        )
+
+
 def or_(*args: FilterGroup, **kwargs: Any) -> FilterGroup:
     """
     Construct or filter from nested groups and keyword arguments
@@ -350,6 +399,11 @@ def pk_filter_actions(
             )
         target = field.to
     key = target.ormar_config.pk
+    if key.is_composite and isinstance(value, ormar.QuerySet):
+        raise QueryDefinitionError(
+            f"{name} compares the composite primary key of {target.__name__} with "
+            f"a queryset: subqueries select one column, compare its parts"
+        )
     if key.is_composite and operator in ("", "exact"):
         key_value = key_parts_of(key=key, value=value)
         return [
@@ -428,9 +482,9 @@ def multi_column_filter_actions(
                 columns=relation_field.link.source_columns(),
             )
         ]
-    if operator not in ("exact", "in"):
+    if operator not in ("exact", "in") or isinstance(value, ormar.QuerySet):
         raise QueryDefinitionError(
-            f"Only =, __in and __isnull lookups are supported on "
+            f"Only =, __in and __isnull lookups with values are supported on "
             f"{'__'.join(path)}, a foreign key stored in several columns."
         )
     items = [value] if operator == "exact" else list(value)

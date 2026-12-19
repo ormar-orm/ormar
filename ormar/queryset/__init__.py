@@ -10,7 +10,7 @@ from ormar.queryset.actions import (
     random,
 )
 from ormar.queryset.annotations import annotations_of
-from ormar.queryset.clause import NullsOrdering, and_, or_
+from ormar.queryset.clause import Exists, NullsOrdering, and_, or_
 from ormar.queryset.expressions import (
     Avg,
     Case,
@@ -23,6 +23,7 @@ from ormar.queryset.expressions import (
     Least,
     Max,
     Min,
+    OuterRef,
     Random,
     Sum,
     When,
@@ -50,6 +51,7 @@ __all__ = [
     "Case",
     "Coalesce",
     "Count",
+    "Exists",
     "F",
     "Func",
     "Greatest",
@@ -57,6 +59,7 @@ __all__ = [
     "Least",
     "Max",
     "Min",
+    "OuterRef",
     "Random",
     "Sum",
     "When",
