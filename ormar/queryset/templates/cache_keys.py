@@ -33,6 +33,7 @@ def value_cache_key(action: "FilterAction") -> Any:
         filter(name=None)  # -> ("literal", None)  IS NULL
         filter(active=True)  # -> ("literal", True)  literal true
         filter(id__in=[1, 2])  # -> "in"               IN (expanding)
+        filter(id__range=(1, 2))  # -> ("range", int, int)
         filter(name="a")  # -> ("value", str)     = :ormar_p0
         filter(a__lt=F("b") + 1)  # -> ("expr", <shape>)  < b + :ormar_p0_0
 
@@ -50,8 +51,10 @@ def value_cache_key(action: "FilterAction") -> Any:
         return ("expr", expression_key(node=value))
     if action.operator == "isnull":
         return ("isnull", bool(value))
-    if action.operator == "in":
-        return "in"
+    if action.operator in ("in", "not_in"):
+        return action.operator
+    if action.operator == "range":
+        return ("range", *(type(item) for item in value))
     if not action.binds_slot():
         return ("literal", value)
     return ("value", type(value))
