@@ -117,3 +117,46 @@ async def test_failed_force_rollback_begin_leaves_nothing_open(
     async with database:
         assert database.get_transaction_connection() is not None
     assert database.get_transaction_connection() is None
+
+
+@pytest.mark.asyncio
+async def test_failed_force_rollback_end_disconnects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = DatabaseConnection(
+        ASYNC_DATABASE_URL, force_rollback=True, pool_size=POOL_SIZE
+    )
+    await database.connect()
+    engine = database.engine
+    transaction = database._global_transaction
+    assert transaction is not None
+    rollback = transaction.__aexit__
+
+    async def failing_rollback(*args: Any) -> None:
+        await rollback(*args)
+        raise ConnectionError("lost while rolling back")
+
+    monkeypatch.setattr(transaction, "__aexit__", failing_rollback)
+    with pytest.raises(ConnectionError, match="lost while rolling back"):
+        await database.disconnect()
+    assert not database.is_connected
+    assert pool_of(engine=engine).checkedin() == 0
+    async with database:
+        assert database.engine is not engine
+
+
+@pytest.mark.asyncio
+async def test_concurrent_connects_open_one_pool() -> None:
+    database = DatabaseConnection(ASYNC_DATABASE_URL, pool_size=POOL_SIZE)
+    engines = []
+
+    async def connect() -> None:
+        await database.connect()
+        engines.append(database.engine)
+
+    try:
+        await asyncio.gather(connect(), connect())
+        assert engines[0] is engines[1]
+        assert pool_of(engine=database.engine).checkedin() == POOL_SIZE
+    finally:
+        await database.disconnect()

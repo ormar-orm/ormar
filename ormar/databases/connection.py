@@ -11,6 +11,7 @@ from typing import (
     AsyncContextManager,
     AsyncGenerator,
     AsyncIterator,
+    List,
     Mapping,
     Optional,
     Set,
@@ -50,7 +51,8 @@ _transaction_connection: ContextVar[Optional[AsyncConnection]] = ContextVar(
 logger = logging.getLogger(__name__)
 
 # releases of transactions cancelled while waiting for their connection's
-# lock (see ``DatabaseConnection.finish_transaction``), referenced until done
+# lock (see ``DatabaseConnection.finish_transaction``) and disposals of
+# engines of a failed connect() or disconnect(), referenced until done
 PENDING_RELEASES: Set["asyncio.Future[None]"] = set()
 
 
@@ -126,6 +128,7 @@ class DatabaseConnection:
         )
 
         self._global_transaction: Optional[Transaction] = None
+        self._connect_lock = asyncio.Lock()
         self._native_execution = native_execution
         self.native_backend: Optional[NativeBackend] = None
 
@@ -138,12 +141,14 @@ class DatabaseConnection:
         cancelled (e.g. by a startup timeout), the engines are disposed and
         the error is raised, so a retry connects again.
         """
-        if self._engine is None:
-            try:
-                await self._create_engines()
-            except BaseException:
-                await asyncio.shield(self._drop_engines())
-                raise
+        # a second connect() while the first one opens the pool waits for it
+        async with self._connect_lock:
+            if self._engine is None:
+                try:
+                    await self._create_engines()
+                except BaseException:
+                    await self._dispose_shielded(engines=self._forget_engines())
+                    raise
 
     async def _create_engines(self) -> None:
         """Create the engines, open the pool up front and begin force_rollback."""
@@ -250,6 +255,8 @@ class DatabaseConnection:
                                 stack.enter_async_context(self._engine.connect())
                             )
                 except BaseExceptionGroup as failed:
+                    # a connection error, not the cancellation, when the
+                    # caller is cancelled while a connect fails (TaskGroup)
                     raise failed.exceptions[0] from None
 
     async def disconnect(self) -> None:
@@ -258,15 +265,20 @@ class DatabaseConnection:
         In case of force_rollback, also roll back the global transaction.
         """
         if self._engine is not None:
-            if self._force_rollback:
-                assert self._global_transaction is not None
-                await self._global_transaction.__aexit__()
-            await self._drop_engines()
+            try:
+                if self._force_rollback:
+                    assert self._global_transaction is not None
+                    await self._global_transaction.__aexit__()
+            finally:
+                # also when the rollback fails, so connect() starts over
+                await self._dispose_shielded(engines=self._forget_engines())
 
-    async def _drop_engines(self) -> None:
+    def _forget_engines(self) -> List[AsyncEngine]:
         """
-        Forget the engines, then dispose of them, so the database reads as
-        disconnected even when the disposal is interrupted.
+        Forget the engines, so the database reads as disconnected at once.
+
+        :return: the engines to dispose of
+        :rtype: List[AsyncEngine]
         """
         engines = [
             engine
@@ -278,8 +290,20 @@ class DatabaseConnection:
         self._autocommit_engine = None
         self._global_transaction = None
         self.native_backend = None
-        for engine in engines:
-            await engine.dispose()
+        return engines
+
+    async def _dispose_shielded(self, engines: List[AsyncEngine]) -> None:
+        """
+        Dispose of forgotten engines in a task a cancellation of the caller
+        does not stop, so their pooled connections are closed.
+
+        :param engines: engines to dispose of
+        :type engines: List[AsyncEngine]
+        """
+        disposal = asyncio.ensure_future(dispose_engines(engines=engines))
+        PENDING_RELEASES.add(disposal)
+        disposal.add_done_callback(PENDING_RELEASES.discard)
+        await asyncio.shield(disposal)
 
     @property
     def is_connected(self) -> bool:
@@ -719,6 +743,17 @@ class DatabaseConnection:
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Async context manager exit - disconnect from database."""
         await self.disconnect()
+
+
+async def dispose_engines(engines: List[AsyncEngine]) -> None:
+    """
+    Dispose of engines, closing their pooled connections.
+
+    :param engines: engines to dispose of
+    :type engines: List[AsyncEngine]
+    """
+    for engine in engines:
+        await engine.dispose()
 
 
 def build_native_backend(dialect: Dialect, enabled: bool) -> Optional[NativeBackend]:
