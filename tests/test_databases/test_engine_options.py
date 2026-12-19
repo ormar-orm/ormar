@@ -160,11 +160,24 @@ async def test_configure_native_execution() -> None:
         assert await select_one(database=database) == 1
 
 
-def test_configure_none_removes_an_option() -> None:
-    database = DatabaseConnection(POSTGRES, pool_size=3)
-    database.configure(pool_size=None)
+def test_configure_unset_removes_an_option() -> None:
+    database = DatabaseConnection(POSTGRES, pool_size=3, max_overflow=1)
+    database.configure(unset=["pool_size", "not_given"], max_overflow=2)
     assert "pool_size" not in database._options
     assert database._settings.engine_options["pool_size"] == 10
+    assert database._settings.engine_options["max_overflow"] == 2
+
+
+@pytest.mark.parametrize(
+    "option", ["pool_reset_on_return", "json_serializer", "isolation_level"]
+)
+def test_configure_none_is_a_value_as_in_the_constructor(option: str) -> None:
+    options: Dict[str, Any] = {option: None}
+    configured = DatabaseConnection(POSTGRES)
+    configured.configure(**options)
+    constructed = DatabaseConnection(POSTGRES, **options)
+    assert configured._settings == constructed._settings
+    assert option in configured._options
 
 
 def test_database_of_a_dialect_not_installed_is_created() -> None:

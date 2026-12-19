@@ -249,8 +249,9 @@ database = DatabaseConnection(DATABASE_URL, pool_size=20, max_overflow=10)
 When the `DatabaseConnection` is created before its options are known, e.g. at import
 because the models bind to it while each process sizes its own pool, set them with
 `configure()` before `connect()`. It takes the same options as the constructor and
-`native_execution`. Options given again replace the earlier values, and an option given
-as `None` is removed, so its default applies again:
+`native_execution`. Options given again replace the earlier values, and `None` is a value
+as in the constructor. Options named in `unset` are removed, so their defaults apply
+again, e.g. `database.configure(unset=["pool_size"])`:
 
 ```python
 database = DatabaseConnection(DATABASE_URL)

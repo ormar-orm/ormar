@@ -4,7 +4,7 @@
 
 ### 🆕 Features
 
-* `DatabaseConnection.configure(**options)` sets engine options before `connect()`, e.g. a pool size per process for a database created at import: `database.configure(pool_size=2, max_overflow=2)`. It takes the constructor's options and `native_execution`, removes an option given as `None`, and raises `RuntimeError` while connected. Options are read when `connect()` creates the engine, so `min_connections` now follows a `pool_size` set later. See [Database connection](models/index.md).
+* `DatabaseConnection.configure(**options)` sets engine options before `connect()`, e.g. a pool size per process for a database created at import: `database.configure(pool_size=2, max_overflow=2)`. It takes the constructor's options and `native_execution`, removes the options named in `unset=[...]`, and raises `RuntimeError` while connected. Options are read when `connect()` creates the engine, so `min_connections` now follows a `pool_size` set later. See [Database connection](models/index.md).
 
 ### 🐛 Fixes
 

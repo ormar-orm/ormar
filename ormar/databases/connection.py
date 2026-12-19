@@ -11,6 +11,7 @@ from typing import (
     AsyncContextManager,
     AsyncGenerator,
     AsyncIterator,
+    Iterable,
     List,
     Mapping,
     Optional,
@@ -98,7 +99,7 @@ class DatabaseConnection:
         self.native_backend: Optional[NativeBackend] = None
         self._settings = self._resolve_settings()
 
-    def configure(self, **options: Any) -> None:
+    def configure(self, *, unset: Iterable[str] = (), **options: Any) -> None:
         """
         Set options of the engine before ``connect()``, the same ones the
         constructor takes, e.g. when the instance is created at import and the
@@ -109,10 +110,14 @@ class DatabaseConnection:
             database.configure(pool_size=2, max_overflow=2)
             await database.connect()
 
-        Options given again replace the earlier values, and an option given
-        as ``None`` is removed, so its default applies again.
-        ``native_execution`` can be set here too.
+        Options given again replace the earlier values; ``None`` is a value,
+        as in the constructor (e.g. ``pool_reset_on_return=None``). Options
+        named in ``unset`` are removed first, so their defaults apply again::
 
+            database.configure(unset=["pool_size"], max_overflow=5)
+
+        :param unset: names of options to remove
+        :type unset: Iterable[str]
         :param options: engine and ormar options, as in the constructor, and
             ``native_execution``
         :type options: Any
@@ -123,14 +128,11 @@ class DatabaseConnection:
                 "configure() takes effect when the engine is created: call it "
                 "before connect(), or disconnect() first"
             )
-        native_execution = options.pop("native_execution", None)
-        if native_execution is not None:
-            self._native_execution = native_execution
-        for name, value in options.items():
-            if value is None:
-                self._options.pop(name, None)
-            else:
-                self._options[name] = value
+        if "native_execution" in options:
+            self._native_execution = options.pop("native_execution")
+        for name in unset:
+            self._options.pop(name, None)
+        self._options.update(options)
         self._settings = self._resolve_settings()
 
     def _resolve_settings(self) -> EngineSettings:
