@@ -2,6 +2,7 @@ import warnings
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     ForwardRef,
     Optional,
     Union,
@@ -9,7 +10,7 @@ from typing import (
 )
 from weakref import ProxyTypes
 
-from pydantic import field_serializer
+from pydantic import BaseModel, field_serializer
 from pydantic._internal._decorators import DecoratorInfos
 from pydantic.fields import FieldInfo
 from pydantic_core.core_schema import SerializerFunctionWrapHandler
@@ -18,6 +19,7 @@ import ormar
 from ormar import ForeignKey, ManyToMany
 from ormar.exceptions import ModelDefinitionError
 from ormar.fields import Through
+from ormar.fields.key_only import is_placeholder
 from ormar.fields.relation_kind import (
     REVERSE_FOREIGN_KEY,
     REVERSE_ONE_TO_ONE,
@@ -311,43 +313,135 @@ def serialized_relation_value(model: "Model", field_name: str, value: Any) -> An
     return value
 
 
-def add_field_serializer_for_reverse_relations(
-    to_model: type["Model"], related_name: str
-) -> None:
+def relation_serializer(field_name: str) -> Callable:
+    """
+    Build the wrap serializer of a relation field, used by pydantic-core
+    (``TypeAdapter``, a FastAPI ``response_model``), which reads the value
+    from the model's ``__dict__``.
+
+    :param field_name: name of the relation field
+    :type field_name: str
+    :return: wrap serializer of the field
+    :rtype: Callable
+    """
+
     def serialize(
-        self: "Model", children: list["Model"], handler: SerializerFunctionWrapHandler
+        self: "Model",
+        value: Any,
+        handler: SerializerFunctionWrapHandler,
     ) -> Any:
         """
-        Serialize a list of nodes, handling circular references
-        by excluding the children.
-
-        The value is resolved by ``serialized_relation_value`` first.
+        Serialize the value resolved by ``serialized_relation_value``: a weak
+        reference to a dropped parent gives the key-only parent the relation
+        restores (see ``Relation.get``). The placeholder of a required relation
+        of a key-only model is serialized as ``None``, as ``model_dump`` leaves
+        it out. Key-only related models are serialized as ``model_dump`` gives
+        them (see ``key_only_serialized``). A circular reference serializes the
+        related models by their keys.
         """
-        children = serialized_relation_value(
-            model=self, field_name=related_name, value=children
+        value = serialized_relation_value(
+            model=self, field_name=field_name, value=value
         )
+        if self.__pk_only__ and is_placeholder(model=value):
+            return None
+        value = key_only_serialized(model=self, field_name=field_name, value=value)
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings(
                     "ignore", message="Pydantic serializer warnings"
                 )
-                return handler(children)
-        except ValueError as exc:  # pragma: no cover
+                return handler(value)
+        except ValueError as exc:
             if not str(exc).startswith("Circular reference"):
                 raise exc
+            if isinstance(value, list):
+                return [reference_of(related=related) for related in value]
+            return reference_of(related=value)
 
-            if hasattr(children, "ormar_config"):
-                return cast("Model", children).reference_dict()
-            result = []
-            for child in children:
-                if not hasattr(child, "ormar_config"):
-                    continue
-                # If there is one circular ref dump all children as pk only
-                result.append(child.reference_dict())
-            return result
+    return serialize
 
+
+def reference_of(related: Any) -> Any:
+    """
+    :param related: a related model, or the key-only pydantic model a related
+        model holding only its key is passed as (see ``key_only_serialized``)
+    :type related: Any
+    :return: the values the model is referenced by (see ``reference_dict``),
+        other values as they are
+    :rtype: Any
+    """
+    if isinstance(related, ormar.Model):
+        return related.reference_dict()
+    return related
+
+
+def key_only_serialized(model: "Model", field_name: str, value: Any) -> Any:
+    """
+    Replace the related models in the value of a relation that hold only
+    their key with the key-only pydantic model of the relation
+    (``PkOnly<Target>``, see ``as_key_only``), so pydantic-core serializes
+    them by their key, as ``model_dump`` does. Such a model lacks the other
+    fields of its model, so pydantic would serialize it by inference, with
+    its back references.
+
+    :param model: model owning the relation
+    :type model: Model
+    :param field_name: name of the relation
+    :type field_name: str
+    :param value: related model, list of them or None
+    :type value: Any
+    :return: the value with key-only models replaced
+    :rtype: Any
+    """
+    if isinstance(value, list):
+        for related in value:
+            if getattr(related, "__pk_only__", False):
+                key_only = model.ormar_config.model_fields[field_name].to_key_only
+                return [
+                    as_key_only(related=related, key_only=key_only) for related in value
+                ]
+        return value
+    if not getattr(value, "__pk_only__", False):
+        return value
+    key_only = model.ormar_config.model_fields[field_name].to_key_only
+    return as_key_only(related=value, key_only=key_only)
+
+
+def as_key_only(related: Any, key_only: type[BaseModel]) -> Any:
+    """
+    :param related: related model, or a weak proxy to one
+    :type related: Any
+    :param key_only: key-only pydantic model of the relation
+    :type key_only: type[BaseModel]
+    :return: ``key_only`` with the key of a key-only model holding no own
+        field but its key, else the related model
+    :rtype: Any
+    """
+    if not related.__pk_only__:
+        return related
+    key_fields = key_only.model_fields.keys()
+    held = related.__dict__.keys() & related.extract_db_own_fields()
+    if not held - related.extract_through_names() <= key_fields:
+        return related
+    values = {}
+    for name in key_fields:
+        value = getattr(related, name)
+        if getattr(value, "__pk_only__", False):
+            # a key field that is itself a key-only related model (a primary
+            # key made of a foreign key) is given as its own key-only model
+            value = as_key_only(
+                related=value,
+                key_only=related.ormar_config.model_fields[name].to_key_only,
+            )
+        values[name] = value
+    return key_only.model_construct(**values)
+
+
+def add_field_serializer_for_reverse_relations(
+    to_model: type["Model"], related_name: str
+) -> None:
     decorator = field_serializer(related_name, mode="wrap", check_fields=False)(
-        serialize
+        relation_serializer(field_name=related_name)
     )
     setattr(to_model, f"serialize_{related_name}", decorator)
     # DecoratorInfos.build will overwrite __pydantic_decorators__ on to_model,

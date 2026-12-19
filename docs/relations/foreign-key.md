@@ -100,6 +100,15 @@ Once the department is freed, only its key is kept: `{"id": 2, "department": {"i
 
 A required relation of a pk-only model that was not given holds a placeholder keyed with `-1`. The placeholder is left out of `model_dump()`, `model_dump_json()` and pickling, and is `null` in `TypeAdapter` and a FastAPI `response_model`.
 
+A related model holding only its key is serialized by `TypeAdapter` and a FastAPI `response_model` as `model_dump()` shows it: by its key, without its own relations.
+
+```python
+department.model_dump()
+# {"id": 1, "name": "Science", "courses": [{"id": 2}]}
+TypeAdapter(Department).dump_python(department)
+# {"id": 1, "name": "Science", "courses": [{"id": 2}]}
+```
+
 ### Skipping reverse relation
 
 If you are sure you don't want the reverse relation you can use `skip_reverse=True`

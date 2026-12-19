@@ -66,22 +66,14 @@ async def get_book_with_author_by_id(book_id: int):
 
 @pytest.mark.asyncio
 async def test_related_with_defaults(sample_data):
+    # a key-only related model is dumped with its key only, without defaults
+    # of its other fields and without its back references
     transport = ASGITransport(app=app)
     client = AsyncClient(transport=transport, base_url="http://testserver")
     async with client as client, LifespanManager(app):
         response = await client.get("/books/1")
         assert response.json() == {
-            "author": {
-                "books": [
-                    {
-                        "author": {"id": 1},
-                        "id": 1,
-                        "title": "Bug caused by default value",
-                        "year": 2021,
-                    }
-                ],
-                "id": 1,
-            },
+            "author": {"id": 1},
             "id": 1,
             "title": "Bug caused by default value",
             "year": 2021,
@@ -92,31 +84,18 @@ async def test_related_with_defaults(sample_data):
             "author": {
                 "books": [
                     {
-                        "author": {"id": 1},
+                        "author": {
+                            "country": {"id": 1},
+                            "id": 1,
+                            "name": "bug",
+                            "rating": 5,
+                        },
                         "id": 1,
                         "title": "Bug caused by default value",
                         "year": 2021,
                     }
                 ],
-                "country": {
-                    "authors": [
-                        {
-                            "books": [
-                                {
-                                    "author": {"id": 1},
-                                    "id": 1,
-                                    "title": "Bug caused by default value",
-                                    "year": 2021,
-                                }
-                            ],
-                            "country": {"id": 1},
-                            "id": 1,
-                            "name": "bug",
-                            "rating": 5,
-                        }
-                    ],
-                    "id": 1,
-                },
+                "country": {"id": 1},
                 "id": 1,
                 "name": "bug",
                 "rating": 5,
