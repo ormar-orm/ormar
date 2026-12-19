@@ -33,17 +33,20 @@ class HandAddition(NamedTuple):
 
 
 class HandAction(Enum):
-    """What ``save_related()`` does with one edit made to a list by hand."""
+    """
+    What ``save_related()`` does with one edit made to a list by hand:
 
-    # nothing: the edit is overtaken, e.g. the child moved since
+    *  KEEP = nothing, the edit is overtaken, e.g. the child moved since
+    *  UNLINK = unlink the stored child in the database and in memory
+    *  UNLINK_IN_MEMORY = unlink a child that has no database row in memory only
+    *  UNLINK_BY_KEY = unlink the row of a dropped child by its key
+    *  LINK = link the child put into the list
+    """
+
     KEEP = "keep"
-    # unlink the stored child in the database and in memory
     UNLINK = "unlink"
-    # unlink a child that has no database row in memory only
     UNLINK_IN_MEMORY = "unlink_in_memory"
-    # unlink the row of a dropped child by its key
     UNLINK_BY_KEY = "unlink_by_key"
-    # link the child put into the list
     LINK = "link"
 
 
@@ -51,16 +54,18 @@ class PlannedHandEdit(NamedTuple):
     """
     What ``save_related()`` does with one edit made to a list by hand,
     decided before it writes anything.
+
+    :ivar key: key of the edit in the record
+    :ivar action: what is done with the edit
+    :ivar entry: entry of the model, as the record holds it
+    :ivar pk: database key of a dropped model, for ``UNLINK_BY_KEY``
+    :ivar added: whether the model was put into the list, not removed from it
     """
 
-    # key of the edit in the record
     key: int
     action: HandAction
-    # entry of the model, as the record holds it
     entry: Any
-    # database key of a dropped model, for ``UNLINK_BY_KEY``
     pk: Any
-    # whether the model was put into the list, not removed from it
     added: bool
 
 
