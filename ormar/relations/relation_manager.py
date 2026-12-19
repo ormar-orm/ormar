@@ -15,7 +15,7 @@ class RelationsManager:
     """
 
     # keys of the owner stored by the children referring to it weakly, one per
-    # foreign key (see ``parent_key``); a class default, so a model no child
+    # foreign key (see ``key_cell``); a class default, so a model no child
     # refers to weakly does not store it
     _parent_keys: Optional[dict["ForeignKeyField", ParentKey]] = None
 
@@ -127,7 +127,7 @@ class RelationsManager:
         if relation is not None:
             relation.unlink(child=child)
 
-    def parent_key(self, field: "ForeignKeyField") -> ParentKey:
+    def key_cell(self, field: "ForeignKeyField") -> ParentKey:
         """
         :param field: foreign key of a child referring to the owner weakly
         :type field: ForeignKeyField
