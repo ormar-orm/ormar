@@ -2,8 +2,13 @@
 
 ## 0.34.0
 
+### 🆕 Features
+
+* `DatabaseConnection.configure(**options)` sets engine options before `connect()`, e.g. a pool size per process for a database created at import: `database.configure(pool_size=2, connect_args={"timeout": 5})`. It takes the constructor's options and raises `RuntimeError` while connected. Options are read when `connect()` creates the engine, so `min_connections` now follows a `pool_size` set later. See [Database connection](models/index.md).
+
 ### 🐛 Fixes
 
+* Pools without a size work: `poolclass=NullPool`, `poolclass=StaticPool`, a `pool=` instance and SQLite `:memory:` URLs (which use a `StaticPool`) failed to connect with `TypeError: Invalid argument(s) 'pool_size','max_overflow'`, as ormar always added its pool size defaults. They now get no pool size, open nothing up front and `iterate()` reads on the main engine; `min_connections` and `iterate_pool_size` do not apply to them.
 * A `connect()` that failed or was cancelled while it opened the pool, e.g. by a startup timeout while the server did not answer one connection, left the database half connected: `is_connected` was `True`, a retry did nothing, `force_rollback` had no transaction, so writes were committed, and `disconnect()` raised `AssertionError`. When one connection failed, the others it had opened stayed checked out until the garbage collector closed them. Now the database stays disconnected, every connection the attempt opened is closed and the first error is raised, so a retry connects. See [Database connection](models/index.md) for a shorter connect timeout.
 
 ## 0.32.0
@@ -738,7 +743,7 @@ Highlights:
 
     Models reached through a many-to-many relation stay separate per parent, so each keeps its own through model, and the same model on two different relations (e.g. `author` and `editor`) stays two instances. Serialized results (`model_dump()`, FastAPI responses) are unchanged. If you relied on per-row copies, take an independent one with `model_copy()` before changing it. [#1851](https://github.com/ormar-orm/ormar/pull/1851)
 
-### ✨ Features
+### 🆕 Features
 
 * `DatabaseConnection.connect()` opens the whole connection pool up front, so the first concurrent queries after startup don't pay for opening connections (about 30 ms each on a local PostgreSQL). `min_connections=N` opens up to `N` instead (at most `pool_size`), and `min_connections=0` keeps the lazy pool. As a result `connect()` now raises when the database is unreachable, instead of the first query; pass `min_connections=0` to keep connecting lazily, e.g. when the application can start before its database. Listeners for SQLAlchemy's `connect` event (pragmas, session settings) added to the engine after `connect()` miss the connections opened up front, so register them on the pool class beforehand or pass `min_connections=0`.
 * `asyncmy` is now the recommended MySQL driver (`mysql+asyncmy://...`) and `pip install ormar[mysql]` installs it alongside `aiomysql` and `pymysql`. On MySQL it is ~1.2× faster overall and up to 2.5× faster when fetching larger result sets than `aiomysql`, which stays supported, so existing `mysql+aiomysql://` URLs keep working.
@@ -789,7 +794,7 @@ Highlights:
 
 ## 0.26.0
 
-### ✨ Features
+### 🆕 Features
 
 * Add `OrmarConfig(comment=...)` to attach a SQL `COMMENT ON TABLE` value to a model — forwarded to the underlying SQLAlchemy `Table` and emitted by `metadata.create_all()` on dialects that support table comments (PostgreSQL, MySQL; SQLite ignores it). [#1240](https://github.com/collerek/ormar/issues/1240)
 
@@ -809,7 +814,7 @@ Highlights:
 
 A broad performance pass across model construction, row hydration, relation resolution, alias lookups, and result merging — combining per-class caching, lazy initialization of relation machinery, and porting the hottest helpers to Rust via the new required [`ormar-utils`](https://pypi.org/project/ormar-utils/) dependency. End-to-end speedups vs 0.24.0 range from ~12 % on `select_related`, through ~30 % on `iterate` and `first`, to ~60 - 80 % on initialization of models, and up to x2.5 speedup in getting `all`.
 
-### ✨ Features
+### 🆕 Features
 
 * Add `flatten_fields()` queryset method and `model_dump(flatten_fields=...)` / `model_dump(flatten_all=True)` arguments to render related models as their primary key value instead of nested dicts — see [docs](./queries/select-columns.md#flatten_fields) [#1641](https://github.com/collerek/ormar/pull/1641)
 
@@ -848,7 +853,7 @@ A broad performance pass across model construction, row hydration, relation reso
 
 ## 0.24.0
 
-### ✨ Features
+### 🆕 Features
 
 * Add `on_update` option to fields to customize SQL `ON UPDATE` behavior - thanks @vvanglro [#1273](https://github.com/collerek/ormar/pull/1273)
 * Allow overriding auto-generated foreign key constraint names via `fk_name` parameter on `ormar.ForeignKey`, useful when the generated name exceeds the database's identifier length limit - thanks @nikelborm [#849](https://github.com/collerek/ormar/pull/849)
@@ -974,7 +979,7 @@ A broad performance pass across model construction, row hydration, relation reso
     metadata.create_all(sync_engine)
     ```
 
-### ✨ Features
+### 🆕 Features
 
 * **Improved transaction handling**
 
@@ -1056,7 +1061,7 @@ A broad performance pass across model construction, row hydration, relation reso
 * Fix saving related with pk only models [#812](https://github.com/collerek/ormar/issues/812)
 * Fix adding the same relation multiple times corrupting relation cache [#1335](https://github.com/collerek/ormar/issues/1335)
 
-### ✨ Features
+### 🆕 Features
 
 * Allow adding indexed on foreign keys by @cmflynn [#1276](https://github.com/collerek/ormar/pull/1276)
 
@@ -1853,7 +1858,7 @@ You are advised to update to version of pydantic that was patched. In 0.10.9 orm
 
 ## 0.10.3
 
-### ✨ Features
+### 🆕 Features
 
 * `ForeignKey` and `ManyToMany` now support `skip_reverse: bool = False` flag [#118](https://github.com/collerek/ormar/issues/118). If you set `skip_reverse` flag internally the field is still registered on the other side of the relationship so you can:
   * `filter` by related models fields from reverse model
@@ -1943,7 +1948,7 @@ You are advised to update to version of pydantic that was patched. In 0.10.9 orm
 
 ## 0.10.2
 
-### ✨ Features
+### 🆕 Features
 
 * `Model.save_related(follow=False)` now accept also two additional arguments: `Model.save_related(follow=False, save_all=False, exclude=None)`.
   * `save_all:bool` -> By default (so with `save_all=False`) `ormar` only upserts models that are not saved (so new or updated ones), with `save_all=True` all related models are saved, regardless of `saved` status, which might be useful if updated models comes from api call, so are not changed in the backend.

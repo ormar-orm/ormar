@@ -246,6 +246,33 @@ database = DatabaseConnection(DATABASE_URL, pool_size=20, max_overflow=10)
     to run concurrently in one process, keeping the total across all processes below
     your database's connection limit (`max_connections` in PostgreSQL).
 
+When the `DatabaseConnection` is created before its options are known, e.g. at import
+because the models bind to it while each process sizes its own pool, set them with
+`configure()` before `connect()`. It takes the same options as the constructor, and
+options given again replace the earlier values:
+
+```python
+database = DatabaseConnection(DATABASE_URL)
+
+async def startup():
+    database.configure(pool_size=2, max_overflow=2, connect_args={"timeout": 5})
+    await database.connect()
+```
+
+`configure()` raises `RuntimeError` while the database is connected, as the options
+are read when the engine is created.
+
+A pool without a size takes no `pool_size`: `poolclass=NullPool` (a new connection
+per checkout, e.g. behind PgBouncer), `poolclass=StaticPool`, a `pool` instance of your
+own, and the `StaticPool` SQLAlchemy uses for SQLite `:memory:` URLs. ormar then adds
+no pool size, opens nothing up front and `iterate()` reads on the main engine:
+
+```python
+from sqlalchemy.pool import NullPool
+
+database = DatabaseConnection(DATABASE_URL, poolclass=NullPool)
+```
+
 `connect()` opens the whole pool up front, so the first concurrent requests after
 startup don't wait for new connections. Pass `min_connections` to open fewer (at
 most `pool_size` are opened), or `min_connections=0` to open connections lazily,
