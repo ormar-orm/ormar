@@ -375,51 +375,50 @@ class Query:
             ),
             annotation_names=request.annotation_names,
         )
-        returned_labels = [label for label, _ in column_map.names]
-        key_labels = [
-            label for action in self.shape.group_by for label in action.result_labels()
-        ]
-        hidden = {
-            label
-            for action in self.shape.group_by
-            if action.query_str in request.hidden_paths
-            for label in action.result_labels()
-        }
+        inner_labels = list(dict.fromkeys(label for label, _ in column_map.names))
+        outer_labels = inner_labels
         if self.shape.grouped:
-            grouped = {*key_labels, *self.annotations}
-            returned_labels = [label for label in returned_labels if label in grouped]
-        returned = [label for label in returned_labels if label not in hidden]
-        labels = dict.fromkeys(returned_labels)
-        if self.shape.grouped:
-            labels.update(dict.fromkeys([*key_labels, *self.annotations]))
+            returned = {
+                *request.annotation_names,
+                *(
+                    label
+                    for action in self.shape.group_by
+                    if action.query_str in request.group_paths
+                    for label in action.result_labels()
+                ),
+            }
+            outer_labels = [label for label in inner_labels if label in returned]
+            key_labels = [
+                *(
+                    label
+                    for action in self.shape.group_by
+                    for label in action.result_labels()
+                ),
+                *self.shape.group_annotations,
+            ]
+            inner_labels = list(dict.fromkeys([*key_labels, *self.annotations]))
         rules = self.model_cls.ormar_config.database.rules
         by_label = {
             column.key: rules.comparable_column(column=column) for column in columns
         }
-        inner = sqlalchemy.sql.select(*(by_label[label] for label in labels))
+        inner = sqlalchemy.sql.select(*(by_label[label] for label in inner_labels))
         inner = self._apply_row_filters(
             inner.select_from(cast("FromClauseRole", self.select_from))
         )
-        quote = self.model_cls.ormar_config.database.dialect.identifier_preparer.quote
         if self.shape.grouped:
-            inner = inner.group_by(
-                *(by_label[label] for label in key_labels),
-                *(
-                    sqlalchemy.literal_column(text=quote(name))
-                    for name in self.shape.group_annotations
-                ),
-            )
+            inner = inner.group_by(*(by_label[label] for label in key_labels))
         if self.shape.distinct:
             inner = inner.distinct()
         derived = inner.subquery(name="ormar_values")
-        expr = sqlalchemy.sql.select(
-            *(derived.c[label] for label in dict.fromkeys(returned))
-        )
+        expr = sqlalchemy.sql.select(*(derived.c[label] for label in outer_labels))
         for condition in self.shape.having:
             expr = expr.where(condition.clause(column=derived.c[condition.label]))
+        quote = self.model_cls.ormar_config.database.dialect.identifier_preparer.quote
         source = quote("ormar_values")
         for order in self.order_columns or []:
-            missing = [label for label in order.result_labels() if label not in labels]
+            missing = [
+                label for label in order.result_labels() if label not in inner_labels
+            ]
             if missing:
                 raise QueryDefinitionError(
                     f"distinct() values and groups are ordered by the fields and "

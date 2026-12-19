@@ -36,7 +36,10 @@ class Book(ormar.Model):
     title: str = ormar.String(max_length=20)
     year: int = ormar.Integer()
     price: Optional[int] = ormar.Integer(nullable=True)
-    author: Optional[Author] = ormar.ForeignKey(Author, related_name="books")
+    extra: Optional[dict] = ormar.JSON(nullable=True)
+    author: Optional[Author] = ormar.ForeignKey(
+        Author, nullable=True, related_name="books"
+    )
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -59,7 +62,7 @@ async def library():
                 ("c1", 1991, 5, cid),
             ):
                 await Book.objects.create(
-                    title=title, year=year, price=price, author=author
+                    title=title, year=year, price=price, author=author, extra={"y": 1}
                 )
             yield ann
 
@@ -346,6 +349,23 @@ async def test_group_by_rejects(library, read: Any) -> None:
         pytest.param(
             lambda: per_author().having(title=1), "neither", id="having_unknown_name"
         ),
+        pytest.param(
+            lambda: per_author().having(books__contains=1),
+            "is not one of",
+            id="having_operator",
+        ),
+        pytest.param(
+            lambda: Book.objects.group_by("author").group_by("year"),
+            "once per queryset",
+            id="group_by_twice",
+        ),
+        pytest.param(
+            lambda: Book.objects.group_by("author").annotate(
+                recent=Case(When(year__gt=2000, then=Count("id")), default=0)
+            ),
+            "outside of an aggregate",
+            id="ungrouped_field_in_condition",
+        ),
     ],
 )
 def test_group_by_definition_errors(build: Any, message: str) -> None:
@@ -374,3 +394,44 @@ async def test_group_by_prefetch_queryset_raises(library) -> None:
         await Author.objects.prefetch_related(
             ormar.Prefetch("books", queryset=Book.objects.group_by("year"))
         ).all()
+
+
+@pytest.mark.asyncio
+async def test_group_by_annotation_named_like_a_joined_column(library) -> None:
+    rows = await (
+        Book.objects.annotate(fee=F("price") + 0)
+        .group_by("fee")
+        .annotate(fees=Sum("author__fee"))
+        .having(fee__isnull=False)
+        .order_by("fee")
+        .values_list(["fee", "fees"])
+    )
+    assert rows == [(5, 30), (10, 10), (15, 20), (30, 10)]
+
+
+@pytest.mark.asyncio
+async def test_group_by_json_field(library) -> None:
+    rows = await (
+        Book.objects.group_by("extra").annotate(books=Count("id")).values_list()
+    )
+    assert rows == [({"y": 1}, 5)]
+
+
+@pytest.mark.asyncio
+async def test_having_compares_like_filter(library) -> None:
+    ann = library
+    await Book.objects.create(title="n1", year=1991, author=None)
+    per_author_id = Book.objects.group_by("author").annotate(books=Count("id"))
+    assert await per_author_id.having(author=None).values_list("books") == [(1,)]
+    assert await per_author_id.having(author=ann).values_list("books") == [(2,)]
+    assert await per_author_id.having(author__in=[ann]).values_list("books") == [(2,)]
+    assert await per_author_id.having(author__ne=None).count() == 3
+
+
+def test_having_none_changes_the_statement_cache_key() -> None:
+    grouped = Book.objects.group_by("author").annotate(books=Count("id"))
+    keys = {
+        queryset.select_cache_key(variant=(), limit=None, offset=None, order_bys=None)
+        for queryset in (grouped.having(author=None), grouped.having(author=1))
+    }
+    assert len(keys) == 2
