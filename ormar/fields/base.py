@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, Union, get_origin, ove
 
 import sqlalchemy
 from pydantic.fields import FieldInfo, _Unset
+from sqlalchemy.sql.naming import conv
 
 import ormar  # noqa I101
 from ormar import ModelDefinitionError
@@ -371,7 +372,7 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         return [
             sqlalchemy.CheckConstraint(
                 column.in_(self.literal_values),
-                name=f"ck_{table_name}_{self.get_alias()}_in",
+                name=conv(f"ck_{table_name}_{self.get_alias()}_in"),
             )
         ]
 

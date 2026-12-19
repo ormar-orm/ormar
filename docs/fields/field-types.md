@@ -53,7 +53,8 @@ Account(mode="guest")  # ValidationError
   ignored, as any other annotation.
 * An explicit `overwrite_pydantic_type` wins over the annotation and adds no `CHECK`; an encrypted
   field validates the values but gets no `CHECK`.
-* The `CHECK` is named `ck_<table>_<column>_in`.
+* The `CHECK` is named `ck_<table>_<column>_in`. The name is final: a `ck` naming convention does
+  not reformat it, and a name longer than the database's identifier limit is truncated with a hash.
 * Type checkers accept the `Literal` annotation: `String`, `Text` and the integer fields are typed
   to return the annotated type.
 
