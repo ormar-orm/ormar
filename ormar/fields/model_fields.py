@@ -9,6 +9,7 @@ import pydantic
 import sqlalchemy
 from sqlalchemy.dialects import mysql
 from sqlalchemy.sql.base import SchemaEventTarget
+from sqlalchemy.sql.naming import conv
 
 import ormar  # noqa I101
 from ormar import ModelDefinitionError  # noqa I101
@@ -282,7 +283,7 @@ class IntegerField(BaseField):
             return constraints
         check = sqlalchemy.CheckConstraint(
             sqlalchemy.column(self.get_alias()) >= 0,
-            name=f"ck_{table_name}_{self.get_alias()}_unsigned",
+            name=conv(f"ck_{table_name}_{self.get_alias()}_unsigned"),
         )
         return [*constraints, check.ddl_if(callable_=creates_unsigned_check)]
 
@@ -799,7 +800,7 @@ class IntegerEnum(sqlalchemy.types.TypeDecorator, SchemaEventTarget):
         values = [int(member) for member in self.enum_class]
         table.append_constraint(
             sqlalchemy.CheckConstraint(
-                column.in_(values), name=f"ck_{table.name}_{column.name}_in"
+                column.in_(values), name=conv(f"ck_{table.name}_{column.name}_in")
             )
         )
 

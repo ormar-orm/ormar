@@ -206,11 +206,31 @@ def test_checks_are_named_with_a_naming_convention():
         for constraint in Named.ormar_config.table.constraints
         if isinstance(constraint, sqlalchemy.CheckConstraint)
     )
-    assert names == [
-        "ck_named_ck_named_count_unsigned",
-        "ck_named_ck_named_level_in",
-        "ck_named_ck_named_mode_in",
-    ]
+    assert names == ["ck_named_count_unsigned", "ck_named_level_in", "ck_named_mode_in"]
+
+
+class Long(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        metadata=sqlalchemy.MetaData(),
+        tablename="organization_memberships_history_archive",
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+    notification_preference_level_value: Literal[1, 2] = ormar.Integer(unsigned=True)
+
+
+@pytest.mark.parametrize(
+    "dialect, limit",
+    [(sqlite.dialect(), None), (postgresql.dialect(), 63), (mysql.dialect(), 64)],
+)
+def test_long_check_names_are_truncated_to_the_identifier_limit(dialect, limit):
+    ddl = str(CreateTable(Long.ormar_config.table).compile(dialect=dialect))
+    names = [line.split()[1] for line in ddl.splitlines() if "CONSTRAINT" in line]
+    assert len(names) == (1 if dialect.name == "mysql" else 2)
+    assert len(set(names)) == len(names)
+    assert all(name.startswith("ck_organization_memberships") for name in names)
+    if limit is not None:
+        assert all(len(name) <= limit for name in names)
 
 
 def test_checks_are_named_after_the_table_and_column():
