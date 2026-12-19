@@ -1,4 +1,5 @@
 import datetime
+import time
 from typing import Optional
 
 import pytest
@@ -30,6 +31,7 @@ class Event(ormar.Model):
     day: Optional[datetime.date] = ormar.Date(nullable=True)
     starts: Optional[datetime.datetime] = ormar.DateTime(nullable=True)
     doors: Optional[datetime.time] = ormar.Time(nullable=True)
+    stamp: Optional[datetime.datetime] = ormar.DateTime(nullable=True, timezone=True)
     score: int = ormar.Integer(default=0, nullable=False)
     venue: Optional[Venue] = ormar.ForeignKey(Venue)
 
@@ -248,3 +250,61 @@ async def test_year_and_date_compare_the_bare_column(events, kwargs, sql, params
     template = Event.objects.filter(**kwargs).build_select_template()
     assert sql in str(template.statement)
     assert template.params == params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"day__year": 9999},
+        {"day__year": 0},
+        {"day__year__lte": 9999},
+        {"starts__date": datetime.date(9999, 12, 31)},
+        {"starts__date": "2021-12-31"},
+        {"day__year": 2024.5},
+    ],
+)
+async def test_values_without_bounds_use_the_function_form(events, kwargs):
+    template = Event.objects.filter(**kwargs).build_select_template()
+    assert " < " not in str(template.statement)
+    assert (
+        "EXTRACT" in str(template.statement).upper()
+        or "CAST" in str(template.statement).upper()
+    )
+
+
+@pytest.mark.asyncio
+async def test_bounds_and_function_form_get_their_own_statements(events):
+    template_cache_for(model_cls=Event).clear()
+    bounded = Event.objects.filter(day__year=2020).build_select_template()
+    unbounded = Event.objects.filter(day__year=9999).build_select_template()
+    assert bounded.statement is not unbounded.statement
+    assert await names(queryset=Event.objects.filter(day__year=9999)) == []
+
+
+@pytest.mark.asyncio
+async def test_year_of_an_aware_timestamp_ignores_the_client_time_zone(
+    events, monkeypatch
+):
+    utc = datetime.timezone.utc
+    await Event.objects.create(
+        name="eve", stamp=datetime.datetime(2023, 12, 31, 23, 30, tzinfo=utc)
+    )
+    await Event.objects.create(
+        name="dawn", stamp=datetime.datetime(2024, 1, 1, 0, 30, tzinfo=utc)
+    )
+    expected = await names(queryset=Event.objects.filter(stamp__year__in=[2024]))
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    try:
+        assert await names(queryset=Event.objects.filter(stamp__year=2024)) == (
+            expected
+        )
+        assert await names(
+            queryset=Event.objects.filter(stamp__date=datetime.date(2024, 1, 1))
+        ) == await names(
+            queryset=Event.objects.filter(stamp__date__in=[datetime.date(2024, 1, 1)])
+        )
+    finally:
+        monkeypatch.delenv("TZ")
+        time.tzset()

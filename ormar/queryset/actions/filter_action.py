@@ -651,6 +651,48 @@ def split_filter_key(key: str) -> tuple[str, list[str]]:
     return parts[-1], parts[:-1]
 
 
+def day_bounds(
+    value: Any, date_part: str, field_type: type
+) -> Optional[tuple[Any, Any]]:
+    """
+    Return the first day of a ``year`` (or the day of a ``date``) and the
+    first day after it, as datetimes at midnight for a datetime field::
+
+        day_bounds(value=2020, date_part="year", field_type=date)
+        # -> (date(2020, 1, 1), date(2021, 1, 1))
+
+    :param value: compared year or date
+    :type value: Any
+    :param date_part: ``year`` or ``date``
+    :type date_part: str
+    :param field_type: python type of the field
+    :type field_type: type
+    :return: the bounds, None for a value that has none (no int or date, or
+        a year or day at the end of the calendar), compared by the function
+        form instead
+    :rtype: Optional[tuple[Any, Any]]
+    """
+    try:
+        if date_part == "year":
+            if isinstance(value, bool) or not isinstance(value, (int, str)):
+                return None
+            start = datetime.date(int(value), 1, 1)
+            end = datetime.date(int(value) + 1, 1, 1)
+        else:
+            if not isinstance(value, datetime.date):
+                return None
+            start = value.date() if isinstance(value, datetime.datetime) else value
+            end = start + datetime.timedelta(days=1)
+    except (ValueError, OverflowError):
+        return None
+    if field_type is datetime.datetime:
+        return (
+            datetime.datetime.combine(start, datetime.time.min),
+            datetime.datetime.combine(end, datetime.time.min),
+        )
+    return start, end
+
+
 class FilterAction(QueryAction):
     """
     Represents a single WHERE predicate on a queryset.
@@ -980,6 +1022,9 @@ class FilterAction(QueryAction):
         :return: hashable key of the filtered side
         :rtype: tuple[Any, ...]
         """
+        if self.date_part in BOUNDED_PART_OPERATORS:
+            # bounds of the column or the function form, by the value
+            return (self.query_str, self.table_prefix, self.range_ends() is None)
         return (self.query_str, self.table_prefix)
 
     def slot_params(self, slot: str) -> dict[str, Any]:
@@ -1033,20 +1078,14 @@ class FilterAction(QueryAction):
         value = self.bound_value()
         if isinstance(value, Expression):
             return None
-        field_type = cast("BaseField", self.filtered_field()).__type__
-        if self.date_part == "year":
-            start, end = (
-                datetime.date(int(value), 1, 1),
-                datetime.date(int(value) + 1, 1, 1),
-            )
-        else:
-            start = value.date() if isinstance(value, datetime.datetime) else value
-            end = start + datetime.timedelta(days=1)
-        if field_type is datetime.datetime:
-            start, end = (
-                datetime.datetime.combine(start, datetime.time.min),
-                datetime.datetime.combine(end, datetime.time.min),
-            )
+        bounds = day_bounds(
+            value=value,
+            date_part=cast(str, self.date_part),
+            field_type=cast("BaseField", self.filtered_field()).__type__,
+        )
+        if bounds is None:
+            return None
+        start, end = bounds
         return {
             "exact": (start, end),
             "gt": (end, None),
@@ -1125,7 +1164,13 @@ class FilterAction(QueryAction):
         lower, upper = range_binds(
             key=binder.slots[id(self)] if binder is not None else None,
             values=ends,
-            compared_type=self.column.type,
+            # naive bounds, read in the session's time zone like the parts
+            # (an aware type makes asyncpg read them in the client's)
+            compared_type=(
+                sqlalchemy.DateTime()
+                if isinstance(self.column.type, sqlalchemy.DateTime)
+                else self.column.type
+            ),
         )
         column = self.aliased_column
         return sqlalchemy.and_(
