@@ -191,3 +191,44 @@ async def test_loaded_copy_is_freed_without_the_cyclic_gc(monkeypatch):
             finally:
                 gc.enable()
             assert refers_to(author.books[0].author, author)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exclude",
+    [pytest.param(None, id="all"), pytest.param("books__pages", id="related")],
+)
+async def test_load_all_marks_the_model_and_its_relations_saved(exclude):
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_library()
+            author = await Author.objects.get()
+            author.nick = "b"
+            await author.load_all(exclude=exclude)
+            assert author.saved
+            assert [book.saved for book in author.books] == [True]
+            assert author.profile.saved
+
+
+@pytest.mark.asyncio
+async def test_load_all_keeps_unsaved_when_an_excluded_field_keeps_its_value():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_library()
+            author = await Author.objects.get()
+            author.rank = 5
+            await author.load_all(exclude="rank")
+            assert author.rank == 5
+            assert not author.saved
+
+
+@pytest.mark.asyncio
+async def test_save_related_after_load_all_writes_nothing():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            _, book, tag = await create_library()
+            stale = await Book.objects.get(id=book.id)
+            await stale.load_all()
+            await book.tags.remove(tag)
+            assert await stale.save_related(follow=True) == 0
+            assert await BookTag.objects.count() == 0
