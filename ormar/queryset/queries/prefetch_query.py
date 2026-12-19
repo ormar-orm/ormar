@@ -437,12 +437,15 @@ class LoadNode(Node):
         also include the through model - hence full rows are unique, but related
         models without through models can be not unique).
         """
-        fields_to_exclude = self.relation_field.to.get_names_to_exclude(
-            excludable=self.excludable, alias=self.exclude_prefix
+        fields_to_exclude = frozenset(
+            self.relation_field.to.get_names_to_exclude(
+                excludable=self.excludable, alias=self.exclude_prefix
+            )
         )
         # ``self.table_prefix`` and ``self.exclude_prefix`` can differ, so the
         # plan is built from the sub-query excludable and only amortizes the
-        # column mapping work — exclude set is reused from above.
+        # column mapping work — exclude set is reused from above, with the
+        # foreign keys the plan does not read.
         row_plan = self.relation_field.to.build_row_extraction_plan(
             self.table_prefix, self.query_excludable
         )
@@ -452,8 +455,12 @@ class LoadNode(Node):
             hashable_item = self._hash_item(item)
             instance = parsed_rows.get(hashable_item)
             if instance is None:
+                not_read = row_plan.excluded_from(item=item)
                 instance = self.relation_field.to._construct_with_excluded(
-                    fields_to_exclude, **item
+                    fields_to_exclude.union(not_read)
+                    if not_read
+                    else fields_to_exclude,
+                    **item,
                 )
                 instance.set_persisted(persisted=instance.pk is not None)
                 parsed_rows[hashable_item] = instance
