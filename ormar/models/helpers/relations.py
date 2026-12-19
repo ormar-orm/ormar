@@ -1,3 +1,4 @@
+import inspect
 import warnings
 from typing import (
     TYPE_CHECKING,
@@ -14,7 +15,6 @@ from pydantic._internal._decorators import DecoratorInfos
 from pydantic.fields import FieldInfo
 from pydantic_core.core_schema import SerializerFunctionWrapHandler
 
-import ormar
 from ormar import ForeignKey, ManyToMany
 from ormar.exceptions import ModelDefinitionError
 from ormar.fields import Through
@@ -412,65 +412,47 @@ def verify_related_name_dont_duplicate(
     related_name: str, model_field: "ForeignKeyField"
 ) -> None:
     """
-    Verifies whether the used related_name (regardless of the fact if user defined or
-    auto generated) is already used on related model, but is connected with other model
-    than the one that we connect right now.
+    Verifies that the related_name (user defined or auto generated) is free on the
+    related model or already holds the reverse side of this relation.
 
-    A field still leading to an unresolved ForwardRef cannot be compared yet, so the
-    check is deferred and repeated by ``verify_deferred_related_names`` once the
-    field is resolved.
+    The other side of a relation is its reverse field when the relation is a
+    forward one, and the forward field when it is a reverse one. The name is
+    taken when the related model has a column, a relation field of the same
+    side, any other attribute (e.g. a method like ``save``) or the other side of
+    a relation with another model.
 
-    :raises ModelDefinitionError: if name is already used but lead to different related
-    model
-    :param related_name:
-    :type related_name:
+    :raises ModelDefinitionError: if the name is taken on the related model
+    :param related_name: name of the reverse side on the related model
+    :type related_name: str
     :param model_field: original relation ForeignKey field
     :type model_field: relation Field
     :return: None
     :rtype: None
     """
-    fk_field = model_field.to.ormar_config.model_fields.get(related_name)
-    if not fk_field:  # pragma: no cover
-        return
-    if fk_field.has_unresolved_forward_refs():
-        cast("ForeignKeyField", fk_field).deferred_related_name_checks.append(
-            model_field
+    target = model_field.to
+    existing = target.ormar_config.model_fields.get(related_name)
+    if existing is None:
+        if inspect.getattr_static(target, related_name, None) is None:
+            return
+        taken_by = f"attribute '{related_name}'"
+    elif existing.is_relation and bool(existing.virtual) != bool(model_field.virtual):
+        if (
+            existing.to == model_field.owner
+            or existing.to.ormar_config == model_field.owner.ormar_config
+        ):
+            return
+        taken_by = (
+            f"reverse relation '{related_name}' to model "
+            f"{existing.to.get_name(lower=False)}"
         )
-        return
-    if (
-        fk_field.to != model_field.owner
-        and fk_field.to.ormar_config != model_field.owner.ormar_config
-    ):
-        raise ormar.ModelDefinitionError(
-            f"Relation with related_name "
-            f"'{related_name}' "
-            f"leading to model "
-            f"{model_field.to.get_name(lower=False)} "
-            f"cannot be used on model "
-            f"{model_field.owner.get_name(lower=False)} "
-            f"because it's already used by model "
-            f"{fk_field.to.get_name(lower=False)}"
-        )
-
-
-def verify_deferred_related_names(model_field: "ForeignKeyField") -> None:
-    """
-    Repeats the related_name checks deferred while given field was leading to an
-    unresolved ForwardRef, now that its target model is known.
-
-    :raises ModelDefinitionError: if the field's name was used as related_name by a
-    relation leading from a different model
-    :param model_field: just resolved relation field
-    :type model_field: relation Field
-    :return: None
-    :rtype: None
-    """
-    deferred = model_field.deferred_related_name_checks
-    model_field.deferred_related_name_checks = []
-    for claiming_field in deferred:
-        verify_related_name_dont_duplicate(
-            related_name=model_field.name, model_field=claiming_field
-        )
+    else:
+        taken_by = f"field '{related_name}'"
+    raise ModelDefinitionError(
+        f"related_name '{related_name}' of relation "
+        f"{model_field.owner.get_name(lower=False)}.{model_field.name} collides "
+        f"with the {taken_by} on model {target.get_name(lower=False)}, "
+        "set another related_name."
+    )
 
 
 def reverse_field_not_already_registered(model_field: "ForeignKeyField") -> bool:
@@ -478,17 +460,15 @@ def reverse_field_not_already_registered(model_field: "ForeignKeyField") -> bool
     Checks if the reverse side of the relation is not yet registered on the
     related model, i.e. no field named as the relation's related_name exists there.
 
-    :raises ModelDefinitionError: if related name is already used but lead to different
-    related model
+    :raises ModelDefinitionError: if the related name is taken on the related model
+    by anything else than the reverse side of this relation
     :param model_field: original relation ForeignKey field
     :type model_field: relation Field
     :return: result of the check
     :rtype: bool
     """
     related_name = model_field.get_related_name()
-    if related_name not in model_field.to.ormar_config.model_fields:
-        return True
     verify_related_name_dont_duplicate(
         related_name=related_name, model_field=model_field
     )
-    return False
+    return related_name not in model_field.to.ormar_config.model_fields

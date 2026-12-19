@@ -1,4 +1,4 @@
-from typing import ForwardRef
+from typing import Any, Callable, ForwardRef
 
 import pytest
 
@@ -192,7 +192,8 @@ def test_self_reference_named_like_model() -> None:
     assert parent.children[0] == child
 
 
-def test_duplicated_related_name_on_unresolved_field_raises_on_resolution() -> None:
+@pytest.mark.parametrize("team_ref", ["concrete", "forward_ref"])
+def test_related_name_taken_by_forward_relation_raises(team_ref: str) -> None:
     config = create_config()
 
     class Team(ormar.Model):
@@ -204,36 +205,162 @@ def test_duplicated_related_name_on_unresolved_field_raises_on_resolution() -> N
         ormar_config = config.copy(tablename="players")
 
         id: int = ormar.Integer(primary_key=True)
-        idols = ormar.ForeignKey(ForwardRef("Team"), related_name="members")
+        idols = ormar.ForeignKey(
+            Team if team_ref == "concrete" else ForwardRef("Team"),
+            related_name="members",
+        )
 
-    class Coach(ormar.Model):
-        ormar_config = config.copy(tablename="coaches")
+    with pytest.raises(
+        ModelDefinitionError,
+        match="related_name 'idols' of relation Coach.fans collides with the "
+        "field 'idols' on model Player",
+    ):
 
-        id: int = ormar.Integer(primary_key=True)
-        fans = ormar.ManyToMany(Player, related_name="idols")
-
-    with pytest.raises(ModelDefinitionError, match="already used by model Team"):
-        Player.update_forward_refs(Team=Team)
-
-
-def test_duplicated_related_name_on_resolved_field_raises() -> None:
-    config = create_config()
-
-    class Team(ormar.Model):
-        ormar_config = config.copy(tablename="teams")
-
-        id: int = ormar.Integer(primary_key=True)
-
-    class Player(ormar.Model):
-        ormar_config = config.copy(tablename="players")
-
-        id: int = ormar.Integer(primary_key=True)
-        idols = ormar.ForeignKey(Team, related_name="members")
-
-    with pytest.raises(ModelDefinitionError, match="already used by model Team"):
-
-        class Coach(ormar.Model):  # pragma: no cover
+        class Coach(ormar.Model):
             ormar_config = config.copy(tablename="coaches")
 
             id: int = ormar.Integer(primary_key=True)
             fans = ormar.ManyToMany(Player, related_name="idols")
+
+
+def test_related_name_taken_by_forward_relation_to_owner_raises() -> None:
+    config = create_config()
+
+    class Player(ormar.Model):
+        ormar_config = config.copy(tablename="players")
+
+        id: int = ormar.Integer(primary_key=True)
+        idols = ormar.ForeignKey(ForwardRef("Coach"), related_name="members")
+
+    with pytest.raises(ModelDefinitionError, match="the field 'idols' on model Player"):
+
+        class Coach(ormar.Model):
+            ormar_config = config.copy(tablename="coaches")
+
+            id: int = ormar.Integer(primary_key=True)
+            fans = ormar.ManyToMany(Player, related_name="idols")
+
+
+def test_related_name_taken_by_reverse_relation_of_other_model_raises() -> None:
+    config = create_config()
+
+    class Team(ormar.Model):
+        ormar_config = config.copy(tablename="teams")
+
+        id: int = ormar.Integer(primary_key=True)
+
+    class Player(ormar.Model):
+        ormar_config = config.copy(tablename="players")
+
+        id: int = ormar.Integer(primary_key=True)
+        team = ormar.ForeignKey(Team, related_name="members")
+
+    with pytest.raises(
+        ModelDefinitionError,
+        match="collides with the reverse relation 'members' to model Player "
+        "on model Team",
+    ):
+
+        class Coach(ormar.Model):
+            ormar_config = config.copy(tablename="coaches")
+
+            id: int = ormar.Integer(primary_key=True)
+            team = ormar.ForeignKey(Team, related_name="members")
+
+
+def author_model(config: ormar.OrmarConfig) -> type[ormar.Model]:
+    class Author(ormar.Model):
+        ormar_config = config.copy(tablename="authors")
+
+        id: int = ormar.Integer(primary_key=True)
+        name: str = ormar.String(max_length=100)
+        rating: int = ormar.Integer(default=0)
+
+        def shout(self) -> str:
+            return self.name.upper()
+
+        @property
+        def initials(self) -> str:
+            return self.name[:1]
+
+    return Author
+
+
+RELATION_FACTORIES: dict[str, Callable[..., Any]] = {
+    "foreign_key": ormar.ForeignKey,
+    "one_to_one": ormar.OneToOne,
+    "many_to_many": ormar.ManyToMany,
+}
+
+
+@pytest.mark.parametrize("relation", list(RELATION_FACTORIES))
+@pytest.mark.parametrize(
+    "related_name, taken_by",
+    [
+        ("id", "field 'id'"),
+        ("name", "field 'name'"),
+        ("rating", "field 'rating'"),
+        ("shout", "attribute 'shout'"),
+        ("initials", "attribute 'initials'"),
+        ("save", "attribute 'save'"),
+        ("pk", "attribute 'pk'"),
+        ("model_dump", "attribute 'model_dump'"),
+    ],
+)
+def test_related_name_taken_on_target_raises(
+    relation: str, related_name: str, taken_by: str
+) -> None:
+    config = create_config()
+    author_cls = author_model(config=config)
+    with pytest.raises(
+        ModelDefinitionError,
+        match=f"related_name '{related_name}' of relation Book.author collides "
+        f"with the {taken_by} on model Author, set another related_name.",
+    ):
+
+        class Book(ormar.Model):
+            ormar_config = config.copy(tablename="books")
+
+            id: int = ormar.Integer(primary_key=True)
+            author = RELATION_FACTORIES[relation](author_cls, related_name=related_name)
+
+    instance = author_cls(name="ab")
+    assert (instance.shout(), instance.initials, instance.pk) == ("AB", "a", None)
+    fields = author_cls.ormar_config.model_fields.values()
+    assert not any(field.is_relation for field in fields)
+
+
+def test_related_name_taken_on_forward_ref_target_raises_on_resolution() -> None:
+    config = create_config()
+
+    class Book(ormar.Model):
+        ormar_config = config.copy(tablename="books")
+
+        id: int = ormar.Integer(primary_key=True)
+        writer = ormar.ForeignKey(ForwardRef("Writer"), related_name="title")
+
+    class Writer(ormar.Model):
+        ormar_config = config.copy(tablename="writers")
+
+        id: int = ormar.Integer(primary_key=True)
+        title: str = ormar.String(max_length=100)
+
+    with pytest.raises(ModelDefinitionError, match="the field 'title' on model Writer"):
+        Book.update_forward_refs(Writer=Writer)
+
+
+@pytest.mark.parametrize("related_name", ["label", "parent"])
+def test_self_reference_related_name_taken_raises(related_name: str) -> None:
+    config = create_config()
+
+    class Node(ormar.Model):
+        ormar_config = config.copy(tablename="nodes")
+
+        id: int = ormar.Integer(primary_key=True)
+        label: str = ormar.String(max_length=100)
+        parent = ormar.ForeignKey(ForwardRef("Node"), related_name=related_name)
+
+    with pytest.raises(
+        ModelDefinitionError, match=f"the field '{related_name}' on model Node"
+    ):
+        Node.update_forward_refs()
