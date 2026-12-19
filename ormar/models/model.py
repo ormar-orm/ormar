@@ -836,6 +836,8 @@ class Model(ModelRow):
 
         Own fields excluded with ``exclude`` are set to None, except the ones
         with nullable=False, which keep their current (also unsaved) values.
+        The model and its related models are marked as saved, unless such a
+        field kept its value.
         Related models are attached as the query loaded them, so their excluded
         fields read None.
 
@@ -891,6 +893,7 @@ class Model(ModelRow):
                 and not field.nullable
                 and field_name not in instance.model_fields_set
             )
+        kept_own_fields = skipped_fields - related_names
         self.update_from_dict(instance.model_dump(exclude=skipped_fields))
         # related models are moved over as loaded, a dump would validate their
         # excluded fields again; only their side is unlinked from the copy
@@ -906,5 +909,8 @@ class Model(ModelRow):
             )
         # loaded: the lists assigned from the database are no edits by hand
         self._orm.forget_hand_edits()
+        # as loaded, unless an excluded field kept a value of its own
+        if not kept_own_fields:
+            self.set_save_status(True)
         self._reset_change_tracking()
         return self
