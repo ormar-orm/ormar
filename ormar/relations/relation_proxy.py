@@ -537,6 +537,36 @@ class RelationProxy(Generic[T], list[T]):
                 unlisted.append((model, entry))
         return unlisted
 
+    def live_models(self) -> list["T"]:
+        """
+        :return: the live models the list holds, in its order
+        :rtype: list[T]
+        """
+        return [
+            model
+            for entry in list.copy(self)
+            if (model := referent(value=entry)) is not None
+        ]
+
+    def note_assigned(self, listed_before: list["T"]) -> None:
+        """
+        Records the models an assignment of the relation (``post.tags =
+        [tag]``) put into the list as put there by hand, so ``save_related()``
+        links them, without relation signals, as after ``append()``.
+
+        :param listed_before: the live models the list held before the
+            assignment
+        :type listed_before: list[T]
+        """
+        listed = {id(model) for model in listed_before}
+        added = [
+            (model, entry)
+            for entry in list.copy(self)
+            if (model := referent(value=entry)) is not None and id(model) not in listed
+        ]
+        if added:
+            self._note_hand_edit(added=added, removed=[])
+
     def _note_hand_edit(
         self, added: list[tuple[Any, Any]], removed: list[tuple[Any, Any]]
     ) -> None:
@@ -1581,7 +1611,7 @@ class RelationProxy(Generic[T], list[T]):
                 # the loop skips key-only and saved items
                 await self._link(item=item, **self.through_values(item=item))
                 return 1
-            setattr(self._owner, self.field_name, item)
+            self._register_on_owner(item=item)
             return 0
         setattr(item, self.related_field_name, self._owner)
         self._hold(child=item, owner=referent(value=self._owner))
@@ -1590,6 +1620,20 @@ class RelationProxy(Generic[T], list[T]):
         # the loop skips key-only models: only the foreign key is written
         await item.update(_columns=[self.related_field_name])
         return 1
+
+    def _register_on_owner(self, item: "T") -> None:
+        """
+        Registers a many to many ``item`` linked by the relation itself on
+        both sides in memory, so it is not recorded as put into the list by
+        hand, as an assignment of the relation is.
+
+        :param item: the linked item
+        :type item: Model
+        """
+        owner = referent(value=self._owner)
+        owner.ormar_config.model_fields[self.field_name].expand_relationship(
+            value=item, child=owner
+        )
 
     def through_values(self, item: "T") -> dict[str, Any]:
         """
@@ -1667,7 +1711,7 @@ class RelationProxy(Generic[T], list[T]):
         self._check_if_model_saved()
         if self.type_ == ormar.RelationType.MULTIPLE:
             await self.queryset_proxy.upsert_through_instance(child=item, **kwargs)
-            setattr(self._owner, self.field_name, item)
+            self._register_on_owner(item=item)
         else:
             # a saved child is known to exist, so only an unsaved one (i.e. with
             # a preset pk) needs the existence check; read it before setattr

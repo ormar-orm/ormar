@@ -165,6 +165,18 @@ post.categories.append(await Category.objects.get(name="News"))
 await post.save_related()
 ```
 
+Assigning the relation puts the categories into the list the same way, on either side.
+The assignment adds: the categories listed before stay in the list and in the database.
+`save_related()` of the model the list was assigned on writes the through model rows.
+A saved category is not saved again, and no relation signals are sent.
+
+```python
+post.categories = [await Category.objects.get(name="News")]
+await post.save_related()  # one through model row, for the post and News
+```
+
+Building a new post with categories (`Post(categories=[news])`) is not an assignment: link them with `add()` once the post is saved.
+
 ## Through Model
 
 Optionally if you want to add additional fields you can explicitly create and pass
