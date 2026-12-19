@@ -321,7 +321,10 @@ of a transaction also take their connection straight from the pool, without an S
 `Connection`. Pool events (`connect`, `checkout`, `checkin`, `reset`) still fire for them.
 When the engine has `engine_connect` listeners (e.g. a `SET search_path` per tenant), on
 the engine or on the `Engine` class, queries open the `Connection` again so the listeners
-run, also for listeners added after `connect()`. A statement ormar runs through
+run, also for listeners added after `connect()`. Other engine-level execution options
+that SQLAlchemy applies per connection, such as `logging_token` or `postgresql_readonly`,
+add an `engine_connect` listener of their own, so such engines keep opening the
+`Connection` too. A statement ormar runs through
 SQLAlchemy (e.g. a raw `text()` query of the query executor) opens the `Connection` as
 before. On MySQL and SQLite this applies when the engine runs in AUTOCOMMIT, the default;
 with an `isolation_level` of your own every query gets a `Connection` as before. To go back

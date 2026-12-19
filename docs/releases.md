@@ -8,7 +8,7 @@
 
 ### 🐛 Fixes
 
-* An isolation level given in the engine's execution options, `DatabaseConnection(url, execution_options={"isolation_level": "SERIALIZABLE"})`, lost the writes of standalone queries on SQLite and MySQL: ormar kept running the engine in AUTOCOMMIT, and the isolation level then applied to every connection, so the writes were never committed. It is now the engine's isolation level, as `isolation_level=` is.
+* An isolation level given in the engine's execution options, `DatabaseConnection(url, execution_options={"isolation_level": "SERIALIZABLE"})`, lost the writes of standalone queries on SQLite and MySQL: ormar kept running the engine in AUTOCOMMIT, and the isolation level then applied to every connection, so the writes were never committed. It is now the engine's isolation level, as `isolation_level=` is. On PostgreSQL, `execution_options={"isolation_level": "AUTOCOMMIT"}` now gives transactions a real `BEGIN`, so a rolled-back transaction rolls back; before, one row stayed. As the level sits on the engine itself, `engine.get_execution_options()` no longer contains `isolation_level` when it was passed in `execution_options`.
 
 ## 0.32.0
 
