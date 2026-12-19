@@ -192,9 +192,9 @@ async def test_sum_avg_min_max_annotations(users):
     ]
     alice = rows[0]
     assert (alice["total"], alice["cheapest"], alice["dearest"]) == (70, 10, 40)
-    assert round(alice["avg_price"], 2) == decimal.Decimal("23.33")
+    assert round(alice["avg_price"], 2) == 23.33
     assert type(alice["total"]) is int
-    assert isinstance(alice["avg_price"], decimal.Decimal)
+    assert type(alice["avg_price"]) is float
 
 
 @pytest.mark.asyncio
@@ -579,5 +579,5 @@ def test_sum_of_integer_field_converts_driver_decimal_to_int():
     average = resolve_annotation(
         name="avg", expression=Avg("bookings__price"), model=User, index=1
     )
-    value = decimal.Decimal("23.33")
-    assert average.value(value) is value
+    assert average.value(decimal.Decimal("23.33")) == 23.33
+    assert type(average.value(decimal.Decimal("23.33"))) is float

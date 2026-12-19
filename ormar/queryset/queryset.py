@@ -45,6 +45,7 @@ from ormar.queryset.annotations import NO_ANNOTATIONS, Annotations
 from ormar.queryset.clause import FilterGroup, QueryClause
 from ormar.queryset.expressions import (
     AGGREGATE_FUNCTIONS,
+    Aggregate,
     Expression,
     Random,
     aggregated_value,
@@ -1381,8 +1382,8 @@ class QuerySet(Generic[T]):
         do not depend on repeated rows and read the joined select directly.
 
         Each value has the type of its field on every database (``avg`` a
-        ``Decimal``, see ``AGGREGATE_FUNCTIONS``), and ``sum`` of no rows is
-        zero.
+        ``float``, a ``Decimal`` for a decimal field, see
+        ``Avg._field_result_type``), and ``sum`` of no rows is zero.
 
         :param func_name: aggregate function name
         :type func_name: str
@@ -1397,6 +1398,10 @@ class QuerySet(Generic[T]):
         paths = extract_access_chains(columns)
         if isinstance(paths, str):
             paths = [paths]
+        if not paths:
+            raise QueryDefinitionError(
+                f"{func_name}() takes at least one column, none were passed"
+            )
         select_actions = [
             SelectAction(select_str=column, model_cls=self.model) for column in paths
         ]
@@ -1420,11 +1425,10 @@ class QuerySet(Generic[T]):
             return await self.select_related(
                 related=missing_joins
             )._query_aggr_function(func_name=func_name, columns=paths)
-        aggregate = AGGREGATE_FUNCTIONS[func_name](path=paths[0])
+        aggregate = AGGREGATE_FUNCTIONS[func_name]
         wrap = functools.partial(
             self._aggregate_statement,
-            measure=aggregate._measure,
-            func_name=func_name,
+            aggregate=aggregate,
             select_actions=select_actions,
         )
         template = self.build_select_template(
@@ -1451,8 +1455,7 @@ class QuerySet(Generic[T]):
     def _aggregate_statement(
         self,
         select: sqlalchemy.sql.Select,
-        func_name: str,
-        measure: Callable[[Any], Any],
+        aggregate: type[Aggregate],
         select_actions: list[SelectAction],
     ) -> Any:
         """
@@ -1463,10 +1466,8 @@ class QuerySet(Generic[T]):
 
         :param select: read select of the queryset
         :type select: sqlalchemy.sql.Select
-        :param func_name: aggregate function name
-        :type func_name: str
-        :param measure: builds the aggregate function of a column
-        :type measure: Callable[[Any], Any]
+        :param aggregate: aggregate expression class of the function
+        :type aggregate: type[Aggregate]
         :param select_actions: aggregated columns
         :type select_actions: list[SelectAction]
         :return: aggregate statement
@@ -1476,7 +1477,7 @@ class QuerySet(Generic[T]):
             to_many_relation_paths(
                 source_model=self.model, relation_paths=self._select_related
             )
-            if func_name in ["sum", "avg"]
+            if aggregate._sql_name in ["sum", "avg"]
             else set()
         )
         columns = [
@@ -1489,11 +1490,10 @@ class QuerySet(Generic[T]):
                     if select_action.repeated_by(many_paths=many_paths)
                     else ()
                 ),
-                measure=measure,
             )
             for select_action in select_actions
         ]
-        return aggregate_statement(select=select, func_name=func_name, columns=columns)
+        return aggregate_statement(select=select, aggregate=aggregate, columns=columns)
 
     @overload
     async def max(self, columns: str) -> Any: ...  # noqa: A003
@@ -1581,20 +1581,28 @@ class QuerySet(Generic[T]):
     async def avg(self, columns: list) -> Any: ...
 
     @overload
-    async def avg(self, columns: Optional[NumberT]) -> Optional[decimal.Decimal]: ...
+    async def avg(  # type: ignore[overload-overlap]
+        self, columns: Optional[float]
+    ) -> Optional[float]: ...
+
+    @overload
+    async def avg(
+        self, columns: Optional[decimal.Decimal]
+    ) -> Optional[decimal.Decimal]: ...
 
     async def avg(self, columns: Any) -> Any:
         """
         Returns avg value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before), as a ``Decimal``,
-        None when no row matches.
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches: a ``float`` for an integer or float field, a ``Decimal`` for a
+        decimal field.
 
         :param columns: dunder path or field accessor of a numeric column, or
             a list of them
         :type columns: Union[str, FieldAccessor, list]
         :return: average of the column, or averages by column if several
             columns were passed
-        :rtype: Union[Decimal, None, dict]
+        :rtype: Union[float, Decimal, None, dict]
         """
         return await self._query_aggr_function(func_name="avg", columns=columns)
 

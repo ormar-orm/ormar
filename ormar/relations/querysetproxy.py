@@ -342,13 +342,21 @@ class QuerysetProxy(Generic[T]):
     async def avg(self, columns: list) -> Any: ...
 
     @overload
-    async def avg(self, columns: Optional[NumberT]) -> Optional[decimal.Decimal]: ...
+    async def avg(  # type: ignore[overload-overlap]
+        self, columns: Optional[float]
+    ) -> Optional[float]: ...
+
+    @overload
+    async def avg(
+        self, columns: Optional[decimal.Decimal]
+    ) -> Optional[decimal.Decimal]: ...
 
     async def avg(self, columns: Any) -> Any:
         """
         Returns avg value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before), as a ``Decimal``,
-        None when no row matches.
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches: a ``float`` for an integer or float field, a ``Decimal`` for a
+        decimal field.
 
         Actual call delegated to QuerySet.
 
@@ -357,7 +365,7 @@ class QuerysetProxy(Generic[T]):
         :type columns: Union[str, FieldAccessor, list]
         :return: average of the column, or averages by column if several
             columns were passed
-        :rtype: Union[Decimal, None, dict]
+        :rtype: Union[float, Decimal, None, dict]
         """
         return await self.queryset.avg(columns=columns)
 

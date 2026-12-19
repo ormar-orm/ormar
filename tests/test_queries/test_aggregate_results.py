@@ -7,6 +7,7 @@ import pytest_asyncio
 
 import ormar
 from ormar import Avg
+from ormar.exceptions import QueryDefinitionError
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -65,8 +66,9 @@ async def sample_data():
         pytest.param("sum", "volume", 30, id="sum-big-integer"),
         pytest.param("sum", "weight", 4.0, id="sum-float"),
         pytest.param("sum", "price", decimal.Decimal("3.50"), id="sum-decimal"),
-        pytest.param("avg", "items", decimal.Decimal("1.5"), id="avg-integer"),
-        pytest.param("avg", "weight", decimal.Decimal("2"), id="avg-float"),
+        pytest.param("avg", "items", 1.5, id="avg-integer"),
+        pytest.param("avg", "volume", 15.0, id="avg-big-integer"),
+        pytest.param("avg", "weight", 2.0, id="avg-float"),
         pytest.param("avg", "price", decimal.Decimal("1.75"), id="avg-decimal"),
         pytest.param("max", "items", 2, id="max-integer"),
         pytest.param("max", "price", decimal.Decimal("2.25"), id="max-decimal"),
@@ -194,27 +196,61 @@ async def test_aggregates_of_accessors_are_typed_as_the_field() -> None:
         assert assert_type(
             await Sale.objects.sum(Sale.price), decimal.Decimal
         ) == decimal.Decimal("3.50")
+        assert assert_type(await Sale.objects.avg(Sale.weight), Optional[float]) == 2.0
         assert assert_type(
-            await Sale.objects.avg(Sale.weight), Optional[decimal.Decimal]
-        ) == decimal.Decimal("2")
+            await Sale.objects.avg(Sale.price), Optional[decimal.Decimal]
+        ) == decimal.Decimal("1.75")
         assert assert_type(
             await Sale.objects.max(Sale.day), Optional[datetime.date]
         ) == datetime.date(2022, 1, 1)
         assert assert_type(await Sale.objects.min(Sale.note), Optional[str]) is None
         assert assert_type(await Sale.objects.sum("items"), Any) == 3
         assert await shop.sales.sum(Sale.items) == 3
-        assert await shop.sales.avg(Sale.items) == decimal.Decimal("1.5")
+        assert await shop.sales.avg(Sale.items) == 1.5
         assert await shop.sales.max(Sale.day) == datetime.date(2022, 1, 1)
         assert await shop.sales.min(Sale.day) == datetime.date(2021, 1, 1)
 
 
 @pytest.mark.asyncio
-async def test_annotated_average_of_float_field_is_decimal():
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        pytest.param("sales__weight", 2.0, id="float"),
+        pytest.param("sales__items", 1.5, id="integer"),
+        pytest.param("sales__price", decimal.Decimal("1.75"), id="decimal"),
+    ],
+)
+async def test_annotated_average_follows_the_field_type(path, expected):
     async with base_ormar_config.database:
-        rows = await Shop.objects.annotate(weight=Avg("sales__weight")).values_list(
-            "weight", flatten=True
+        rows = await Shop.objects.annotate(average=Avg(path)).values_list(
+            ["name", "average"]
         )
-        assert sorted(rows, key=lambda value: value is None) == [
-            decimal.Decimal("2"),
-            None,
-        ]
+        assert sorted(rows) == [("corner", expected), ("empty", None)]
+        assert type(sorted(rows)[0][1]) is type(expected)
+
+
+@pytest.mark.asyncio
+async def test_average_of_decimal_field_keeps_its_precision():
+    async with base_ormar_config.database:
+        await Sale.objects.filter(items=2).update(price=decimal.Decimal("2.00"))
+        await Sale.objects.filter(items=1).update(price=decimal.Decimal("1.00"))
+        await Sale(
+            items=3,
+            volume=1,
+            weight=1.0,
+            price=decimal.Decimal("1.00"),
+            day=datetime.date(2020, 1, 1),
+            sold_at=datetime.datetime(2020, 1, 1),
+        ).save()
+        result = await Sale.objects.avg("price")
+        assert isinstance(result, decimal.Decimal)
+        assert abs(result - decimal.Decimal(4) / 3) < decimal.Decimal("1e-5")
+        assert len(str(result).split(".")[1]) > 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("func_name", ["sum", "avg", "max", "min"])
+async def test_aggregate_of_no_columns_raises(func_name):
+    async with base_ormar_config.database:
+        with pytest.raises(QueryDefinitionError, match="at least one column"):
+            await getattr(Sale.objects, func_name)([])
