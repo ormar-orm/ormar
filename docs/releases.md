@@ -16,6 +16,7 @@
 ### 🐛 Fixes
 
 * `pk` in `values()`, `values_list()` and `fields()`, alone or after a relation (`author__pk`), names the primary key; `values_list(["pk", "title"])` dropped it and returned only the titles.
+* `pk` works in `exclude_fields()` too, alone or after a relation: `exclude_fields("pk").values()` leaves the primary key out of the result; it was ignored. Models still load their primary key, as for any excluded key field.
 
 ## 0.32.0
 

@@ -223,3 +223,38 @@ async def test_pk_of_composite_key_in_fields_returns_its_fields():
 )
 def test_pk_after_a_non_relation_is_kept(path):
     assert translate_pk_paths(fields=[path], model_cls=Novel) == [path]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "excluded, expected",
+    [
+        pytest.param("pk", ("Dune", 100, 1, (1, 7), 1, "Ann", 40), id="own-pk"),
+        pytest.param(
+            "writer__pk",
+            (1, "Dune", 100, 1, (1, 7), "Ann", 40),
+            id="related-pk",
+        ),
+    ],
+)
+async def test_exclude_fields_pk_drops_the_key_from_values(excluded, expected):
+    async with base_ormar_config.database:
+        query = Novel.objects.select_related("writer").exclude_fields(excluded)
+        assert await query.values_list() == [expected]
+        assert list((await query.values())[0].values())[:2] == list(expected[:2])
+
+
+@pytest.mark.asyncio
+async def test_exclude_fields_pk_still_loads_the_key_of_models():
+    async with base_ormar_config.database:
+        novel = (
+            await Novel.objects.select_related("writer")
+            .exclude_fields(["pk", "writer__pk"])
+            .get()
+        )
+        assert (novel.id, novel.title, novel.writer.id, novel.writer.name) == (
+            1,
+            "Dune",
+            1,
+            "Ann",
+        )
