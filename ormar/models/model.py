@@ -849,6 +849,23 @@ class Model(ModelRow):
         will load second Model A but will never follow into Model X.
         Nested relations of those kind need to be loaded manually.
 
+        Example::
+
+            album = await Album.objects.get(name="Rock")
+            album.tracks  # [], not loaded
+            await album.load_all()
+            album.tracks  # [Track(id=1, title="a", length=180, album=album)]
+
+            await album.load_all(exclude=["year", "tracks__length"])
+            album.year, album.tracks[0].length  # (None, None)
+
+            # rank: int = ormar.Integer(default=0), NOT NULL
+            album.rank = 5  # not saved
+            await album.load_all(exclude="rank")
+            album.rank, album.saved  # (5, False), kept and still unsaved
+            await album.load_all()
+            album.rank, album.saved  # (0, True)
+
         :param max_depth: number of relations to follow at most with
             follow=True, forward foreign keys ``DEFAULT_FOLLOW_DEPTH`` (5) deep by
             default
