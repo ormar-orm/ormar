@@ -751,6 +751,19 @@ By default save_related saves only model that has not `saved` status, meaning th
 
 If you want to force saving all of the related methods use `save_all=True` flag, which will upsert all related models, regardless of their save status.
 
+Edits made by hand to the lists of reverse and many to many relations it visits are saved too, as a safety net.
+A child removed from such a list is unlinked, and a child put into it is linked, without relation signals.
+Prefer `add()` and `remove()` of the relation over editing the list by hand.
+
+```python
+del department.courses[0]  # the course keeps its department for now
+department.courses.append(Course(course_name="new", completed=False))
+await department.save_related()
+# the first course is unlinked, the new one is inserted with the department
+```
+
+Read more in [editing the list by hand][editing the list by hand].
+
 If you want to skip saving some of the relations you can pass `exclude` parameter. 
 
 `Exclude` can be a set of own model relations,
@@ -854,3 +867,4 @@ assert department_check.model_dump(exclude=to_exclude) == to_save
 [save status]:  index.md#model-save-status
 [Internals]:  #internals
 [exclude_fields]: ../queries/select-columns.md#exclude_fields
+[editing the list by hand]: ../relations/foreign-key.md#editing-the-list-by-hand
