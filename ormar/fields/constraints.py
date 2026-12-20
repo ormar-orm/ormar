@@ -27,7 +27,9 @@ class IndexColumns(Index):
     UniqueConstraint cannot hold SQL expressions). A list of column names
     lowers only those columns.
 
-    ``where`` builds a partial index on PostgreSQL and SQLite::
+    ``where`` builds a partial index on PostgreSQL and SQLite.
+
+    Example::
 
         IndexColumns("code_hash", unique=True, where="used_at IS NULL")
         # CREATE UNIQUE INDEX ix_codes_code_hash ON codes (code_hash)
@@ -43,6 +45,23 @@ class IndexColumns(Index):
         **kw: Any,
     ) -> None:
         """
+        Build the index from column names or SQL expressions. Columns named
+        in ``case_insensitive`` are wrapped in ``LOWER()`` and ``where`` is
+        passed on as the partial index condition of PostgreSQL and SQLite.
+        Without ``name`` the index gets a temporary name that the model
+        replaces with ``ix_<table>_<columns>``.
+
+        Example::
+
+            IndexColumns("email", unique=True, case_insensitive=True)
+            # CREATE UNIQUE INDEX ix_users_lower_email ON users (lower(email))
+            IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+            # CREATE UNIQUE INDEX ix_codes_code_hash ON codes (code_hash)
+            # WHERE used_at IS NULL
+            IndexColumns("a", where="b IS NULL", postgresql_where="b IS NULL")
+            # ModelDefinitionError: IndexColumns takes either where or
+            # postgresql_where / sqlite_where, not both
+
         :raises ModelDefinitionError: if ``case_insensitive`` names a column the
             index does not have, or ``where`` is passed together with
             ``postgresql_where`` or ``sqlite_where``
@@ -81,10 +100,20 @@ def lowered_columns(
 ) -> tuple[Any, ...]:
     """
     Wrap the column names of an index in ``LOWER()``: every name for ``True``,
-    else the listed ones; SQL expressions are kept as they are::
+    else the listed ones; SQL expressions are kept as they are. Used by
+    ``IndexColumns(case_insensitive=...)``.
+
+    Example::
 
         lowered_columns(columns=("child", "title"), case_insensitive=["title"])
-        # -> ("child", lower(title))
+        # ("child", lower(title))
+        lowered_columns(columns=("child", "title"), case_insensitive=True)
+        # (lower(child), lower(title))
+        lowered_columns(columns=("child", "title"), case_insensitive="title")
+        # ModelDefinitionError: ... pass ['title']
+        lowered_columns(columns=("child", "title"), case_insensitive=["nope"])
+        # ModelDefinitionError: case_insensitive names columns the index
+        # does not have: ['nope']
 
     :raises ModelDefinitionError: if a listed name is not a column of the
         index, or a single string is given instead of a list

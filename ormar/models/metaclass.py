@@ -191,10 +191,13 @@ def constraint_column_names(columns: Sequence[Any]) -> list[str]:
     """
     Return the names of the columns of a constraint, given as names or as the
     columns sqlalchemy found in its SQL expressions; raw SQL (``text()``) names
-    no column it can be checked by::
+    no column it can be checked by. Used to check that the columns of a
+    constraint are fields of the model.
+
+    Example::
 
         constraint_column_names(columns=["child", column("title")])
-        # -> ["child", "title"]
+        # ["child", "title"]
 
     :param columns: pending columns of the constraint
     :type columns: Sequence[Any]
@@ -215,6 +218,19 @@ def index_copy(index: sqlalchemy.Index) -> IndexColumns:
     Copy an index for a model inheriting it, with its uniqueness, condition,
     ``info`` and dialect keywords; its name is generated again for the new
     table.
+
+    Example::
+
+        # abstract BaseCode has constraints=[
+        #     IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+        # ]
+        class Code(BaseCode):
+            ormar_config = base_ormar_config.copy(tablename="codes")
+
+
+        # Code gets the copy of the index:
+        # CREATE UNIQUE INDEX ix_codes_code_hash ON codes (code_hash)
+        # WHERE used_at IS NULL
 
     :param index: index of the parent model
     :type index: sqlalchemy.Index
@@ -240,7 +256,18 @@ def get_constraint_copy(
     constraint: Union[ColumnCollectionConstraint, sqlalchemy.Index],
 ) -> Union[UniqueColumns, IndexColumns, CheckColumns]:
     """
-    Copy the constraint and unpacking it's values
+    Copy a constraint of a parent model for a model inheriting it, as the
+    same ormar constraint class: a unique constraint by its columns, an index
+    with ``index_copy``, a check by its SQL.
+
+    Example::
+
+        get_constraint_copy(constraint=UniqueColumns("a", "b"))
+        # UniqueColumns("a", "b")
+        get_constraint_copy(constraint=CheckColumns("a > 1"))
+        # CheckColumns("a > 1")
+        get_constraint_copy(constraint="x")
+        # ValueError: x must be a ColumnCollectionMixin!
 
     :raises ValueError: if non subclass of ColumnCollectionConstraint
     :param constraint: an instance of the ColumnCollectionConstraint class

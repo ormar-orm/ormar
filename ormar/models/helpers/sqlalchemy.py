@@ -592,10 +592,27 @@ def validate_partial_indexes(config: "OrmarConfig") -> None:
     Rejects a unique ``IndexColumns(where=)`` on a backend without partial
     indexes (MySQL), where it would become a unique index over all rows.
     A plain partial index becomes a full index there, with the same results.
+    Called while the model's table is built.
+
+    Example::
+
+        # database on MySQL
+        config = base_ormar_config.copy(
+            tablename="codes",
+            constraints=[
+                IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+            ],
+        )
+        validate_partial_indexes(config=config)
+        # ModelDefinitionError: mysql has no partial indexes: the unique index
+        # of codes with where='used_at IS NULL' would be unique over all rows
+        # IndexColumns("code_hash", where="used_at IS NULL") passes: None
 
     :raises ModelDefinitionError: for a unique partial index on such backend
     :param config: OrmarConfig of the Model without sqlalchemy table constructed
     :type config: Model class OrmarConfig
+    :return: None
+    :rtype: None
     """
     rules = config.database.rules
     if rules.partial_indexes:
