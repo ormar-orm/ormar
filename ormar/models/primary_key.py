@@ -790,9 +790,10 @@ class CompositeKey(PrimaryKey):
             key = Membership.ormar_config.pk
             key.column_python_value(column="tenant_id", value="1")  # 1
             key.column_python_value(column="tenant_id", value="x")  # "x"
-            # uid = ormar.UUID(primary_key=True)
+            # UuidMember: tenant_id = ormar.UUID(primary_key=True),
+            #             login = ormar.String(max_length=20, primary_key=True)
             UuidMember.ormar_config.pk.column_python_value(
-                column="uid", value="12345678-1234-5678-1234-567812345678"
+                column="tenant_id", value="12345678-1234-5678-1234-567812345678"
             )  # UUID("12345678-1234-5678-1234-567812345678")
 
         :param column: database column of the key
