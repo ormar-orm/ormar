@@ -194,6 +194,10 @@ Send for `Model.update()` method.
 
 `sender` is a `ormar.Model` class and `instance` is the model that was deleted.
 
+!!!note
+    The relation signals below are sent by `add()` and `remove()` of a relation.
+    Editing a relation list by hand (`append()`, `del`, `pop()` ..., or assigning a many to many list, `post.tags = [tag]`) sends none, also when `save_related()` saves the edit.
+
 ### pre_relation_add
 
 `pre_relation_add(sender: type["Model"], instance: "Model", child: "Model", 

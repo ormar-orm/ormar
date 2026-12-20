@@ -16,7 +16,7 @@ from typing import (  # noqa: I100, I201
 
 import ormar  # noqa: I100, I202
 from ormar.exceptions import ModelPersistenceError, NoMatch, QueryDefinitionError
-from ormar.relations.utils import is_dead_proxy
+from ormar.relations.utils import is_dead_proxy, required_key_error
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import (
@@ -109,9 +109,11 @@ class QuerysetProxy(Generic[T]):
         :type child: Model
         """
         if child:
-            owner = self._owner
-            rel_name = self.relation.field_name
-            setattr(owner, rel_name, child)
+            owner = cast("Model", self._owner)
+            field = owner.ormar_config.model_fields[self.relation.field_name]
+            # a loaded child holds the owner already: it is registered without
+            # the checks of an assignment by the user
+            field.expand_relationship(value=child, child=owner)
 
     def _register_related(self, child: Union["T", Sequence[Optional["T"]]]) -> None:
         """
@@ -145,18 +147,18 @@ class QuerysetProxy(Generic[T]):
         field = cast("ManyToManyField", self.related_field)
         return field.through_target_field_name(), field.through_owner_field_name()
 
-    def _get_through_link_kwargs(self, child: "T") -> dict[str, Any]:
+    def _get_through_link_kwargs(self, child_pk: Any) -> dict[str, Any]:
         """
         Returns filter kwargs matching the through model rows linking the owner
-        with given child.
+        with the child of given primary key.
 
-        :param child: child model instance
-        :type child: Model
+        :param child_pk: primary key of the child
+        :type child_pk: Any
         :return: through column names mapped to owner and child pk values
         :rtype: dict[str, Any]
         """
         owner_column, child_column = self._get_through_columns()
-        return {owner_column: self._owner.pk, child_column: child.pk}
+        return {owner_column: self._owner.pk, child_column: child_pk}
 
     async def create_through_instance(self, child: "T", **kwargs: Any) -> None:
         """
@@ -168,7 +170,7 @@ class QuerysetProxy(Generic[T]):
         :type child: Model
         """
         model_cls = self.relation.through
-        final_kwargs = {**self._get_through_link_kwargs(child), **kwargs}
+        final_kwargs = {**self._get_through_link_kwargs(child_pk=child.pk), **kwargs}
         if child.pk is None:
             raise ModelPersistenceError(
                 f"You cannot save {child.get_name()} "
@@ -189,7 +191,7 @@ class QuerysetProxy(Generic[T]):
         """
         model_cls = self.relation.through
         through_model = await model_cls.objects.get(
-            **self._get_through_link_kwargs(child)
+            **self._get_through_link_kwargs(child_pk=child.pk)
         )
         if kwargs:
             await through_model.update(_partial=True, **kwargs)
@@ -209,19 +211,23 @@ class QuerysetProxy(Generic[T]):
         except NoMatch:
             await self.create_through_instance(child=child, **kwargs)
 
-    async def delete_through_instance(self, child: "T") -> None:
+    async def delete_through_instance(self, child_pk: Any) -> int:
         """
-        Removes through model instance from the database for m2m relations.
+        Removes the through model instances linking the owner with the child of
+        given primary key from the database for m2m relations.
 
-        :param child: child model instance
-        :type child: Model
+        :param child_pk: primary key of the child
+        :type child_pk: Any
+        :return: number of removed through model instances
+        :rtype: int
         """
         model_cls = self.relation.through
         links = await model_cls.objects.filter(
-            **self._get_through_link_kwargs(child)
+            **self._get_through_link_kwargs(child_pk=child_pk)
         ).all()
         for link_instance in links:
             await link_instance.delete()
+        return len(links)
 
     async def exists(self) -> bool:
         """
@@ -310,6 +316,8 @@ class QuerysetProxy(Generic[T]):
         :param keep_reversed: flag if reverse models in reverse FK should be deleted
         or not, keep_reversed=False deletes them from database.
         :type keep_reversed: bool
+        :raises ModelPersistenceError: when reverse models with a required
+            foreign key exist and would be kept, before anything changes
         :return: number of deleted models
         :rtype: int
         """
@@ -321,6 +329,15 @@ class QuerysetProxy(Generic[T]):
             owner_column = self.related_field_name
         kwargs = {owner_column: self._owner}
         if keep_reversed and self.type_ == ormar.RelationType.REVERSE:
+            if (
+                not self.related_field.nullable
+                and await queryset.filter(_exclude=False, **kwargs).exists()
+            ):
+                raise required_key_error(
+                    children=f"the {self.to.get_name()} rows",
+                    owner_name=self._owner.get_name(),
+                    field_name=owner_column,
+                )
             update_kwrgs = {f"{owner_column}": None}
             result = await queryset.filter(_exclude=False, **kwargs).update(
                 each=False, **update_kwrgs

@@ -12,7 +12,7 @@ import pytest
 import pytest_asyncio
 
 import ormar
-from ormar.exceptions import NoMatch, RelationshipInstanceError
+from ormar.exceptions import RelationshipInstanceError
 from ormar.relations.relation_proxy import RelationProxy
 from ormar.relations.utils import referent
 from tests.lifespan import init_tests
@@ -969,10 +969,13 @@ async def test_relation_changes_after_editing_the_list(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("load, name", LOADERS)
-async def test_removing_a_child_popped_by_hand_raises(database, load, name):
+async def test_removing_a_child_popped_by_hand_unlinks_it(database, load, name):
     owner, _ = await load()
     relation = getattr(owner, name)
     popped = relation.pop(-1)
 
-    with pytest.raises(NoMatch):
-        await relation.remove(item=popped)
+    await relation.remove(item=popped)
+
+    assert sorted(child.pk for child in await relation.all()) == [1, 2]
+    back_name = owner.ormar_config.model_fields[name].get_related_name()
+    assert not getattr(popped, back_name)

@@ -151,6 +151,32 @@ assert len(categories) == 1
 ```
 
 
+### Editing the list by hand
+
+As for a [foreign key][editing-the-list-by-hand], editing the list in place is discouraged; use `add()` and `remove()`.
+As a safety net, `save_related()` saves such edits, without relation signals.
+A category removed from `post.categories` loses its through model row, and `category.posts` no longer lists the post.
+A category put into the list gets a through model row, also when it is saved already.
+The row gets the [through fields][through-fields] the category carries, e.g. `category.postcategory = {"sort_order": 1}`.
+
+```python
+del post.categories[0]
+post.categories.append(await Category.objects.get(name="News"))
+await post.save_related()
+```
+
+Assigning the relation puts the categories into the list the same way, on either side.
+The assignment adds: the categories listed before stay in the list and in the database.
+`save_related()` of the model the list was assigned on writes the through model rows.
+A saved category is not saved again, and no relation signals are sent.
+
+```python
+post.categories = [await Category.objects.get(name="News")]
+await post.save_related()  # one through model row, for the post and News
+```
+
+Building a new post with categories (`Post(categories=[news])`) is not an assignment: link them with `add()` once the post is saved.
+
 ## Through Model
 
 Optionally if you want to add additional fields you can explicitly create and pass
@@ -609,3 +635,5 @@ To read which methods of QuerySet are available read below [querysetproxy][query
 [fields]: ./queries.md#fields
 [exclude_fields]: ./queries.md#exclude_fields
 [order_by]: ./queries.md#order_by
+[editing-the-list-by-hand]: ./foreign-key.md#editing-the-list-by-hand
+[through-fields]: #through-fields

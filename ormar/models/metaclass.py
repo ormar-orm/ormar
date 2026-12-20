@@ -25,7 +25,7 @@ from ormar.models.descriptors import (
     JsonDescriptor,
     PkDescriptor,
     PydanticDescriptor,
-    RelationDescriptor,
+    relation_descriptor,
 )
 from ormar.models.descriptors.descriptors import BytesDescriptor
 from ormar.models.helpers import (
@@ -631,7 +631,7 @@ def add_field_descriptor(
     :type new_model: type["Model]
     """
     if field.is_relation:
-        setattr(new_model, name, RelationDescriptor(name=name))
+        setattr(new_model, name, relation_descriptor(name=name, field=field))
     elif field.__type__ == pydantic.Json:
         setattr(new_model, name, JsonDescriptor(name=name))
     elif field.__type__ is bytes:
