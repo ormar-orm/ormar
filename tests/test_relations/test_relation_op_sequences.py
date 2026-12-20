@@ -677,7 +677,12 @@ def parent_key(parent: ormar.Model, field_name: str, model_name: str) -> dict:
 
 
 async def init_child_by_key(
-    world: World, model_name: str, field_name: str, parent: ormar.Model, as_dict: bool
+    world: World,
+    model_name: str,
+    field_name: str,
+    parent: ormar.Model,
+    as_dict: bool,
+    constructed: bool = False,
 ) -> list[ormar.Model]:
     """
     Build a new child in memory with its foreign key given at init as the key
@@ -693,6 +698,8 @@ async def init_child_by_key(
     :type parent: ormar.Model
     :param as_dict: give the key as a dict instead of a value
     :type as_dict: bool
+    :param constructed: build the child with ``model_construct()``
+    :type constructed: bool
     :return: no model written to the database
     :rtype: list[ormar.Model]
     """
@@ -700,10 +707,9 @@ async def init_child_by_key(
     key = parent_key(parent=parent, field_name=field_name, model_name=model_name)
     values = tuple(key.values())
     value = key if as_dict else values[0] if len(values) == 1 else values
+    build = model_cls.model_construct if constructed else model_cls
     world.hold(
-        models=[
-            model_cls(**{"id": world.fresh_pk(model_cls=model_cls), field_name: value})
-        ]
+        models=[build(**{"id": world.fresh_pk(model_cls=model_cls), field_name: value})]
     )
     return []
 
@@ -2014,6 +2020,12 @@ OPS = (
         name="init_child_by_key",
         candidates=key_child_candidates,
         run=init_child_by_key,
+        worlds=(MEMORY,),
+    ),
+    Op(
+        name="construct_child_by_key",
+        candidates=key_child_candidates,
+        run=partial(init_child_by_key, constructed=True),
         worlds=(MEMORY,),
     ),
     Op(
