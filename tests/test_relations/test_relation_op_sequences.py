@@ -2304,6 +2304,51 @@ REGRESSION_TRAILS = {
             ),
         ],
     ),
+    # changing the key of a post that popped a tag by hand left the post under
+    # its old key in tag.posts, which lists it until save_related()
+    "change_pk_of_post_after_a_hand_pop": (
+        MEMORY,
+        [
+            Step(
+                op_name="assign_list",
+                args=(
+                    Ref(model_name="Post", pk=1, twin=0),
+                    "tags",
+                    (Ref(model_name="Tag", pk=2, twin=0),),
+                ),
+            ),
+            Step(
+                op_name="pop_last",
+                args=(Ref(model_name="Post", pk=1, twin=0), "tags", "pop_last", None),
+            ),
+            Step(
+                op_name="change_pk_plain",
+                args=(Ref(model_name="Post", pk=1, twin=0),),
+            ),
+        ],
+    ),
+    # the same from the other side of the many to many relation
+    "change_pk_of_tag_after_a_hand_pop": (
+        MEMORY,
+        [
+            Step(
+                op_name="assign_list",
+                args=(
+                    Ref(model_name="Tag", pk=2, twin=0),
+                    "posts",
+                    (Ref(model_name="Post", pk=1, twin=0),),
+                ),
+            ),
+            Step(
+                op_name="pop_first",
+                args=(Ref(model_name="Tag", pk=2, twin=0), "posts", "pop_first", None),
+            ),
+            Step(
+                op_name="change_pk_plain",
+                args=(Ref(model_name="Tag", pk=2, twin=0),),
+            ),
+        ],
+    ),
     # a child listed by its parent and then given that parent again held it
     # strongly, as the list held the child: a cycle
     "reattach_listed_child_to_its_parent": (

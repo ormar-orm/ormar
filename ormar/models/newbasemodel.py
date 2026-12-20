@@ -912,8 +912,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         Moves the cache entry of this model from ``prev_hash`` to ``new_hash``
         in every relation proxy of ``relations`` and, with ``recurse``, in the
         relation proxies of the related models: the related model of a
-        relation to one model, or each model of a list (a many to many
-        related model lists this model back).
+        relation to one model, or each model of a many to many list and each
+        model removed from it by hand, as those list this model back.
 
         A method and not a recursive closure: a closure calling itself is a
         reference cycle that would keep this model alive until the cyclic gc.
@@ -940,17 +940,17 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                     prev_hash=prev_hash, new_hash=new_hash, item=self
                 )
                 if recurse and relation.is_many_to_many:
-                    # the listed models list this model back, so their lists
-                    # are re-keyed too; reverse foreign key children hold a
-                    # single model and keep no key
-                    for related in list.__iter__(relation_proxy):  # type: ignore
-                        if not is_dead_proxy(related):
-                            self._update_cache_of_relations(
-                                relations=related._orm._relations.values(),
-                                prev_hash=prev_hash,
-                                new_hash=new_hash,
-                                recurse=False,
-                            )
+                    # the listed models, and the models removed from the list
+                    # by hand, list this model back, so their lists are
+                    # re-keyed too; reverse foreign key children hold a single
+                    # model and keep no key
+                    for related in relation.models_listing_owner():
+                        self._update_cache_of_relations(
+                            relations=related._orm._relations.values(),
+                            prev_hash=prev_hash,
+                            new_hash=new_hash,
+                            recurse=False,
+                        )
             elif recurse and hasattr(relation_proxy, "_orm"):
                 self._update_cache_of_relations(
                     relations=relation_proxy._orm._relations.values(),  # type: ignore

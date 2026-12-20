@@ -289,3 +289,70 @@ async def test_through_model_with_a_composite_key_is_linked_with_the_key() -> No
 
             ties = await Tie.objects.all()
             assert [(tie.a, tie.b, tie.weight) for tie in ties] == [(1, "x", 3)]
+
+
+THROUGH_KEYS = [
+    pytest.param(
+        Doc, Link, "link", {"code": "k1", "weight": 3}, ("code", "weight"), id="natural"
+    ),
+    pytest.param(
+        Sheet,
+        Tie,
+        "tie",
+        {"a": 1, "b": "x", "weight": 3},
+        ("a", "b", "weight"),
+        id="composite",
+    ),
+]
+
+
+def append_with_through_model(owner, category, name, through, values) -> None:
+    setattr(category, name, through(**values))
+    owner.cats.append(category)
+
+
+def append_with_through_dict(owner, category, name, through, values) -> None:
+    setattr(category, name, values)
+    owner.cats.append(category)
+
+
+def assign_dicts(owner, category, name, through, values) -> None:
+    owner.cats = [{"id": category.id, name: values}]
+
+
+def assign_with_through_model(owner, category, name, through, values) -> None:
+    setattr(category, name, through(**values))
+    owner.cats = [category]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "edit",
+    [
+        append_with_through_model,
+        append_with_through_dict,
+        assign_dicts,
+        assign_with_through_model,
+    ],
+)
+@pytest.mark.parametrize("owner_cls, through, name, values, columns", THROUGH_KEYS)
+async def test_through_model_key_is_kept_for_a_list_edited_by_hand(
+    edit: Callable[..., None],
+    owner_cls: type[ormar.Model],
+    through: type[ormar.Model],
+    name: str,
+    values: dict,
+    columns: tuple,
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            category = await Category.objects.create(id=1, name="news", hits=5)
+            owner = await owner_cls(id=10).save()
+            edit(owner, category, name, through, values)
+
+            await owner.save_related()
+
+            rows = await through.objects.all()
+            stored = [tuple(getattr(row, column) for column in columns) for row in rows]
+            assert stored == [tuple(values[column] for column in columns)]
+            assert (await Category.objects.get(id=1)).name == "news"

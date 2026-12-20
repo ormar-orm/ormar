@@ -1,5 +1,16 @@
+import itertools
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, TypeVar, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Generic,
+    Iterator,
+    Optional,
+    TypeVar,
+    Union,
+    cast,
+)
 from weakref import ProxyTypes
 from weakref import proxy as weak_proxy
 
@@ -236,6 +247,25 @@ class Relation(Generic[T]):
         :rtype: bool
         """
         return self._type == RelationType.MULTIPLE
+
+    def models_listing_owner(self) -> Iterator["Model"]:
+        """
+        Called for a many to many relation whose list is built.
+
+        :return: the live models of the list and the live models removed from
+            it by hand, as those list the owner back until ``save_related()``
+        :rtype: Iterator[Model]
+        """
+        entries: Iterator[Any] = list.__iter__(cast(RelationProxy, self.related_models))
+        if self.hand_edits is not None:
+            entries = itertools.chain(
+                entries,
+                (removal.entry for removal in self.hand_edits.removed.values()),
+            )
+        for entry in entries:
+            model = referent(value=entry)
+            if model is not None:
+                yield model
 
     def clear(self) -> None:
         if self._type in SINGLE_MODEL_TYPES:

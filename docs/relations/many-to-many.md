@@ -165,6 +165,11 @@ post.categories.append(await Category.objects.get(name="News"))
 await post.save_related()
 ```
 
+Until `save_related()`, a category removed by hand still lists the post in `category.posts`.
+A new primary key of the post reaches that list as well.
+A category instance the post no longer reaches does not learn the new key, e.g. one that `load_all()` replaced in `post.categories`.
+In its list, `post in category.posts` is then `False` and `category.posts.index(post)` raises.
+
 Assigning the relation puts the categories into the list the same way, on either side.
 The assignment adds: the categories listed before stay in the list and in the database.
 `save_related()` of the model the list was assigned on writes the through model rows.
