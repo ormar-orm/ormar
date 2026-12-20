@@ -2078,6 +2078,14 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         as ``__init__`` does: a model, a key or a dict of one (a dict holding
         only the key gives a key-only model).
 
+        Example::
+
+            track = Track.model_construct(id=9, title="x", album={"id": 1})
+            track.album  # -> Album(id=1), key-only
+            track.album.tracks  # -> [track], registered on both sides
+            track = Track.model_construct(id=9, title="x", album=1)
+            track.album  # -> Album(id=1), key-only
+
         :param model: model being constructed
         :type model: T
         :param values: values passed to ``model_construct``

@@ -152,6 +152,11 @@ class QuerysetProxy(Generic[T]):
         Returns filter kwargs matching the through model rows linking the owner
         with the child of given primary key.
 
+        Example::
+
+            post.tags.queryset_proxy._get_through_link_kwargs(child_pk=2)
+            # -> {"post": 1, "tag": 2}, post.pk == 1
+
         :param child_pk: primary key of the child
         :type child_pk: Any
         :return: through column names mapped to owner and child pk values
@@ -214,7 +219,14 @@ class QuerysetProxy(Generic[T]):
     async def delete_through_instance(self, child_pk: Any) -> int:
         """
         Removes the through model instances linking the owner with the child of
-        given primary key from the database for m2m relations.
+        given primary key from the database for m2m relations. The child
+        itself is neither deleted nor removed from the list in memory.
+
+        Example::
+
+            await post.tags.add(news)  # news.pk == 1
+            await post.tags.queryset_proxy.delete_through_instance(child_pk=1)  # -> 1
+            await post.tags.queryset_proxy.delete_through_instance(child_pk=1)  # -> 0
 
         :param child_pk: primary key of the child
         :type child_pk: Any
@@ -312,6 +324,19 @@ class QuerysetProxy(Generic[T]):
 
         The related models loaded in the relation are unlinked from the owner in
         memory too, as after ``remove()``.
+
+        Example::
+
+            await post.tags.add(news)
+            await post.tags.add(tech)
+            await post.tags.clear()  # -> 2, both through rows are deleted
+            post.tags  # -> []
+            await Tag.objects.count()  # -> 2, the tags stay
+
+            # an album with 2 tracks
+            await album.tracks.clear()  # -> 2, the tracks stay, album=None
+            # or
+            await album.tracks.clear(keep_reversed=False)  # -> 2, deleted
 
         :param keep_reversed: flag if reverse models in reverse FK should be deleted
         or not, keep_reversed=False deletes them from database.

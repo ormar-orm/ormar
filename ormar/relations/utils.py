@@ -76,6 +76,17 @@ def required_key_error(
     children: str, owner_name: str, field_name: str
 ) -> ModelPersistenceError:
     """
+    Builds the error raised before children with a required (not nullable)
+    foreign key would be unlinked and kept, by ``remove()``, ``clear()`` or
+    ``save_related()``; nothing is written when it is raised.
+
+    Example::
+
+        required_key_error(children="book 1", owner_name="album", field_name="author")
+        # -> ModelPersistenceError("Cannot unlink book 1 from album: the foreign
+        #    key 'author' is required, so it cannot be set to None. Delete it
+        #    (keep_reversed=False) or move it to another album.")
+
     :param children: the children that would be unlinked, e.g. ``book 1``
     :type children: str
     :param owner_name: name of the model the children point at

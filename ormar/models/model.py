@@ -481,6 +481,16 @@ class Model(ModelRow):
         Model A but will never follow into Model C.
         Nested relations of those kind need to be persisted manually.
 
+        Example::
+
+            album = await Album.objects.select_related("tracks").get()
+            # tracks in the database: One and Two, both of this album
+            track = album.tracks.pop(0)  # One, removed by hand
+            album.tracks.append(Track(title="Three"))  # a new track
+            await album.save_related()  # -> 2
+            await Track.objects.values_list(fields=["title", "album"])
+            # -> [("One", None), ("Two", 1), ("Three", 1)]
+
         :param relation_field: field with relation leading to this model
         :type relation_field: Optional[ForeignKeyField]
         :param previous_model: previous model from which method came

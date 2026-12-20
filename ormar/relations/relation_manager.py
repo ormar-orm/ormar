@@ -129,6 +129,17 @@ class RelationsManager:
 
     def key_cell(self, field: "ForeignKeyField") -> ParentKey:
         """
+        Returns the ``ParentKey`` of the owner for the children of ``field``:
+        one shared object per foreign key, which the children that hold the
+        owner weakly keep, so they still know its key once it is dropped.
+
+        Example::
+
+            field = Track.ormar_config.model_fields["album"]
+            key = album._orm.key_cell(field=field)  # album.id == 1
+            key.value  # -> 1
+            album._orm.key_cell(field=field) is key  # -> True
+
         :param field: foreign key of a child referring to the owner weakly
         :type field: ForeignKeyField
         :return: the key of the owner shared by the children of ``field``,
@@ -148,7 +159,17 @@ class RelationsManager:
         Passes the new key of the owner (its primary key, or a field a
         ``to_field`` foreign key references) to the children that refer to it
         weakly, listed or not, so they keep the current key once the owner is
-        dropped.
+        dropped. Called when a field of the owner changes its key.
+
+        Example::
+
+            key = album._orm.key_cell(field=Track.ormar_config.model_fields["album"])
+            key.value  # -> 1
+            album.id = 101  # setting the field calls refresh_children_keys()
+            key.value  # -> 101
+
+        :return: None
+        :rtype: None
         """
         if self._parent_keys is not None:
             owner = self.owner
@@ -226,6 +247,17 @@ class RelationsManager:
 
     def hand_edited_list(self, name: str) -> Optional[RelationProxy]:
         """
+        Returns the list of a relation edited by hand, so ``save_related()``
+        plans and writes its edits; other relations are skipped without
+        building them.
+
+        Example::
+
+            album = await Album.objects.select_related("tracks").get()
+            album._orm.hand_edited_list(name="tracks")  # -> None
+            track = album.tracks.pop(0)
+            album._orm.hand_edited_list(name="tracks") is album.tracks  # -> True
+
         :param name: name of a reverse or many to many relation
         :type name: str
         :return: the list of the relation when it was edited by hand since it
@@ -240,7 +272,18 @@ class RelationsManager:
     def forget_hand_edits(self) -> None:
         """
         Drops the edits made by hand to every relation list, so
-        ``save_related()`` writes none of them.
+        ``save_related()`` writes none of them; used after ``load()`` and
+        unpickling, as the lists they assign are no edits by hand.
+
+        Example::
+
+            track = album.tracks.pop(0)
+            album._orm.forget_hand_edits()
+            album._orm.hand_edited_list(name="tracks")  # -> None
+            await album.save_related()  # track keeps its album in the database
+
+        :return: None
+        :rtype: None
         """
         for relation in self._relations.values():
             relation.hand_edits = None
