@@ -214,14 +214,14 @@ class Exists(FilterGroup):
         await Author.objects.filter(
             ormar.Exists(Book.objects.filter(author=ormar.OuterRef("id"), score=5))
         ).all()
-        # -> WHERE EXISTS (SELECT books_1.id FROM books AS books_1
-        #                  WHERE books_1.author = authors.id
-        #                  AND books_1.score = ?)
+        # -> WHERE (EXISTS (SELECT books_1.id FROM books AS books_1
+        #                   WHERE books_1.author = authors.id
+        #                   AND books_1.score = ?))
         # authors without books
         await Author.objects.exclude(
             ormar.Exists(Book.objects.filter(author=ormar.OuterRef("pk")))
         ).all()
-        # -> WHERE NOT (EXISTS (...))
+        # -> WHERE (EXISTS (...)) = 0  (PostgreSQL: WHERE NOT (EXISTS (...)))
     """
 
     def __init__(self, queryset: Any) -> None:

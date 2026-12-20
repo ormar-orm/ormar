@@ -967,8 +967,8 @@ class OuterRef(Expression):
         await Author.objects.filter(
             ormar.Exists(Book.objects.filter(author=ormar.OuterRef("id")))
         ).all()
-        # -> WHERE EXISTS (SELECT books_1.id FROM books AS books_1
-        #                  WHERE books_1.author = authors.id)
+        # -> WHERE (EXISTS (SELECT books_1.id FROM books AS books_1
+        #                   WHERE books_1.author = authors.id))
     """
 
     def __init__(self, path: str) -> None:
