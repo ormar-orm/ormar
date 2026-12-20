@@ -78,6 +78,8 @@ class IndexColumns(Index):
         :type where: Union[str, ColumnElement[bool], None]
         :param kw: additional keyword arguments passed to sqlalchemy.Index
         :type kw: Any
+        :return: None
+        :rtype: None
         """
         if case_insensitive:
             args = lowered_columns(columns=args, case_insensitive=case_insensitive)
