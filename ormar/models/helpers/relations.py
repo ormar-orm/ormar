@@ -319,9 +319,21 @@ def serialized_relation_value(model: "Model", field_name: str, value: Any) -> An
 
 def relation_serializer(field_name: str) -> Callable:
     """
-    Build the wrap serializer of a relation field, used by pydantic-core
-    (``TypeAdapter``, a FastAPI ``response_model``), which reads the value
-    from the model's ``__dict__``.
+    Build the wrap serializer of a relation field. Pydantic-core
+    (``TypeAdapter``, a FastAPI ``response_model``) reads the value of the
+    field from the model's ``__dict__``, so this serializer resolves it the
+    way reading the field would and dumps related models holding only their
+    key by that key, as ``model_dump`` does. It is registered for every
+    relation field, the forward ones by the metaclass and the reverse ones by
+    ``add_field_serializer_for_reverse_relations``.
+
+    Example::
+
+        serialize = relation_serializer(field_name="album")
+        # the metaclass sets it on Track as a wrap field serializer:
+        # field_serializer("album", mode="wrap", check_fields=False)(serialize)
+        TypeAdapter(Track).dump_python(Track(id=1, title="a", album=1))
+        # {"id": 1, "title": "a", "album": {"id": 1}}
 
     :param field_name: name of the relation field
     :type field_name: str
@@ -335,13 +347,36 @@ def relation_serializer(field_name: str) -> Callable:
         handler: SerializerFunctionWrapHandler,
     ) -> Any:
         """
-        Serialize the value resolved by ``serialized_relation_value``: a weak
-        reference to a dropped parent gives the key-only parent the relation
-        restores (see ``Relation.get``). The placeholder of a required relation
-        of a key-only model is serialized as ``None``, as ``model_dump`` leaves
-        it out. Key-only related models are serialized as ``model_dump`` gives
-        them (see ``key_only_serialized``). A circular reference serializes the
-        related models by their keys.
+        Serialize the value of the relation field of one model. The value is
+        resolved by ``serialized_relation_value`` first: a weak reference to a
+        dropped parent gives the key-only parent the relation restores (see
+        ``Relation.get``). The placeholder of a required relation of a
+        key-only model is serialized as ``None``, as ``model_dump`` leaves it
+        out. Key-only related models are serialized as ``model_dump`` gives
+        them (see ``key_only_serialized``). When pydantic reports a circular
+        reference, the related models are serialized by their keys.
+
+        Example::
+
+            track = Track(id=1, title="a", album=Album(id=2, name="Pop"))
+            serialize(track, track.album, handler)
+            # what pydantic's handler gives for the album
+            key_only_track = Track(id=1, title="a", album=1)
+            serialize(key_only_track, key_only_track.album, handler)
+            # handler gets PkOnlyAlbum(id=1), dumped as {"id": 1}
+            # the handler raises "Circular reference ..." for track.album:
+            serialize(track, track.album, handler)  # {"id": 2}
+            # same for album.tracks:
+            serialize(album, album.tracks, handler)  # [{"id": 1}]
+
+        :param self: model owning the relation
+        :type self: Model
+        :param value: value of the field pydantic passes from ``__dict__``
+        :type value: Any
+        :param handler: pydantic handler serializing the value
+        :type handler: SerializerFunctionWrapHandler
+        :return: serialized value of the relation
+        :rtype: Any
         """
         value = serialized_relation_value(
             model=self, field_name=field_name, value=value
@@ -391,12 +426,13 @@ def reference_of(related: Any) -> Any:
 
 def key_only_serialized(model: "Model", field_name: str, value: Any) -> Any:
     """
-    Replace the related models in the value of a relation that hold only
-    their key with the key-only pydantic model of the relation
-    (``PkOnly<Target>``, see ``as_key_only``), so pydantic-core serializes
+    Pass the related models in the value of a relation that are marked as
+    key-only (``__pk_only__``, e.g. built from a bare key or loaded without
+    ``select_related``) through ``as_key_only``, so pydantic-core serializes
     them by their key, as ``model_dump`` does. Such a model lacks the other
     fields of its model, so pydantic would serialize it by inference, with
-    its back references.
+    its back references. A key-only model that holds other own fields too
+    is returned unchanged by ``as_key_only``; other models are not touched.
 
     Example::
 
@@ -475,6 +511,30 @@ def as_key_only(related: Any, key_only: type[BaseModel]) -> Any:
 def add_field_serializer_for_reverse_relations(
     to_model: type["Model"], related_name: str
 ) -> None:
+    """
+    Register the wrap serializer of a reverse relation field on the related
+    model (see ``relation_serializer``). The reverse field is added after the
+    related model was built, so the serializer is set as a
+    ``serialize_<related_name>`` attribute and merged into the model's
+    ``__pydantic_decorators__``, keeping the decorators already there. The
+    model schema is rebuilt later (see ``mark_for_rebuild``).
+
+    Example::
+
+        # Track has album = ormar.ForeignKey(Album), reverse name "tracks"
+        add_field_serializer_for_reverse_relations(
+            to_model=Album, related_name="tracks"
+        )
+        Album.__pydantic_decorators__.field_serializers.keys()
+        # dict_keys(["serialize_tracks"])
+
+    :param to_model: related model getting the reverse relation field
+    :type to_model: type[Model]
+    :param related_name: name of the reverse relation field
+    :type related_name: str
+    :return: None
+    :rtype: None
+    """
     decorator = field_serializer(related_name, mode="wrap", check_fields=False)(
         relation_serializer(field_name=related_name)
     )
