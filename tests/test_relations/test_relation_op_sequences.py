@@ -981,13 +981,15 @@ def save_owner_candidates(world: World) -> list[tuple]:
     """
     :param world: world of the sequence
     :type world: World
-    :return: ``(owner,)`` of every held owner of a reverse list
+    :return: ``(owner,)`` of every held owner of a reverse list with no
+        relation list edited by hand: the ``save_related`` ops save those
     :rtype: list[tuple]
     """
     return [
         (owner,)
         for owner_cls, _ in REVERSE_LISTS
         for owner in world.instances(model_cls=owner_cls)
+        if not hand_edited_lists(model=owner)
     ]
 
 
