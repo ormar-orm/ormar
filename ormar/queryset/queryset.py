@@ -1234,7 +1234,7 @@ class QuerySet(Generic[T]):
                 .distinct()
                 .values_list("name", flatten=True)
             )
-            # -> ["Ann", "Bob"]  (Ann once, though two books match)
+            # -> ["Ann", "Bob"]  (Bob once, though two of his books match)
 
             await (
                 Book.objects.distinct(on=["author"])
