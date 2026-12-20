@@ -918,6 +918,13 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         A method and not a recursive closure: a closure calling itself is a
         reference cycle that would keep this model alive until the cyclic gc.
 
+        Example::
+
+            post = Post(id=1, title="t", tags=[Tag(id=1, name="a")])
+            tag = post.tags[0]
+            post.id = 10  # calls _update_relation_cache, which calls this
+            hash(post) in tag.posts._relation_cache  # True, re-keyed
+
         :param relations: relations to update
         :type relations: Iterable[Relation]
         :param prev_hash: The previous hash to update
@@ -926,6 +933,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :type new_hash: int
         :param recurse: whether to update the relations of related models too
         :type recurse: bool
+        :return: None
+        :rtype: None
         """
         for relation in relations:
             # Read ``related_models`` directly (rather than calling

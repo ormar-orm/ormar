@@ -918,6 +918,24 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
         Used in normal FK for dictionaries.
 
+        Example::
+
+            # tags = ormar.ManyToMany(Tag, through=PostTag), PostTag has sort
+            field = Post.ormar_config.model_fields["tags"]
+            post = Post(id=1, title="t")
+            field._construct_model_from_dict(
+                value={"id": 1}, child=post, to_register=False
+            )
+            # PkOnlyTag(id=1), the key-only pydantic model
+            field._construct_model_from_dict(
+                value={"id": 2, "posttag": {"sort": 2}}, child=post, to_register=False
+            )
+            # key-only Tag(id=2) holding PostTag(sort=2) for its link
+            field._construct_model_from_dict(
+                value={"id": 3, "name": "x"}, child=post, to_register=True
+            )
+            # full Tag(id=3, name="x"), now in post.tags
+
         :param value: dictionary of a Model
         :type value: dict
         :param child: child/ related Model
@@ -952,12 +970,19 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         Replaces the dicts of a key-only dict that give key fields which are
         relations by the keys they hold, so the related models of the key are
-        built key-only as well::
+        built key-only as well. The passed dictionary is not modified.
 
-            {"profile": {"member": {"tenant_id": 1, "login": "a"}}}
-            -> {"profile": (1, "a")}
+        Example::
 
-        The passed dictionary is not modified.
+            # Widget.settings -> Settings, whose key is profile -> Profile,
+            # whose key is member -> Member(tenant_id, login)
+            field = Widget.ormar_config.model_fields["settings"]
+            field.with_relation_keys(
+                value={"profile": {"member": {"tenant_id": 1, "login": "a"}}}
+            )
+            # {"profile": (1, "a")}
+            field.with_relation_keys(value={"profile": (1, "a")})
+            # the same dict, nothing to replace
 
         :param value: dict holding only the key of the related model
         :type value: dict
@@ -1019,7 +1044,16 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         Relations of the related model a dict holding only its key may name
         besides the key: those that are not key fields, and the through model
         of a many to many relation. Built once per target, like
-        ``target_field_set``.
+        ``target_field_set``. Used by ``is_key_only_dict``.
+
+        Example::
+
+            # tags = ormar.ManyToMany(Tag, through=PostTag)
+            Post.ormar_config.model_fields["tags"].other_relation_names()
+            # frozenset({"posts", "posttag"})
+            # settings = ormar.ForeignKey(Settings, related_name="widgets")
+            Widget.ormar_config.model_fields["settings"].other_relation_names()
+            # frozenset({"widgets"})
 
         :return: names of the relations
         :rtype: frozenset[str]
@@ -1040,12 +1074,22 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         (all set, a key field that is a relation by its key, a model or a dict
         holding only its key), with other relations empty or only the relation
         back to the owner or the through model of a many to many relation. Such
-        a dict builds a key-only model without validation::
+        a dict builds a key-only model without validation.
 
-            {"id": 1}, {"id": 1, "posttag": {"sort": 2}} -> key-only Tag
-            {"profile": {"member": {"tenant_id": 1, "login": "a"}}} -> key-only
-            {"profile": {"member": ..., "bio": "x"}} -> full Settings
-            {"id": 1, "name": "a"} -> full Tag
+        Example::
+
+            tags = Post.ormar_config.model_fields["tags"]
+            tags.is_key_only_dict(value={"id": 1})  # True
+            tags.is_key_only_dict(value={"id": 1, "posttag": {"sort": 2}})  # True
+            tags.is_key_only_dict(value={"id": 1, "posts": []})  # True
+            tags.is_key_only_dict(value={"id": 1, "name": "a"})  # False
+
+            settings = Widget.ormar_config.model_fields["settings"]
+            member = {"tenant_id": 1, "login": "a"}
+            settings.is_key_only_dict(value={"profile": {"member": member}})  # True
+            settings.is_key_only_dict(
+                value={"profile": {"member": member, "bio": "x"}}
+            )  # False, builds a full Settings
 
         :param value: dictionary of a related Model
         :type value: dict

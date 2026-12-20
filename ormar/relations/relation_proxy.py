@@ -1892,6 +1892,19 @@ class RelationProxy(Generic[T], list[T]):
 
     def through_values(self, item: "T") -> dict[str, Any]:
         """
+        Gives the values of the through model an item of a many to many list
+        carries, used to fill the through row when the item is linked. A
+        generated primary key of the through model and its relations are left
+        out; a natural key is kept.
+
+        Example::
+
+            post = Post(
+                id=1, title="t", tags=[{"id": 1, "posttag": {"sort": 5}}, {"id": 2}]
+            )
+            post.tags.through_values(item=post.tags[0])  # {"sort": 5}
+            post.tags.through_values(item=post.tags[1])  # {}
+
         :param item: item of a many to many list
         :type item: Model
         :return: the fields of the through model the item carries, without

@@ -618,6 +618,15 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         If relation leading to instance is a ManyToMany also the through model is
         saved, also for a key-only instance holding values of the through model
         (given as a dict with the key and the through field).
+        Called by ``save_related`` for every related model it walks.
+
+        Example::
+
+            post = Post(id=1, title="t", tags=[{"id": 1, "posttag": {"sort": 7}}])
+            await post.save()
+            await post.save_related(save_all=True)
+            # Tag 1 is key-only, so it is not written (its name stays),
+            # but the PostTag row linking it is saved with sort=7
 
         :param instance: current model to upsert
         :type instance: Model
