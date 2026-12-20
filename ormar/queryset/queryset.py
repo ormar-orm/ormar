@@ -110,6 +110,16 @@ def locked_table(model: type["Model"], path: str) -> Any:
     rows as the outer join of ``select_related()`` only when the foreign key
     cannot be ``NULL``.
 
+    Example::
+
+        # Track.album and Album.artist are required, Track.cover is optional
+        locked_table(model=Track, path="album__artist")
+        # -> artists AS <alias_for("album__artist")>_artists
+        locked_table(model=Track, path="cover")
+        # raises QueryDefinitionError: select_for_update(of=...) locks
+        # relations reached through foreign keys required in the model and
+        # the database, 'cover' is not one of Track
+
     :param model: queried model
     :type model: type[Model]
     :param path: relation path, ``album`` or ``album__artist``
@@ -1825,6 +1835,18 @@ class QuerySet(Generic[T]):
         outer join; a foreign key column that cannot be NULL matches a row
         anyway.
 
+        Example::
+
+            async with database.transaction():
+                track = await Track.objects.select_for_update().get(position=1)
+                # SELECT ... FROM tracks WHERE tracks.position = :p ...
+                # FOR UPDATE OF tracks
+                tracks = await Track.objects.select_for_update(
+                    of=["album__artist"], nowait=True
+                ).all()
+                # SELECT ... FROM tracks JOIN albums ... JOIN artists ...
+                # FOR UPDATE OF tracks, <artists alias> NOWAIT
+
         :param nowait: raise instead of waiting for rows locked by others
         :type nowait: bool
         :param skip_locked: skip rows locked by others instead of waiting
@@ -1861,6 +1883,16 @@ class QuerySet(Generic[T]):
 
     def _locked_joins(self) -> frozenset[str]:
         """
+        Return the relation paths joined with an inner join for
+        ``select_for_update(of=...)``: each locked relation and the relations
+        leading to it.
+
+        Example::
+
+            Track.objects.select_for_update(of=["album__artist"])._locked_joins()
+            # -> frozenset({"album", "album__artist"})
+            Track.objects.select_for_update()._locked_joins()  # -> frozenset()
+
         :return: relation paths ``select_for_update(of=...)`` locks, with the
             relations leading to them, all joined with an inner join
         :rtype: frozenset[str]

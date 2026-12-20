@@ -35,6 +35,15 @@ class Query:
 
     ``inner_joins`` are the relation paths joined with an inner join instead
     of an outer one, the related rows ``select_for_update(of=...)`` locks.
+
+    Example::
+
+        # Track.album and Album.artist are required foreign keys
+        Track.objects.select_for_update(of="album")
+        # -> Query(..., select_related=["album"], inner_joins={"album"})
+        #    SELECT tracks.*, <a>_albums.* FROM tracks
+        #    JOIN albums AS <a>_albums ON <a>_albums.id = tracks.album
+        #    FOR UPDATE OF tracks, <a>_albums   (<a> = alias_for("album"))
     """
 
     def __init__(  # noqa CFQ002
