@@ -595,13 +595,20 @@ class QuerySet(Generic[T]):
         """
         Return the filtered update or delete of this queryset, or a statement
         of ``update_returning()`` (see ``write_statements``), from the model's
-        template cache, with the values to bind::
+        template cache, with the values to bind. ``update()``, ``delete()``
+        and ``update_returning()`` build their statements here.
 
-            Author.objects.filter(score__lt=5).build_write_template(
-                statement=UpdateWrite, values={"name": "x"}
+        Example::
+
+            Book.objects.filter(year__lt=2005).build_write_template(
+                statement=UpdateWrite, values={"title": "x"}
             )
-            # -> UPDATE authors SET name=:ormar_v0 WHERE authors.score < :ormar_p0
-            #    {"ormar_p0": 5, "ormar_v0": "x"}
+            # -> UPDATE books SET title=:ormar_v0 WHERE books.year < :ormar_p0
+            #    {"ormar_p0": 2005, "ormar_v0": "x"}
+            Book.objects.distinct(on="author").build_write_template(
+                statement=DeleteWrite, values={}
+            )
+            # raises QueryDefinitionError
 
         The cache key is the statement class, the filter and exclude clauses
         (see ``templates.clauses_cache_key``), the joined relations (filters
@@ -725,6 +732,21 @@ class QuerySet(Generic[T]):
 
         Any new queryset option that changes the built SQL has to be added
         here; the cross check of the test suite fails when one is missing.
+
+        Example::
+
+            def key(queryset):
+                return queryset.select_cache_key(
+                    variant=("rows",), limit=None, offset=None, order_bys=None
+                )
+
+
+            key(Book.objects.filter(year=2000).distinct()) == key(
+                Book.objects.filter(year=2010).distinct()
+            )  # -> True, only the bound value differs
+            key(Book.objects.filter(year=2010).distinct()) == key(
+                Book.objects.filter(year=2010)
+            )  # -> False, distinct() changes the SQL
 
         :param variant: how the select is used (plain, count, aggregate, ...)
         :type variant: tuple
@@ -1192,27 +1214,34 @@ class QuerySet(Generic[T]):
 
     def distinct(self, on: Union[str, list[str], None] = None) -> "QuerySet[T]":
         """
-        Keep distinct rows.
+        Keep distinct rows: drop repeated values from ``values()``, or keep
+        one row per combination of the ``on`` fields, e.g. the newest book of
+        each author.
 
         Without ``on`` ``values()`` and ``values_list()`` return each
         combination of the returned values once, e.g. rows repeated by a
-        filter on a reverse relation::
+        filter on a reverse relation. Models are always returned once, so
+        ``all()``, ``get()`` and ``count()`` do not change.
 
+        With ``on`` the queryset keeps one row per combination of the given
+        fields: the first one in the order of ``order_by()``.
+
+        Example::
+
+            # authors Ann (books 2000, 2010), Bob (2005, 2007), Cid (1999)
             await (
                 Author.objects.filter(books__year__gt=2000)
                 .distinct()
                 .values_list("name", flatten=True)
             )
-            # -> ["Ann", "Bob"]
+            # -> ["Ann", "Bob"]  (Ann once, though two books match)
 
-        Models are always returned once, so ``all()``, ``get()`` and
-        ``count()`` do not change.
-
-        With ``on`` the queryset keeps one row per combination of the given
-        fields: the first one in the order of ``order_by()``, e.g. the newest
-        book of each author::
-
-            await Book.objects.distinct(on=["author"]).order_by("-year").all()
+            await (
+                Book.objects.distinct(on=["author"])
+                .order_by("-year")
+                .values_list("year", flatten=True)
+            )
+            # -> [2010, 2007, 1999]  (the newest book of each author)
 
         The fields belong to the model or to models reached through foreign
         keys, which are joined like in ``select_related()``.
@@ -1333,6 +1362,17 @@ class QuerySet(Generic[T]):
 
     def _read_relation_paths(self) -> set[str]:
         """
+        Return the relation paths the selected fields, the orders and the
+        annotations of the queryset read, so ``values()`` of a
+        ``distinct(on=...)`` queryset joins only those relations.
+
+        Example::
+
+            Book.objects.select_related("author__country").fields(
+                ["title", "author__name"]
+            ).order_by("author__country__code")._read_relation_paths()
+            # -> {"author", "author__country"}
+
         :return: relation paths the selected fields, the orders and the
             annotations of the queryset read
         :rtype: set[str]

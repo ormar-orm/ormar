@@ -128,8 +128,20 @@ class OrderAction(QueryAction):
 
     def result_labels(self) -> tuple[str, ...]:
         """
-        :return: labels of the ordered columns in the select, ``<alias>_<column>``
-            for a joined table (see ``prefixed_columns``)
+        Return the labels the ordered columns have in the select, so an order
+        can be checked against and applied to the columns ``values()`` of a
+        ``distinct()`` queryset returns. Columns of a joined table are
+        labelled ``<alias>_<column>`` (see ``prefixed_columns``).
+
+        Example::
+
+            # Book.objects.select_related("author").order_by(
+            #     ["-year", "author__name"]
+            # ), after the select is built
+            year_order.result_labels()  # -> ("year",)
+            name_order.result_labels()  # -> ("t1feedee6f3_name",)
+
+        :return: labels of the ordered columns in the select
         :rtype: tuple[str, ...]
         """
         prefix = f"{self.table_prefix}_" if self.table_prefix else ""
@@ -137,6 +149,17 @@ class OrderAction(QueryAction):
 
     def projected_clause(self, source: str) -> sqlalchemy.sql.expression.TextClause:
         """
+        Return this order reading the columns of a derived table instead of
+        the queried tables. ``values()`` of a ``distinct()`` queryset selects
+        from such a table (see ``Query._project_values``).
+
+        Example::
+
+            year_order.projected_clause(source='"ormar_values"')
+            # -> "ormar_values".year desc
+            name_order.projected_clause(source='"ormar_values"')
+            # -> "ormar_values".t1feedee6f3_name
+
         :param source: quoted name of a derived table holding the select's
             columns under their labels
         :type source: str
@@ -153,9 +176,16 @@ class OrderAction(QueryAction):
 
     def window_clause(self) -> Any:
         """
-        :return: the clause ordering a subquery reading the same tables,
-            where the select's labels are not defined (the window of
-            ``distinct(on=...)``)
+        Return the clause ordering a subquery that reads the same tables as
+        the select, where the select's labels are not defined. Used in the
+        window that numbers the rows of ``distinct(on=...)``.
+
+        Example::
+
+            year_order.window_clause()  # -> books.year desc
+            name_order.window_clause()  # -> t1feedee6f3_authors.name
+
+        :return: the clause ordering the subquery
         :rtype: Any
         """
         return self.get_text_clause()
@@ -283,13 +313,28 @@ class RandomOrderAction(OrderAction):
 
     def result_labels(self) -> tuple[str, ...]:
         """
-        :return: no labels, a random order reads no column
+        Return no labels, as a random order reads no column; it fits
+        ``values()`` of a ``distinct()`` queryset whatever it returns.
+
+        Example::
+
+            random_order.result_labels()  # -> ()
+
+        :return: no labels
         :rtype: tuple[str, ...]
         """
         return ()
 
     def projected_clause(self, source: str) -> sqlalchemy.sql.expression.TextClause:
         """
+        Return the random order of the database; it reads no column, so the
+        derived table does not change it.
+
+        Example::
+
+            random_order.projected_clause(source='"ormar_values"')
+            # -> random()  (sqlite and PostgreSQL), rand() on MySQL
+
         :param source: quoted name of a derived table, unused
         :type source: str
         :return: the random function of the database dialect
@@ -355,15 +400,32 @@ class AnnotationOrderAction(OrderAction):
 
     def result_labels(self) -> tuple[str, ...]:
         """
-        :return: the name of the annotation, its label in the select
+        Return the name of the annotation, which is its label in the select.
+
+        Example::
+
+            # Author.objects.annotate(book_count=Count("books"))
+            #     .order_by("-book_count")
+            book_count_order.result_labels()  # -> ("book_count",)
+
+        :return: the name of the annotation
         :rtype: tuple[str, ...]
         """
         return (self.annotation.name,)
 
     def window_clause(self) -> Any:
         """
-        :return: the expression itself with the direction, as the label is
-            not defined in a subquery
+        Return the annotated expression itself with the direction, as the
+        annotation's label is not defined in the window subquery of
+        ``distinct(on=...)``.
+
+        Example::
+
+            book_count_order.window_clause()
+            # -> coalesce((SELECT count(*) AS count_1 FROM books AS books_1,
+            #    authors WHERE books_1.author = authors.id), 0) DESC
+
+        :return: the expression with the direction
         :rtype: Any
         """
         ordered = self.annotation.clause()

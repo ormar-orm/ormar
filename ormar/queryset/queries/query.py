@@ -43,6 +43,27 @@ class Query:
     ``shape`` (see ``SelectShape``) keeps distinct rows: one row per
     combination of the ``distinct(on=...)`` fields, or for ``values()`` of a
     ``distinct()`` queryset only the returned columns, each combination once.
+
+    ``QuerySet.build_select_expression`` creates it from the queryset's
+    options.
+
+    Example::
+
+        # Book.objects.filter(year__gt=1999).order_by("-year").limit(2)
+        Query(
+            model_cls=Book,
+            select_related=[],
+            filter_clauses=[year_filter],
+            exclude_clauses=[],
+            offset=None,
+            limit_count=2,
+            excludable=ExcludableItems(),
+            order_bys=[year_order],
+            limit_raw_sql=False,
+        ).build_select_expression()
+        # -> SELECT books.id AS id, books.title AS title, books.year AS year,
+        #    books.author AS author FROM books WHERE books.year > ?
+        #    ORDER BY books.year desc LIMIT ? OFFSET ?
     """
 
     def __init__(  # noqa CFQ002
@@ -218,7 +239,14 @@ class Query:
         Apply the filters and the rows ``distinct(on=...)`` keeps (see
         ``_distinct_on_condition``) to a select reading the joined tables;
         only the kept rows when ``values()`` joined its own relations (see
-        ``_join_values_relations``).
+        ``_join_values_relations``), as the window applied the filters.
+
+        Example::
+
+            # Book.objects.filter(year__gt=1999).distinct(on="author")
+            self._apply_row_filters(expr=select(books.c.id).select_from(books))
+            # -> SELECT books.id FROM books
+            #    WHERE books.year > ? AND books.id IN (<kept rows>)
 
         :param expr: select expression
         :type expr: sqlalchemy.sql.selectable.Select
@@ -237,6 +265,15 @@ class Query:
         queryset reads. The window of ``_distinct_on_condition`` applied the
         filters already, so relations joined only by filters, e.g. reverse
         ones repeating the kept rows, are left out with the filters.
+
+        Example::
+
+            # Book.objects.filter(author__tags__name="red")
+            #     .distinct(on="author").values(["title", "author__name"])
+            self._join_values_relations(paths=("author",))
+            # the select joins authors only, not authors_tags and tags:
+            # FROM books LEFT OUTER JOIN authors AS t1feedee6f3_authors
+            #     ON t1feedee6f3_authors.id=books.author
 
         :param paths: relation paths the returned fields and orders read
         :type paths: tuple[str, ...]
@@ -259,6 +296,18 @@ class Query:
                     PARTITION BY books.author ORDER BY books.year DESC, books.id
                 ) AS ormar_row FROM books WHERE <filters>
             ) AS ormar_distinct WHERE ormar_distinct.ormar_row = 1)
+
+        Example::
+
+            # Book.objects.filter(year__gt=1999).distinct(on="author")
+            #     .order_by("-year")
+            self._distinct_on_condition()
+            # -> books.id IN (SELECT ormar_distinct.id FROM (
+            #        SELECT books.id AS id, row_number() OVER (
+            #            PARTITION BY books.author
+            #            ORDER BY books.year desc, books.id
+            #        ) AS ormar_row FROM books WHERE books.year > ?
+            #    ) AS ormar_distinct WHERE ormar_distinct.ormar_row = 1)
 
         :return: condition on the primary key columns
         :rtype: Any
@@ -300,6 +349,20 @@ class Query:
             SELECT ormar_values.name FROM (
                 SELECT DISTINCT authors.name AS name FROM authors WHERE <filters>
             ) AS ormar_values ORDER BY ormar_values.name DESC LIMIT 10
+
+        Example::
+
+            # Author.objects.filter(books__year__gt=2000).distinct()
+            #     .order_by("-name").limit(10).values_list("name", flatten=True)
+            self._project_values(columns=[authors_name, ...])
+            # -> SELECT ormar_values.name FROM (
+            #        SELECT DISTINCT authors.name AS name FROM authors
+            #        LEFT OUTER JOIN books AS t75e414b1b9_books
+            #            ON t75e414b1b9_books.author=authors.id
+            #        WHERE t75e414b1b9_books.year > ?
+            #    ) AS ormar_values ORDER BY ormar_values.name desc
+            #    LIMIT ? OFFSET ?
+            # rows: ["Bob", "Ann"]
 
         :param columns: labelled columns and annotations of the select
         :type columns: list[Any]

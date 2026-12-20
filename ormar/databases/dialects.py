@@ -458,7 +458,13 @@ class DialectRules:
     def comparable_column(self, *, column: Any) -> Any:
         """
         Return a selected column the database can compare for equality, for
-        ``DISTINCT`` and ``GROUP BY``.
+        ``DISTINCT`` and ``GROUP BY``. Most databases compare every column
+        type, so the base rules return the column unchanged.
+
+        Example::
+
+            column = Author.ormar_config.table.c.extra.label("extra")
+            rules.comparable_column(column=column) is column  # -> True
 
         :param column: labelled column of a select
         :type column: Any
@@ -543,10 +549,19 @@ class PostgresRules(DialectRules):
 
     def comparable_column(self, *, column: Any) -> Any:
         """
-        ``json`` values have no equality operator, so a ``JSON`` column is
-        compared as ``jsonb`` under the same label::
+        Return a column PostgreSQL can compare for equality. ``json`` values
+        have no equality operator, so a ``JSON`` column is compared as
+        ``jsonb`` under the same label; other columns are returned unchanged.
 
-            CAST(authors.extra AS JSONB) AS extra
+        Example::
+
+            rules = PostgresRules(backend_name="postgresql")
+            rules.comparable_column(
+                column=Author.ormar_config.table.c.extra.label("extra")
+            )
+            # -> CAST(authors.extra AS JSONB) AS extra
+            name = Author.ormar_config.table.c.name.label("name")
+            rules.comparable_column(column=name) is name  # -> True
 
         :param column: labelled column of a select
         :type column: Any
