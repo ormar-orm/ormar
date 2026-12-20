@@ -120,6 +120,39 @@ def dump_for_save(obj: "Model") -> dict:
     return dict(obj.__dict__)
 
 
+def rows_by_columns(
+    rows: list[dict[str, Any]], columns: tuple[str, ...]
+) -> dict[tuple[str, ...], list[dict[str, Any]]]:
+    """
+    Group the rows of ``bulk_update`` by the updated columns each row holds, so
+    a model holding only some fields (a key-only model) writes those, as its
+    ``update()`` does. Rows holding none of them are left out::
+
+        rows_by_columns(
+            rows=[{"new_id": 1, "new_name": "a"}, {"new_id": 2}],
+            columns=("name",),
+        )  # -> {("name",): [{"new_id": 1, "new_name": "a"}]}
+
+    :param rows: parameters of each row, keyed ``new_<column>``
+    :type rows: list[dict[str, Any]]
+    :param columns: updated columns
+    :type columns: tuple[str, ...]
+    :return: rows by the columns they update
+    :rtype: dict[tuple[str, ...], list[dict[str, Any]]]
+    """
+    all_keys = {"new_" + column for column in columns}
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for row in rows:
+        row_columns = (
+            columns
+            if row.keys() >= all_keys
+            else tuple(column for column in columns if "new_" + column in row)
+        )
+        if row_columns:
+            groups.setdefault(row_columns, []).append(row)
+    return groups
+
+
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model
     from ormar.models import T
@@ -2468,7 +2501,15 @@ class QuerySet(Generic[T]):
         You can also select which fields to update by passing `columns` list
         as a list of string names.
 
-        Bulk operations do not send signals.
+        A model holding only some fields, like a key-only related model,
+        writes only the columns it holds (and its ``onupdate`` fields), as its
+        ``update()`` does; one holding none of them is skipped. Models holding
+        different columns are written by one statement per set of columns, so
+        with the same pk passed twice the statements run in the order of the
+        column sets, not of the list.
+
+        No per-model signals are sent; ``post_bulk_update`` is sent once with
+        all the passed models, the skipped ones included.
 
         :param objects: list of ormar models
         :type objects: list[Model]
@@ -2482,12 +2523,15 @@ class QuerySet(Generic[T]):
         ready_objects = []
         persisted_keys: list[Any] = []
         key = self.model_config.pk
-        if not columns:
-            columns = list(
+        columns = (
+            list(columns)
+            if columns
+            else list(
                 self.model.extract_db_own_fields().union(
                     self.model.extract_related_names()
                 )
             )
+        )
 
         for field in key.fields:
             if field not in columns:
@@ -2550,20 +2594,23 @@ class QuerySet(Generic[T]):
                         for alias, part in zip(pk_column_names, parts)
                     }
                 )
-        expr = cached_statement(
-            model_cls=self.model,
-            key=("bulk_update", updated, where_prefix),
-            builder=BulkUpdateWrite.make,
-            model=self.model,
-            columns=updated,
-            where_prefix=where_prefix,
-        )
-        # Multi-row execute_many: run in an explicit transaction so all rows
-        # share a single COMMIT instead of one per row under AUTOCOMMIT.
-        async with self.model_config.database.get_query_executor(
-            transactional=True
-        ) as executor:
-            await executor.execute_many(expr, ready_objects)
+        row_groups = rows_by_columns(rows=ready_objects, columns=updated)
+        if row_groups:
+            # Multi-row execute_many: run in an explicit transaction so all rows
+            # share a single COMMIT instead of one per row under AUTOCOMMIT.
+            async with self.model_config.database.get_query_executor(
+                transactional=True
+            ) as executor:
+                for row_columns, rows in row_groups.items():
+                    expr = cached_statement(
+                        model_cls=self.model,
+                        key=("bulk_update", row_columns, where_prefix),
+                        builder=BulkUpdateWrite.make,
+                        model=self.model,
+                        columns=row_columns,
+                        where_prefix=where_prefix,
+                    )
+                    await executor.execute_many(expr, rows)
 
         for obj in objects:
             obj.set_save_status(True)
