@@ -220,7 +220,20 @@ def inherited_dialect_kwargs(
 ) -> dict[str, Any]:
     """
     Dialect keywords of a parent constraint that a copy has to pass itself:
-    all but the ones its ormar options set again.
+    all but the ones its ormar options set again, as passing both would be
+    refused (see ``add_option_kwargs``).
+
+    Example::
+
+        index = IndexColumns(
+            "created", method="brin", postgresql_with={"pages_per_range": 32}
+        )
+        inherited_dialect_kwargs(
+            constraint=index,
+            options={"where": None, "method": "brin", "nulls_not_distinct": False},
+        )
+        # {"postgresql_with": {"pages_per_range": 32}}, postgresql_using is
+        # set again by method="brin"
 
     :param constraint: index or unique key of the parent model
     :type constraint: Union[sqlalchemy.Index, sqlalchemy.UniqueConstraint]
@@ -285,6 +298,18 @@ def unique_copy(constraint: sqlalchemy.UniqueConstraint) -> UniqueColumns:
     ``info``, comment, deferrability and dialect keywords; its name is generated again
     for the new table.
 
+    Example::
+
+        # abstract BasePage has constraints=[
+        #     UniqueColumns("owner", "slug", nulls_not_distinct=True)
+        # ]
+        class Page(BasePage):
+            ormar_config = base_ormar_config.copy(tablename="pages")
+
+
+        # Page gets the copy of the unique key, on PostgreSQL:
+        # CONSTRAINT uc_pages_owner_slug UNIQUE NULLS NOT DISTINCT (owner, slug)
+
     :param constraint: unique key of the parent model
     :type constraint: sqlalchemy.UniqueConstraint
     :return: copy of the unique key
@@ -309,13 +334,15 @@ def get_constraint_copy(
 ) -> Union[UniqueColumns, IndexColumns, CheckColumns]:
     """
     Copy a constraint of a parent model for a model inheriting it, as the
-    same ormar constraint class: a unique constraint by its columns, an index
-    with ``index_copy``, a check by its SQL.
+    same ormar constraint class: a unique constraint with ``unique_copy``, an
+    index with ``index_copy``, a check by its SQL.
 
     Example::
 
         get_constraint_copy(constraint=UniqueColumns("a", "b"))
         # UniqueColumns("a", "b")
+        get_constraint_copy(constraint=UniqueColumns("a", "b", nulls_not_distinct=True))
+        # UniqueColumns("a", "b", nulls_not_distinct=True)
         get_constraint_copy(constraint=CheckColumns("a > 1"))
         # CheckColumns("a > 1")
         get_constraint_copy(constraint="x")

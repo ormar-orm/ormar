@@ -622,6 +622,8 @@ def validate_index_options(config: "OrmarConfig") -> None:
         validate_index_options(config=config)
         # ModelDefinitionError: sqlite has no NULLS NOT DISTINCT: the unique
         # key of codes with nulls_not_distinct=True would allow repeated NULLs
+        # IndexColumns("created", method="brin") on SQLite raises too, see
+        # validate_index_method
 
     :raises ModelDefinitionError: for such option on the backend
     :param config: OrmarConfig of the Model without sqlalchemy table constructed
@@ -659,12 +661,29 @@ def validate_index_method(index: IndexColumns, config: "OrmarConfig") -> None:
     """
     Rejects an ``IndexColumns(method=)`` the backend of the model cannot build,
     pointing to the dialect keywords that build it on its own backend only.
+    Called by ``validate_index_options``.
+
+    Example::
+
+        # database on MySQL
+        config = base_ormar_config.copy(
+            tablename="events",
+            constraints=[IndexColumns("created", method="brin")],
+        )
+        validate_index_method(index=config.constraints[0], config=config)
+        # ModelDefinitionError: mysql has no brin indexes: the index of events
+        # with method='brin' cannot be built; pass postgresql_using='brin'
+        # instead to build it where the backend has it and a plain index
+        # elsewhere
+        # IndexColumns("body", method="fulltext") passes on MySQL: None
 
     :raises ModelDefinitionError: if the backend has no such index method
     :param index: index of the model
     :type index: IndexColumns
     :param config: OrmarConfig of the Model without sqlalchemy table constructed
     :type config: Model class OrmarConfig
+    :return: None
+    :rtype: None
     """
     rules = config.database.rules
     if index.method is None or index.method in rules.index_methods:
