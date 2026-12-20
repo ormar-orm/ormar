@@ -21,7 +21,9 @@ class UniqueColumns(UniqueConstraint):
     Subclass of sqlalchemy.UniqueConstraint.
     Used to avoid importing anything from sqlalchemy by user.
 
-    ``nulls_not_distinct=True`` makes NULLs equal in the key on PostgreSQL 15+::
+    ``nulls_not_distinct=True`` makes NULLs equal in the key on PostgreSQL 15+.
+
+    Example::
 
         UniqueColumns("owner", "slug", nulls_not_distinct=True)
         # CONSTRAINT uc_pages_owner_slug UNIQUE NULLS NOT DISTINCT (owner, slug)
@@ -34,6 +36,23 @@ class UniqueColumns(UniqueConstraint):
         **kw: Any,
     ) -> None:
         """
+        Build the unique key from column names. ``nulls_not_distinct`` is
+        stored on the key (so inheriting models copy it) and passed on as
+        sqlalchemy's ``postgresql_nulls_not_distinct``.
+
+        Example::
+
+            UniqueColumns("owner", "slug", nulls_not_distinct=True)
+            # CONSTRAINT uc_pages_owner_slug UNIQUE NULLS NOT DISTINCT (owner, slug)
+            UniqueColumns(
+                "owner",
+                "slug",
+                nulls_not_distinct=True,
+                postgresql_nulls_not_distinct=True,
+            )
+            # ModelDefinitionError: Constraint takes either nulls_not_distinct
+            # or postgresql_nulls_not_distinct, not both
+
         :raises ModelDefinitionError: if ``nulls_not_distinct`` is passed together
             with ``postgresql_nulls_not_distinct``
         :param columns: column names of the unique key
@@ -43,6 +62,8 @@ class UniqueColumns(UniqueConstraint):
         :type nulls_not_distinct: bool
         :param kw: additional keyword arguments passed to sqlalchemy.UniqueConstraint
         :type kw: Any
+        :return: None
+        :rtype: None
         """
         self.nulls_not_distinct = nulls_not_distinct
         add_option_kwargs(
@@ -59,10 +80,23 @@ def option_kwargs(
 ) -> dict[str, dict[str, Any]]:
     """
     Dialect keywords of sqlalchemy that each given ormar option of an index or
-    unique key sets, by option name; options left at their default are skipped::
+    unique key sets, by option name; options left at their default are
+    skipped. Used to build a constraint and to tell which dialect keywords of
+    a parent constraint its copy sets again.
+
+    Example::
 
         option_kwargs(method="brin")
-        # -> {"method": {"postgresql_using": "brin"}}
+        # {"method": {"postgresql_using": "brin"}}
+        option_kwargs(where="used_at IS NULL")
+        # {"where": {"postgresql_where": text("used_at IS NULL"),
+        #            "sqlite_where": text("used_at IS NULL")}}
+        option_kwargs(nulls_not_distinct=True)
+        # {"nulls_not_distinct": {"postgresql_nulls_not_distinct": True}}
+        option_kwargs()  # {}
+        option_kwargs(method="hash")
+        # ModelDefinitionError: Unknown index method 'hash', use one of
+        # ['gin', 'gist', 'brin', 'fulltext']
 
     :raises ModelDefinitionError: for an unknown index method
     :param where: condition of a partial index
@@ -94,13 +128,28 @@ def add_option_kwargs(
     *, kw: dict[str, Any], options: dict[str, dict[str, Any]]
 ) -> None:
     """
-    Add the dialect keywords of ormar options to the keywords of a constraint.
+    Add the dialect keywords of ormar options to the keywords of a constraint,
+    refusing a keyword that was also passed by hand, as the two could
+    disagree.
+
+    Example::
+
+        kw = {"unique": True}
+        add_option_kwargs(kw=kw, options=option_kwargs(nulls_not_distinct=True))
+        kw  # {"unique": True, "postgresql_nulls_not_distinct": True}
+        add_option_kwargs(
+            kw={"postgresql_using": "gin"}, options=option_kwargs(method="brin")
+        )
+        # ModelDefinitionError: Constraint takes either method or
+        # postgresql_using, not both
 
     :raises ModelDefinitionError: if a keyword is also passed explicitly
     :param kw: keyword arguments of the constraint, updated in place
     :type kw: dict[str, Any]
     :param options: dialect keywords by option name, from ``option_kwargs``
     :type options: dict[str, dict[str, Any]]
+    :return: None
+    :rtype: None
     """
     for option, dialect_kwargs in options.items():
         clash = dialect_kwargs.keys() & kw.keys()
@@ -149,10 +198,11 @@ class IndexColumns(Index):
     ) -> None:
         """
         Build the index from column names or SQL expressions. Columns named
-        in ``case_insensitive`` are wrapped in ``LOWER()`` and ``where`` is
-        passed on as the partial index condition of PostgreSQL and SQLite.
-        Without ``name`` the index gets a temporary name that the model
-        replaces with ``ix_<table>_<columns>``.
+        in ``case_insensitive`` are wrapped in ``LOWER()``; ``where``,
+        ``method`` and ``nulls_not_distinct`` are stored on the index (so
+        inheriting models copy them) and passed on as the dialect keywords
+        they set (see ``option_kwargs``). Without ``name`` the index gets a
+        temporary name that the model replaces with ``ix_<table>_<columns>``.
 
         Example::
 
@@ -161,9 +211,17 @@ class IndexColumns(Index):
             IndexColumns("code_hash", unique=True, where="used_at IS NULL")
             # CREATE UNIQUE INDEX ix_codes_code_hash ON codes (code_hash)
             # WHERE used_at IS NULL
+            IndexColumns("body", method="fulltext")  # on MySQL
+            # CREATE FULLTEXT INDEX ix_events_body ON events (body)
             IndexColumns("a", where="b IS NULL", postgresql_where="b IS NULL")
-            # ModelDefinitionError: IndexColumns takes either where or
-            # postgresql_where / sqlite_where, not both
+            # ModelDefinitionError: Constraint takes either where or
+            # postgresql_where, not both
+            IndexColumns("tags", method="gin", unique=True)
+            # ModelDefinitionError: Index method 'gin' cannot build a unique
+            # index
+            IndexColumns("slug", nulls_not_distinct=True)
+            # ModelDefinitionError: nulls_not_distinct needs a unique index
+            # (unique=True)
 
         :raises ModelDefinitionError: if ``case_insensitive`` names a column the
             index does not have, an option is passed together with the dialect
