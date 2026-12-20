@@ -65,7 +65,7 @@ A course put into another department's list by hand, e.g. `other.courses.append(
 
     Link one object per row, or load the list again with `await department.courses.all()`.
 
-A course the department lists, e.g. after `Department(courses=[course])` or `select_related("courses")`, refers back to the department weakly, so holding only the course does not keep the department alive. Once the department is gone, `course.department` reads a pk-only `Department` with the key the department had last, like a course loaded without `select_related()`, and `update()` keeps the foreign key. A copy of the course made with `copy.copy()` or `model_copy()` holds the department itself.
+A course the department lists, e.g. after `Department(courses=[course])` or `select_related("courses")`, refers back to the department weakly, so holding only the course does not keep the department alive. Once the department is gone, `course.department` reads a pk-only `Department` with the key the department had last, like a course loaded without `select_related()`, and `update()` keeps the foreign key. A course taken out of `department.courses` by hand, e.g. with `pop()` or `del`, keeps that key too. A copy of the course made with `copy.copy()` or `model_copy()` holds the department itself.
 
 Setting `course.department = department` again for a course the department lists keeps it that way: the department holds the course, and `course.department` refers back weakly. Only a different department makes the course hold its department.
 
