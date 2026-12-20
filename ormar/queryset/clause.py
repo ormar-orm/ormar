@@ -206,19 +206,38 @@ class Exists(FilterGroup):
     ``filter()``, ``exclude()`` and ``get()``, composed with ``ormar.and_()``,
     ``ormar.or_()`` and ``~`` and usable as a ``When()`` condition. The
     queryset's filters compare with fields of the enclosing query through
-    ``OuterRef``::
+    ``OuterRef``.
 
-        Author.objects.filter(
-            ormar.Exists(Book.objects.filter(author=ormar.OuterRef("id"), year=2020))
-        )
+    Example::
+
+        # authors with a book scored 5
+        await Author.objects.filter(
+            ormar.Exists(Book.objects.filter(author=ormar.OuterRef("id"), score=5))
+        ).all()
         # -> WHERE EXISTS (SELECT books_1.id FROM books AS books_1
         #                  WHERE books_1.author = authors.id
-        #                  AND books_1.year = :ormar_p0_s0_0)
-        Author.objects.exclude(ormar.Exists(...))  # NOT EXISTS
+        #                  AND books_1.score = ?)
+        # authors without books
+        await Author.objects.exclude(
+            ormar.Exists(Book.objects.filter(author=ormar.OuterRef("pk")))
+        ).all()
+        # -> WHERE NOT (EXISTS (...))
     """
 
     def __init__(self, queryset: Any) -> None:
         """
+        Wrap the queryset in a ``Subquery`` selecting the first primary key
+        column (any column will do for ``EXISTS``) and hold it as the one
+        expression filter of the group, with the ``exists`` operator.
+
+        Example::
+
+            ormar.Exists(Book.objects.filter(author=ormar.OuterRef("id")))
+            # -> FilterGroup with ExpressionFilter(lhs=Subquery(column="id"),
+            #    operator="exists", value=True)
+            ormar.Exists(Book)
+            # raises QueryDefinitionError: Exists() takes a queryset, ...
+
         :param queryset: the queryset whose rows are looked for (also of a
             relation, ``author.books``); its filters
             read related models through foreign keys only, it takes no limit

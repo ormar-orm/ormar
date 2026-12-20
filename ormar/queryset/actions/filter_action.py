@@ -470,7 +470,24 @@ def comparison_clause(
     left: Any, operator: str, value: Any, escape: Optional[str]
 ) -> Any:
     """
-    Compare an SQL expression with a value by a filter operator.
+    Compare an SQL expression with a value by a filter operator, the last
+    step of every filter's SQL. ``isnull``, ``iexact`` and ``exists`` have
+    their own SQL, the other operators call the column operator of
+    ``FILTER_OPERATORS``.
+
+    Example::
+
+        columns = Book.ormar_config.table.columns
+        comparison_clause(left=columns.score, operator="gt", value=3, escape=None)
+        # -> books.score > :score_1
+        comparison_clause(
+            left=columns.score, operator="isnull", value=True, escape=None
+        )
+        # -> books.score IS NULL
+        comparison_clause(
+            left=columns.title, operator="contains", value="%ab%", escape=None
+        )
+        # -> books.title LIKE :title_1
 
     :param left: filtered column or expression
     :type left: Any
@@ -617,12 +634,18 @@ class FilterAction(QueryAction):
     def subquery_of(self, value: Any) -> Any:
         """
         Turn a queryset value (also of a relation, ``author.books``) into the
-        subquery reading it, selecting the
-        column a foreign key references, or for other fields the column the
-        queryset picks (see ``selected_column``)::
+        subquery reading it, selecting the column a foreign key references,
+        or for other fields the column the queryset picks (see
+        ``selected_column``). Other values are returned as given.
 
-            filter(author__in=Author.objects.filter(name="Ann"))
-            # -> WHERE books.author IN (SELECT authors_1.id FROM authors ...)
+        Example::
+
+            Book.objects.filter(author__in=Author.objects.filter(name="Ann"))
+            # -> WHERE books.author IN (SELECT authors_1.id
+            #    FROM authors AS authors_1 WHERE authors_1.name = ?)
+            Book.objects.filter(title__in=Book.objects.fields("title"))
+            # -> WHERE books.title IN (SELECT books_1.title
+            #    FROM books AS books_1)
 
         :param value: filter value
         :type value: Any

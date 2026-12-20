@@ -180,6 +180,22 @@ def field_column(
     path: str, model: type["Model"], name: str, foreign_key: bool = False
 ) -> SelectAction:
     """
+    Resolve the path of a field an expression reads (an ``OuterRef`` or an
+    aggregate) to the model and the table alias it is read from, and check
+    that it names a column: a non-relation field or, with ``foreign_key``,
+    a foreign key stored in one column.
+
+    Example::
+
+        field_column(path="author__name", model=Book, name="OuterRef")
+        # -> SelectAction of Author.name, its aliased_column
+        #    <alias_for("author")>_authors.name
+        field_column(path="author", model=Book, name="OuterRef", foreign_key=True)
+        # -> SelectAction of Book.author, aliased_column books.author
+        field_column(path="author", model=Book, name="OuterRef")
+        # raises QueryDefinitionError: OuterRef('author') has to name a
+        # non-relation field, ...
+
     :param path: field name, prefixed by its relation path if any
     :type path: str
     :param model: model the path starts from
@@ -211,6 +227,17 @@ def field_column(
 
 def is_single_column_key(field: Any) -> bool:
     """
+    Tell whether a relation field is a foreign key stored in one column, the
+    only relation a subquery can select or an ``OuterRef`` can read.
+    Reverse, many to many and composite foreign keys are not.
+
+    Example::
+
+        is_single_column_key(field=Book.ormar_config.model_fields["author"])
+        # -> True
+        is_single_column_key(field=Author.ormar_config.model_fields["books"])
+        # -> False (reverse side)
+
     :param field: relation field
     :type field: Any
     :return: whether the field is a foreign key stored in one column
@@ -455,6 +482,21 @@ def resolve_subquery(
     Copy a subquery with its queryset's filter actions, in the order its
     select builds them, its selected column (see ``selected_column``) and its
     ``OuterRef`` fields resolved from ``model``, the enclosing query's model.
+    It runs once per query that holds the subquery, the given one is not
+    changed.
+
+    Example::
+
+        subquery = Subquery(
+            queryset=Book.objects.filter(author=OuterRef("id"), score=5)
+        )
+        resolved = resolve_subquery(
+            subquery=subquery, model=Author, upsert=False, numbers=count()
+        )
+        resolved.number  # -> 0
+        resolved._column  # -> "id"
+        [action.query_str for action in resolved.actions]  # -> ["author", "score"]
+        resolved.outer_columns  # -> {"id": SelectAction of Author.id}
 
     :param subquery: subquery as given
     :type subquery: Subquery
@@ -512,6 +554,16 @@ def resolve_subquery(
 
 def pk_path(path: str, model: type["Model"]) -> str:
     """
+    Replace a trailing ``pk`` of a field path by the name of the primary key
+    field of the model the path ends at, so ``OuterRef("pk")`` resolves like
+    a field. Other paths are returned as given.
+
+    Example::
+
+        pk_path(path="pk", model=Book)  # -> "id"
+        pk_path(path="author__pk", model=Book)  # -> "author__id"
+        pk_path(path="title", model=Book)  # -> "title"
+
     :param path: field path, ``pk`` naming the primary key of the model it
         ends at (``OuterRef("pk")``, ``OuterRef("author__pk")``)
     :type path: str
@@ -542,6 +594,18 @@ def pk_path(path: str, model: type["Model"]) -> str:
 
 def selected_column(queryset: Any) -> str:
     """
+    Pick the one column a queryset read as a subquery selects: the field
+    ``fields()`` (or ``exclude_fields()``) narrows it to, else the primary
+    key. A foreign key selects its own column.
+
+    Example::
+
+        selected_column(queryset=Book.objects)  # -> "id"
+        selected_column(queryset=Book.objects.fields("title"))  # -> "title"
+        selected_column(queryset=Book.objects.fields("author"))  # -> "author"
+        selected_column(queryset=Book.objects.fields(["title", "score"]))
+        # raises QueryDefinitionError: ... keep ['score', 'title'] of Book
+
     :param queryset: queryset read as a subquery
     :type queryset: QuerySet
     :raises QueryDefinitionError: if ``fields()`` and ``exclude_fields()``
@@ -592,7 +656,12 @@ def outer_ref_paths(actions: Iterable["FilterAction"]) -> Iterator[str]:
     Yield the paths of the ``OuterRef`` fields filter actions read, the ones
     in their ``When`` conditions and aggregate filters included, but not in
     nested subqueries, whose ``OuterRef`` fields read the query enclosing
-    them.
+    them. ``resolve_subquery`` resolves each path from the enclosing model.
+
+    Example::
+
+        # actions of Book.objects.filter(author=OuterRef("id"), score=5)
+        list(outer_ref_paths(actions=resolved.actions))  # -> ["id"]
 
     :param actions: resolved filter actions of a subquery
     :type actions: Iterable[FilterAction]
@@ -749,6 +818,23 @@ def resolve_when(
     or the default, like in a select, instead of being skipped by the join of
     the update.
 
+    Example::
+
+        when = When(F("author__name") == "Ann", then=1)
+        resolve_when(when=when, model=Book, upsert=False, update=False, numbers=count())
+        # -> copy with number 0, one ExpressionFilterAction, matched_rows None
+        resolve_when(when=when, model=Book, upsert=False, update=True, numbers=count())
+        # -> matched_rows MatchedRows(model=Book, select_related=["author"])
+        resolve_when(
+            when=When(author__in=Author.objects.filter(name="A"), then=1),
+            model=Book,
+            upsert=False,
+            update=True,
+            numbers=count(),
+        )
+        # raises QueryDefinitionError: When() conditions of update() values
+        # take no subqueries ...
+
     :param when: branch
     :type when: When
     :param model: queried model
@@ -854,6 +940,15 @@ def expression_paths(node: Any, columns: dict[str, SelectAction]) -> list[QueryA
     (see ``When.matched_rows``), and the ``OuterRef`` fields of its
     subqueries. Aggregates read related models in their own subqueries, so
     they add no paths.
+
+    Example::
+
+        # filter(score=Case(When(author__name="Ann", then=F("score")), default=0))
+        expression_paths(node=action.filter_value, columns=action.expression_columns)
+        # -> [SelectAction "score", FilterAction "author__name"]
+        # filter(author__in=Author.objects.filter(
+        #     country__iso=OuterRef("author__country__iso")))
+        # -> [SelectAction "author__country__iso"], joined by the outer query
 
     :param node: resolved expression node or a value
     :type node: Any
