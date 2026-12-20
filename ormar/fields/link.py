@@ -59,7 +59,17 @@ def key_value(parts: tuple[Any, ...]) -> Any:
 
 def key_parts(value: Any, size: int) -> tuple[Any, ...]:
     """
-    Unpack a key value into its parts, the inverse of ``key_value``.
+    Unpack a key value into its parts, the inverse of ``key_value``. Used to
+    read the columns of a link from a raw key given for the related model.
+
+    Example::
+
+        key_parts(value=5, size=1)  # (5,)
+        key_parts(value=[1, "alice"], size=2)  # (1, "alice")
+        key_parts(value=(1,), size=2)
+        # QueryDefinitionError: A key of 2 columns needs one value per
+        # column, got (1,)
+        key_parts(value=(1, (2, 3)), size=2)  # QueryDefinitionError, too
 
     :param value: key value
     :type value: Any
@@ -331,6 +341,23 @@ class RelationLink:
 
     def is_key_value(self, related: Any) -> bool:
         """
+        Tells if a value given for a link that ``targets_key`` is the key of
+        the target, so it can be split into the link columns, and not a model
+        or a dict of a model.
+
+        Example::
+
+            # Shift.membership -> Membership, key (tenant_id, member, team)
+            link = Shift.ormar_config.model_fields["membership"].link
+            link.is_key_value(related=(1, "alice", 2))  # True
+            link.is_key_value(
+                related={"tenant_id": 1, "member": (1, "alice"), "team": 2}
+            )  # True
+            link.is_key_value(related={"tenant_id": 1})  # False
+            link.is_key_value(
+                related=Membership(tenant_id=1, member=(1, "alice"), team=2)
+            )  # False
+
         :param related: related value given for a link that ``targets_key``
         :type related: Any
         :return: whether the value is a key of the target: a raw value or a
@@ -344,6 +371,21 @@ class RelationLink:
     @cached_property
     def targets_key(self) -> bool:
         """
+        Tells if the link is stored in several columns that reference the
+        primary key of the target, so a raw value given for it is the
+        target's key. Computed once per link.
+
+        Example::
+
+            # Membership key (tenant_id, member -> Member, team)
+            Shift.ormar_config.model_fields["membership"].link.targets_key  # True
+            # Member key (tenant_id, login)
+            Profile.ormar_config.model_fields["member"].link.targets_key  # True
+            # to_field=["tenant_id", "sku"], not the key of Product
+            Stock.ormar_config.model_fields["product"].link.targets_key  # False
+            # one column
+            Membership.ormar_config.model_fields["team"].link.targets_key  # False
+
         :return: whether the link is stored in several columns that reference
             the primary key of the target, so a raw value is the target's key
         :rtype: bool

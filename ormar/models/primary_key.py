@@ -35,7 +35,18 @@ if TYPE_CHECKING:  # pragma: no cover
 def column_python_type(model: type["Model"], column: str) -> Any:
     """
     The python type of the field storing a column of a model; a column a
-    foreign key stores takes the type of the column it references.
+    foreign key stores takes the type of the column it references, followed
+    through as many foreign keys as needed. Used to compare values given for
+    one column by several key fields.
+
+    Example::
+
+        # Membership: tenant_id int, member -> Member(tenant_id int, login str)
+        # stored in tenant_id and member_login
+        column_python_type(model=Membership, column="tenant_id")  # int
+        column_python_type(model=Membership, column="member_login")  # str
+        column_python_type(model=Shift, column="membership_member_login")
+        # str, through Shift.membership and Membership.member
 
     :param model: model the column belongs to
     :type model: type[Model]
@@ -57,6 +68,15 @@ def column_python_type(model: type["Model"], column: str) -> Any:
 @functools.lru_cache(maxsize=None)
 def type_adapter(python_type: Any) -> pydantic.TypeAdapter:
     """
+    Give the pydantic ``TypeAdapter`` of a python type, built once per type
+    and cached, as building one is slow.
+
+    Example::
+
+        adapter = type_adapter(python_type=int)  # TypeAdapter(int)
+        adapter.validate_python("1")  # 1
+        type_adapter(python_type=int) is adapter  # True
+
     :param python_type: python type of values
     :type python_type: Any
     :return: pydantic adapter validating values of the type, built once
@@ -70,6 +90,20 @@ class KeyLayout:
     """
     The columns of a primary key, resolved once (and again after the owner's
     column caches are reset, e.g. when forward references resolve).
+    Used to split key values into column values and bind them.
+
+    Example::
+
+        # Membership: tenant_id, member -> Member stored in
+        # (tenant_id, member_login), team -> Team
+        layout = Membership.ormar_config.pk.layout()
+        layout.column_aliases  # ("tenant_id", "member_login", "team")
+        layout.column_fields  # ("tenant_id", "member", "team")
+        layout.simple  # False
+        layout.bind_slots  # ("ormar_pk_0", "ormar_pk_1", "ormar_pk_2")
+        layout.multi_column_positions  # (1,)
+        layout.shared_column_readers
+        # (("tenant_id", (<read tenant_id>, <read member.tenant_id>)),)
 
     :ivar key: primary key the layout belongs to
     :ivar column_aliases: database column names in key order
@@ -644,11 +678,23 @@ class CompositeKey(PrimaryKey):
         (related models in relation parts replaced by the values they are
         referenced by). A tuple/list with one item per key field, where each
         foreign key stored in several columns is given as its own key, a dict
-        or a model, is read as that dict::
+        or a model, is read as that dict.
 
-            Membership key (tenant_id, member -> Member, team):
-            (1, "alice", "core")           -> (1, "alice", "core")
-            (1, (1, "alice"), "core")      -> (1, "alice", "core")
+        Example::
+
+            # Membership key (tenant_id, member -> Member, team)
+            key = Membership.ormar_config.pk
+            key.flat_parts(value=(1, "alice", 2))  # (1, "alice", 2)
+            key.flat_parts(value=(1, (1, "alice"), 2))  # (1, "alice", 2)
+            key.flat_parts(value=(1, Member(tenant_id=1, login="alice"), 2))
+            # (1, "alice", 2)
+            key.flat_parts(
+                value={"tenant_id": 1, "member": (1, "alice"), "team": 2}
+            )  # (1, "alice", 2)
+            key.flat_parts(
+                value={"tenant_id": 1, "member": (2, "alice"), "team": 2}
+            )  # QueryDefinitionError, tenant_id column gets 1 and 2
+            key.flat_parts(value=(1, "alice"))  # QueryDefinitionError
 
         :raises QueryDefinitionError: if the value does not match the key or a
             column gets a tuple, list, dict or model instead of a single value
@@ -666,6 +712,20 @@ class CompositeKey(PrimaryKey):
 
     def is_field_tuple(self, value: Any) -> bool:
         """
+        Tells if a key value is a tuple/list given per key field rather than
+        per key column: the key has a foreign key stored in several columns
+        and the value gives it as its own key, a dict or a model.
+
+        Example::
+
+            # Membership key (tenant_id, member -> Member, team)
+            key = Membership.ormar_config.pk
+            key.is_field_tuple(value=(1, (1, "alice"), 2))  # True
+            key.is_field_tuple(value=(1, {"tenant_id": 1, "login": "alice"}, 2))  # True
+            key.is_field_tuple(value=(1, "alice", 2))  # False, per column
+            # Member key (tenant_id, login) has no such foreign key
+            Member.ormar_config.pk.is_field_tuple(value=(1, "alice"))  # False
+
         :param value: key value
         :type value: Any
         :return: whether the value is a tuple/list with one item per key
@@ -724,6 +784,16 @@ class CompositeKey(PrimaryKey):
         field storing the column, so values that bind the same (``"1"`` and
         ``1``, a UUID and its string) compare equal. A value the type does not
         take is returned as given.
+
+        Example::
+
+            key = Membership.ormar_config.pk
+            key.column_python_value(column="tenant_id", value="1")  # 1
+            key.column_python_value(column="tenant_id", value="x")  # "x"
+            # uid = ormar.UUID(primary_key=True)
+            UuidMember.ormar_config.pk.column_python_value(
+                column="uid", value="12345678-1234-5678-1234-567812345678"
+            )  # UUID("12345678-1234-5678-1234-567812345678")
 
         :param column: database column of the key
         :type column: str
