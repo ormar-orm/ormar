@@ -287,3 +287,37 @@ def test_init_on_columns_other_than_the_key_takes_their_values() -> None:
 
     assert stock.product is not None
     assert (stock.product.tenant_id, stock.product.sku) == (1, "ab")
+
+
+@pytest.mark.parametrize(
+    "key, parts",
+    [
+        pytest.param(
+            {"tenant_id": "1", "member": (1, "alice"), "team": 2},
+            ("1", "alice", 2),
+            id="dict",
+        ),
+        pytest.param(("1", (1, "alice"), 2), ("1", "alice", 2), id="fields"),
+        pytest.param(
+            {"tenant_id": 1, "member": ("1", "alice"), "team": 2},
+            (1, "alice", 2),
+            id="part",
+        ),
+    ],
+)
+def test_shared_column_values_compare_as_the_column_type(
+    key: Any, parts: tuple
+) -> None:
+    assert Membership.ormar_config.pk.flat_parts(value=key) == parts
+
+
+@pytest.mark.asyncio
+async def test_shared_column_value_the_column_type_does_not_take_raises() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_rows()
+
+            with pytest.raises(QueryDefinitionError, match="give one value per column"):
+                await Membership.objects.get(
+                    pk={"tenant_id": "x", "member": (1, "alice"), "team": 2}
+                )

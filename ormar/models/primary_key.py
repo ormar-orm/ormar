@@ -46,7 +46,7 @@ class KeyLayout:
     :ivar multi_column_positions: positions of the key fields stored in
         several columns (foreign keys to several columns)
     :ivar shared_column_readers: per column several key fields share, the
-        readers of the column out of each of those fields
+        column and the readers of the column out of each of those fields
     """
 
     key: "PrimaryKey"
@@ -55,7 +55,7 @@ class KeyLayout:
     simple: bool
     bind_slots: tuple[str, ...]
     multi_column_positions: tuple[int, ...]
-    shared_column_readers: tuple[tuple[ColumnReader, ...], ...]
+    shared_column_readers: tuple[tuple[str, tuple[ColumnReader, ...]], ...]
 
 
 def not_scalar(parts: tuple[Any, ...]) -> bool:
@@ -193,9 +193,14 @@ class PrimaryKey(abc.ABC):
                 if len(columns) > 1
             ),
             shared_column_readers=tuple(
-                tuple(
-                    field_reader(name=field, field=model_fields[field], column=column)
-                    for field in fields
+                (
+                    column,
+                    tuple(
+                        field_reader(
+                            name=field, field=model_fields[field], column=column
+                        )
+                        for field in fields
+                    ),
                 )
                 for column, fields in fields_of_columns.items()
                 if len(fields) > 1
@@ -658,9 +663,12 @@ class CompositeKey(PrimaryKey):
                     self.owner.ormar_config.model_fields[field].column_aliases()
                 ):
                     raise self.mismatch_error(value=value)
-            for readers in self.layout().shared_column_readers:
-                values = [read(value) for read in readers]
-                given = [part for part in values if part is not None]
+            for column, readers in self.layout().shared_column_readers:
+                given = [
+                    self.column_python_value(column=column, value=part)
+                    for part in (read(value) for read in readers)
+                    if part is not None
+                ]
                 if any(part != given[0] for part in given[1:]):
                     raise self.mismatch_error(value=value)
             return self.column_parts(data=value)
@@ -674,6 +682,27 @@ class CompositeKey(PrimaryKey):
                 for field, part in zip(layout.column_fields, value)
             )
         raise self.mismatch_error(value=value)
+
+    def column_python_value(self, column: str, value: Any) -> Any:
+        """
+        Converts a value given for a key column to the python type of the
+        column, so values that bind the same (``"1"`` and ``1``) compare equal.
+        A value the type does not take is returned as given.
+
+        :param column: database column of the key
+        :type column: str
+        :param value: value given for the column
+        :type value: Any
+        :return: the value as the column's python type
+        :rtype: Any
+        """
+        python_type = self.owner.ormar_config.table.c[column].type.python_type
+        if isinstance(value, python_type):
+            return value
+        try:
+            return python_type(value)
+        except (TypeError, ValueError):
+            return value
 
     def mismatch_error(self, value: Any) -> QueryDefinitionError:
         """
