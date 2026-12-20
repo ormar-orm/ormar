@@ -76,6 +76,21 @@ class Doc(ormar.Model):
     cats = ormar.ManyToMany(Category, through=Link, related_name="docs")
 
 
+class Tie(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kod_ties")
+
+    a: int = ormar.Integer(primary_key=True)
+    b: str = ormar.String(max_length=10, primary_key=True)
+    weight: Optional[int] = ormar.Integer(nullable=True)
+
+
+class Sheet(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="kod_sheets")
+
+    id: int = ormar.Integer(primary_key=True)
+    cats = ormar.ManyToMany(Category, through=Tie, related_name="sheets")
+
+
 create_test_database = init_tests(base_ormar_config)
 
 MEMBER = {"tenant_id": 1, "login": "alice"}
@@ -259,3 +274,18 @@ async def test_through_model_with_its_own_key_is_linked_with_the_key() -> None:
             links = await Link.objects.all()
             assert [(link.code, link.weight) for link in links] == [("k1", 3)]
             assert (await Category.objects.get(id=1)).name == "news"
+
+
+@pytest.mark.asyncio
+async def test_through_model_with_a_composite_key_is_linked_with_the_key() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await Category.objects.create(id=1, name="news", hits=5)
+
+            sheet = await Sheet(
+                id=10, cats=[{"id": 1, "tie": {"a": 1, "b": "x", "weight": 3}}]
+            ).save()
+            await sheet.save_related(follow=True)
+
+            ties = await Tie.objects.all()
+            assert [(tie.a, tie.b, tie.weight) for tie in ties] == [(1, "x", 3)]

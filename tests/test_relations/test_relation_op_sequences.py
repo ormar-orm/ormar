@@ -2289,6 +2289,21 @@ REGRESSION_TRAILS = {
             Step(op_name="save_owner", args=(Ref(model_name="Album", pk=1, twin=0),)),
         ],
     ),
+    # changing the key of a post listing a tag (given at init, here as a dict
+    # with the through values) left the post under its old key in tag.posts
+    "change_pk_of_post_built_with_tags": (
+        MEMORY,
+        [
+            Step(
+                op_name="init_m2m_through_dict",
+                args=(Ref(model_name="Tag", pk=2, twin=0),),
+            ),
+            Step(
+                op_name="change_pk_plain",
+                args=(Ref(model_name="Post", pk=101, twin=0),),
+            ),
+        ],
+    ),
     # a child listed by its parent and then given that parent again held it
     # strongly, as the list held the child: a cycle
     "reattach_listed_child_to_its_parent": (

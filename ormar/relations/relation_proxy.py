@@ -1903,14 +1903,14 @@ class RelationProxy(Generic[T], list[T]):
             return {}
         # a generated key of the through row is left out, so a link of another
         # owner dumped with it can't collide with it; a natural key is kept
+        through_key = through.ormar_config.pk
         through_fields = through.ormar_config.model_fields
         return through.model_dump(
             exclude={
                 *(
                     name
-                    for name in through.ormar_config.pk.fields
-                    if through_fields[name].autoincrement
-                    or through_fields[name].has_default()
+                    for name in through_key.fields
+                    if through_key.autoincrement or through_fields[name].has_default()
                 ),
                 *through.extract_related_names(),
             }
