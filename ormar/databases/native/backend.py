@@ -22,6 +22,13 @@ class NativeBackend:
     connection out without an SQLAlchemy connection (see
     ``QueryExecutor.checkout``), as the statements they run natively commit
     on their own.
+
+    Example::
+
+        database = DatabaseConnection("sqlite+aiosqlite:///db.sqlite")
+        await database.connect()
+        database.native_backend.adapter  # AiosqliteAdapter
+        database.native_backend.pooled_queries  # True, SQLite runs in AUTOCOMMIT
     """
 
     dialect: Dialect

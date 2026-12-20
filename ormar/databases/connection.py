@@ -730,6 +730,22 @@ def build_native_backend(
     with other drivers when the pool runs in AUTOCOMMIT (the default of
     SQLite and MySQL, not with an isolation level of the user's).
 
+    Example::
+
+        build_native_backend(dialect=engine.dialect, enabled=False, autocommit=True)
+        # None
+        # aiosqlite
+        build_native_backend(
+            dialect=engine.dialect, enabled=True, autocommit=True
+        ).pooled_queries  # True
+        build_native_backend(
+            dialect=engine.dialect, enabled=True, autocommit=False
+        ).pooled_queries  # False
+        # asyncpg commits on its own outside a transaction
+        build_native_backend(
+            dialect=pg_engine.dialect, enabled=True, autocommit=False
+        ).pooled_queries  # True
+
     :param dialect: dialect of the connected database
     :type dialect: Dialect
     :param enabled: whether native execution is enabled

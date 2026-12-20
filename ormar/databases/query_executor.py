@@ -63,6 +63,17 @@ def checkout_raw_connection(engine: Engine) -> PoolProxiedConnection:
     SQLAlchemy connection raises when the driver cannot connect
     (``sqlalchemy.exc.OperationalError`` and the like).
 
+    Example::
+
+        raw = await greenlet_spawn(checkout_raw_connection, engine=engine.sync_engine)
+        engine.pool.checkedout()  # 1
+        await greenlet_spawn(raw.close)
+        engine.pool.checkedout()  # 0
+
+        bad = create_async_engine("sqlite+aiosqlite:////no/such/dir/db.sqlite")
+        await greenlet_spawn(checkout_raw_connection, engine=bad.sync_engine)
+        # raises sqlalchemy.exc.OperationalError
+
     :param engine: engine of the pool
     :type engine: Engine
     :return: pool connection
@@ -95,16 +106,32 @@ class QueryExecutor:
         engine: Optional[AsyncEngine] = None,
     ) -> None:
         """
-        Initialize query executor.
+        Initialize query executor, either on an SQLAlchemy connection
+        (transactions, drivers without pooled queries) or on a pool
+        connection checked out on its own (built by ``checkout``).
+
+        Example::
+
+            async with database.engine.connect() as conn:
+                executor = QueryExecutor(
+                    connection=conn, native=database.native_backend
+                )
+                await executor.fetch_all(query=text("SELECT 1 AS one"))
+                # [{"one": 1}]
 
         :param connection: SQLAlchemy async connection, or None for a pool
             connection checked out on its own (see ``checkout``)
+        :type connection: Optional[AsyncConnection]
         :param native: native backend of the database, if the driver has one
+        :type native: Optional[NativeBackend]
         :param unbuffered_streams: other statements on the connection drop the
             unread rows of an ``iterate()`` result (MySQL)
+        :type unbuffered_streams: bool
         :param raw: the pool connection checked out on its own
+        :type raw: Any
         :param engine: engine an SQLAlchemy connection is opened on around
             ``raw`` when a statement needs one
+        :type engine: Optional[AsyncEngine]
         """
         self._connection = connection
         self._native = native
@@ -130,6 +157,19 @@ class QueryExecutor:
         native queries (about 40 µs of CPU), and its engine-level events
         (``engine_connect``) are the only thing it adds to them.
 
+        Example::
+
+            executor = await QueryExecutor.checkout(
+                engine=database._autocommit_engine,
+                native=database.native_backend,
+                unbuffered_streams=False,
+            )
+            await executor.fetch_all(query=select(albums.c.id, albums.c.name))
+            # [{"id": 1, "name": "Rock"}], run natively, no SQLAlchemy connection
+            await executor.fetch_all(query=text("SELECT name FROM albums"))
+            # [{"name": "Rock"}], through SQLAlchemy: the connection is opened now
+            await executor.release()
+
         :param engine: engine to check out from (the AUTOCOMMIT view)
         :type engine: AsyncEngine
         :param native: native backend of the database
@@ -149,7 +189,22 @@ class QueryExecutor:
         )
 
     async def release(self) -> None:
-        """Give a connection taken by ``checkout`` back to the pool."""
+        """
+        Give a connection taken by ``checkout`` back to the pool, closing the
+        SQLAlchemy connection opened around it if a statement needed one.
+
+        Example::
+
+            executor = await QueryExecutor.checkout(
+                engine=engine, native=native, unbuffered_streams=False
+            )
+            engine.pool.checkedout()  # 1
+            await executor.release()
+            engine.pool.checkedout()  # 0
+
+        :return: None
+        :rtype: None
+        """
         if self._connection is not None:
             await self._connection.close()
         else:
@@ -159,6 +214,15 @@ class QueryExecutor:
         """
         Return the SQLAlchemy connection of the executor, opened around the
         checked out pool connection on first use.
+
+        Example::
+
+            executor = await QueryExecutor.checkout(
+                engine=engine, native=native, unbuffered_streams=False
+            )
+            executor._connection  # None
+            first = await executor._sa_connection()  # AsyncConnection
+            await executor._sa_connection() is first  # True, opened once
 
         :return: SQLAlchemy connection
         :rtype: AsyncConnection
