@@ -256,7 +256,7 @@ class Comparable:
         Example::
 
             await Track.objects.filter(F("position").not_in([1, 2])).all()
-            # WHERE tracks.position NOT IN (1, 2)
+            # WHERE tracks.position NOT IN (?, ?)  (1 and 2 bound)
 
         :param other: values, or a queryset read as a subquery
         :type other: Any
@@ -273,7 +273,8 @@ class Comparable:
         Example::
 
             await Book.objects.filter(F("title").iexact("ann")).all()
-            # WHERE lower(books.title) = lower(:value), finds "Ann" and "ANN"
+            # WHERE lower(books.title) = lower(?)  ("ann" bound)
+            # -> finds "Ann" and "ANN"
 
         :param other: compared value, a literal or an expression
         :type other: Any
