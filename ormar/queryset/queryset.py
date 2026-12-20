@@ -1176,6 +1176,18 @@ class QuerySet(Generic[T]):
 
     def _without_projection(self) -> "QuerySet[T]":
         """
+        Copy of the queryset for statements that return no model rows, so
+        the columns chosen for the models do not limit what they read.
+
+        Example::
+
+            queryset = Shop.objects.annotate(total=Sum("sales__items")).order_by(
+                "-total"
+            )
+            queryset._without_projection()._annotations  # empty
+            queryset._without_projection().order_bys  # [], the order was by total
+            await Sale.objects.exclude_fields("items").sum("items")  # 3
+
         :return: the queryset without annotations, the orders by them and
             the fields chosen with ``fields()`` / ``exclude_fields()``, for
             ``count()``, ``exists()`` and the aggregates, which return no rows
@@ -1385,6 +1397,15 @@ class QuerySet(Generic[T]):
         ``float``, a ``Decimal`` for a decimal field, see
         ``Avg._field_result_type``), and ``sum`` of no rows is zero.
 
+        Example::
+
+            await Sale.objects._query_aggr_function(func_name="sum", columns="items")
+            # 3
+            await Shop.objects._query_aggr_function(
+                func_name="sum", columns=["rank", "sales__items"]
+            )
+            # {"rank": 8, "sales__items": 3}, each shop's rank counted once
+
         :param func_name: aggregate function name
         :type func_name: str
         :param columns: dunder path or field accessor of the aggregated
@@ -1464,6 +1485,16 @@ class QuerySet(Generic[T]):
         repeats (see ``aggregate_statement``). Runs only when the statement is
         not cached yet.
 
+        Example::
+
+            # Shop.objects.sum(["rank", "sales__items"]): the join to sales
+            # repeats each shop's rows, so rank is summed over distinct shops
+            Shop.objects.select_related("sales")._aggregate_statement(
+                select=read_select, aggregate=Sum, select_actions=actions
+            )
+            # SELECT (SELECT sum(rank) FROM (SELECT DISTINCT id, rank ...)) AS rank,
+            #        (SELECT sum(<alias>_items) FROM (...)) AS sales__items
+
         :param select: read select of the queryset
         :type select: sqlalchemy.sql.Select
         :param aggregate: aggregate expression class of the function
@@ -1512,6 +1543,13 @@ class QuerySet(Generic[T]):
 
         Pass a field accessor (``Book.year``) for a value typed as the field.
 
+        Example::
+
+            await Sale.objects.max(columns="day")  # datetime.date(2022, 1, 1)
+            await Sale.objects.max(columns=["items", "price"])
+            # {"items": 2, "price": Decimal("2.25")}
+            await Sale.objects.filter(items__gt=5).max(columns="items")  # None
+
         :param columns: dunder path or field accessor of the column, or a
             list of them
         :type columns: Union[str, FieldAccessor, list]
@@ -1537,6 +1575,11 @@ class QuerySet(Generic[T]):
         matches. The value has the type of the field.
 
         Pass a field accessor (``Book.year``) for a value typed as the field.
+
+        Example::
+
+            await Sale.objects.min(columns=Sale.items)  # 1
+            await Sale.objects.min(columns="price")  # Decimal("1.25")
 
         :param columns: dunder path or field accessor of the column, or a
             list of them
@@ -1564,6 +1607,14 @@ class QuerySet(Generic[T]):
         no row matches.
 
         Pass a field accessor (``Book.pages``) for a sum typed as the field.
+
+        Example::
+
+            await Sale.objects.sum(columns="items")  # 3
+            await Sale.objects.sum(columns=["items", "price"])
+            # {"items": 3, "price": Decimal("3.50")}
+            await Sale.objects.filter(items__gt=5).sum(columns="items")  # 0
+            await Shop.objects.sum(columns="sales__items")  # 3
 
         :param columns: dunder path or field accessor of a numeric column, or
             a list of them
@@ -1596,6 +1647,12 @@ class QuerySet(Generic[T]):
         (applied with `filter` and `exclude` if set before), None when no row
         matches: a ``float`` for an integer or float field, a ``Decimal`` for a
         decimal field.
+
+        Example::
+
+            await Sale.objects.avg(columns="items")  # 1.5
+            await Sale.objects.avg(columns="price")  # Decimal("1.75")
+            await Sale.objects.filter(items__gt=5).avg(columns="items")  # None
 
         :param columns: dunder path or field accessor of a numeric column, or
             a list of them

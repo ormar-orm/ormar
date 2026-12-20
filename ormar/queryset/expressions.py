@@ -121,7 +121,12 @@ class Expression:
         """
         Converts a value of the resolved expression where database drivers
         return different types (see ``Sum``), None to keep the value the
-        driver returns.
+        driver returns. ``annotate()`` stores it to convert the values it reads.
+
+        Example::
+
+            F("items")._result_type()  # None
+            (F("items") + 1)._result_type()  # None
 
         :return: the conversion or None
         :rtype: Optional[Callable[[Any], Any]]
@@ -850,6 +855,15 @@ class Aggregate(Comparable, Expression):
     @classmethod
     def _measure_column(cls, column: Any) -> Any:
         """
+        Build the SQL aggregate function of the class (``_sql_name``) over a
+        column. A class method, so ``QuerySet.sum()``, ``avg()``, ``min()``
+        and ``max()`` use it without an aggregate instance.
+
+        Example::
+
+            Sum._measure_column(column=sales.c["items"])  # sum(sales.items)
+            Max._measure_column(column=sales.c["items"])  # max(sales.items)
+
         :param column: aggregated column
         :type column: Any
         :return: SQL aggregate function of the column, also used by
@@ -860,6 +874,17 @@ class Aggregate(Comparable, Expression):
 
     def _result_type(self) -> Optional[Callable[[Any], Any]]:
         """
+        Conversion of the value of a resolved aggregate annotation, taken from
+        the type of the field it aggregates.
+
+        Example::
+
+            queryset = Shop.objects.annotate(
+                total=Sum("sales__items"), sold=Count("sales")
+            )
+            queryset._annotations["total"].node._result_type()  # int
+            queryset._annotations["sold"].node._result_type()  # None, counts rows
+
         :return: the conversion of the aggregated field of the resolved
             aggregate (see ``_field_result_type``), None when it counts rows
         :rtype: Optional[Callable[[Any], Any]]
@@ -877,6 +902,11 @@ class Aggregate(Comparable, Expression):
         Converts the aggregate of a field of ``field_type`` where database
         drivers return different types, None to keep the value read with the
         type of the aggregate's column.
+
+        Example::
+
+            Max._field_result_type(field_type=int)  # None
+            Sum._field_result_type(field_type=int)  # int
 
         :param field_type: Python type of the aggregated field
         :type field_type: Any
@@ -934,6 +964,12 @@ class Sum(Aggregate):
         ``int``. ``Count`` is an ``int``, ``Avg`` follows its own rule and
         ``Min`` / ``Max`` take the field's type on every dialect already.
 
+        Example::
+
+            Sum._field_result_type(field_type=int)  # int
+            Sum._field_result_type(field_type=decimal.Decimal)  # None
+            Sum._field_result_type(field_type=float)  # None
+
         :param field_type: Python type of the summed field
         :type field_type: Any
         :return: ``int`` for an integer field, else None
@@ -946,6 +982,12 @@ class Avg(Aggregate):
     """
     Average of a field of the related rows, ``NULL`` when there are none: a
     ``float`` for an integer or float field, a ``Decimal`` for a decimal one.
+
+    Example::
+
+        shops = await Shop.objects.annotate(mean=Avg("sales__price")).all()
+        ormar.annotations_of(shops[0])["mean"]  # Decimal("1.75")
+        ormar.annotations_of(shops[1])["mean"]  # None, a shop without sales
     """
 
     _sql_name = "avg"
@@ -953,6 +995,15 @@ class Avg(Aggregate):
     @classmethod
     def _measure_column(cls, column: Any) -> Any:
         """
+        Build SQL ``avg`` of a column, typed as a float for an integer or
+        float column, so an expression on it (``Avg(...) * 2``) reads a float.
+
+        Example::
+
+            Avg._measure_column(column=sales.c["items"])  # avg(sales.items)
+            Avg._measure_column(column=sales.c["items"]).type  # Float()
+            Avg._measure_column(column=sales.c["price"]).type  # NullType()
+
         :param column: averaged column
         :type column: Any
         :return: SQL ``avg``, typed as a float for an integer or float
@@ -972,6 +1023,13 @@ class Avg(Aggregate):
         decimal field is a ``Decimal`` with the precision the database
         computes it with: SQLite returns a ``float``.
 
+        Example::
+
+            Avg._field_result_type(field_type=int)  # float
+            Avg._field_result_type(field_type=float)  # float
+            Avg._field_result_type(field_type=decimal.Decimal)  # to_decimal
+            Avg._field_result_type(field_type=str)  # None
+
         :param field_type: Python type of the averaged field
         :type field_type: Any
         :return: ``float``, a conversion to ``Decimal`` or None for other
@@ -985,6 +1043,15 @@ class Avg(Aggregate):
 
 def to_decimal(value: Any) -> decimal.Decimal:
     """
+    Turn the average of a decimal field into a ``Decimal``: SQLite returns a
+    ``float``, the other databases a ``Decimal`` already.
+
+    Example::
+
+        to_decimal(value=2.5)  # Decimal("2.5")
+        to_decimal(value=0.1)  # Decimal("0.1"), not 0.1000000000000000055...
+        to_decimal(value=Decimal("1.75"))  # Decimal("1.75"), unchanged
+
     :param value: a ``Decimal`` or a ``float``
     :type value: Any
     :return: the value as a ``Decimal``, a float by its shortest repr
@@ -1021,10 +1088,17 @@ def aggregated_value(aggregate: type[Aggregate], field_type: Any, value: Any) ->
     Value of ``QuerySet.sum()``, ``avg()``, ``min()`` or ``max()`` of a field
     as read from the database, converted where drivers differ (see
     ``Aggregate._field_result_type``). A sum of no rows, ``NULL`` in SQL, is
-    the zero of the field's type::
+    the zero of the field's type.
 
-        aggregated_value(aggregate=Sum, field_type=int, value=None)
-        # -> 0
+    Example::
+
+        aggregated_value(aggregate=Sum, field_type=int, value=None)  # 0
+        aggregated_value(aggregate=Sum, field_type=Decimal, value=None)
+        # Decimal("0")
+        aggregated_value(aggregate=Max, field_type=int, value=None)  # None
+        aggregated_value(aggregate=Sum, field_type=int, value=Decimal("3"))  # 3
+        aggregated_value(aggregate=Avg, field_type=Decimal, value=1.75)
+        # Decimal("1.75")
 
     :param aggregate: aggregate expression class of the function
     :type aggregate: type[Aggregate]

@@ -279,6 +279,10 @@ class QuerysetProxy(Generic[T]):
 
         Actual call delegated to QuerySet.
 
+        Example::
+
+            await shop.sales.max(columns="day")  # datetime.date(2022, 1, 1)
+
         :param columns: dunder path or field accessor of the column, or a
             list of them
         :type columns: Union[str, FieldAccessor, list]
@@ -304,6 +308,10 @@ class QuerysetProxy(Generic[T]):
         matches. The value has the type of the field.
 
         Actual call delegated to QuerySet.
+
+        Example::
+
+            await shop.sales.min(columns="items")  # 1
 
         :param columns: dunder path or field accessor of the column, or a
             list of them
@@ -331,6 +339,11 @@ class QuerysetProxy(Generic[T]):
         no row matches.
 
         Actual call delegated to QuerySet.
+
+        Example::
+
+            await shop.sales.sum(columns="items")  # 3
+            await empty_shop.sales.sum(columns="items")  # 0
 
         :param columns: dunder path or field accessor of a numeric column, or
             a list of them
@@ -365,6 +378,11 @@ class QuerysetProxy(Generic[T]):
         decimal field.
 
         Actual call delegated to QuerySet.
+
+        Example::
+
+            await shop.sales.avg(columns="price")  # Decimal("1.75")
+            await empty_shop.sales.avg(columns="items")  # None
 
         :param columns: dunder path or field accessor of a numeric column, or
             a list of them

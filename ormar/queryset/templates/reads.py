@@ -74,6 +74,15 @@ class AggregateColumn(NamedTuple):
     field's column, so the result is read as the field's type), the labels
     of the primary key columns identifying the row it is read from
     (``row_key_names``), empty when the joins do not repeat its rows.
+
+    Example::
+
+        AggregateColumn(
+            label="items",
+            column_name="items",
+            column_type=sqlalchemy.Integer(),
+            row_key_names=("id",),  # sum each sale once
+        )
     """
 
     label: str
@@ -83,6 +92,18 @@ class AggregateColumn(NamedTuple):
 
     def column(self) -> sqlalchemy.ColumnClause:
         """
+        Column of the read select the aggregate function reads, by name,
+        typed as the field's column.
+
+        Example::
+
+            AggregateColumn(
+                label="items",
+                column_name="items",
+                column_type=sqlalchemy.Integer(),
+                row_key_names=(),
+            ).column()  # column "items" of type INTEGER
+
         :return: the column in the read select, typed as the field's column
         :rtype: sqlalchemy.ColumnClause
         """
@@ -96,10 +117,26 @@ def aggregate_statement(
 ) -> Executable:
     """
     Wrap a read select into aggregate function columns, the statement run by
-    ``QuerySet.max()``, ``min()``, ``sum()`` and ``avg()``::
+    ``QuerySet.max()``, ``min()``, ``sum()`` and ``avg()``.
 
-        SELECT max(subquery_for_max.score) AS score
-        FROM (<select>) AS subquery_for_max
+    Example::
+
+        select = sqlalchemy.select(sales.c["items"], sales.c.id)
+        aggregate_statement(
+            select=select,
+            aggregate=Sum,
+            columns=[
+                AggregateColumn(
+                    label="items",
+                    column_name="items",
+                    column_type=sqlalchemy.Integer(),
+                    row_key_names=(),
+                )
+            ],
+        )
+        # SELECT sum(items) AS items
+        # FROM (SELECT sales.items AS items, sales.id AS id FROM sales)
+        #     AS subquery_for_sum
 
     A one-to-many or many-to-many join repeats the rows of the other tables, so
     a column with ``row_key_names`` is aggregated over the distinct rows it is
