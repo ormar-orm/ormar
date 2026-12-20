@@ -306,7 +306,10 @@ SQLITE_JSON_CONTAINS = "ormar_json_contains"
 
 def json_value_contains(target: Any, candidate: Any) -> bool:
     """
-    Containment of decoded JSON values, as PostgreSQL's ``jsonb @>``::
+    Containment of decoded JSON values, as PostgreSQL's ``jsonb @>``, the
+    Python side of ``contains`` on ``ormar.JSON`` fields on SQLite.
+
+    Example::
 
         json_value_contains(target={"a": 1, "b": 2}, candidate={"a": 1})  # True
         json_value_contains(target=[1, 2, 3], candidate=[3, 1])  # True
@@ -336,6 +339,17 @@ def json_strictly_contains(target: Any, candidate: Any) -> bool:
     the candidate's values; an array contains an array whose every item some
     of its items contains; scalars contain equal values of the same JSON type
     (``true`` is no ``1``). Values of different kinds contain nothing.
+    Unlike ``json_value_contains`` a scalar is never read as an array.
+
+    Example::
+
+        json_strictly_contains(
+            target={"a": {"b": 1, "c": 2}}, candidate={"a": {"b": 1}}
+        )
+        # -> True
+        json_strictly_contains(target=["a", "b"], candidate="a")  # -> False
+        json_strictly_contains(target=[True], candidate=[1])  # -> False
+        json_strictly_contains(target=1, candidate=1)  # -> True
 
     :param target: value searched in
     :type target: Any
@@ -367,7 +381,14 @@ def json_strictly_contains(target: Any, candidate: Any) -> bool:
 def json_contains(target: Optional[str], candidate: Optional[str]) -> Optional[bool]:
     """
     SQLite function of JSON containment, ``ormar_json_contains(x, :value)``
-    (see ``json_value_contains``), registered on every SQLite connection.
+    (see ``json_value_contains``), registered on every SQLite connection. It
+    decodes both JSON texts and returns NULL when either is NULL, like SQL.
+
+    Example::
+
+        json_contains(target='{"a": 1, "b": 2}', candidate='{"a": 1}')  # -> True
+        json_contains(target="[1]", candidate="[2]")  # -> False
+        json_contains(target=None, candidate="1")  # -> None
 
     :param target: JSON text searched in, NULL for none
     :type target: Optional[str]
@@ -437,10 +458,20 @@ class DialectRules:
 
     def prepare_connection(self, *, dbapi_connection: Any) -> None:
         """
-        Prepare a connection the pool opens, before its first statement.
+        Prepare a connection the pool opens, before its first statement. The
+        base rules need nothing; a backend overrides it (SQLite registers
+        its functions).
+
+        Example::
+
+            DialectRules(backend_name="postgresql").prepare_connection(
+                dbapi_connection=raw
+            )  # does nothing
 
         :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
         :type dbapi_connection: Any
+        :return: None
+        :rtype: None
         """
 
     def make_insert(
@@ -589,8 +620,17 @@ class SqliteRules(DialectRules):
         Register the SQL functions ormar's filters call on SQLite: JSON
         containment (see ``json_contains``).
 
+        Example::
+
+            SqliteRules(backend_name="sqlite").prepare_connection(dbapi_connection=raw)
+            # -> raw.create_function(
+            #        "ormar_json_contains", 2, json_contains, deterministic=True
+            #    )
+
         :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
         :type dbapi_connection: Any
+        :return: None
+        :rtype: None
         """
         dbapi_connection.create_function(
             SQLITE_JSON_CONTAINS, 2, json_contains, deterministic=True

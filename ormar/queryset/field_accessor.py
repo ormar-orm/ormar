@@ -297,9 +297,16 @@ class FieldAccessor(Expression):
 
     def contained_by(self, other: Any) -> FilterGroup:
         """
-        works on ``ormar.JSON`` fields as JSON containment of the column in
-        the value, sql `CAST(column AS JSONB) <@ CAST(<VALUE> AS JSONB)` on
-        PostgreSQL
+        Keep rows whose ``ormar.JSON`` value is contained in the given one,
+        JSON containment of the column in the value, sql
+        `CAST(<VALUE> AS JSONB) @> CAST(column AS JSONB)` on PostgreSQL. The
+        same as ``filter(<field>__contained_by=<VALUE>)``.
+
+        Example::
+
+            # Event "a": tags ["x", "y"], Event "b": tags ["y"]
+            await Event.objects.filter(Event.tags.contained_by(["y", "z"])).all()
+            # -> event "b"
 
         :param other: JSON value containing the column
         :type other: Any
@@ -328,10 +335,19 @@ class FieldAccessor(Expression):
 
     def contains(self, other: Any) -> FilterGroup:
         """
-        works as sql `column LIKE '%<VALUE>%'`, on ``ormar.JSON`` fields as
-        JSON containment of the value in the column
+        Keep rows whose value contains the given one: works as sql
+        `column LIKE '%<VALUE>%'`, on ``ormar.JSON`` fields as JSON containment
+        of the value in the column.
 
-        :param other: value to check agains operator
+        Example::
+
+            await Event.objects.filter(Event.name.contains("a")).all()
+            # -> events whose name has "a"
+            # Event "a": tags ["x", "y"], Event "b": tags ["y"]
+            await Event.objects.filter(Event.tags.contains(["x"])).all()
+            # -> event "a"
+
+        :param other: value to check against operator
         :type other: Any
         :return: FilterGroup for operator
         :rtype: ormar.queryset.clause.FilterGroup

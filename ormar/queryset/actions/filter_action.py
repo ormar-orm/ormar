@@ -648,12 +648,22 @@ def regex_clause(left: Any, pattern: Any, insensitive: bool) -> Any:
 
 def json_contains_clause(left: Any, value: Any, contained_by: bool) -> Any:
     """
-    JSON containment of a JSON column and a bound JSON value::
+    JSON containment of a JSON column and a bound JSON value, the SQL of
+    ``contains`` and ``contained_by`` on an ``ormar.JSON`` field.
 
-        contains      PostgreSQL: CAST(x AS JSONB) @> CAST(:v AS JSONB)
-                      MySQL:      JSON_CONTAINS(x, :v)
-                      SQLite:     ormar_json_contains(x, :v)
-        contained_by  the same with the two sides swapped (``<@``)
+    Example::
+
+        json_contains_clause(
+            left=events.c.data, value=bindparam("v"), contained_by=False
+        )
+        # PostgreSQL: CAST(events.data AS JSONB) @> CAST(:v AS JSONB)
+        # MySQL:      json_contains(events.data, :v)
+        # SQLite:     ormar_json_contains(events.data, :v)
+        json_contains_clause(
+            left=events.c.data, value=bindparam("v"), contained_by=True
+        )
+        # the same with the two sides swapped:
+        # PostgreSQL: CAST(:v AS JSONB) @> CAST(events.data AS JSONB)
 
     SQLite has no containment, ormar registers ``ormar_json_contains`` on its
     connections (see ``SqliteRules.prepare_connection``).
@@ -1251,6 +1261,16 @@ class FilterAction(QueryAction):
 
     def filters_json(self) -> bool:
         """
+        Tell whether the filter reads a whole ``ormar.JSON`` field, so
+        ``contains`` means JSON containment instead of ``LIKE``.
+
+        Example::
+
+            FilterAction(filter_str="data__contains", value={"a": 1}, model_cls=Event)
+            # .filters_json() -> True
+            FilterAction(filter_str="name__contains", value="a", model_cls=Event)
+            # .filters_json() -> False
+
         :return: whether the filter reads a whole ``ormar.JSON`` field, whose
             ``contains`` is JSON containment instead of ``LIKE``
         :rtype: bool
@@ -1546,6 +1566,16 @@ class ExpressionFilterAction(FilterAction):
 
     def filters_json(self) -> bool:
         """
+        Expressions never filter a whole JSON field: ``contains`` of an
+        expression is ``LIKE``, also of ``F("data")`` (a JSON path is read as
+        a cast value).
+
+        Example::
+
+            ExpressionFilterAction(
+                lhs=F("data"), operator="contains", value="a", model_cls=Event
+            ).filters_json()  # -> False
+
         :return: False, ``contains`` of an expression is ``LIKE`` (a JSON path
             is read as a cast value)
         :rtype: bool

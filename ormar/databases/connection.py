@@ -191,7 +191,14 @@ class DatabaseConnection:
     ) -> None:
         """
         Pool ``connect`` listener preparing every new connection (see
-        ``DialectRules.prepare_connection``).
+        ``DialectRules.prepare_connection``), so each connection has what
+        ormar's SQL needs before its first statement.
+
+        Example::
+
+            # on SQLite, for each connection the pool opens
+            database._prepare_connection(dbapi_connection=raw, connection_record=rec)
+            # -> raw.create_function("ormar_json_contains", 2, json_contains, ...)
 
         :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
         :type dbapi_connection: Any
