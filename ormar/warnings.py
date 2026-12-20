@@ -52,9 +52,19 @@ class OrmarDeprecatedSince020(OrmarDeprecationWarning):
 
 
 class OrmarDefaultChangeSince031(OrmarDeprecationWarning):
-    """An `OrmarDeprecationWarning` subclass for the ``not_null_defaults``
+    """
+    An `OrmarDeprecationWarning` subclass for the ``not_null_defaults``
     default that changed in Ormar 0.32. It is no longer emitted and is kept so
-    that warning filters naming it keep working."""
+    that warning filters naming it keep working.
+
+    Example::
+
+        warnings.filterwarnings("ignore", category=OrmarDefaultChangeSince031)
+        # still valid, nothing to filter any more
+        str(OrmarDefaultChangeSince031("Fields with a literal default are nullable"))
+        # "Fields with a literal default are nullable. Deprecated in Ormar V0.31,
+        # the default changes in V0.32."
+    """
 
     def __init__(self, message: str, *args: object) -> None:
         super().__init__(message, *args, since=(0, 31))

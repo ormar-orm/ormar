@@ -90,7 +90,20 @@ def apply_not_null_defaults(attrs: dict, model_fields: dict) -> dict:
 
     Changed fields are copies, so fields shared with parent classes stay
     untouched, and they are put in the class namespace so that pydantic builds
-    them with the new annotation.
+    them with the new annotation. Called by the metaclass while the
+    model class is built.
+
+    Example::
+
+        # with not_null_defaults=False in the config nothing changes
+        class Album(ormar.Model):
+            ormar_config = base_ormar_config.copy()
+
+            id: int = ormar.Integer(primary_key=True)
+            # becomes nullable=False, a NOT NULL column, annotation int
+            rank: int = ormar.Integer(default=0)
+            # nullable given explicitly: stays NULL, annotation Optional[int]
+            plays: Optional[int] = ormar.Integer(default=0, nullable=True)
 
     :param attrs: namespace of the class being constructed
     :type attrs: dict
