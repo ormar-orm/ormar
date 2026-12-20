@@ -332,6 +332,22 @@ class BaseField(FieldInfo):  # type: ignore[misc]
 
     def construct_table_constraints(self, table_name: str) -> list:
         """
+        Builds the table-level constraints a field adds to its table. For a
+        plain field that is the CHECK limiting a ``Literal`` annotated column
+        to its values; subclasses add their own (unsigned integers, foreign
+        keys of several columns). Called when the model's table is built.
+
+        Example::
+
+            # status: Literal["draft", "published"] = ormar.String(max_length=10)
+            field = Album.ormar_config.model_fields["status"]
+            field.construct_table_constraints(table_name="albums")
+            # [CheckConstraint named "ck_albums_status_in"], in DDL:
+            # CONSTRAINT ck_albums_status_in CHECK (status IN ('draft', 'published'))
+            # name: str = ormar.String(max_length=10)
+            name_field = Album.ormar_config.model_fields["name"]
+            name_field.construct_table_constraints(table_name="albums")  # []
+
         :param table_name: name of the table of the field, which named
             constraints include as MySQL needs their names unique per schema
         :type table_name: str

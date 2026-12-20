@@ -104,10 +104,29 @@ def apply_literal_annotation(field: BaseField) -> None:
     constraint. An explicit ``overwrite_pydantic_type`` wins and gets no CHECK.
     On other field types the annotation is ignored, as any other annotation.
 
+    Example::
+
+        class Album(ormar.Model):
+            ormar_config = base_ormar_config.copy()
+
+            id: int = ormar.Integer(primary_key=True)
+            status: Literal["draft", "published"] = ormar.String(max_length=10)
+            stars: Optional[Literal[1, 2, 3]] = ormar.Integer(nullable=True)
+
+
+        fields = Album.ormar_config.model_fields
+        fields["status"].literal_values  # ("draft", "published")
+        fields["stars"].literal_values  # (1, 2, 3)
+        Album(status="archived")  # ValidationError
+        # Literal["draft", "much-too-long-value"] on String(max_length=10)
+        # raises ModelDefinitionError
+
     :param field: ormar field with its declared annotation resolved
     :type field: BaseField
     :raises ModelDefinitionError: if a value does not fit the field type or is
         longer than its ``max_length``
+    :return: None
+    :rtype: None
     """
     literal, _ = split_annotation(annotation=field.declared_annotation)
     value_types = LITERAL_VALUE_TYPES.get(field.__type__)
@@ -345,6 +364,17 @@ def get_field_annotation(field: BaseField) -> Any:
     Returns the pydantic annotation of an ormar field: the overwritten pydantic
     type if one was given (a ``Literal`` annotation included), otherwise the
     field type, Optional when nullable.
+
+    Example::
+
+        fields = Album.ormar_config.model_fields
+        # status: Literal["draft", "published"] = ormar.String(max_length=10)
+        get_field_annotation(field=fields["status"])
+        # Literal["draft", "published"]
+        # stars: Optional[Literal[1, 2, 3]] = ormar.Integer(nullable=True)
+        get_field_annotation(field=fields["stars"])  # Optional[Literal[1, 2, 3]]
+        # name: str = ormar.String(max_length=10)
+        get_field_annotation(field=fields["name"])  # str
 
     :param field: ormar field
     :type field: BaseField

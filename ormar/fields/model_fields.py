@@ -272,6 +272,18 @@ class IntegerField(BaseField):
 
     def construct_table_constraints(self, table_name: str) -> list:
         """
+        Adds the ``>= 0`` CHECK of an unsigned integer column to the
+        constraints of the field. The check is created only on databases
+        without unsigned integers (MySQL uses ``INTEGER UNSIGNED`` instead).
+
+        Example::
+
+            # plays: int = ormar.Integer(unsigned=True, default=0)
+            field = Album.ormar_config.model_fields["plays"]
+            field.construct_table_constraints(table_name="albums")
+            # [CheckConstraint "ck_albums_plays_unsigned"], in SQLite DDL:
+            # CONSTRAINT ck_albums_plays_unsigned CHECK (plays >= 0)
+
         :param table_name: name of the table of the field, used in the names
         :type table_name: str
         :return: the constraints of the field plus the ``>= 0`` check of an
