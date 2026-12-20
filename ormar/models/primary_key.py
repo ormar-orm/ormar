@@ -8,10 +8,12 @@ primary key field name, so the same code serves single-column keys and
 """
 
 import abc
+import functools
 import operator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, cast
 
+import pydantic
 import sqlalchemy
 from pydantic import BaseModel
 
@@ -28,6 +30,39 @@ from ormar.queryset.templates.slots import PK_SLOT
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.fields import ForeignKeyField
     from ormar.models import Model, NewBaseModel
+
+
+def column_python_type(model: type["Model"], column: str) -> Any:
+    """
+    The python type of the field storing a column of a model; a column a
+    foreign key stores takes the type of the column it references.
+
+    :param model: model the column belongs to
+    :type model: type[Model]
+    :param column: database column of the model
+    :type column: str
+    :return: python type of the column's values
+    :rtype: Any
+    """
+    model_fields = model.ormar_config.model_fields
+    names = model.get_field_names_of_column(column=column)
+    for name in names:
+        if not model_fields[name].is_relation:
+            return model_fields[name].__type__
+    link = cast("ForeignKeyField", model_fields[names[0]]).link
+    pair = next(pair for pair in link.pairs if pair.source_column == column)
+    return column_python_type(model=link.target, column=pair.target_column)
+
+
+@functools.lru_cache(maxsize=None)
+def type_adapter(python_type: Any) -> pydantic.TypeAdapter:
+    """
+    :param python_type: python type of values
+    :type python_type: Any
+    :return: pydantic adapter validating values of the type, built once
+    :rtype: pydantic.TypeAdapter
+    """
+    return pydantic.TypeAdapter(python_type)
 
 
 @dataclass(frozen=True)
@@ -686,22 +721,23 @@ class CompositeKey(PrimaryKey):
     def column_python_value(self, column: str, value: Any) -> Any:
         """
         Converts a value given for a key column to the python type of the
-        column, so values that bind the same (``"1"`` and ``1``) compare equal.
-        A value the type does not take is returned as given.
+        field storing the column, so values that bind the same (``"1"`` and
+        ``1``, a UUID and its string) compare equal. A value the type does not
+        take is returned as given.
 
         :param column: database column of the key
         :type column: str
         :param value: value given for the column
         :type value: Any
-        :return: the value as the column's python type
+        :return: the value as the field's python type
         :rtype: Any
         """
-        python_type = self.owner.ormar_config.table.c[column].type.python_type
-        if isinstance(value, python_type):
-            return value
+        adapter = type_adapter(
+            python_type=column_python_type(model=self.owner, column=column)
+        )
         try:
-            return python_type(value)
-        except (TypeError, ValueError):
+            return adapter.validate_python(value)
+        except pydantic.ValidationError:
             return value
 
     def mismatch_error(self, value: Any) -> QueryDefinitionError:

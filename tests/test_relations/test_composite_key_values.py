@@ -1,3 +1,5 @@
+import datetime
+import uuid
 from typing import Any, Optional
 
 import pytest
@@ -84,7 +86,50 @@ class Stock(ormar.Model):
     )
 
 
+class UuidMember(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_uuid_members")
+
+    tenant_id: uuid.UUID = ormar.UUID(primary_key=True)
+    login: str = ormar.String(max_length=20, primary_key=True)
+
+
+class UuidMembership(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_uuid_memberships")
+
+    tenant_id: uuid.UUID = ormar.UUID(primary_key=True)
+    member: UuidMember = ormar.ForeignKey(
+        UuidMember,
+        primary_key=True,
+        columns={"tenant_id": "tenant_id", "login": "member_login"},
+        related_name="memberships",
+    )
+    team: int = ormar.Integer(primary_key=True)
+
+
+class DayMember(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_day_members")
+
+    day: datetime.date = ormar.Date(primary_key=True)
+    login: str = ormar.String(max_length=20, primary_key=True)
+
+
+class DayMembership(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_day_memberships")
+
+    day: datetime.date = ormar.Date(primary_key=True)
+    member: DayMember = ormar.ForeignKey(
+        DayMember,
+        primary_key=True,
+        columns={"day": "day", "login": "member_login"},
+        related_name="memberships",
+    )
+    team: int = ormar.Integer(primary_key=True)
+
+
 create_test_database = init_tests(base_ormar_config)
+
+TENANT = uuid.UUID("12345678-1234-5678-1234-567812345678")
+DAY = datetime.date(2026, 1, 1)
 
 MEMBERSHIP_KEY = (1, "alice", 2)
 
@@ -321,3 +366,60 @@ async def test_shared_column_value_the_column_type_does_not_take_raises() -> Non
                 await Membership.objects.get(
                     pk={"tenant_id": "x", "member": (1, "alice"), "team": 2}
                 )
+
+
+@pytest.mark.parametrize(
+    "key_model, key",
+    [
+        pytest.param(
+            UuidMembership,
+            {"tenant_id": str(TENANT), "member": (TENANT, "a"), "team": 1},
+            id="uuid_str_dict",
+        ),
+        pytest.param(
+            UuidMembership,
+            (str(TENANT), (TENANT, "a"), 1),
+            id="uuid_str_fields",
+        ),
+        pytest.param(
+            UuidMembership,
+            (TENANT, UuidMember(tenant_id=TENANT, login="a"), 1),
+            id="uuid_model",
+        ),
+        pytest.param(
+            UuidMembership,
+            {"tenant_id": TENANT, "member": (str(TENANT), "a"), "team": 1},
+            id="uuid_str_part",
+        ),
+        pytest.param(
+            DayMembership,
+            {"day": "2026-01-01", "member": (DAY, "a"), "team": 1},
+            id="date_str_dict",
+        ),
+        pytest.param(
+            DayMembership,
+            ("2026-01-01", DayMember(day=DAY, login="a"), 1),
+            id="date_str_model",
+        ),
+    ],
+)
+def test_shared_column_values_compare_as_the_field_type(
+    key_model: type[ormar.Model], key: Any
+) -> None:
+    assert len(key_model.ormar_config.pk.flat_parts(value=key)) == 3
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param({"tenant_id": 1.9, "member": (1, "alice"), "team": 2}, id="float"),
+        pytest.param(
+            {"tenant_id": TENANT, "member": (str(uuid.uuid4()), "a"), "team": 1},
+            id="other_uuid",
+        ),
+    ],
+)
+def test_shared_column_values_that_differ_as_the_field_type_raise(key: Any) -> None:
+    key_model = UuidMembership if key["tenant_id"] == TENANT else Membership
+    with pytest.raises(QueryDefinitionError, match="give one value per column"):
+        key_model.ormar_config.pk.flat_parts(value=key)
