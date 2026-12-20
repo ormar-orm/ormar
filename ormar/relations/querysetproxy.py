@@ -850,6 +850,11 @@ class QuerysetProxy(Generic[T]):
         *  contains - like `album__name__contains='Mal'` (sql like)
         *  icontains - like `album__name__icontains='mal'` (sql like case insensitive)
         *  in - like `album__name__in=['Malibu', 'Barclay']` (sql in)
+        *  not_in - like `album__name__not_in=['Malibu']` (sql not in)
+        *  range - like `position__range=(1, 3)` (sql between)
+        *  regex, iregex - like `album__name__regex='^Mal'` (regular expression)
+        *  year, month, day, week_day, iso_week_day, hour, minute, second,
+           date - parts of dates, like `released__year__gte=1990`
         *  isnull - like `album__name__isnull=True` (sql is null)
            (isnotnull `album__name__isnull=False` (sql is not null))
         *  gt - like `position__gt=3` (sql >)
@@ -862,6 +867,12 @@ class QuerysetProxy(Generic[T]):
         *  iendswith - like `album__name__iendswith='IBU'` (case insensitive)
 
         Actual call delegated to QuerySet.
+
+        Example::
+
+            # Album "Malibu" has tracks "The Bird" (1), "Heart" (2), "Mal x" (3)
+            await malibu.tracks.filter(position__gte=2).all()  # -> ["Heart", "Mal x"]
+            await malibu.tracks.filter(title__iregex="^h").all()  # -> ["Heart"]
 
         :param kwargs: fields names and proper value types
         :type kwargs: Any

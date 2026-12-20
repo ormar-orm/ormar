@@ -205,8 +205,15 @@ class SlotBinder:
         """
         Return the named bind parameter for a filter action's value.
 
-        The parameter is compared to the column's type (see
-        ``comparison_bind``).
+        The parameter is compared to the column's type, or the type of the
+        date part a filter reads (see ``comparison_bind``).
+
+        Example::
+
+            # score_action: filter(score=3), hour_action: filter(at__hour=3)
+            binder = SlotBinder(actions=[score_action, hour_action], prefix="ormar_p")
+            binder.bind(action=score_action, value=3)  # -> :ormar_p0, INTEGER
+            binder.bind(action=hour_action, value=3)  # -> :ormar_p1, INTEGER
 
         :param action: filter action the value belongs to
         :type action: FilterAction
@@ -219,7 +226,7 @@ class SlotBinder:
             key=self.slots[id(action)],
             value=value,
             operator=action.operator,
-            compared_type=action.column.type,
+            compared_type=action.compared_type(),
         )
 
     def bind_key_in(

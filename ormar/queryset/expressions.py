@@ -249,6 +249,22 @@ class Comparable:
         """SQL ``expression IN (<values>)``"""
         return self._compare(operator="in", value=other)
 
+    def not_in(self, other: Any) -> "FilterGroup":
+        """
+        SQL ``expression NOT IN (<values>)``, the opposite of ``in_()``.
+
+        Example::
+
+            await Track.objects.filter(F("position").not_in([1, 2])).all()
+            # WHERE tracks.position NOT IN (?, ?)  (1 and 2 bound)
+
+        :param other: values, or a queryset read as a subquery
+        :type other: Any
+        :return: group holding the comparison
+        :rtype: FilterGroup
+        """
+        return self._compare(operator="not_in", value=other)
+
     def iexact(self, other: Any) -> "FilterGroup":
         """
         Compare case-insensitively: SQL ``lower(expression) = lower(other)``,
@@ -257,7 +273,8 @@ class Comparable:
         Example::
 
             await Book.objects.filter(F("title").iexact("ann")).all()
-            # WHERE lower(books.title) = lower(:value), finds "Ann" and "ANN"
+            # WHERE lower(books.title) = lower(?)  ("ann" bound)
+            # -> finds "Ann" and "ANN"
 
         :param other: compared value, a literal or an expression
         :type other: Any

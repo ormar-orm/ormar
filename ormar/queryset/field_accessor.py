@@ -221,6 +221,80 @@ class FieldAccessor(Expression):
         """
         return self._select_operator(op="in", other=other)
 
+    def not_in(self, other: Any) -> FilterGroup:
+        """
+        Keep rows whose value is none of the given ones, as SQL
+        ``column NOT IN (<VALUE1>, <VALUE2>,...)``, the same as
+        ``filter(<field>__not_in=[...])``.
+
+        Example::
+
+            await Track.objects.filter(Track.album.name.not_in(["Barclay"])).all()
+            # -> tracks of every album but "Barclay"
+
+        :param other: values, or a queryset read as a subquery
+        :type other: Any
+        :return: FilterGroup for operator
+        :rtype: ormar.queryset.clause.FilterGroup
+        """
+        return self._select_operator(op="not_in", other=other)
+
+    def range(self, low: Any, high: Any) -> FilterGroup:  # noqa: A003
+        """
+        Keep rows whose value lies between two ends, both included, as SQL
+        ``column BETWEEN <LOW> AND <HIGH>``, the same as
+        ``filter(<field>__range=(low, high))``.
+
+        Example::
+
+            await Track.objects.filter(Track.position.range(2, 3)).all()
+            # -> tracks at positions 2 and 3
+
+        :param low: lower end
+        :type low: Any
+        :param high: upper end
+        :type high: Any
+        :return: FilterGroup for operator
+        :rtype: ormar.queryset.clause.FilterGroup
+        """
+        return self._select_operator(op="range", other=(low, high))
+
+    def regex(self, other: str) -> FilterGroup:
+        """
+        Keep rows whose value matches a regular expression anywhere in it, as
+        SQL ``column ~ <PATTERN>`` (``REGEXP`` on SQLite and MySQL), in the
+        syntax of the database. Case is matched.
+
+        Example::
+
+            await Track.objects.filter(Track.title.regex("^H")).all()
+            # -> tracks titled "Heart", not "heart" nor "The Bird"
+
+        :param other: regular expression
+        :type other: str
+        :return: FilterGroup for operator
+        :rtype: ormar.queryset.clause.FilterGroup
+        """
+        return self._select_operator(op="regex", other=other)
+
+    def iregex(self, other: str) -> FilterGroup:
+        """
+        Keep rows whose value matches a regular expression, ignoring case, as
+        SQL ``column ~* <PATTERN>`` (``REGEXP`` with a case-insensitive flag on
+        SQLite and MySQL).
+
+        Example::
+
+            await Track.objects.filter(Track.title.iregex("^the")).all()
+            # -> "The Bird"
+
+        :param other: regular expression
+        :type other: str
+        :return: FilterGroup for operator
+        :rtype: ormar.queryset.clause.FilterGroup
+        """
+        return self._select_operator(op="iregex", other=other)
+
     def iexact(self, other: Any) -> FilterGroup:
         """
         Compare case-insensitively, as SQL ``lower(column) = lower(<VALUE>)``,

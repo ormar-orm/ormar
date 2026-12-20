@@ -316,6 +316,15 @@ Returns number of rows matching the given criteria (i.e. applied with filter and
 
 Returns a bool value to confirm if there are rows matching the given criteria (applied with filter and exclude)
 
+The relation's own condition is kept, so only the related rows of this instance are checked:
+
+```python
+# SELECT EXISTS (SELECT ... FROM tracks WHERE tracks.album = :album_id
+#                AND tracks.title = 'Malibu')
+await album.tracks.filter(title="Malibu").exists()
+await album.tracks.exclude(position=1).exists()
+```
+
 !!!tip
     Read more in queries documentation [exists][exists]
 
