@@ -189,6 +189,15 @@ class Comparable:
     literally (``in_()`` takes a list of literals only)::
 
         Func("unaccent", F("town")).icontains(Func("unaccent", "krakow"))
+
+    Example::
+
+        await Book.objects.filter(Func("lower", F("title")) == "abc").all()
+        # WHERE lower(books.title) = ?  ("abc" bound)
+        await Book.objects.filter(F("score") + 1 > 3).all()
+        # WHERE books.score + ? > ?  (1 and 3 bound)
+        await Book.objects.filter(F("title").iexact("Ann")).all()
+        # WHERE lower(books.title) = lower(?)  ("Ann" bound)
     """
 
     __hash__ = object.__hash__
@@ -239,7 +248,20 @@ class Comparable:
         return self._compare(operator="in", value=other)
 
     def iexact(self, other: Any) -> "FilterGroup":
-        """SQL ``lower(expression) = lower(other)``"""
+        """
+        Compare case-insensitively: SQL ``lower(expression) = lower(other)``,
+        both sides cast to text first.
+
+        Example::
+
+            await Book.objects.filter(F("title").iexact("ann")).all()
+            # WHERE lower(books.title) = lower(:value), finds "Ann" and "ANN"
+
+        :param other: compared value, a literal or an expression
+        :type other: Any
+        :return: group holding the comparison
+        :rtype: FilterGroup
+        """
         return self._compare(operator="iexact", value=other)
 
     def contains(self, other: Any) -> "FilterGroup":

@@ -497,6 +497,16 @@ def get_relationship_alias_model_and_str(
     replaced with the many to many relation they belong to if it was omitted, so
     that the relation string joins the through model.
 
+    Example::
+
+        # Book.author -> Author, Author.country -> Country
+        get_relationship_alias_model_and_str(
+            source_model=Book, related_parts=["author", "country"]
+        )
+        # -> (alias_for("author__country"), Country, "author__country", False)
+        get_relationship_alias_model_and_str(source_model=Book, related_parts=[])
+        # -> ("", Book, "", False)
+
     :param related_parts: list of related names extracted from string
     :type related_parts: Union[list, list[str]]
     :param source_model: model from which relation starts
