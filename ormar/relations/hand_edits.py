@@ -15,8 +15,8 @@ class HandRemoval(NamedTuple):
 
     Example::
 
-        album = await Album.objects.select_related("tracks").get()
-        track = album.tracks.pop(0)  # the stored Track 1
+        album = await Album.objects.select_related(related="tracks").get()
+        track = album.tracks.pop(index=0)  # the stored Track 1
         album._orm._relations["tracks"].hand_edits.removed
         # -> {id(track): HandRemoval(entry=<weakproxy to Track>, linked=True,
         #                            row_key=track.__hash__(), pk=1)}
@@ -66,7 +66,7 @@ class HandAction(Enum):
 
     Example::
 
-        track = album.tracks.pop(0)  # a stored track, kept alive
+        track = album.tracks.pop(index=0)  # a stored track, kept alive
         album.tracks.append(Track(title="Three"))
         plan = await album.tracks.plan_hand_edits()
         [edit.action for edit in plan.edits]
@@ -87,7 +87,7 @@ class PlannedHandEdit(NamedTuple):
 
     Example::
 
-        track = album.tracks.pop(0)  # the stored Track 1
+        track = album.tracks.pop(index=0)  # the stored Track 1
         plan = await album.tracks.plan_hand_edits()
         plan.edits
         # -> [PlannedHandEdit(key=id(track), action=HandAction.UNLINK,
@@ -298,7 +298,7 @@ class HandEditsPlan(NamedTuple):
 
     Example::
 
-        track = album.tracks.pop(0)  # a stored track
+        track = album.tracks.pop(index=0)  # a stored track
         plan = await album.tracks.plan_hand_edits()
         plan.record is album._orm._relations["tracks"].hand_edits  # -> True
         [edit.action for edit in plan.edits]  # -> [HandAction.UNLINK]

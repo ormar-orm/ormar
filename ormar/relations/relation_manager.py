@@ -253,9 +253,9 @@ class RelationsManager:
 
         Example::
 
-            album = await Album.objects.select_related("tracks").get()
+            album = await Album.objects.select_related(related="tracks").get()
             album._orm.hand_edited_list(name="tracks")  # -> None
-            track = album.tracks.pop(0)
+            track = album.tracks.pop(index=0)
             album._orm.hand_edited_list(name="tracks") is album.tracks  # -> True
 
         :param name: name of a reverse or many to many relation
@@ -277,7 +277,7 @@ class RelationsManager:
 
         Example::
 
-            track = album.tracks.pop(0)
+            track = album.tracks.pop(index=0)
             album._orm.forget_hand_edits()
             album._orm.hand_edited_list(name="tracks")  # -> None
             await album.save_related()  # track keeps its album in the database

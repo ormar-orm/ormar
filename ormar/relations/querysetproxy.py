@@ -224,7 +224,7 @@ class QuerysetProxy(Generic[T]):
 
         Example::
 
-            await post.tags.add(news)  # news.pk == 1
+            await post.tags.add(item=news)  # news.pk == 1
             await post.tags.queryset_proxy.delete_through_instance(child_pk=1)  # -> 1
             await post.tags.queryset_proxy.delete_through_instance(child_pk=1)  # -> 0
 
@@ -327,8 +327,8 @@ class QuerysetProxy(Generic[T]):
 
         Example::
 
-            await post.tags.add(news)
-            await post.tags.add(tech)
+            await post.tags.add(item=news)
+            await post.tags.add(item=tech)
             await post.tags.clear()  # -> 2, both through rows are deleted
             post.tags  # -> []
             await Tag.objects.count()  # -> 2, the tags stay

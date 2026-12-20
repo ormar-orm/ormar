@@ -483,9 +483,9 @@ class Model(ModelRow):
 
         Example::
 
-            album = await Album.objects.select_related("tracks").get()
+            album = await Album.objects.select_related(related="tracks").get()
             # tracks in the database: One and Two, both of this album
-            track = album.tracks.pop(0)  # One, removed by hand
+            track = album.tracks.pop(index=0)  # One, removed by hand
             album.tracks.append(Track(title="Three"))  # a new track
             await album.save_related()  # -> 2
             await Track.objects.values_list(fields=["title", "album"])

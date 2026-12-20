@@ -13,7 +13,7 @@ class ManyToManyDescriptor(RelationDescriptor):
     Descriptor of a many to many relation, on both of its sides. The items an
     assignment (``post.tags = [tag]``) puts into the list are recorded as put
     there by hand, so ``save_related()`` writes their through rows, as after
-    ``post.tags.append(tag)``.
+    ``post.tags.append(item=tag)``.
 
     Example::
 
@@ -71,10 +71,10 @@ def relation_descriptor(name: str, field: BaseField) -> RelationDescriptor:
 
         fields = Post.ormar_config.model_fields
         relation_descriptor(name="tags", field=fields["tags"])
-        # -> ManyToManyDescriptor(name="tags")
+        # -> a ManyToManyDescriptor
         fields = Track.ormar_config.model_fields
         relation_descriptor(name="album", field=fields["album"])
-        # -> RelationDescriptor(name="album")
+        # -> a RelationDescriptor
 
     :param name: name of the relation field
     :type name: str

@@ -710,7 +710,7 @@ class RelationProxy(Generic[T], list[T]):
 
         Example::
 
-            album = await Album.objects.select_related("tracks").get()
+            album = await Album.objects.select_related(related="tracks").get()
             album.tracks._held_parent(model=album.tracks[0])
             # -> <weakproxy to album>
             album.tracks._held_parent(model=Track(title="new"))  # -> None
@@ -1362,15 +1362,15 @@ class RelationProxy(Generic[T], list[T]):
 
         Example::
 
-            album = await Album.objects.select_related("tracks").get()
+            album = await Album.objects.select_related(related="tracks").get()
             track = album.tracks[0]
-            await album.tracks.remove(track)  # track.album is None, row updated
-            await album.tracks.remove(track)  # raises NoMatch, not listed
+            await album.tracks.remove(item=track)  # track.album is None, row updated
+            await album.tracks.remove(item=track)  # raises NoMatch, not listed
 
-            track = album.tracks.pop(0)  # removed by hand
-            await album.tracks.remove(track)  # unlinked in the database now
+            track = album.tracks.pop(index=0)  # removed by hand
+            await album.tracks.remove(item=track)  # unlinked in the database now
 
-            await post.tags.remove(news)  # the through row is deleted
+            await post.tags.remove(item=news)  # the through row is deleted
 
         :param item: child to remove from relation
         :type item: Model
@@ -1444,7 +1444,7 @@ class RelationProxy(Generic[T], list[T]):
 
             # album.tracks lists track and other
             await album.tracks._unlink(item=track, keep_reversed=True)
-            album.tracks  # -> [], track.album -> None
+            album.tracks  # -> [other], track.album -> None
             await Track.objects.get(id=track.id)  # -> album=None in the row
             await album.tracks._unlink(item=other, keep_reversed=False)
             # other is deleted from the database
@@ -1478,6 +1478,7 @@ class RelationProxy(Generic[T], list[T]):
 
         Example::
 
+            # album.tracks lists only track
             album.tracks._unlink_in_memory(item=track)
             album.tracks  # -> [], track.album -> None
             # the row of track still holds the album
@@ -1500,7 +1501,7 @@ class RelationProxy(Generic[T], list[T]):
 
         Example::
 
-            track = album.tracks.pop(0)
+            track = album.tracks.pop(index=0)
             album.tracks._is_removed_by_hand(item=track)  # -> True
             album.tracks._is_removed_by_hand(item=Track(title="new"))  # -> False
 
@@ -1526,7 +1527,7 @@ class RelationProxy(Generic[T], list[T]):
 
         Example::
 
-            track = album.tracks.pop(0)
+            track = album.tracks.pop(index=0)
             album.tracks._forget_hand_removal(item=track)
             album._orm._relations["tracks"].hand_edits  # -> None
 
@@ -1549,11 +1550,11 @@ class RelationProxy(Generic[T], list[T]):
 
         Example::
 
-            track = album.tracks.pop(0)  # stored, linked to album
+            track = album.tracks.pop(index=0)  # stored, linked to album
             record = album._orm._relations["tracks"].hand_edits
             removal = record.removed[id(track)]
             album.tracks._removal_action(removal=removal)  # -> HandAction.UNLINK
-            album.tracks.append(track)  # listed again
+            album.tracks.append(item=track)  # listed again
             album.tracks._removal_action(removal=removal)  # -> HandAction.KEEP
             # once track is dropped, not listed -> HandAction.UNLINK_BY_KEY
 
@@ -1596,7 +1597,7 @@ class RelationProxy(Generic[T], list[T]):
         Example::
 
             three = Track(title="Three")
-            album.tracks.append(three)
+            album.tracks.append(item=three)
             record = album._orm._relations["tracks"].hand_edits
             album.tracks._addition_action(addition=record.added[id(three)])
             # -> HandAction.LINK; after three.album = other_album -> KEEP
@@ -1625,7 +1626,7 @@ class RelationProxy(Generic[T], list[T]):
         Example::
 
             three = Track(title="Three")
-            album.tracks.append(three)
+            album.tracks.append(item=three)
             addition = album._orm._relations["tracks"].hand_edits.added[id(three)]
             album.tracks._given_parent_since(model=three, addition=addition)
             # -> False
@@ -1661,13 +1662,13 @@ class RelationProxy(Generic[T], list[T]):
 
         Example::
 
-            track = album.tracks.pop(0)  # a stored track
+            track = album.tracks.pop(index=0)  # a stored track
             album.tracks.append(Track(title="Three"))
             plan = await album.tracks.plan_hand_edits()
             [(edit.action, edit.added) for edit in plan.edits]
             # -> [(HandAction.UNLINK, False), (HandAction.LINK, True)]
 
-            book = album.books.pop(0)  # Book.author is not nullable
+            book = album.books.pop(index=0)  # Book.author is not nullable
             await album.books.plan_hand_edits()  # raises ModelPersistenceError
 
         :raises ModelPersistenceError: when a removed child stored in the
@@ -1711,7 +1712,7 @@ class RelationProxy(Generic[T], list[T]):
 
         Example::
 
-            book = album.books.pop(0)  # Book.author is not nullable
+            book = album.books.pop(index=0)  # Book.author is not nullable
             edit = PlannedHandEdit(
                 key=id(book), action=HandAction.UNLINK, entry=book, pk=1, added=False
             )
@@ -1754,7 +1755,7 @@ class RelationProxy(Generic[T], list[T]):
 
         Example::
 
-            track = album.tracks.pop(0)  # stored Track One
+            track = album.tracks.pop(index=0)  # stored Track One
             album.tracks.append(Track(title="Three"))  # not saved yet
             plan = await album.tracks.plan_hand_edits()
             await album.tracks.save_hand_edits(plan=plan, save_all=False)
@@ -1793,7 +1794,7 @@ class RelationProxy(Generic[T], list[T]):
 
         Example::
 
-            track = album.tracks.pop(0)  # stored, linked to album
+            track = album.tracks.pop(index=0)  # stored, linked to album
             plan = await album.tracks.plan_hand_edits()  # action UNLINK
             await album.tracks._apply_hand_removal(edit=plan.edits[0], model=track)
             # -> 1, track.album -> None in memory and in the database

@@ -820,7 +820,7 @@ class Relation(Generic[T]):
         Example::
 
             field = Track.ormar_config.model_fields["album"]
-            album = await Album.objects.select_related("tracks").get()  # id 1
+            album = await Album.objects.select_related(related="tracks").get()  # id 1
             track = album.tracks[0]  # holds a weak proxy to album
             relation = track._orm._relations["album"]
             relation._parent_key is album._orm.key_cell(field=field)  # -> True
