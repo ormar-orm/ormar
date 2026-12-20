@@ -45,3 +45,6 @@ FOREIGN_KEY_KINDS = {
     (True, True): REVERSE_ONE_TO_ONE,
 }
 """Kind of a foreign key field by its ``(one_to_one, virtual)`` flags."""
+
+REVERSE_KINDS = frozenset((REVERSE_FOREIGN_KEY, REVERSE_ONE_TO_ONE))
+"""Kinds of the relations whose related models hold the foreign key."""
