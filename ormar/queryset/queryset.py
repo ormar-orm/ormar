@@ -458,11 +458,16 @@ class QuerySet(Generic[T]):
     def sql(self) -> str:
         """
         Return the SQL of the select ``all()`` runs, compiled for the
-        queryset's database, with the values written in::
+        queryset's database, with the values written in.
+
+        Example::
 
             Author.objects.filter(name="Ann").order_by("-id").sql()
-            # SELECT authors.id, authors.name FROM authors
-            # WHERE authors.name = 'Ann' ORDER BY authors.id DESC
+            # -> SELECT authors.id AS id, authors.name AS name, ...
+            #    FROM authors
+            #    WHERE authors.name = 'Ann' ORDER BY authors.id desc
+            Author.objects.filter(extra={"a": 1}).sql()
+            # -> ... WHERE authors.extra = ? ORDER BY authors.id
 
         It is meant for reading and debugging: values of types the dialect
         cannot write as SQL literals (e.g. JSON) leave every value as a
@@ -486,9 +491,13 @@ class QuerySet(Generic[T]):
         Return the plan the database makes for the select ``all()`` runs:
         the rows of ``EXPLAIN`` on PostgreSQL and MySQL, of ``EXPLAIN QUERY
         PLAN`` on SQLite, as dictionaries keyed by the columns the database
-        returns::
+        returns. Use it to check which indexes a query uses.
+
+        Example::
 
             await Author.objects.filter(name="Ann").explain()
+            # SQLite: [{"id": 3, "parent": 0, "notused": 216,
+            #           "detail": "SCAN authors"}]
             # PostgreSQL: [{"QUERY PLAN": "Seq Scan on authors ..."}, ...]
 
         :return: rows of the plan
@@ -1186,6 +1195,30 @@ class QuerySet(Generic[T]):
         To sort by raw SQL provide ``sqlalchemy.text("...")``, written into
         the query as it is, so never with values from users
 
+        Example::
+
+            # Ann (Krakow, 2 books), Bob (no city, 2 books), Cid (Krakow, 1 book)
+            await (
+                Book.objects.select_related("author")
+                .order_by(["author__name", "-year"])
+                .values_list("title", flatten=True)
+            )
+            # -> ["a2", "a1", "b2", "b1", "c1"]
+            await (
+                Author.objects.annotate(book_count=Count("books"))
+                .order_by(["-book_count", "name"])
+                .values_list("name", flatten=True)
+            )
+            # -> ["Ann", "Bob", "Cid"]
+            await Author.objects.order_by(Func("lower", F("name")).desc()).values_list(
+                "name", flatten=True
+            )
+            # -> ["Cid", "Bob", "Ann"]
+            await Author.objects.order_by(
+                sqlalchemy.text("length(city) DESC, name")
+            ).values_list("name", flatten=True)
+            # -> ["Ann", "Cid", "Bob"]
+
         :param columns: columns by which models should be sorted
         :type columns: Union[list, str]
         :raises QueryDefinitionError: if a name without relations is neither
@@ -1218,6 +1251,14 @@ class QuerySet(Generic[T]):
         Order by an expression through an annotation that only orders the
         rows and is not returned (see ``Annotations.add``), named
         ``ormar_order_<i>``.
+
+        Example::
+
+            queryset, order = Author.objects._order_by_expression(
+                order=Func("lower", F("name")).desc()
+            )
+            list(queryset._annotations)  # -> ["ormar_order_0"]
+            order.query_str  # -> "-ormar_order_0"
 
         :param order: ordered expression and direction
         :type order: ExpressionOrder
@@ -1271,6 +1312,20 @@ class QuerySet(Generic[T]):
 
     def _annotate(self, expressions: dict[str, Any], hidden: bool) -> "QuerySet[T]":
         """
+        Add annotations and join the relations they read, for
+        ``annotate()`` and for the hidden annotations of ``order_by()``.
+
+        Example::
+
+            Book.objects._annotate(
+                expressions={"author_name": F("author__name")}, hidden=False
+            )._select_related
+            # -> ["author"]
+            Author.objects._annotate(
+                expressions={"ormar_order_0": Count("books")}, hidden=True
+            )._annotations["ormar_order_0"].hidden
+            # -> True
+
         :param expressions: expressions by annotation name
         :type expressions: dict[str, Any]
         :param hidden: the annotations only order the rows

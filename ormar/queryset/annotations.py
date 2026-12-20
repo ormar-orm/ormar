@@ -46,7 +46,17 @@ ORDER_ANNOTATION_PREFIX = "ormar_order_"
 
 class Annotation(NamedTuple):
     """
-    Expression of ``annotate()`` resolved from the queried model.
+    Expression of ``annotate()`` resolved from the queried model, with what
+    the select needs to add it as a column (see ``resolve_annotation``).
+
+    Example::
+
+        annotation = Author.objects.annotate(book_count=Count("books"))._annotations[
+            "book_count"
+        ]
+        annotation.name  # -> "book_count"
+        annotation.slot  # -> "ormar_a0"
+        annotation.hidden  # -> False, it is returned
 
     :ivar name: name of the annotation, the label of its column
     :ivar node: resolved expression (see ``resolve_expression``)
@@ -101,7 +111,18 @@ def check_annotation_name(
 ) -> None:
     """
     Reject a name used by a field, relation or column of the model or by
-    another annotation, or containing ``__``, which separates relations.
+    another annotation, containing ``__``, which separates relations, or
+    starting with ``ormar_order_``, which names the expressions of
+    ``order_by()``.
+
+    Example::
+
+        check_annotation_name(name="book_count", model=Author, annotations={})
+        # -> None, the name is free
+        check_annotation_name(name="name", model=Author, annotations={})
+        # raises QueryDefinitionError, name is a field of Author
+        check_annotation_name(name="ormar_order_0", model=Author, annotations={})
+        # raises QueryDefinitionError, the prefix is reserved
 
     :param name: name of the annotation
     :type name: str
@@ -143,6 +164,20 @@ def resolve_annotation(
     Resolve an expression of ``annotate()`` from the queried model. Its
     fields and the conditions of its ``When`` branches read related models
     only through foreign keys, so each row keeps one value.
+
+    Example::
+
+        annotation = resolve_annotation(
+            name="book_count", expression=Count("books"), model=Author, index=0
+        )
+        annotation.slot  # -> "ormar_a0"
+        annotation.clause()
+        # -> coalesce((SELECT count(*) AS count_1 FROM books AS books_1,
+        #    authors WHERE books_1.author = authors.id), 0)
+        resolve_annotation(
+            name="year", expression=F("books__year"), model=Author, index=0
+        )
+        # raises QueryDefinitionError, books is a reverse relation
 
     :param name: name of the annotation
     :type name: str
@@ -226,6 +261,23 @@ class Annotations(Mapping[str, Annotation]):
         hidden: bool = False,
     ) -> "Annotations":
         """
+        Return new annotations with the expressions resolved and added after
+        the current ones. This instance does not change, so each queryset
+        keeps its own annotations.
+
+        Example::
+
+            annotations = NO_ANNOTATIONS.add(
+                model=Author,
+                expressions={
+                    "book_count": Count("books"),
+                    "newest": Max("books__year"),
+                },
+            )
+            list(annotations)  # -> ["book_count", "newest"]
+            annotations.add(model=Author, expressions={"name": Count("books")})
+            # raises QueryDefinitionError, name is a field of Author
+
         :param model: queried model
         :type model: type[Model]
         :param expressions: expressions by annotation name
@@ -268,8 +320,18 @@ class Annotations(Mapping[str, Annotation]):
 
     def visible(self) -> dict[str, Annotation]:
         """
-        :return: the annotations named by the user, without the ones only
-            ordering the rows, by name
+        Return the annotations named by the user, without the ones
+        ``order_by()`` added to order by an expression. Only these are
+        returned and can be named in ``order_by()`` and ``values()``.
+
+        Example::
+
+            # Author.objects.annotate(book_count=Count("books"))
+            #     .order_by(F("name").desc())
+            list(annotations)  # -> ["book_count", "ormar_order_1"]
+            list(annotations.visible())  # -> ["book_count"]
+
+        :return: the annotations named by the user, by name
         :rtype: dict[str, Annotation]
         """
         return {
@@ -280,8 +342,16 @@ class Annotations(Mapping[str, Annotation]):
 
     def names(self) -> list[str]:
         """
-        :return: names of the returned annotations, without the ones only
-            ordering the rows
+        Return the names of the returned annotations, without the ones only
+        ordering the rows (see ``visible``).
+
+        Example::
+
+            # Author.objects.annotate(book_count=Count("books"))
+            #     .order_by(F("name").desc())
+            annotations.names()  # -> ["book_count"]
+
+        :return: names of the returned annotations
         :rtype: list[str]
         """
         return list(self.visible())

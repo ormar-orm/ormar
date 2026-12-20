@@ -26,12 +26,29 @@ class Explain(Executable, ClauseElement):
     The plan of a select: ``EXPLAIN <select>``, ``EXPLAIN QUERY PLAN`` on
     SQLite (see ``DialectRules.explain_prefix``), run by
     ``QuerySet.explain()``.
+
+    Example::
+
+        Explain(
+            select=Author.objects.filter(name="Ann").build_select_expression(),
+            prefix="EXPLAIN QUERY PLAN",
+        )
+        # -> EXPLAIN QUERY PLAN SELECT authors.id AS id, ... FROM authors
+        #    WHERE authors.name = ? ORDER BY authors.id
     """
 
     inherit_cache = False
 
     def __init__(self, select: sqlalchemy.sql.Select, prefix: str) -> None:
         """
+        Keep the explained select and the keyword showing its plan; the
+        statement is compiled by ``compile_explain``.
+
+        Example::
+
+            statement = Explain(select=select, prefix="EXPLAIN")
+            (statement.select is select, statement.prefix)  # -> (True, "EXPLAIN")
+
         :param select: explained select
         :type select: sqlalchemy.sql.Select
         :param prefix: keyword showing the plan
@@ -49,6 +66,12 @@ def compile_explain(element: Explain, compiler: SQLCompiler, **kwargs: Any) -> s
     statement without result columns), so the rows are keyed by the columns
     the database returns for the plan. The select is not linted for
     cartesian products: its joins are text conditions the linter cannot see.
+
+    Example::
+
+        str(Explain(select=select, prefix="EXPLAIN").compile(dialect=dialect))
+        # -> EXPLAIN SELECT authors.id AS id, ... FROM authors
+        #    WHERE authors.name = ? ORDER BY authors.id
 
     :param element: explained statement
     :type element: Explain
