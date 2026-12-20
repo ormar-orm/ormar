@@ -117,7 +117,7 @@ def pk_field_names(model_cls: type["Model"], path: str) -> list[str]:
     """
     Replace a trailing ``pk`` of one dunder path with the primary key fields
     of the model the path leads to; ``translate_pk_paths`` calls it for each
-    name. Used so ``values(["author__pk"])`` reads the real key columns.
+    name. Used so ``values(fields=["author__pk"])`` reads the real key columns.
 
     Example::
 

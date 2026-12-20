@@ -288,8 +288,8 @@ def values_column_map(
 
     Example::
 
-        queryset = Book.objects.select_related("author").fields(
-            ["title", "author__name"]
+        queryset = Book.objects.select_related(related="author").fields(
+            columns=["title", "author__name"]
         )
         # column_names of its query: ["id", "title", "t1feedee6f3_id",
         # "t1feedee6f3_name"], t1feedee6f3 being the alias of the author join

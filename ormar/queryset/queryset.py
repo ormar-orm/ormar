@@ -1223,7 +1223,7 @@ class QuerySet(Generic[T]):
             # [{"author__name": "Ann", "title": "Dune"}]
             await Book.objects.values(fields=["pages", "pk"])
             # [{"pages": 100, "id": 1}]
-            await Book.objects.fields("pages").fields("title").values()
+            await Book.objects.fields(columns="pages").fields(columns="title").values()
             # [{"pages": 100, "title": "Dune"}]
             await Book.objects.values(fields={"pages", "title"})
             # [{"title": "Dune", "pages": 100}], a set keeps model order
