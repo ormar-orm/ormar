@@ -308,7 +308,7 @@ class SelectShape:
 
             SelectShape().cache_key()  # -> ()
             SelectShape().with_distinct(model_cls=Book, on="author").cache_key()
-            # -> (False, ("author",), None, None)
+            # -> (False, ("author",), (), (), (), None, None)
 
         :return: what changes the SQL of the select, empty for a plain one
         :rtype: tuple
