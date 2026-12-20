@@ -1,3 +1,4 @@
+import warnings
 from enum import Enum, IntEnum
 from typing import Any
 
@@ -6,6 +7,7 @@ import sqlalchemy
 
 import ormar
 from ormar import ModelDefinitionError
+from ormar.models.helpers.sqlalchemy import inherits_schema
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -241,3 +243,24 @@ async def test_columns_of_one_enum_class_store_names_and_values():
                     sqlalchemy.text("SELECT by_name, by_value FROM enum_shared_paints")
                 )
                 assert [tuple(row) for row in stored.fetchall()] == [("BLUE", "r")]
+
+
+def test_enum_column_definition_emits_no_deprecation_warning():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", category=sqlalchemy.exc.SADeprecationWarning)
+        define(
+            columns={
+                "first": ormar.Enum(enum_class=SharedColor),
+                "second": ormar.Enum(
+                    enum_class=SharedColor, store_values=True, enum_name="x"
+                ),
+            }
+        )
+
+
+def test_inherit_schema_takes_the_schema_of_the_table():
+    column_type = sqlalchemy.Enum(SharedColor)
+    column_type._inherit_schema = True
+
+    assert inherits_schema(enum_type=column_type)
+    assert not inherits_schema(enum_type=sqlalchemy.Enum(SharedColor))

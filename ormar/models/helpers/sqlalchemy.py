@@ -576,6 +576,23 @@ def populate_config_sqlalchemy_table_if_required(config: "OrmarConfig") -> None:
         config.table = table
 
 
+def inherits_schema(enum_type: sqlalchemy.Enum) -> bool:
+    """
+    Reads whether an enum type takes the schema of its table, without the
+    ``inherit_schema`` property SQLAlchemy 2.1 deprecates (2.0 keeps the
+    flag as ``inherit_schema``, 2.1 as ``_inherit_schema``).
+
+    :param enum_type: column type of an enum column
+    :type enum_type: sqlalchemy.Enum
+    :return: whether the type takes the table's schema
+    :rtype: bool
+    """
+    attributes = vars(enum_type)
+    return bool(
+        attributes.get("_inherit_schema", attributes.get("inherit_schema", False))
+    )
+
+
 def register_enum_types(config: "OrmarConfig") -> None:
     """
     Registers the database enum types of the model's columns in its metadata
@@ -597,7 +614,11 @@ def register_enum_types(config: "OrmarConfig") -> None:
         column_type = column.type
         if not isinstance(column_type, sqlalchemy.Enum) or not column_type.native_enum:
             continue
-        schema = table_schema if column_type.inherit_schema else column_type.schema
+        schema = (
+            table_schema
+            if inherits_schema(enum_type=column_type)
+            else column_type.schema
+        )
         key = (schema, cast(str, column_type.name))
         labels = tuple(column_type.enums)
         owner = f"{config.tablename}.{column.name}"
