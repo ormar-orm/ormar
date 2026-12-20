@@ -76,10 +76,16 @@ def build_flatten_map(paths: Iterable[PathParts]) -> dict:
 def requested_groups(fields: Any, prefix: str = "") -> list[tuple[str, ...]]:
     """
     Paths named in the fields of ``values()`` or ``fields()``, in the order
-    given. The names of a set share one group, as a set has no order::
+    given. The names of a set share one group, as a set has no order.
 
+    Example::
+
+        requested_groups(fields=["title", {"author": ["name", "age"]}])
+        # [("title",), ("author__name",), ("author__age",)]
         requested_groups(fields=["title", {"author": {"name", "age"}}])
-        # -> [("title",), ("author__name", "author__age")]
+        # [("title",), ("author__name", "author__age")], set order is arbitrary
+        requested_groups(fields="title")
+        # [("title",)]
 
     :param fields: field name, list, set or dict of fields
     :type fields: Any
@@ -109,6 +115,19 @@ def requested_groups(fields: Any, prefix: str = "") -> list[tuple[str, ...]]:
 
 def pk_field_names(model_cls: type["Model"], path: str) -> list[str]:
     """
+    Replace a trailing ``pk`` of one dunder path with the primary key fields
+    of the model the path leads to; ``translate_pk_paths`` calls it for each
+    name. Used so ``values(["author__pk"])`` reads the real key columns.
+
+    Example::
+
+        # Book.author -> Author (key id), Book.shelf -> Shelf (key room, number)
+        pk_field_names(model_cls=Book, path="pk")  # ["id"]
+        pk_field_names(model_cls=Book, path="author__pk")  # ["author__id"]
+        pk_field_names(model_cls=Book, path="shelf__pk")
+        # ["shelf__room", "shelf__number"]
+        pk_field_names(model_cls=Book, path="title")  # ["title"]
+
     :param model_cls: model the path starts from
     :type model_cls: type[Model]
     :param path: dunder path, ``pk`` alone or ending a relation path
@@ -135,10 +154,16 @@ def translate_pk_paths(fields: Any, model_cls: type["Model"]) -> Any:
     """
     Replace ``pk`` in the fields of ``fields()`` / ``values()``, alone,
     ending a relation path or as a key of a dict, with the primary key
-    fields of its model::
+    fields of its model.
+
+    Example::
 
         translate_pk_paths(fields=["pk", "author__pk"], model_cls=Book)
-        # -> ["id", "author__id"]
+        # ["id", "author__id"]
+        translate_pk_paths(fields="shelf__pk", model_cls=Book)
+        # ["shelf__room", "shelf__number"], Shelf has a composite key
+        translate_pk_paths(fields={"pk": ..., "author": {"pk": ...}}, model_cls=Book)
+        # {"id": ..., "author": {"id": ...}}
 
     :param fields: field name, list, tuple, set or dict of fields
     :type fields: Any

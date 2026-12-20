@@ -217,6 +217,14 @@ def field_positions(groups: Sequence[Sequence[str]]) -> dict[str, int]:
     ``fields()``, by the group naming it first (see ``requested_groups``);
     the names of a set share one position.
 
+    Example::
+
+        field_positions(groups=[("title",), ("author__name", "author__age")])
+        # {"title": 0, "author__name": 1, "author__age": 1}
+        field_positions(groups=[("title",), ("title", "pages")])
+        # {"title": 0, "pages": 1}, the first group naming a path wins
+        field_positions(groups=[])  # {}
+
     :param groups: groups of dunder paths, in the order they were named
     :type groups: Sequence[Sequence[str]]
     :return: position by dunder path, empty when no fields are named
@@ -231,6 +239,17 @@ def field_positions(groups: Sequence[Sequence[str]]) -> dict[str, int]:
 
 def returned_position(name: str, field_order: Mapping[str, int]) -> int:
     """
+    Sort key of a returned name in ``values()``: the position of the longest
+    named path it starts with, so the fields of a named relation keep its
+    place; names not named go last.
+
+    Example::
+
+        field_order = {"title": 0, "author": 1}
+        returned_position(name="title", field_order=field_order)  # 0
+        returned_position(name="author__name", field_order=field_order)  # 1
+        returned_position(name="pages", field_order=field_order)  # 2, not named
+
     :param name: returned name, a dunder path
     :type name: str
     :param field_order: position of each path named in ``fields``
@@ -266,6 +285,25 @@ def values_column_map(
     selected by an earlier ``fields()``) after them in query order.
 
     Sample: translates: "t1a2b3c_name" -> into: "posts__user__name"
+
+    Example::
+
+        queryset = Book.objects.select_related("author").fields(
+            ["title", "author__name"]
+        )
+        # column_names of its query: ["id", "title", "t1feedee6f3_id",
+        # "t1feedee6f3_name"], t1feedee6f3 being the alias of the author join
+        values_column_map(
+            model_cls=Book,
+            select_related=queryset._select_related,
+            excludable=queryset._excludable,
+            exclude_through=False,
+            column_names=column_names,
+            field_order={"author__name": 0, "title": 1},
+        ).names
+        # (("t1feedee6f3_name", "author__name"), ("title", "title"))
+        # without field_order: (("title", "title"),
+        #                       ("t1feedee6f3_name", "author__name"))
 
     :param model_cls: main model of the query
     :type model_cls: type["Model"]

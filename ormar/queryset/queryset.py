@@ -1217,6 +1217,17 @@ class QuerySet(Generic[T]):
 
         Note that it always return a list even for one row from database.
 
+        Example::
+
+            await Book.objects.values(fields=["author__name", "title"])
+            # [{"author__name": "Ann", "title": "Dune"}]
+            await Book.objects.values(fields=["pages", "pk"])
+            # [{"pages": 100, "id": 1}]
+            await Book.objects.fields("pages").fields("title").values()
+            # [{"pages": 100, "title": "Dune"}]
+            await Book.objects.values(fields={"pages", "title"})
+            # [{"title": "Dune", "pages": 100}], a set keeps model order
+
         :param exclude_through: flag if through models should be excluded
         :type exclude_through: bool
         :param _flatten: internal parameter to flatten one element tuples
@@ -1225,6 +1236,8 @@ class QuerySet(Generic[T]):
         :type _as_dict: bool
         :param fields: field name or list of field names to extract from db
         :type fields:  Union[list, str, set, dict]
+        :return: one dictionary per row
+        :rtype: list
         """
         if fields:
             fields = translate_pk_paths(fields=fields, model_cls=self.model)
@@ -1317,10 +1330,7 @@ class QuerySet(Generic[T]):
         unpacked in that order (a set has no order, so its fields come in model
         order); columns not named, like those of through models, come after
         them. Without ``fields`` the values follow the ``fields()`` calls of the
-        queryset the same way, and come in model order without them::
-
-            await Book.objects.values_list(["pages", "title"])
-            # -> [(100, "Ormar"), ...]
+        queryset the same way, and come in model order without them.
 
         When one field is passed you can flatten the list of tuples into list of values
         of that single field.
@@ -1330,12 +1340,23 @@ class QuerySet(Generic[T]):
 
         Note that it always return a list even for one row from database.
 
+        Example::
+
+            await Book.objects.values_list(fields=["pages", "title"])
+            # [(100, "Dune")]
+            await Book.objects.values_list(fields="title", flatten=True)
+            # ["Dune"]
+            await Book.objects.values_list(fields=["shelf", "pages"])
+            # [((1, 7), 100)], a composite foreign key as a tuple
+
         :param exclude_through: flag if through models should be excluded
         :type exclude_through: bool
         :param fields: field name or list of field names to extract from db
         :type fields: Union[str, list[str]]
         :param flatten: when one field is passed you can flatten the list of tuples
         :type flatten: bool
+        :return: one tuple per row, or one value per row when flattened
+        :rtype: list
         """
         return await self.values(
             fields=fields,
