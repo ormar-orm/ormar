@@ -847,6 +847,29 @@ class Enum(ModelFieldFactory):
 
         ``enum_name`` names the database enum type (PostgreSQL), which is the
         lowercased enum class name by default.
+
+        Example::
+
+            class Color(enum.Enum):
+                RED = "r"
+                GREEN = "g"
+
+
+            Enum.get_column_type(enum_class=Color)
+            # sqlalchemy Enum("RED", "GREEN", name="color")
+            Enum.get_column_type(enum_class=Color, store_values=True).enums
+            # ["r", "g"]
+            Enum.get_column_type(enum_class=Color, enum_name="paint").name
+            # "paint"
+            Enum.get_column_type(enum_class=Priority, store_values=True)
+            # IntegerEnum(), for class Priority(enum.IntEnum)
+
+        :param kwargs: key, value pairs of the field parameters
+            (``enum_class``, ``store_values``, ``enum_name`` and the forwarded
+            SQLAlchemy Enum options)
+        :type kwargs: Any
+        :return: column type of the enum
+        :rtype: Any
         """
         enum_cls = kwargs.get("enum_class")
         if kwargs.get("store_values") and issubclass(enum_cls, int):

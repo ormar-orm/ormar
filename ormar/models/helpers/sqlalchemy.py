@@ -580,7 +580,15 @@ def inherits_schema(enum_type: sqlalchemy.Enum) -> bool:
     """
     Reads whether an enum type takes the schema of its table, without the
     ``inherit_schema`` property SQLAlchemy 2.1 deprecates (2.0 keeps the
-    flag as ``inherit_schema``, 2.1 as ``_inherit_schema``).
+    flag as ``inherit_schema``, 2.1 as ``_inherit_schema``). Used by
+    ``register_enum_types`` to find the schema the type is created in.
+
+    Example::
+
+        inherits_schema(enum_type=sqlalchemy.Enum(Color))  # False
+        inherits_schema(enum_type=sqlalchemy.Enum(Color, schema="other"))  # False
+        inherits_schema(enum_type=sqlalchemy.Enum(Color, inherit_schema=True))
+        # True
 
     :param enum_type: column type of an enum column
     :type enum_type: sqlalchemy.Enum
@@ -603,9 +611,28 @@ def register_enum_types(config: "OrmarConfig") -> None:
     Runs before the table is built and registers nothing when a type clashes,
     so a failed model leaves no trace.
 
+    Example::
+
+        class Car(ormar.Model):
+            ormar_config = base_ormar_config.copy(tablename="cars")
+
+            id: int = ormar.Integer(primary_key=True)
+            color: Color = ormar.Enum(enum_class=Color)  # type "color", names
+
+
+        # metadata.info["ormar_enum_types"]
+        # {(None, "color"): (("RED", "GREEN"), "cars.color")}
+        # a model of the same metadata with
+        # color: Color = ormar.Enum(enum_class=Color, store_values=True)
+        # raises ModelDefinitionError: Columns cars.color and bikes.color use
+        # the database enum type 'color' with different values (['RED',
+        # 'GREEN'] and ['r', 'g']). Pass enum_name= to ormar.Enum ...
+
     :raises ModelDefinitionError: if a type name is taken with other values
     :param config: OrmarConfig of the model whose table is about to be built
     :type config: OrmarConfig
+    :return: None
+    :rtype: None
     """
     registered = config.metadata.info.setdefault(ENUM_TYPES_KEY, {})
     table_schema = config.schema or config.metadata.schema
