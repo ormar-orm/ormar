@@ -436,12 +436,22 @@ class DialectRules:
     ) -> Optional[Any]:
         """
         Return the condition ``ON CONFLICT`` has to repeat to use the partial
-        unique index on exactly the ``target`` columns::
+        unique index on exactly the ``target`` columns, as PostgreSQL and
+        SQLite pick the index by it. A full unique key (primary key, unique
+        constraint or unique index) on the same columns is used without a
+        condition.
 
-            ON CONFLICT (code_hash) WHERE used_at IS NULL DO UPDATE ...
+        Example::
 
-        A full unique key (primary key, unique constraint or unique index) on
-        the same columns is used without a condition.
+            # constraints=[
+            #     IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+            # ]
+            table = Code.ormar_config.table
+            rules.conflict_index_where(table=table, target=("code_hash",))
+            # text("used_at IS NULL"), so the upsert reads
+            # ON CONFLICT (code_hash) WHERE used_at IS NULL DO UPDATE ...
+            rules.conflict_index_where(table=table, target=("id",))
+            # None, the primary key
 
         :raises QueryDefinitionError: if several partial unique indexes have
             the ``target`` columns
