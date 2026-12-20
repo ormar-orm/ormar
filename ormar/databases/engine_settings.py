@@ -25,7 +25,22 @@ DEFAULT_ITERATE_POOL_SIZE = 5
 @dataclass(frozen=True)
 class EngineSettings:
     """
-    Options of a ``DatabaseConnection`` resolved for its engines.
+    Options of a ``DatabaseConnection`` resolved for its engines. Built by
+    ``resolve`` when the connection is created or configured, read when
+    ``connect()`` creates the engines.
+
+    Example::
+
+        settings = EngineSettings.resolve(
+            url="sqlite+aiosqlite:///db.sqlite",
+            options={"pool_size": 3},
+            native_execution=True,
+            rules=rules_for(backend_name="sqlite"),
+        )
+        settings.min_connections  # 3
+        settings.iterate_options  # None, SQLite reads its rows at once
+        settings.autocommit_by_default  # True
+        settings.autocommit_switch  # False
 
     :param engine_options: keyword arguments of ``create_async_engine`` for
         the main engine
@@ -71,10 +86,38 @@ class EngineSettings:
         unless given, fills ``min_connections`` (default: the pool size) up
         front and gets an ``iterate()`` pool of ``iterate_pool_size``. A pool
         without a size (``poolclass=NullPool``, ``StaticPool``) or a ``pool``
-        instance gets none of them::
+        instance gets none of them.
 
-            resolve(url, {"poolclass": NullPool}, ...).engine_options
-            # -> {"poolclass": NullPool, "json_serializer": ..., ...}
+        Example (``json_serializer`` and ``json_deserializer`` left out)::
+
+            settings = EngineSettings.resolve(
+                url="postgresql+asyncpg://u:p@localhost/db",
+                options={},
+                native_execution=True,
+                rules=rules_for(backend_name="postgresql"),
+            )
+            settings.engine_options  # {"pool_size": 10, "max_overflow": 10}
+            settings.iterate_options  # {"pool_size": 5, "max_overflow": 5}
+            settings.min_connections  # 10
+
+            settings = EngineSettings.resolve(
+                url="postgresql+asyncpg://u:p@localhost/db",
+                options={"poolclass": NullPool},
+                native_execution=True,
+                rules=rules_for(backend_name="postgresql"),
+            )
+            settings.engine_options  # {"poolclass": NullPool}
+            settings.iterate_options  # None
+            settings.min_connections  # 0
+
+            settings = EngineSettings.resolve(
+                url="sqlite+aiosqlite:///db.sqlite",
+                options={"pool_size": 3},
+                native_execution=True,
+                rules=rules_for(backend_name="sqlite"),
+            )
+            settings.engine_options
+            # {"pool_size": 3, "isolation_level": "AUTOCOMMIT", "max_overflow": 10}
 
         :param url: database URL
         :type url: str
@@ -152,12 +195,19 @@ def has_pool_size(url: str, options: Mapping[str, Any]) -> bool:
     """
     Tell if the engine's pool has a size: the ``poolclass`` given, or else
     the dialect's default pool for the URL, is a ``QueuePool``. A ``pool``
-    instance is the user's own, ormar sizes nothing of it::
+    instance is the user's own, ormar sizes nothing of it.
 
-        has_pool_size(url="postgresql+asyncpg://...", options={})  # True
+    Example::
+
+        pg_url = "postgresql+asyncpg://u:p@localhost/db"
+        has_pool_size(url=pg_url, options={})  # True
+        has_pool_size(url="sqlite+aiosqlite:///db.sqlite", options={})  # True
         has_pool_size(url="sqlite+aiosqlite://", options={})  # False (StaticPool)
-        has_pool_size(url=..., options={"poolclass": NullPool})  # False
-        has_pool_size(url="postgresql+nosuchdriver://...", options={})  # True
+        has_pool_size(url=pg_url, options={"poolclass": NullPool})  # False
+        has_pool_size(url=pg_url, options={"pool": my_pool})  # False
+        # a driver that is not installed fails later, in connect()
+        has_pool_size(url="postgresql+nosuchdriver://u:p@localhost/db", options={})
+        # True
 
     :param url: database URL
     :type url: str

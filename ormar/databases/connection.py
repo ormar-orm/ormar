@@ -63,12 +63,25 @@ class DatabaseConnection:
 
     def __init__(self, url: str, native_execution: bool = True, **options: Any) -> None:
         """
-        Initialize database connection.
+        Initialize database connection. Nothing connects yet: the options are
+        resolved here (and again by ``configure()``) and the engines are
+        created by ``connect()``.
+
+        Example::
+
+            database = DatabaseConnection(
+                "sqlite+aiosqlite:///db.sqlite", pool_size=5, min_connections=2
+            )
+            await database.connect()
+            database.engine.pool.size()  # 5
+            database.engine.pool.checkedin()  # 2, opened up front
 
         :param url: Database URL with an async driver (e.g., postgresql+asyncpg://)
+        :type url: str
         :param native_execution: run statements directly on the driver for
             asyncpg, asyncmy and aiosqlite instead of through SQLAlchemy's
             execution layer
+        :type native_execution: bool
         :param options: Additional engine options passed to
             ``create_async_engine``, also settable later with ``configure()``.
             A pool with a size (the default ``QueuePool``) gets
@@ -83,6 +96,7 @@ class DatabaseConnection:
             ``pool`` instance opens nothing up front and has no ``iterate()``
             pool. ``json_serializer`` and ``json_deserializer`` of JSON
             columns default to orjson.
+        :type options: Any
         """
         self._url = url
         self._options = options
@@ -104,19 +118,28 @@ class DatabaseConnection:
         """
         Set options of the engine before ``connect()``, the same ones the
         constructor takes, e.g. when the instance is created at import and the
-        pool is sized per process::
-
-            database = DatabaseConnection(DATABASE_URL)  # models bind to it
-            ...
-            database.configure(pool_size=2, max_overflow=2)
-            await database.connect()
+        pool is sized per process.
 
         Options given again replace the earlier values; ``None`` is a value,
         as in the constructor (e.g. ``pool_reset_on_return=None``). Options
         named in ``unset`` are removed first, so their defaults apply again
-        (``native_execution`` goes back to True)::
+        (``native_execution`` goes back to True).
 
-            database.configure(unset=["pool_size"], max_overflow=5)
+        Example::
+
+            database = DatabaseConnection("sqlite+aiosqlite:///db.sqlite")
+            database.configure(pool_size=2, max_overflow=2)
+            await database.connect()
+            database.engine.pool.size()  # 2
+            database.configure(pool_size=3)  # RuntimeError, connected
+
+            await database.disconnect()
+            database.configure(unset=["pool_size"])
+            await database.connect()
+            database.engine.pool.size()  # 10, the default again
+
+            database.configure(unset="pool_size")  # TypeError
+            database.configure(unset=["timeout"])  # ValueError, not set
 
         :param unset: names of options to remove
         :type unset: Iterable[str]
@@ -126,6 +149,8 @@ class DatabaseConnection:
         :raises RuntimeError: when the database is connected
         :raises TypeError: when ``unset`` is a string
         :raises ValueError: when ``unset`` names an option that is not set
+        :return: None
+        :rtype: None
         """
         if self.is_connected:
             raise RuntimeError(
@@ -150,7 +175,18 @@ class DatabaseConnection:
         self._settings = self._resolve_settings()
 
     def _resolve_settings(self) -> EngineSettings:
-        """Resolve the current options for the engines."""
+        """
+        Resolve the current options for the engines, see
+        ``EngineSettings.resolve``.
+
+        Example::
+
+            database = DatabaseConnection("sqlite+aiosqlite:///db.sqlite")
+            database._resolve_settings().min_connections  # 10
+
+        :return: resolved settings
+        :rtype: EngineSettings
+        """
         return EngineSettings.resolve(
             url=self._url,
             options=self._options,
@@ -162,7 +198,23 @@ class DatabaseConnection:
     def autocommit_switch(self) -> bool:
         """
         Transactions switch the driver connection's autocommit off and on
-        again with ``SET autocommit`` (see ``begin_transaction``).
+        again with ``SET autocommit`` (see ``begin_transaction``). True when
+        the dialect needs it and the engine runs in AUTOCOMMIT.
+
+        Example::
+
+            DatabaseConnection("mysql+asyncmy://u:p@localhost/db").autocommit_switch
+            # True
+            DatabaseConnection(
+                "mysql+asyncmy://u:p@localhost/db", isolation_level="READ COMMITTED"
+            ).autocommit_switch  # False
+            DatabaseConnection(
+                "postgresql+asyncpg://u:p@localhost/db"
+            ).autocommit_switch
+            # False
+
+        :return: whether transactions switch autocommit with ``SET autocommit``
+        :rtype: bool
         """
         return self._settings.autocommit_switch
 
