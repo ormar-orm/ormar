@@ -367,6 +367,16 @@ def relation_serializer(field_name: str) -> Callable:
 
 def reference_of(related: Any) -> Any:
     """
+    Give the related model as the values it is referenced by, used when
+    pydantic hits a circular reference and cannot serialize it in full.
+    A value that is not an ormar model (already a key-only pydantic model,
+    see ``key_only_serialized``) is returned as it is.
+
+    Example::
+
+        reference_of(related=Album(id=1, name="Rock"))  # {"id": 1}
+        reference_of(related=PkOnlyAlbum(id=1))  # PkOnlyAlbum(id=1)
+
     :param related: a related model, or the key-only pydantic model a related
         model holding only its key is passed as (see ``key_only_serialized``)
     :type related: Any
@@ -387,6 +397,12 @@ def key_only_serialized(model: "Model", field_name: str, value: Any) -> Any:
     them by their key, as ``model_dump`` does. Such a model lacks the other
     fields of its model, so pydantic would serialize it by inference, with
     its back references.
+
+    Example::
+
+        track = Track(id=1, album=1)  # or loaded without select_related()
+        key_only_serialized(model=track, field_name="album", value=track.album)
+        # PkOnlyAlbum(id=1), dumped as {"id": 1}
 
     :param model: model owning the relation
     :type model: Model
@@ -413,6 +429,21 @@ def key_only_serialized(model: "Model", field_name: str, value: Any) -> Any:
 
 def as_key_only(related: Any, key_only: type[BaseModel]) -> Any:
     """
+    Turn a related model that holds only its key into the key-only pydantic
+    model of the relation, so it is serialized by its key alone. A related
+    model holding any other own field (loaded in full or in part) is
+    returned unchanged. A key field that is itself a key-only related model
+    (a primary key made of a foreign key) is converted the same way.
+
+    Example::
+
+        track = Track(id=1, album=1)  # track.album holds only its key
+        as_key_only(related=track.album, key_only=PkOnlyAlbum)
+        # PkOnlyAlbum(id=1)
+
+        album = Album(id=1, name="Rock")
+        as_key_only(related=album, key_only=PkOnlyAlbum)  # album, unchanged
+
     :param related: related model, or a weak proxy to one
     :type related: Any
     :param key_only: key-only pydantic model of the relation
