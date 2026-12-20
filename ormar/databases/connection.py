@@ -405,6 +405,10 @@ class DatabaseConnection:
 
         Example::
 
+            database = DatabaseConnection(
+                "sqlite+aiosqlite:///db.sqlite", pool_size=3, min_connections=2
+            )
+            await database.connect()
             engine = database.engine
             engine.pool.checkedin()  # 2
             await database._dispose_shielded(engines=database._forget_engines())
@@ -865,6 +869,11 @@ async def dispose_engines(engines: List[AsyncEngine]) -> None:
 
     Example::
 
+        database = DatabaseConnection(
+            "sqlite+aiosqlite:///db.sqlite", pool_size=3, min_connections=2
+        )
+        await database.connect()
+        engine = database.engine
         engine.pool.checkedin()  # 2
         await dispose_engines(engines=[engine])
         engine.pool.checkedin()  # 0
