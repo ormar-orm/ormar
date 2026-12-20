@@ -427,6 +427,24 @@ def reverse_field_not_already_registered(model_field: "ForeignKeyField") -> bool
     relation descriptor inherited from a parent model that has no field on the
     related model counts as free.
 
+    Example::
+
+        class Track(ormar.Model):
+            ...
+            album: Optional[Album] = ormar.ForeignKey(Album, related_name="tracks")
+
+
+        # while Track is created: True, so Album gets the reverse field "tracks"
+        # afterwards the other side is there:
+        album_field = Track.ormar_config.model_fields["album"]
+        reverse_field_not_already_registered(model_field=album_field)  # False
+
+        # a Song.album with related_name="name" (a column of Album) raises:
+        # ModelDefinitionError: related_name 'name' of relation Song.album
+        # collides with the field 'name' on model Album, set another related_name.
+        # related_name="tracks": collides with the reverse relation 'tracks'
+        # to model Track on model Album
+
     :raises ModelDefinitionError: if the name is taken on the related model
     :param model_field: original relation ForeignKey field
     :type model_field: relation Field
