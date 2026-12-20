@@ -208,6 +208,13 @@ class SlotBinder:
         The parameter is compared to the column's type, or the type of the
         date part a filter reads (see ``comparison_bind``).
 
+        Example::
+
+            # score_action: filter(score=3), hour_action: filter(at__hour=3)
+            binder = SlotBinder(actions=[score_action, hour_action], prefix="ormar_p")
+            binder.bind(action=score_action, value=3)  # -> :ormar_p0, INTEGER
+            binder.bind(action=hour_action, value=3)  # -> :ormar_p1, INTEGER
+
         :param action: filter action the value belongs to
         :type action: FilterAction
         :param value: value to bind

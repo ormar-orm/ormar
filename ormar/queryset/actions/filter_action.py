@@ -475,6 +475,16 @@ def comparison_bind(
     and ``not_in``, rendering one placeholder per item of the list given on
     each call (``range`` binds its ends with ``range_binds``).
 
+    Example::
+
+        score = Book.ormar_config.table.columns.score
+        comparison_bind(
+            key="ormar_p0", value=3, operator="gt", compared_type=score.type
+        )
+        # -> :ormar_p0, bound 3 as INTEGER
+        comparison_bind(key=None, value=[1, 2], operator="in", compared_type=score.type)
+        # -> anonymous expanding parameter, IN (?, ?) on each call
+
     :param key: name of the parameter, None for an anonymous one
     :type key: Optional[str]
     :param value: compared value
@@ -503,7 +513,15 @@ def range_binds(
     """
     Bind the two ends of a range, named ``{key}_0`` and ``{key}_1``; an end
     given as None is left out (bounds of a date part, see
-    ``FilterAction.column_bounds``).
+    ``FilterAction.range_ends``).
+
+    Example::
+
+        score_type = Book.ormar_config.table.columns.score.type
+        range_binds(key="ormar_p0", values=(1, 5), compared_type=score_type)
+        # -> [:ormar_p0_0 (1), :ormar_p0_1 (5)]
+        range_binds(key="ormar_p0", values=(1, None), compared_type=score_type)
+        # -> [:ormar_p0_0 (1), None]
 
     :param key: name of the action's slot, None for anonymous parameters
     :type key: Optional[str]
@@ -587,15 +605,20 @@ def regex_clause(left: Any, pattern: Any, insensitive: bool) -> Any:
     """
     Match a text expression with a regular expression, in the syntax of the
     database (POSIX on PostgreSQL, ICU on MySQL, Python's ``re`` on SQLite,
-    whose ``regexp()`` SQLAlchemy registers on every connection)::
+    whose ``regexp()`` SQLAlchemy registers on every connection). MySQL's
+    ``REGEXP`` follows the collation, case-insensitive by default, so both
+    lookups pass the match type.
 
-        regex   PostgreSQL: x ~ :p      MySQL: REGEXP_LIKE(x, :p, 'c')
-                SQLite:     x REGEXP :p
-        iregex  PostgreSQL: x ~* :p     MySQL: REGEXP_LIKE(x, :p, 'i')
-                SQLite:     x REGEXP '(?i)' || :p
+    Example::
 
-    MySQL's ``REGEXP`` follows the collation, case-insensitive by default, so
-    both lookups pass the match type.
+        regex_clause(left=books.c.title, pattern=bindparam("p"), insensitive=False)
+        # PostgreSQL: books.title ~ :p
+        # MySQL:      REGEXP_LIKE(books.title, :p, 'c')
+        # SQLite:     books.title REGEXP :p
+        regex_clause(left=books.c.title, pattern=bindparam("p"), insensitive=True)
+        # PostgreSQL: books.title ~* :p
+        # MySQL:      REGEXP_LIKE(books.title, :p, 'i')
+        # SQLite:     books.title REGEXP ('(?i)' || :p)
 
     :param left: filtered expression
     :type left: Any
@@ -620,7 +643,17 @@ def regex_clause(left: Any, pattern: Any, insensitive: bool) -> Any:
 def date_part_clause(column: Any, part: str) -> Any:
     """
     Read a part of a date, time or timestamp column as an integer, or for
-    ``date`` the date of a timestamp::
+    ``date`` the date of a timestamp, in the SQL of each database.
+
+    Example::
+
+        date_part_clause(column=events.c.at, part="year")
+        # PostgreSQL, MySQL: EXTRACT(year FROM events.at)
+        # SQLite: CAST(STRFTIME('%Y', events.at) AS INTEGER)
+        date_part_clause(column=events.c.at, part="date")
+        # PostgreSQL, MySQL: CAST(events.at AS DATE), SQLite: date(events.at)
+
+    The parts::
 
         year, month, day, hour, minute
             EXTRACT(<part> FROM x), CAST(STRFTIME(...) AS INTEGER) on SQLite
@@ -671,10 +704,18 @@ def date_part_clause(column: Any, part: str) -> Any:
 def date_part_of(model: type["Model"], path: list[str]) -> Optional[str]:
     """
     Return the date part a filter path ends in, if its last part names one and
-    the parts before it a date, time or timestamp field::
+    the parts before it a date, time or timestamp field. A field named like
+    a part (``year``) is not taken for one.
 
-        date_part_of(model=Book, path=["published", "year"])  # -> "year"
+    Example::
+
+        # Event.day = ormar.Date(), Event.tm = ormar.Time()
+        date_part_of(model=Event, path=["day", "year"])  # -> "year"
         date_part_of(model=Book, path=["author", "year"])  # -> None
+        date_part_of(model=Event, path=["name"])  # -> None
+        date_part_of(model=Event, path=["tm", "year"])
+        # raises QueryDefinitionError: 'year' is no part of the time field
+        # 'tm', it has hour, minute, second
 
     :param model: model the path starts from
     :type model: type[Model]
@@ -754,10 +795,17 @@ def day_bounds(
 ) -> Optional[tuple[Any, Any]]:
     """
     Return the first day of a ``year`` (or the day of a ``date``) and the
-    first day after it, as datetimes at midnight for a datetime field::
+    first day after it, as datetimes at midnight for a datetime field. A
+    ``year`` or ``date`` filter compares the bare column with them, so an
+    index on the column can be used.
+
+    Example::
 
         day_bounds(value=2020, date_part="year", field_type=date)
         # -> (date(2020, 1, 1), date(2021, 1, 1))
+        day_bounds(value=date(2020, 5, 3), date_part="date", field_type=datetime)
+        # -> (datetime(2020, 5, 3, 0, 0), datetime(2020, 5, 4, 0, 0))
+        day_bounds(value=9999, date_part="year", field_type=date)  # -> None
 
     :param value: compared year or date
     :type value: Any
@@ -982,6 +1030,17 @@ class FilterAction(QueryAction):
     @property
     def filtered_column(self) -> Any:
         """
+        Return the left side of the filter's condition: the filtered column,
+        or the part of it a date part lookup reads.
+
+        Example::
+
+            FilterAction(filter_str="name", value="a", model_cls=Event)
+            # .filtered_column -> events.name
+            FilterAction(filter_str="at__hour", value=3, model_cls=Event)
+            # .filtered_column -> EXTRACT(hour FROM events.at)
+            #    (CAST(STRFTIME('%H', events.at) AS INTEGER) on SQLite)
+
         :return: the filtered column in the aliased table of its join, or the
             part of it a date part lookup reads (see ``date_part_clause``)
         :rtype: Any
@@ -992,6 +1051,18 @@ class FilterAction(QueryAction):
 
     def compared_type(self) -> Any:
         """
+        Return the SQL type a value is bound with, so it gets the right bind
+        processing: the filtered column's, or the type of the date part.
+
+        Example::
+
+            FilterAction(filter_str="name", value="a", model_cls=Event)
+            # .compared_type() -> VARCHAR(50)
+            FilterAction(filter_str="at__hour", value=3, model_cls=Event)
+            # .compared_type() -> INTEGER
+            FilterAction(filter_str="at__date", value=date(2020, 5, 3), ...)
+            # .compared_type() -> DATE
+
         :return: the type a value is bound with: the filtered column's, or
             for a date part an integer or (``date``) a date
         :rtype: Any
@@ -1160,11 +1231,16 @@ class FilterAction(QueryAction):
     def slot_params(self, slot: str) -> dict[str, Any]:
         """
         Return the values the action binds in a template, keyed like the
-        parameters ``get_text_clause`` names for ``slot``::
+        parameters ``get_text_clause`` names for ``slot``. A cached template
+        is run with these values instead of being built again.
 
+        Example::
+
+            # slot="ormar_p0"
             filter(name="a")  # -> {"ormar_p0": "a"}
             filter(score__lt=F("limit") + 1)  # -> {"ormar_p0_0": 1}
             filter(score__range=(1, 5))  # -> {"ormar_p0_0": 1, "ormar_p0_1": 5}
+            filter(day__year__lt=2020)  # -> {"ormar_p0_1": date(2020, 1, 1)}
             filter(name=None)  # -> {}
 
         :param slot: slot name of the action
@@ -1187,12 +1263,17 @@ class FilterAction(QueryAction):
         """
         Return the ends a bound value is compared with: the two of ``range``,
         or the bounds of the bare column a ``year`` or ``date`` lookup is
-        written as, so an index on the column can be used::
+        written as, so an index on the column can be used.
 
+        Example::
+
+            filter(score__range=(1, 5))  # -> (1, 5)
             filter(day__year=2020)  # -> (date(2020, 1, 1), date(2021, 1, 1))
             filter(day__year__lt=2020)  # -> (None, date(2020, 1, 1))
             filter(at__date=date(2020, 5, 3))
-            # -> (datetime(2020, 5, 3), datetime(2020, 5, 4))
+            # -> (datetime(2020, 5, 3, 0, 0), datetime(2020, 5, 4, 0, 0))
+            filter(at__hour=3)  # -> None
+            filter(day__year=F("id"))  # -> None, compared as EXTRACT(...)
 
         The lower end is inclusive, the upper exclusive for the bounds,
         inclusive for ``range``.
@@ -1283,6 +1364,19 @@ class FilterAction(QueryAction):
         self, binder: Optional["SlotBinder"], ends: tuple[Any, Any]
     ) -> Any:
         """
+        Compare the bare column with the bounds of a ``year`` or ``date``
+        lookup instead of the date part, so an index on the column is used.
+        A missing end adds no comparison.
+
+        Example::
+
+            filter(day__year=2020)
+            # -> events.day >= :p0 AND events.day < :p1
+            #    (date(2020, 1, 1) and date(2021, 1, 1) bound)
+            filter(day__year__lt=2020)  # -> events.day < :p1
+            filter(at__date=date(2020, 5, 3))
+            # -> events.at >= :p0 AND events.at < :p1
+
         :param binder: names the bound ends for statement templates, if given
         :type binder: Optional[SlotBinder]
         :param ends: lower (inclusive) and upper (exclusive) bound of the bare

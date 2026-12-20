@@ -223,7 +223,14 @@ class FieldAccessor(Expression):
 
     def not_in(self, other: Any) -> FilterGroup:
         """
-        works as sql `column NOT IN (<VALUE1>, <VALUE2>,...)`
+        Keep rows whose value is none of the given ones, as SQL
+        ``column NOT IN (<VALUE1>, <VALUE2>,...)``, the same as
+        ``filter(<field>__not_in=[...])``.
+
+        Example::
+
+            await Track.objects.filter(Track.album.name.not_in(["Barclay"])).all()
+            # -> tracks of every album but "Barclay"
 
         :param other: values, or a queryset read as a subquery
         :type other: Any
@@ -234,7 +241,14 @@ class FieldAccessor(Expression):
 
     def range(self, low: Any, high: Any) -> FilterGroup:  # noqa: A003
         """
-        works as sql `column BETWEEN <LOW> AND <HIGH>`, both ends included
+        Keep rows whose value lies between two ends, both included, as SQL
+        ``column BETWEEN <LOW> AND <HIGH>``, the same as
+        ``filter(<field>__range=(low, high))``.
+
+        Example::
+
+            await Track.objects.filter(Track.position.range(2, 3)).all()
+            # -> tracks at positions 2 and 3
 
         :param low: lower end
         :type low: Any
@@ -247,8 +261,14 @@ class FieldAccessor(Expression):
 
     def regex(self, other: str) -> FilterGroup:
         """
-        works as sql `column ~ <PATTERN>`, the regular expression of the
-        database matching part of the value
+        Keep rows whose value matches a regular expression anywhere in it, as
+        SQL ``column ~ <PATTERN>`` (``REGEXP`` on SQLite and MySQL), in the
+        syntax of the database. Case is matched.
+
+        Example::
+
+            await Track.objects.filter(Track.title.regex("^H")).all()
+            # -> tracks titled "Heart", not "heart" nor "The Bird"
 
         :param other: regular expression
         :type other: str
@@ -259,7 +279,14 @@ class FieldAccessor(Expression):
 
     def iregex(self, other: str) -> FilterGroup:
         """
-        works as sql `column ~* <PATTERN>`, a regular expression ignoring case
+        Keep rows whose value matches a regular expression, ignoring case, as
+        SQL ``column ~* <PATTERN>`` (``REGEXP`` with a case-insensitive flag on
+        SQLite and MySQL).
+
+        Example::
+
+            await Track.objects.filter(Track.title.iregex("^the")).all()
+            # -> "The Bird"
 
         :param other: regular expression
         :type other: str

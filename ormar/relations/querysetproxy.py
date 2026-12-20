@@ -868,6 +868,12 @@ class QuerysetProxy(Generic[T]):
 
         Actual call delegated to QuerySet.
 
+        Example::
+
+            # Album "Malibu" has tracks "The Bird" (1), "Heart" (2), "Mal x" (3)
+            await malibu.tracks.filter(position__gte=2).all()  # -> ["Heart", "Mal x"]
+            await malibu.tracks.filter(title__iregex="^h").all()  # -> ["Heart"]
+
         :param kwargs: fields names and proper value types
         :type kwargs: Any
         :return: filtered QuerysetProxy

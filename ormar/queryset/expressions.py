@@ -250,7 +250,19 @@ class Comparable:
         return self._compare(operator="in", value=other)
 
     def not_in(self, other: Any) -> "FilterGroup":
-        """SQL ``expression NOT IN (<values>)``"""
+        """
+        SQL ``expression NOT IN (<values>)``, the opposite of ``in_()``.
+
+        Example::
+
+            await Track.objects.filter(F("position").not_in([1, 2])).all()
+            # WHERE tracks.position NOT IN (1, 2)
+
+        :param other: values, or a queryset read as a subquery
+        :type other: Any
+        :return: group holding the comparison
+        :rtype: FilterGroup
+        """
         return self._compare(operator="not_in", value=other)
 
     def iexact(self, other: Any) -> "FilterGroup":

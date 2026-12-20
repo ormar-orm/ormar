@@ -768,6 +768,20 @@ class QuerySet(Generic[T]):
 
         Note that you can also use python style filters - check the docs!
 
+        Example::
+
+            # Album "Malibu" (released 1994) has tracks "The Bird" (1),
+            # "Heart" (2) and "Mal x" (3)
+            await Track.objects.filter(album__name="Malibu", position__gt=1).all()
+            # -> ["Heart", "Mal x"]
+            await Track.objects.filter(
+                position__range=(1, 2), album__released__year__gte=1990
+            ).all()
+            # -> ["The Bird", "Heart"]
+            await Track.objects.filter(title__regex="^The").all()  # -> ["The Bird"]
+            await Track.objects.filter(Track.position.range(2, 3)).all()
+            # -> ["Heart", "Mal x"]
+
         :param _exclude: flag if it should be exclude or filter
         :type _exclude: bool
         :param kwargs: fields names and proper value types
