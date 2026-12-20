@@ -643,6 +643,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         self._restore_persisted_state(persisted=persisted, persisted_key=persisted_key)
         for name, value in relations.items():
             setattr(self, name, value)
+        # restored as loaded: the lists assigned back are no edits by hand
+        self._orm.forget_hand_edits()
 
     def _restore_persisted_state(self, persisted: bool, persisted_key: Any) -> None:
         """

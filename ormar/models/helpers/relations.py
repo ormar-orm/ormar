@@ -23,7 +23,7 @@ from ormar.fields.relation_kind import (
     REVERSE_ONE_TO_ONE,
     RelationKind,
 )
-from ormar.models.descriptors import RelationDescriptor
+from ormar.models.descriptors import RelationDescriptor, relation_descriptor
 from ormar.models.helpers.rebuild import mark_for_rebuild
 from ormar.models.helpers.sqlalchemy import adjust_through_many_to_many_model
 from ormar.models.relation_graph import RelationGraph
@@ -282,7 +282,11 @@ def register_reverse_model_fields(model_field: "ForeignKeyField") -> None:
             to_model=model_field.to, related_name=related_name
         )
         mark_for_rebuild(model=model_field.to)
-        setattr(model_field.to, related_name, RelationDescriptor(name=related_name))
+        setattr(
+            model_field.to,
+            related_name,
+            relation_descriptor(name=related_name, field=reverse_field),
+        )
 
 
 def serialized_relation_value(model: "Model", field_name: str, value: Any) -> Any:
