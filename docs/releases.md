@@ -4,11 +4,13 @@
 
 ### ✨ Features
 
+* JSON containment on `ormar.JSON` fields: `contains` matches when the stored JSON contains the value (`info__contains={"genre": "rock"}`, PostgreSQL `@>`, MySQL `JSON_CONTAINS`, a function ormar registers on SQLite) and the new `contained_by` the other way round. See [JSON containment](queries/filter-and-sort.md#json-containment).
 * New lookups: `not_in` (`score__not_in=[1, 2]`, also with a queryset), `range` (`score__range=(1, 5)`, SQL `BETWEEN`), `regex` and `iregex`, and date parts of date, time and datetime fields: `year`, `month`, `day`, `week_day` (1 = Sunday), `iso_week_day` (1 = Monday), `hour`, `minute`, `second` and `date`, chained with an operator (`released__year__gte=1990`); `year` and `date` comparisons are written as bounds of the column, so its index is used. `None` in an `in` or `not_in` list is left out. `Model.field.not_in()`, `range()`, `regex()` and `iregex()` are their Python style forms, `F(...).not_in()` the one of expressions.
 * Subqueries in filters: `__in` takes a queryset (`filter(author__in=Author.objects.filter(name__startswith="A"))`, `filter(title__in=Author.objects.fields("name"))`), and `ormar.Exists(queryset)` with `ormar.OuterRef("field")` filters by a correlated `EXISTS`, negated by `exclude()` or `~`. See [subqueries](queries/filter-and-sort.md#subqueries).
 
 ### ✨ Breaking changes
 
+* `contains` on an `ormar.JSON` field is JSON containment instead of `LIKE` on the JSON text, on SQLite and MySQL (PostgreSQL raised an error before). A string value matches an array item equal to it (`tags__contains="live"`), not a substring of the stored JSON. To keep the text search, compare an expression, `filter(F("data").contains("liv"))`, or use `icontains`; `icontains`, `startswith` and `endswith` on JSON fields are still `LIKE` on the text.
 * `iexact` filters compare `lower(column) = lower(<value>)` instead of `ILIKE` (`lower(column) LIKE lower(<value>)` on SQLite and MySQL), so an index on `lower(column)` serves them (PostgreSQL uses it). `%` and `_` match themselves without an `ESCAPE` clause, and a value holding a backslash now matches on PostgreSQL and MySQL. On MySQL `=` follows the column's collation where `LIKE` compared characters one by one: with the default collations `STRASSE` matches `straße`, and with `PAD SPACE` collations trailing spaces are ignored. `iexact=None` reads `IS NULL` like `exact`, and `iexact` works on integer and PostgreSQL native enum columns (it failed on `lower()` of them).
 
 ### 🐛 Fixes
