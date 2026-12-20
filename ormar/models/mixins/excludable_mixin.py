@@ -83,7 +83,15 @@ class ExcludableMixin(RelationMixin):
         """
         Returns the columns of the model's table that no other field than the
         given ones stores, e.g. the columns of fields a model was loaded
-        without, which writes skip.
+        without, which writes skip. A column also stored by another field
+        is not returned, as writes still need it for that field.
+
+        Example::
+
+            Track.columns_stored_only_by(field_names=frozenset({"title"}))
+            # frozenset({"title"})
+            Track.columns_stored_only_by(field_names=frozenset())
+            # frozenset()
 
         :param field_names: names of fields
         :type field_names: frozenset[str]

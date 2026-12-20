@@ -432,12 +432,20 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         does after validation. An empty reverse relation becomes ``[]``.
         A through model of a many-to-many relation (in rows loaded through
         that relation, e.g. ``post.tags.all()``) is not a pydantic field: it
-        is registered as a relation only, like ``__init__`` does::
+        is registered as a relation only, like ``__init__`` does.
+
+        Example::
 
             book = Book._construct_from_row(
                 excluded=frozenset(), values={"id": 1, "title": "t", "author": 2}
             )
             book.author  # -> pk-only Author(id=2), with book in author.books
+
+            album = Album._construct_from_row(
+                excluded=frozenset({"year"}), values={"id": 1, "name": "Rock"}
+            )
+            album  # Album(id=1, name="Rock", year=None)
+            album._unloaded_fields()  # frozenset({"year"})
 
         :param excluded: field names the query did not read, the model
             remembers them as unloaded (see ``_unloaded_fields``)
@@ -504,6 +512,14 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         instead of being encoded back to a string only for pydantic to parse them
         again. JSON fields with an overwritten pydantic type or encryption still
         go through validation.
+
+        Example::
+
+            album = Album._construct_with_excluded(
+                excluded=frozenset({"year"}), id=1, name="Rock", year=1990
+            )
+            album  # Album(id=1, name="Rock", year=None)
+            album._unloaded_fields()  # frozenset({"year"})
 
         :param excluded: field names the query did not read, nullified after
             construction and remembered as unloaded (see ``_unloaded_fields``)
@@ -952,7 +968,20 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         Marks the model as in sync with its database row: forgets the fields
         assigned since the last load or save and snapshots json fields again.
         Fields the model was loaded without stop being unloaded once assigned,
-        their value is now the one in the row.
+        their value is now the one in the row. Called after ``update()``,
+        ``bulk_update()`` and other writes of the row.
+
+        Example::
+
+            album = await Album.objects.fields(["id", "name"]).get(id=1)
+            album.year = 2000
+            album.__setattr_fields__  # {"year"}
+            album._reset_change_tracking()
+            album.__setattr_fields__  # set()
+            album._unloaded_fields()  # frozenset(), year is now in sync
+
+        :return: None
+        :rtype: None
         """
         if self.__ormar_unloaded__:
             object.__setattr__(self, "__ormar_unloaded__", self._unloaded_fields())
@@ -965,6 +994,13 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         Returns the fields the query that built the model did not read
         (``fields()``, ``exclude_fields()``) and that were not assigned since:
         they hold ``None`` instead of the row's value, so writes skip them.
+
+        Example::
+
+            album = await Album.objects.fields(["id", "name"]).get(id=1)
+            album._unloaded_fields()  # frozenset({"year"})
+            album.year = 2000
+            album._unloaded_fields()  # frozenset()
 
         :return: names of unloaded fields
         :rtype: frozenset[str]
@@ -980,8 +1016,17 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         e.g. a foreign key set from the other side of the relation
         (``author.books = [book]``), so writes do not skip it.
 
+        Example::
+
+            track = await Track.objects.fields(["id", "title"]).get(id=1)
+            track._unloaded_fields()  # frozenset({"album"})
+            track._mark_loaded(name="album")
+            track._unloaded_fields()  # frozenset()
+
         :param name: name of the field
         :type name: str
+        :return: None
+        :rtype: None
         """
         unloaded = self.__ormar_unloaded__
         if name in unloaded:

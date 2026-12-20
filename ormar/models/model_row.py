@@ -39,6 +39,21 @@ class RowExtractionPlan:
     the SA row (already prefixed and filtered), which field names to nullify
     after construction, and how to read the model's primary key.
 
+    Example::
+
+        plan = build_shared_row_plan(
+            model_cls=Track,  # id, title, album = ForeignKey(Album)
+            table_prefix="",
+            include=frozenset({"id", "title"}),
+            exclude=frozenset(),
+            pk_only=False,
+        )
+        plan.column_mappings  # (("id", "id"), ("title", "title"))
+        plan.pk_columns  # ("id",)
+        plan.excluded_field_names  # frozenset()
+        plan.unread_relation_names  # ("album",)
+        plan.not_read_field_names  # frozenset({"album"})
+
     :ivar column_mappings: ordered ``(prefixed_db_column, field_name)`` pairs
         the row reader iterates over to populate the model dict
     :ivar excluded_field_names: field names to nullify via
@@ -79,6 +94,18 @@ class RowExtractionPlan:
         model is built without (see ``_unloaded_fields``): the excluded ones
         and the foreign keys whose columns are not read, unless a selected
         related model filled them in.
+
+        Example::
+
+            # plan of Track(id, title, album) read with
+            # fields(["id", "title"]), see the class example
+            plan.excluded_from(item={"id": 1, "title": "a"})
+            # frozenset({"album"})
+            # with select_related("album") the related model fills it in
+            plan.excluded_from(
+                item={"id": 1, "title": "a", "album": Album(id=1, name="Rock")}
+            )
+            # frozenset()
 
         :param item: field values of the row
         :type item: Mapping[str, Any]
@@ -408,6 +435,15 @@ class ModelRow(NewBaseModel):
         When the plan already holds every required field, the cached trust of
         the model is enough and the row is not checked again; a model whose
         trust was reset (``reset_relation_caches``) is checked again first.
+
+        Example::
+
+            # plan of Album(id, name, year) read with fields(["id", "name"])
+            album = Album.construct_row_instance(
+                plan=plan, item={"id": 1, "name": "Rock"}, excluded=frozenset({"year"})
+            )
+            album  # Album(id=1, name="Rock", year=None)
+            album._unloaded_fields()  # frozenset({"year"})
 
         :param plan: extraction plan of the row position
         :type plan: RowExtractionPlan

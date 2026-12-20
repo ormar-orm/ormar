@@ -2528,12 +2528,25 @@ class QuerySet(Generic[T]):
         No per-model signals are sent; ``post_bulk_update`` is sent once with
         all the passed models, the skipped ones included.
 
+        Example::
+
+            albums = await Album.objects.fields(["id", "name"]).all()
+            for album in albums:
+                album.name = album.name.upper()
+            await Album.objects.bulk_update(objects=albums)
+            # writes name of every album, year (not loaded) keeps its value
+
+            await Album.objects.bulk_update(objects=albums, columns=["year"])
+            # ModelPersistenceError: Album was loaded without year, ...
+
         :param objects: list of ormar models
         :type objects: list[Model]
         :param columns: list of columns to update
         :type columns: list[str]
         :raises ModelPersistenceError: if ``columns`` names a field a model
             was loaded without
+        :return: None
+        :rtype: None
         """
         self.model.verify_writable()
         if not objects:

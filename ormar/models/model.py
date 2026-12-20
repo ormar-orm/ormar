@@ -611,6 +611,17 @@ class Model(ModelRow):
 
         Sets model save status to True.
 
+        Example::
+
+            album = await Album.objects.fields(["id", "name"]).get(id=1)
+            album.name = "Jazz"
+            await album.update()  # writes name, not year (not loaded)
+            await Album.objects.get(id=1)  # Album(id=1, name="Jazz", year=1990)
+
+            await album.update(name="Blues", _columns=["name"])  # name only
+            await album.update(_columns=["year"])
+            # ModelPersistenceError: Album was loaded without year, ...
+
         :param _columns: list of columns to update
         :type _columns: Optional[list[str]]
         :param _partial: write only changed fields (``True``) or all columns
@@ -737,10 +748,24 @@ class Model(ModelRow):
         Checks that the columns named to be written were loaded or assigned:
         a field the model was loaded without (``fields()``,
         ``exclude_fields()``) holds ``None``, not the value in the database.
+        Used by ``update(_columns=...)`` and ``bulk_update(columns=...)``
+        before writing.
+
+        Example::
+
+            album = await Album.objects.fields(["id", "name"]).get(id=1)
+            album.verify_columns_loaded(columns=["name"])  # None, loaded
+            album.verify_columns_loaded(columns=["year"])
+            # ModelPersistenceError: Album was loaded without year, so it
+            # holds None instead of the values in the database. ...
+            album.year = 2000
+            album.verify_columns_loaded(columns=["year"])  # None, assigned
 
         :param columns: field or column names to write
         :type columns: list[str]
         :raises ModelPersistenceError: if a named field is not loaded
+        :return: None
+        :rtype: None
         """
         unloaded = self._unloaded_fields()
         if not unloaded:
