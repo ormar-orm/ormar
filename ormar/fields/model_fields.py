@@ -436,6 +436,19 @@ class DateTime(ModelFieldFactory, datetime.datetime):
     """
     DateTime field factory that construct Field classes and populated their values.
     On MySQL and MariaDB the column is ``DATETIME(6)``, so microseconds are kept.
+
+    Example::
+
+        class Event(ormar.Model):
+            ormar_config = base_ormar_config.copy(tablename="events")
+
+            id: int = ormar.Integer(primary_key=True)
+            starts: datetime.datetime = ormar.DateTime(timezone=True)
+
+
+        # MySQL:      starts DATETIME(6) NOT NULL
+        # PostgreSQL: starts TIMESTAMP WITH TIME ZONE NOT NULL
+        # SQLite:     starts DATETIME NOT NULL
     """
 
     _type = datetime.datetime
@@ -498,6 +511,19 @@ class Time(ModelFieldFactory, datetime.time):
     """
     Time field factory that construct Field classes and populated their values.
     On MySQL and MariaDB the column is ``TIME(6)``, so microseconds are kept.
+
+    Example::
+
+        class Event(ormar.Model):
+            ormar_config = base_ormar_config.copy(tablename="events")
+
+            id: int = ormar.Integer(primary_key=True)
+            at: datetime.time = ormar.Time()
+
+
+        # MySQL:      at TIME(6) NOT NULL
+        # PostgreSQL: at TIME WITHOUT TIME ZONE NOT NULL
+        # SQLite:     at TIME NOT NULL
     """
 
     _type = datetime.time
