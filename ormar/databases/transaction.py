@@ -26,16 +26,30 @@ def ensure_usable(connection: AsyncConnection) -> None:
     """
     Raise ``TransactionInterruptedError`` for the connection of a transaction
     one of whose statements was interrupted or lost the connection, which
-    closed the connection and rolled the transaction back::
+    closed the connection and rolled the transaction back. Statements and
+    savepoints check it before they run on the transaction's connection.
+
+    Example::
 
         async with database.transaction():
+            connection = database.get_transaction_connection()
+            ensure_usable(connection=connection)  # None, usable
+            await connection.invalidate()  # what an interrupted statement does
+            ensure_usable(connection=connection)  # TransactionInterruptedError
+
+        # what users see (PostgreSQL, MySQL: the server stops the statement)
+        async with database.transaction():
+            await Album.objects.create(name="Lost")
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(slow_query(), timeout=1)
             await Album.objects.count()  # TransactionInterruptedError
+        # "Lost" was rolled back
 
     :param connection: connection of the task's transaction
     :type connection: AsyncConnection
     :raises TransactionInterruptedError: when the connection was invalidated
+    :return: None
+    :rtype: None
     """
     if connection.invalidated:
         raise TransactionInterruptedError(INTERRUPTED)
