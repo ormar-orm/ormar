@@ -919,12 +919,16 @@ class Model(ModelRow):
             related = getattr(instance, related_name)
             models = list(related) if isinstance(related, list) else [related]
             back_name = self.ormar_config.model_fields[related_name].get_related_name()
-            for model in models:
-                if model is not None:
-                    model._orm.remove(name=back_name, child=instance)
+            statuses = [(model, model.saved) for model in models if model is not None]
+            for model, _ in statuses:
+                model._orm.remove(name=back_name, child=instance)
             setattr(
                 self, related_name, models if isinstance(related, list) else related
             )
+            # the rows hold this model's key already: moving the loaded models
+            # over from the copy changes no foreign key, so they keep their status
+            for model, saved in statuses:
+                model.set_save_status(saved)
         # loaded: the lists assigned from the database are no edits by hand
         self._orm.forget_hand_edits()
         # as loaded, unless an excluded field kept a value of its own: then the
