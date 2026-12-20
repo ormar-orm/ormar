@@ -138,7 +138,7 @@ def filter_value_of(field: Optional["BaseField"], value: Any) -> Any:
         # Book.author -> Author, Author.country -> Country(to_field="iso"),
         # Book.kind = ormar.Enum(enum_class=Kind), Kind.ONE = 1
         fields = Book.ormar_config.model_fields
-        filter_value_of(field=fields["author"], value=Author(id=1))  # -> 1
+        filter_value_of(field=fields["author"], value=Author(id=1, name="Ann"))  # -> 1
         filter_value_of(
             field=Author.ormar_config.model_fields["country"],
             value=Country(id=5, iso="PL"),
