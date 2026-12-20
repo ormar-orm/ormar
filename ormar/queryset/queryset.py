@@ -1181,12 +1181,13 @@ class QuerySet(Generic[T]):
 
         Example::
 
-            queryset = Shop.objects.annotate(total=Sum("sales__items")).order_by(
-                "-total"
+            queryset = Shop.objects.annotate(total=Sum(path="sales__items")).order_by(
+                columns="-total"
             )
             queryset._without_projection()._annotations  # empty
             queryset._without_projection().order_bys  # [], the order was by total
-            await Sale.objects.exclude_fields("items").sum("items")  # 3
+            await Sale.objects.exclude_fields(columns="items").sum(columns="items")
+            # 3
 
         :return: the queryset without annotations, the orders by them and
             the fields chosen with ``fields()`` / ``exclude_fields()``, for
@@ -1487,9 +1488,9 @@ class QuerySet(Generic[T]):
 
         Example::
 
-            # Shop.objects.sum(["rank", "sales__items"]): the join to sales
+            # Shop.objects.sum(columns=["rank", "sales__items"]): the join to sales
             # repeats each shop's rows, so rank is summed over distinct shops
-            Shop.objects.select_related("sales")._aggregate_statement(
+            Shop.objects.select_related(related="sales")._aggregate_statement(
                 select=read_select, aggregate=Sum, select_actions=actions
             )
             # SELECT (SELECT sum(rank) FROM (SELECT DISTINCT id, rank ...)) AS rank,
