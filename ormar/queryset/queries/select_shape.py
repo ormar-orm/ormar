@@ -71,9 +71,14 @@ HAVING_SLOT_PREFIX = "ormar_h"
 @dataclass(frozen=True)
 class HavingCondition:
     """
-    Condition of ``having()`` on a column of a grouped select::
+    Condition of ``having()`` on a column of a grouped select. It compares
+    the column of the derived table holding the groups (see
+    ``Query._project_values``), named by its label.
 
-        having(books__gt=1)  # -> HavingCondition("books", "gt", 1, "ormar_h0")
+    Example::
+
+        Book.objects.group_by("author").annotate(books=Count("id")).having(books__gt=1)
+        # -> HavingCondition(label="books", operator="gt", value=1, slot="ormar_h0")
 
     :ivar label: label of the column in the grouped select
     :ivar operator: one of ``HAVING_OPERATORS``
@@ -89,18 +94,41 @@ class HavingCondition:
     @property
     def binds(self) -> bool:
         """
-        :return: the value is bound as a parameter: not for ``isnull`` and
-            ``None``, which compile to ``IS [NOT] NULL``
+        Tell whether the value is bound as a parameter. ``isnull`` and
+        ``None`` are not, they compile to ``IS [NOT] NULL``.
+
+        Example::
+
+            HavingCondition(
+                label="books", operator="gt", value=1, slot="ormar_h0"
+            ).binds
+            # -> True
+            HavingCondition(
+                label="books", operator="isnull", value=False, slot="ormar_h1"
+            ).binds
+            # -> False
+
+        :return: the value is bound as a parameter
         :rtype: bool
         """
         return self.operator != "isnull" and self.value is not None
 
     def clause(self, column: Any) -> Any:
         """
+        Return the condition on the column like ``filter()`` builds it, its
+        value bound under the condition's slot name.
+
+        Example::
+
+            condition = HavingCondition(
+                label="books", operator="gt", value=1, slot="ormar_h0"
+            )
+            condition.clause(column=derived.c.books)
+            # -> ormar_values.books > :ormar_h0
+
         :param column: the column of the grouped select
         :type column: Any
-        :return: the condition on the column like ``filter()`` builds it, its
-            value bound as ``slot``
+        :return: the condition on the column
         :rtype: Any
         """
         value = (
@@ -119,6 +147,21 @@ class HavingCondition:
 
     def cache_key(self) -> tuple:
         """
+        Return what changes the SQL of the condition: the label, the
+        operator and, for an unbound value, the value itself (``IS NULL`` or
+        ``IS NOT NULL``).
+
+        Example::
+
+            HavingCondition(
+                label="books", operator="gt", value=1, slot="ormar_h0"
+            ).cache_key()
+            # -> ("books", "gt", None)
+            HavingCondition(
+                label="books", operator="isnull", value=False, slot="ormar_h1"
+            ).cache_key()
+            # -> ("books", "isnull", False)
+
         :return: what changes the SQL of the condition
         :rtype: tuple
         """
@@ -130,8 +173,9 @@ class HavingCondition:
 class SelectShape:
     """
     Rows and columns a select keeps, beyond its filters: ``distinct()``,
-    ``distinct(on=...)`` and the columns ``values()`` of a distinct queryset
-    returns. A queryset keeps it immutable and replaces it on each call.
+    ``distinct(on=...)``, the groups of ``group_by()`` and ``having()`` and
+    the columns ``values()`` of a distinct or grouped queryset returns. A
+    queryset keeps it immutable and replaces it on each call.
 
     Example::
 
@@ -139,6 +183,10 @@ class SelectShape:
         # -> SelectShape(distinct=False, distinct_on=(OrderAction("author"),))
         Author.objects.distinct()._shape
         # -> SelectShape(distinct=True, distinct_on=())
+        Book.objects.group_by("author").having(author__in=[1, 2])._shape
+        # -> SelectShape(group_by=(OrderAction("author"),), having=(
+        #        HavingCondition(label="author", operator="in", value=[1, 2],
+        #            slot="ormar_h0"),))
 
     :ivar distinct: ``values()`` returns each combination of values once
     :ivar distinct_on: fields whose combination keeps one row, the first in
@@ -179,6 +227,17 @@ class SelectShape:
     @property
     def grouped(self) -> bool:
         """
+        Tell whether the rows are grouped with ``group_by()``, by fields or
+        by annotations.
+
+        Example::
+
+            SelectShape().grouped  # -> False
+            SelectShape().with_group_by(
+                model_cls=Book, names=["author"], annotation_names=[]
+            ).grouped
+            # -> True
+
         :return: the rows are grouped with ``group_by()``
         :rtype: bool
         """
@@ -187,6 +246,16 @@ class SelectShape:
     @property
     def group_paths(self) -> list[str]:
         """
+        Return the paths of the ``group_by()`` fields, as the user named
+        them (a composite ``pk`` expanded into its fields).
+
+        Example::
+
+            SelectShape().with_group_by(
+                model_cls=Book, names=["author__name"], annotation_names=[]
+            ).group_paths
+            # -> ["author__name"]
+
         :return: the grouping fields by path
         :rtype: list[str]
         """
@@ -194,6 +263,15 @@ class SelectShape:
 
     def params(self) -> dict[str, Any]:
         """
+        Return the values of the ``having()`` conditions to bind, by slot
+        name; ``isnull`` and ``None`` conditions bind nothing.
+
+        Example::
+
+            # .group_by("author__name").annotate(books=Count("id"))
+            # .having(author__name="Ann", books__gt=1, books__isnull=False)
+            shape.params()  # -> {"ormar_h0": "Ann", "ormar_h1": 1}
+
         :return: values of the ``having()`` conditions, by slot name
         :rtype: dict[str, Any]
         """
@@ -294,6 +372,18 @@ class SelectShape:
         annotation_names: Iterable[str],
     ) -> "SelectShape":
         """
+        Return the shape grouping the rows by the fields and annotations of
+        ``group_by()``. It can be called once per queryset.
+
+        Example::
+
+            shape = SelectShape().with_group_by(
+                model_cls=Book, names=["author__name"], annotation_names=[]
+            )
+            shape.group_paths  # -> ["author__name"]
+            shape.with_group_by(model_cls=Book, names=["year"], annotation_names=[])
+            # raises QueryDefinitionError, the rows are grouped already
+
         :param model_cls: queried model
         :type model_cls: type[Model]
         :param names: grouping fields
@@ -327,6 +417,31 @@ class SelectShape:
         annotation_names: Iterable[str],
     ) -> "SelectShape":
         """
+        Return the shape with the ``having()`` conditions added after the
+        earlier ones. A name is a ``group_by()`` field of one column, its
+        value converted like in ``filter()``, or an annotation.
+
+        Example::
+
+            shape = SelectShape().with_group_by(
+                model_cls=Book, names=["author__name"], annotation_names=[]
+            )
+            shape.with_having(
+                model_cls=Book,
+                conditions={"author__name": "Ann", "books__gt": 1},
+                annotation_names=["books"],
+            ).having
+            # -> (HavingCondition(label="t1feedee6f3_name", operator="exact",
+            #         value="Ann", slot="ormar_h0"),
+            #     HavingCondition(label="books", operator="gt", value=1,
+            #         slot="ormar_h1"))
+            shape.with_having(
+                model_cls=Book,
+                conditions={"books__contains": 1},
+                annotation_names=["books"],
+            )
+            # raises QueryDefinitionError, contains is not a having() operator
+
         :param model_cls: queried model
         :type model_cls: type[Model]
         :param conditions: ``having()`` arguments, ``<name>__<operator>``
@@ -374,8 +489,9 @@ class SelectShape:
     def with_values(self, request: ValuesRequest) -> "SelectShape":
         """
         Return the shape projecting the select to the columns ``values()``
-        returns, so ``DISTINCT`` compares only them. Only ``distinct()``
-        needs it; other shapes return whole rows and stay as they are.
+        returns, so ``DISTINCT`` and ``GROUP BY`` read only them. Only
+        ``distinct()`` and ``group_by()`` need it; other shapes return whole
+        rows and stay as they are.
 
         Example::
 
@@ -441,7 +557,26 @@ def field_actions(
 ) -> tuple[OrderAction, ...]:
     """
     Resolve the fields of ``distinct(on=...)`` or ``group_by()``: ``author``,
-    ``author__country``, ``pk`` (expanded into the key fields).
+    ``author__country``, ``pk`` (expanded into the key fields). The fields
+    become ascending order actions, which give the window partition of
+    ``distinct(on=...)`` and the grouped columns of ``group_by()``.
+
+    Example::
+
+        [
+            a.query_str
+            for a in field_actions(model_cls=Book, names="author", owner="group_by()")
+        ]
+        # -> ["author"]
+        [
+            a.query_str
+            for a in field_actions(
+                model_cls=Shelf, names=["pk", "room"], owner="group_by()"
+            )
+        ]
+        # -> ["code", "number", "room"]  (composite primary key)
+        field_actions(model_cls=Book, names=None, owner="distinct(on=...)")
+        # -> ()
 
     :param model_cls: queried model
     :type model_cls: type[Model]
@@ -467,6 +602,23 @@ def field_path_actions(
     model_cls: type["ormar.Model"], name: str, owner: str
 ) -> list[OrderAction]:
     """
+    Resolve one field path of ``field_actions`` and check it reads related
+    models only through foreign keys, so each row keeps one value.
+
+    Example::
+
+        [
+            (a.related_str, a.field_name)
+            for a in field_path_actions(
+                model_cls=Book, name="author__country", owner="group_by()"
+            )
+        ]
+        # -> [("author", "country")]
+        field_path_actions(model_cls=Book, name="-year", owner="group_by()")
+        # raises QueryDefinitionError: group_by() takes field names, not '-year'
+        field_path_actions(model_cls=Book, name="author__books", owner="group_by()")
+        # raises QueryDefinitionError, books is a reverse relation
+
     :param model_cls: queried model
     :type model_cls: type[Model]
     :param name: field path
@@ -512,6 +664,13 @@ def field_value(model_cls: type["ormar.Model"], name: str, value: Any) -> Any:
     """
     Convert a ``having()`` value of a ``group_by()`` field like ``filter()``
     does: a model becomes the value its foreign key stores.
+
+    Example::
+
+        ann = await Author.objects.get(name="Ann")  # id 1
+        field_value(model_cls=Book, name="author", value=ann)  # -> 1
+        field_value(model_cls=Book, name="author", value=[ann, 2])  # -> [1, 2]
+        field_value(model_cls=Book, name="year", value=2000)  # -> 2000
 
     :param model_cls: queried model
     :type model_cls: type[Model]

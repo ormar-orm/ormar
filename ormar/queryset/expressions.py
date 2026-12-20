@@ -936,15 +936,33 @@ class GroupAggregate(Function):
     Aggregate of the rows of each group of a grouped queryset (see
     ``QuerySet.group_by``), made of an ``Aggregate`` given to ``annotate()``
     after ``group_by()``. Its path names a field of the queried model or of a
-    model reached through foreign keys, read like ``F``::
+    model reached through foreign keys, read like ``F``.
 
-        Count("id")  # -> count(books.id)
-        Sum("author__fee")  # -> sum(t_authors.fee)
-        Count("author__id", distinct=True)  # -> count(DISTINCT t_authors.id)
+    Example::
+
+        Book.objects.group_by("author").annotate(
+            books=Count("id"),
+            total=Sum("year"),
+            authors=Count("author__id", distinct=True),
+        )
+        # books   -> count(books.id)
+        # total   -> sum(books.year)
+        # authors -> count(DISTINCT t1feedee6f3_authors.id)
     """
 
     def __init__(self, aggregate: Aggregate, model: type["Model"]) -> None:
         """
+        Wrap an aggregate given to ``annotate()`` after ``group_by()``. The
+        aggregate's path becomes an ``F`` argument, so it is resolved and
+        joined like any other field.
+
+        Example::
+
+            GroupAggregate(aggregate=Count("author__id", distinct=True), model=Book)
+            # -> count(DISTINCT t1feedee6f3_authors.id) once resolved
+            GroupAggregate(aggregate=Count("id").filter(year__gt=2000), model=Book)
+            # raises QueryDefinitionError, filter the queryset instead
+
         :param aggregate: aggregate as given
         :type aggregate: Aggregate
         :param model: queried model
@@ -966,8 +984,18 @@ class GroupAggregate(Function):
 
     def _result_type(self) -> Optional[type]:
         """
-        :return: ``int`` for a sum of an integer field, as MySQL returns it as
-            a ``DECIMAL``, else None
+        Return the type the database value is converted to, so a sum of an
+        integer field is an ``int`` on every backend (MySQL returns it as a
+        ``DECIMAL``).
+
+        Example::
+
+            GroupAggregate(aggregate=Sum("year"), model=Book)._result_type()
+            # -> int
+            GroupAggregate(aggregate=Count("id"), model=Book)._result_type()
+            # -> None
+
+        :return: ``int`` for a sum of an integer field, else None
         :rtype: Optional[type]
         """
         if not isinstance(self._aggregate, Sum):
@@ -979,6 +1007,14 @@ class GroupAggregate(Function):
 
     def measure(self, column: Any) -> Any:
         """
+        Return the SQL aggregate of the resolved column, built by the wrapped
+        aggregate (see ``function_clause``).
+
+        Example::
+
+            aggregate = GroupAggregate(aggregate=Max("year"), model=Book)
+            aggregate.measure(column=books_table.c.year)  # -> max(books.year)
+
         :param column: aggregated column
         :type column: Any
         :return: SQL aggregate function of the column
@@ -991,6 +1027,14 @@ def group_aggregates(node: Any, model: type["Model"]) -> Any:
     """
     Copy an expression given to ``annotate()`` after ``group_by()`` with its
     aggregates made aggregates of the group's rows (see ``GroupAggregate``).
+    Without it an aggregate would count related rows in a subquery per row.
+
+    Example::
+
+        node = group_aggregates(node=(Count("id") + 1)._node(), model=Book)
+        type(node._left).__name__  # -> "GroupAggregate"
+        node._right  # -> 1
+        group_aggregates(node=5, model=Book)  # -> 5
 
     :param node: expression node or a literal
     :type node: Any
@@ -1024,6 +1068,16 @@ def group_aggregates(node: Any, model: type["Model"]) -> Any:
 
 def ungrouped_fields(node: Any) -> list[str]:
     """
+    Return the fields an annotation of a grouped queryset reads outside of
+    its aggregates. Each must be a ``group_by()`` field, or the group would
+    have more than one value for it.
+
+    Example::
+
+        # Book.objects.group_by("author"), resolved annotation nodes
+        ungrouped_fields(node=node_of(F("year") + Count("id")))  # -> ["year"]
+        ungrouped_fields(node=node_of(Max("year")))  # -> []
+
     :param node: resolved expression node or a literal
     :type node: Any
     :return: paths of the fields the expression and the conditions of its

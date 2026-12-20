@@ -138,7 +138,19 @@ else:
 
 class ValuesQuery(NamedTuple):
     """
-    Queryset run by ``values()``, see ``QuerySet._values_queryset``.
+    Queryset run by ``values()`` with what it returns, see
+    ``QuerySet._values_queryset``.
+
+    Example::
+
+        Book.objects.group_by(["author", "year"]).annotate(
+            books=Count("id")
+        )._values_queryset(fields=["author", "books"], exclude_through=False)
+        # -> ValuesQuery(
+        #        queryset=<grouped queryset selecting author and year>,
+        #        annotation_names=["books"],
+        #        model_columns=True,
+        #    )
 
     :ivar queryset: queryset selecting the returned columns
     :ivar annotation_names: returned annotations, in order
@@ -1303,8 +1315,12 @@ class QuerySet(Generic[T]):
     def group_by(self, columns: Union[str, list[str]]) -> "QuerySet[T]":
         """
         Group the rows by fields and annotations, for ``values()`` and
-        ``values_list()`` returning one row per group::
+        ``values_list()`` returning one row per group, e.g. the number of
+        books of each author.
 
+        Example::
+
+            # Ann: books of 2000 and 2010, Bob: 2005 and 2007, Cid: 1999
             await (
                 Book.objects.group_by("author__name")
                 .annotate(books=ormar.Count("id"), newest=ormar.Max("year"))
@@ -1312,7 +1328,10 @@ class QuerySet(Generic[T]):
                 .order_by("-books")
                 .values()
             )
-            # -> [{"author__name": "Ann", "books": 2, "newest": 2010}]
+            # -> [
+            #     {"author__name": "Ann", "books": 2, "newest": 2010},
+            #     {"author__name": "Bob", "books": 2, "newest": 2007},
+            # ]
 
         The fields belong to the model or to models reached through foreign
         keys, which are joined like in ``select_related()``. Annotations
@@ -1356,11 +1375,19 @@ class QuerySet(Generic[T]):
         """
         Keep the groups of ``group_by()`` matching the conditions, on its
         fields and annotations, joined with the conditions of earlier calls
-        by AND::
+        by AND. It is the ``filter()`` of groups: ``filter()`` keeps rows
+        before they are grouped.
 
-            Book.objects.group_by("author").annotate(books=Count("id")).having(
-                books__gte=2, author__in=[1, 2]
+        Example::
+
+            # Ann (id 1): 2 books, Bob (id 2): 2 books, Cid (id 3): 1 book
+            await (
+                Book.objects.group_by("author")
+                .annotate(books=Count("id"))
+                .having(books__gte=2, author__in=[1, 3])
+                .values()
             )
+            # -> [{"author": 1, "books": 2}]
 
         The operators are ``exact`` (the default), ``ne``, ``gt``, ``gte``,
         ``lt``, ``lte``, ``in`` and ``isnull``.
@@ -1506,6 +1533,22 @@ class QuerySet(Generic[T]):
         and the annotations named in ``fields``, all of them when none is
         named.
 
+        Example::
+
+            values_query = (
+                Book.objects.group_by(["author", "year"])
+                .annotate(books=Count("id"))
+                ._values_queryset(fields=["author", "books"], exclude_through=False)
+            )
+            values_query.annotation_names  # -> ["books"]
+            values_query.model_columns  # -> True
+            values_query.queryset._shape.values.group_paths  # -> ("author",)
+
+            Book.objects._values_queryset(
+                fields=["title", "author__name"], exclude_through=False
+            ).queryset._select_related
+            # -> ["author"], joined for author__name
+
         :param fields: field name, list, set or dict of fields, None for all
         :type fields: Any
         :param exclude_through: through models are not returned
@@ -1562,6 +1605,24 @@ class QuerySet(Generic[T]):
 
     def _returned_group_paths(self, fields: Any, model_fields: Any) -> tuple[str, ...]:
         """
+        Return the ``group_by()`` fields ``values()`` of a grouped queryset
+        returns: all of them when no fields are named, else the named ones.
+        The other ``group_by()`` fields still group the rows.
+
+        Example::
+
+            grouped = Book.objects.group_by(["author", "year"]).annotate(
+                books=Count("id")
+            )
+            grouped._returned_group_paths(fields=None, model_fields=None)
+            # -> ("author", "year")
+            grouped._returned_group_paths(
+                fields=["year", "books"], model_fields=["year"]
+            )
+            # -> ("year",)
+            grouped._returned_group_paths(fields=["title"], model_fields=["title"])
+            # raises QueryDefinitionError, title is not a group_by() field
+
         :param fields: ``fields`` of ``values()``
         :type fields: Any
         :param model_fields: the model's fields named in it, None if none
@@ -1644,6 +1705,15 @@ class QuerySet(Generic[T]):
         `False` is the legacy (buggy) behavior for workflows that depend on it.
         A queryset grouped with `group_by()` returns the number of its groups.
 
+        Example::
+
+            # Ann: books of 2000 and 2010, Bob: 2005 and 2007, Cid: 1999
+            await Author.objects.filter(books__year__gt=2000).count()  # -> 2
+            await Author.objects.filter(books__year__gt=2000).count(
+                distinct=False
+            )  # -> 3, Bob counted for each matching book
+            await Book.objects.group_by("author").count()  # -> 3 groups
+
         :param distinct: flag if the primary table rows should be distinct or not
 
         :return: number of rows
@@ -1667,8 +1737,19 @@ class QuerySet(Generic[T]):
 
     def _grouped_or_self(self) -> "QuerySet[T]":
         """
+        Return the queryset that ``count()`` and ``exists()`` wrap: for a
+        grouped queryset the queryset of its ``values()``, one row per
+        group, so they count groups; else this queryset.
+
+        Example::
+
+            queryset = Book.objects.filter(year__gt=2000)
+            queryset._grouped_or_self() is queryset  # -> True
+            Book.objects.group_by("author")._grouped_or_self()._shape.values
+            # -> ValuesRequest(..., group_paths=("author",))
+
         :return: for a grouped queryset the queryset of its ``values()``,
-            one row per group, else this queryset
+            else this queryset
         :rtype: QuerySet
         """
         if not self._shape.grouped:

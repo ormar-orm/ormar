@@ -1175,6 +1175,16 @@ class QuerysetProxy(Generic[T]):
 
         Actual call delegated to QuerySet.
 
+        Example::
+
+            ann = await Author.objects.get(name="Ann")  # books of 2000, 2010
+            await (
+                ann.books.group_by("author")
+                .annotate(books=Count("id"), newest=Max("year"))
+                .values()
+            )
+            # -> [{"author": 1, "books": 2, "newest": 2010}]
+
         :param columns: grouping fields and annotation names
         :type columns: Union[str, list[str]]
         :return: QuerysetProxy
@@ -1190,6 +1200,16 @@ class QuerysetProxy(Generic[T]):
         Keep the groups of ``group_by()`` matching the conditions.
 
         Actual call delegated to QuerySet.
+
+        Example::
+
+            ann = await Author.objects.get(name="Ann")  # books of 2000, 2010
+            await (
+                ann.books.group_by("year")
+                .having(year__gte=2005)
+                .values_list("year", flatten=True)
+            )
+            # -> [2010]
 
         :param conditions: ``<name>__<operator>`` and the compared value
         :type conditions: Any

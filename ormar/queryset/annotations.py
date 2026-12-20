@@ -133,6 +133,24 @@ def resolve_annotation(
     queryset its aggregates aggregate the rows of each group (see
     ``GroupAggregate``).
 
+    Example::
+
+        annotation = resolve_annotation(
+            name="book_count", expression=Count("books"), model=Author, index=0
+        )
+        annotation.slot  # -> "ormar_a0"
+        annotation.clause()
+        # -> coalesce((SELECT count(*) AS count_1 FROM books AS books_1,
+        #    authors WHERE books_1.author = authors.id), 0)
+        resolve_annotation(
+            name="year", expression=F("books__year"), model=Author, index=0
+        )
+        # raises QueryDefinitionError, books is a reverse relation
+        resolve_annotation(
+            name="books", expression=Count("id"), model=Book, index=0, grouped=True
+        ).clause()
+        # -> count(books.id)
+
     :param name: name of the annotation
     :type name: str
     :param expression: annotated expression
@@ -219,6 +237,23 @@ class Annotations(Mapping[str, Annotation]):
         grouped: bool = False,
     ) -> "Annotations":
         """
+        Return new annotations with the expressions resolved and added after
+        the current ones. This instance does not change, so each queryset
+        keeps its own annotations.
+
+        Example::
+
+            annotations = NO_ANNOTATIONS.add(
+                model=Author,
+                expressions={
+                    "book_count": Count("books"),
+                    "newest": Max("books__year"),
+                },
+            )
+            list(annotations)  # -> ["book_count", "newest"]
+            annotations.add(model=Author, expressions={"name": Count("books")})
+            # raises QueryDefinitionError, name is a field of Author
+
         :param model: queried model
         :type model: type[Model]
         :param expressions: expressions by annotation name

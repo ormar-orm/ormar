@@ -352,10 +352,34 @@ class Query:
                 SELECT DISTINCT authors.name AS name FROM authors WHERE <filters>
             ) AS ormar_values ORDER BY ormar_values.name DESC LIMIT 10
 
-            SELECT ormar_values.country, ormar_values.books FROM (
-                SELECT authors.country AS country, count(authors.id) AS books
+            SELECT ormar_values.country, ormar_values.authors FROM (
+                SELECT authors.country AS country, count(authors.id) AS authors
                 FROM authors WHERE <filters> GROUP BY authors.country
-            ) AS ormar_values WHERE ormar_values.books > :ormar_h0
+            ) AS ormar_values WHERE ormar_values.authors > :ormar_h0
+
+        Example::
+
+            # Author.objects.filter(books__year__gt=2000).distinct()
+            #     .order_by("-name").limit(10).values_list("name", flatten=True)
+            self._project_values(columns=[authors_name, ...])
+            # -> SELECT ormar_values.name FROM (
+            #        SELECT DISTINCT authors.name AS name FROM authors
+            #        LEFT OUTER JOIN books AS t75e414b1b9_books
+            #            ON t75e414b1b9_books.author=authors.id
+            #        WHERE t75e414b1b9_books.year > ?
+            #    ) AS ormar_values ORDER BY ormar_values.name desc
+            #    LIMIT ? OFFSET ?
+            # rows: ["Bob", "Ann"]
+
+            # Author.objects.group_by("country")
+            #     .annotate(authors=Count("id")).having(authors__gt=1)
+            #     .values_list()
+            # -> SELECT ormar_values.country, ormar_values.authors FROM (
+            #        SELECT authors.country AS country,
+            #            count(authors.id) AS authors
+            #        FROM authors GROUP BY authors.country
+            #    ) AS ormar_values WHERE ormar_values.authors > ?
+            # rows: [(2, 2)]
 
         :param columns: labelled columns and annotations of the select
         :type columns: list[Any]
