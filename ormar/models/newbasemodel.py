@@ -939,9 +939,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 relation_proxy.update_cache(  # type: ignore
                     prev_hash=prev_hash, new_hash=new_hash, item=self
                 )
-                if recurse:
-                    # the listed models list this model back (a many to many
-                    # relation), so their lists are re-keyed too
+                if recurse and relation.is_many_to_many:
+                    # the listed models list this model back, so their lists
+                    # are re-keyed too; reverse foreign key children hold a
+                    # single model and keep no key
                     for related in list.__iter__(relation_proxy):  # type: ignore
                         if not is_dead_proxy(related):
                             self._update_cache_of_relations(

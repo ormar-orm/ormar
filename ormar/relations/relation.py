@@ -228,6 +228,15 @@ class Relation(Generic[T]):
             self.related_models = proxy
         return proxy
 
+    @property
+    def is_many_to_many(self) -> bool:
+        """
+        :return: whether the relation is a many to many relation, whose related
+            models list the owner back
+        :rtype: bool
+        """
+        return self._type == RelationType.MULTIPLE
+
     def clear(self) -> None:
         if self._type in SINGLE_MODEL_TYPES:
             self.related_models = None
