@@ -6,6 +6,8 @@ the pool's own rollback. The asyncmy side runs in
 ``test_native_adapter_asyncmy.py``.
 """
 
+import dataclasses
+
 import pytest
 from sqlalchemy.pool import PoolResetState
 from sqlalchemy.pool.base import reset_commit, reset_none, reset_rollback
@@ -51,7 +53,9 @@ def test_adapters_roll_back_every_connection_by_default():
 )
 def test_reset_listener(state, answer, rollbacks):
     database = DatabaseConnection(ASYNCMY_URL)
-    database._lazy_reset_adapter = adapter_answering(answer)
+    database._settings = dataclasses.replace(
+        database._settings, lazy_reset_adapter=adapter_answering(answer)
+    )
     connection = FakeConnection()
     database._reset_returned_connection(connection, None, state)
     assert connection.rollbacks == rollbacks

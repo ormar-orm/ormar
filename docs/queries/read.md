@@ -291,7 +291,8 @@ Wrap the loop in `database.transaction()` to commit its queries together.
 Inside a transaction the loop body runs on the transaction's connection, the one `iterate()` reads from.
 
 Outside a transaction `iterate()` reads from a small pool of its own, so the queries in the loop body, which use the main pool, never wait for connections the loops hold.
-`iterate_pool_size` sets its size and its overflow (default 5 each):
+`iterate_pool_size` sets its size and its overflow (default 5 each).
+A pool without a size (`poolclass=NullPool` or `StaticPool`, a `pool` instance, SQLite `:memory:`) has no pool for `iterate()`: it reads on the main engine.
 
 ```python
 database = DatabaseConnection(DATABASE_URL, iterate_pool_size=10)

@@ -2,8 +2,13 @@
 
 ## 0.34.0
 
+### 🆕 Features
+
+* `DatabaseConnection.configure(**options)` sets engine options before `connect()`, e.g. a pool size per process for a database created at import: `database.configure(pool_size=2, max_overflow=2)`. It takes the constructor's options and `native_execution`, removes the options named in `unset=[...]`, and raises `RuntimeError` while connected. Options are read when `connect()` creates the engine, so `min_connections` now follows a `pool_size` set later. See [Database connection](models/index.md).
+
 ### 🐛 Fixes
 
+* Pools without a size work: `poolclass=NullPool`, `poolclass=StaticPool`, a `pool=` instance and SQLite `:memory:` URLs (which use a `StaticPool`) failed to connect with `TypeError: Invalid argument(s) 'pool_size','max_overflow'`, as ormar always added its pool size defaults. They now get no pool size, open nothing up front and `iterate()` reads on the main engine; `min_connections` and `iterate_pool_size` do not apply to them. A `StaticPool` shares one connection between all queries, so it fits SQLite `:memory:` or one task at a time.
 * A `connect()` that failed or was cancelled while it opened the pool, e.g. by a startup timeout while the server did not answer one connection, left the database half connected: `is_connected` was `True`, a retry did nothing, `force_rollback` had no transaction, so writes were committed, and `disconnect()` raised `AssertionError`. When one connection failed, the others it had opened stayed checked out until the garbage collector closed them. Now the database stays disconnected, every connection the attempt opened is closed and the first error is raised, so a retry connects. A `disconnect()` whose `force_rollback` rollback fails also leaves the database disconnected now, two `connect()` calls at once open one pool instead of two, and a `disconnect()` during a `connect()` stops it (the `connect()` raises `ConnectionError`) instead of disposing of a pool that is still being opened. See [Database connection](models/index.md) for a shorter connect timeout.
 
 ## 0.32.0
