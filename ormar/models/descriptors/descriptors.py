@@ -163,6 +163,22 @@ class RelationDescriptor:
         instance: "Model", field: "ForeignKeyField", value: Any
     ) -> list["Model"]:
         """
+        Finds the children that setting a reverse relation moves to
+        ``instance``, so they are marked as not saved; a child that holds
+        ``instance`` or another instance of its row already does not change.
+
+        Example::
+
+            album = Album(id=1, name="Blue")
+            t1 = Track(id=1, title="a", album=album)  # holds the album
+            t2 = Track(id=2, title="b")  # holds no album
+            t3 = Track(id=3, title="c", album=Album(id=1, name="Blue"))  # same row
+            t4 = Track(id=4, title="d", album=Album(id=2, name="Red"))
+            field = Album.ormar_config.model_fields["tracks"]
+            RelationDescriptor._moved_children(
+                instance=album, field=field, value=[t1, t2, t3, t4]
+            )  # -> [t2, t4]
+
         :param instance: parent given the children of a reverse relation
         :type instance: Model
         :param field: the reverse relation field of the parent
