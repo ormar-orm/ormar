@@ -407,3 +407,41 @@ async def test_parent_in_the_key_dumped_as_its_key_round_trips(
             assert again.pk == from_json.pk == ("r", "docs")
             assert again.parent is not None
             assert again.parent.code == "r"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rebuild",
+    [
+        pytest.param(
+            lambda kid: Drawer(**kid.model_dump(exclude={"parent": {"name"}})),
+            id="init",
+        ),
+        pytest.param(
+            lambda kid: Drawer.model_validate_json(
+                kid.model_dump_json(exclude={"parent": {"name"}})
+            ),
+            id="model_validate_json",
+        ),
+    ],
+)
+async def test_documented_dump_of_a_selected_parent_in_the_key_round_trips(
+    rebuild: Callable[[Drawer], Drawer],
+) -> None:
+    # the workaround foreign-key.md gives for a parent loaded with select_related
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            root = await Drawer(parent="r", name="root", code="r").save()
+            await Drawer(parent=root, name="docs", code="d").save()
+            docs = await Drawer.objects.select_related("parent").get(code="d")
+
+            rebuilt = rebuild(docs)
+            await rebuilt.update(code="d2")
+            stored = await Drawer.objects.select_related("parent").get(code="d2")
+
+            assert rebuilt.parent is not None
+            assert rebuilt.parent.__pk_only__
+            assert rebuilt.parent.code == "r"
+            assert stored.pk == ("r", "docs")
+            assert stored.parent is not None
+            assert stored.parent.pk == ("r", "root")
