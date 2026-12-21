@@ -1062,6 +1062,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :rtype: Model
         """
         if self.is_key_only_dict(value=value):
+            self.check_key_dict(value=value)
             value = self.with_relation_keys(value=value)
             # the through values ride on the related model to its link
             holds_through = (
@@ -1081,6 +1082,43 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         if to_register:
             self.register_relation(model=model, child=child)
         return model
+
+    def check_key_dict(self, value: dict) -> None:
+        """
+        Checks a dict holding only the key of the related model like the key
+        tuple is checked, so a column several key fields share gets one value
+        and a foreign key part gives one value per column. Only a key of
+        several fields with a foreign key of several columns or a shared column
+        is checked; for other keys the dict needs no check here.
+
+        Example::
+
+            # Shift.membership -> Membership, key (tenant_id, member -> Member
+            # stored in tenant_id and member_login, team)
+            field = Shift.ormar_config.model_fields["membership"]
+            field.check_key_dict(
+                value={"tenant_id": 1, "member": (1, "alice"), "team": 2}
+            )  # None
+            field.check_key_dict(
+                value={"tenant_id": 1, "member": (2, "alice"), "team": 2}
+            )
+            # QueryDefinitionError: Membership primary key has fields
+            # ('tenant_id', 'member', 'team') ..., give one value per column
+            field.check_key_dict(
+                value={"tenant_id": 1, "member": (1,), "team": 2}
+            )  # QueryDefinitionError, too
+
+        :param value: dict holding only the key of the related model
+        :type value: dict
+        :raises QueryDefinitionError: if the dict does not match the key
+        """
+        key = self.to.ormar_config.pk
+        if (
+            len(key.fields) > 1
+            and not key.layout().simple
+            and self.target_field_set() == frozenset(key.fields)
+        ):
+            key.flat_parts(value={field: value[field] for field in key.fields})
 
     def with_relation_keys(self, value: dict) -> dict:
         """

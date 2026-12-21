@@ -126,6 +126,20 @@ class DayMembership(ormar.Model):
     team: int = ormar.Integer(primary_key=True)
 
 
+class Seat(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_seats")
+
+    member: Member = ormar.ForeignKey(Member, primary_key=True, related_name="seats")
+    team: Team = ormar.ForeignKey(Team, primary_key=True, related_name="seats")
+
+
+class SeatUse(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckv_seat_uses")
+
+    id: int = ormar.Integer(primary_key=True)
+    seat: Optional[Seat] = ormar.ForeignKey(Seat, related_name="uses")
+
+
 create_test_database = init_tests(base_ormar_config)
 
 TENANT = uuid.UUID("12345678-1234-5678-1234-567812345678")
@@ -423,3 +437,166 @@ def test_shared_column_values_that_differ_as_the_field_type_raise(key: Any) -> N
     key_model = UuidMembership if key["tenant_id"] == TENANT else Membership
     with pytest.raises(QueryDefinitionError, match="give one value per column"):
         key_model.ormar_config.pk.flat_parts(value=key)
+
+
+MEMBERSHIP_KEY_DICTS = [
+    pytest.param({"tenant_id": 1, "member": (1, "alice"), "team": 2}, id="member_key"),
+    pytest.param(
+        {"tenant_id": 1, "member": {"tenant_id": 1, "login": "alice"}, "team": 2},
+        id="member_dict",
+    ),
+    pytest.param(
+        {
+            "tenant_id": 1,
+            "member": Member(tenant_id=1, login="alice"),
+            "team": Team(id=2),
+        },
+        id="models",
+    ),
+    pytest.param(
+        {"tenant_id": 1, "member": (1, "alice"), "team": 2, "shifts": []},
+        id="back_reference",
+    ),
+]
+
+WRONG_MEMBERSHIP_KEY_DICTS = [
+    pytest.param(
+        {"tenant_id": 1, "member": (2, "alice"), "team": 2}, id="shared_column_key"
+    ),
+    pytest.param(
+        {"tenant_id": 1, "member": {"tenant_id": 2, "login": "alice"}, "team": 2},
+        id="shared_column_dict",
+    ),
+    pytest.param(
+        {"tenant_id": 1, "member": Member(tenant_id=2, login="alice"), "team": 2},
+        id="shared_column_model",
+    ),
+    pytest.param(
+        {"tenant_id": 1, "member": (2, "alice"), "team": 2, "shifts": []},
+        id="shared_column_back_reference",
+    ),
+    pytest.param({"tenant_id": 1, "member": (1,), "team": 2}, id="member_too_short"),
+    pytest.param(
+        {"tenant_id": 1, "member": (1, "alice", "x"), "team": 2},
+        id="member_too_long",
+    ),
+    pytest.param({"tenant_id": 1, "member": "alice", "team": 2}, id="member_scalar"),
+]
+
+
+def set_membership(key: Any) -> Any:
+    """Assigns the key to the membership of a shift."""
+    shift = Shift(id=1)
+    shift.membership = key
+    return shift.membership
+
+
+TEAMS: list[Team] = []
+
+
+def list_membership(key: Any) -> Any:
+    """Lists the key under the memberships of a team kept for the test."""
+    team = Team(id=2, memberships=[key])
+    TEAMS.append(team)
+    return team.memberships[0]
+
+
+KEY_DICT_PATHS = [
+    pytest.param(lambda key: Shift(id=1, membership=key).membership, id="init"),
+    pytest.param(set_membership, id="setattr"),
+    pytest.param(
+        lambda key: Shift(id=1).update_from_dict({"membership": key}).membership,
+        id="update_from_dict",
+    ),
+    pytest.param(
+        lambda key: Shift.model_validate({"id": 1, "membership": key}).membership,
+        id="model_validate",
+    ),
+    pytest.param(list_membership, id="reverse_list"),
+]
+
+
+@pytest.mark.parametrize("key", MEMBERSHIP_KEY_DICTS)
+@pytest.mark.parametrize("path", KEY_DICT_PATHS)
+def test_key_dict_takes_the_key(key: Any, path: Any) -> None:
+    membership = path(key)
+
+    assert membership.__pk_only__
+    assert membership.pk == MEMBERSHIP_KEY
+
+
+@pytest.mark.parametrize("key", WRONG_MEMBERSHIP_KEY_DICTS)
+@pytest.mark.parametrize("path", KEY_DICT_PATHS)
+def test_key_dict_with_a_wrong_key_raises(key: Any, path: Any) -> None:
+    with pytest.raises(QueryDefinitionError, match="give one value per column"):
+        path(key)
+
+
+def test_validate_json_key_dict_with_a_mismatched_shared_column_raises() -> None:
+    with pytest.raises(QueryDefinitionError, match="give one value per column"):
+        Shift.model_validate_json(
+            '{"id": 1, "membership": {"tenant_id": 1, "member": [2, "alice"], '
+            '"team": 2}}'
+        )
+
+
+@pytest.mark.parametrize(
+    "member, key",
+    [
+        pytest.param(
+            Member(tenant_id=1, login="alice"),
+            {"tenant_id": "1", "member": (1, "alice"), "team": 2},
+            id="int_str",
+        ),
+        pytest.param(
+            UuidMember(tenant_id=TENANT, login="a"),
+            {"tenant_id": str(TENANT), "member": (TENANT, "a"), "team": 1},
+            id="uuid_str",
+        ),
+        pytest.param(
+            DayMember(day=DAY, login="a"),
+            {"day": "2026-01-01", "member": (DAY, "a"), "team": 1},
+            id="date_str",
+        ),
+    ],
+)
+def test_key_dict_values_compare_as_the_field_type(
+    member: ormar.Model, key: Any
+) -> None:
+    member.memberships = [key]
+
+    assert member.memberships[0].__pk_only__
+
+
+@pytest.mark.asyncio
+async def test_saving_with_a_mismatched_key_dict_writes_nothing() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_rows()
+
+            with pytest.raises(QueryDefinitionError, match="give one value per column"):
+                await Shift.objects.create(
+                    id=2, membership={"tenant_id": 1, "member": (2, "alice"), "team": 2}
+                )
+            assert await Shift.objects.count() == 1
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param({"member": (1,), "team": 2}, id="member_too_short"),
+        pytest.param({"member": (1, "alice", "x"), "team": 2}, id="member_too_long"),
+    ],
+)
+def test_key_dict_of_a_key_without_shared_columns_with_a_wrong_key_raises(
+    key: Any,
+) -> None:
+    with pytest.raises(QueryDefinitionError, match="give one value per column"):
+        SeatUse(id=1, seat=key)
+
+
+def test_key_dict_of_a_key_without_shared_columns_takes_the_key() -> None:
+    seat_use = SeatUse(id=1, seat={"member": (1, "alice"), "team": 2})
+
+    assert seat_use.seat is not None
+    assert seat_use.seat.pk == (1, "alice", 2)
