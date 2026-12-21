@@ -608,7 +608,7 @@ class Shift(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="shifts")
 
     id: int = ormar.Integer(primary_key=True)
-    membership: Membership = ormar.ForeignKey(Membership)
+    membership: Optional[Membership] = ormar.ForeignKey(Membership)
     # membership_tenant_id, membership_member_login, membership_team_code
     # FOREIGN KEY (...) REFERENCES memberships (tenant_id, member_login, team_code)
 

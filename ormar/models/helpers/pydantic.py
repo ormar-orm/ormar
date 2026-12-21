@@ -1,6 +1,10 @@
 import copy
+import sys
+import types
+import typing
+import warnings
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, ForwardRef, Optional, Union
 
 import pydantic
 from pydantic import ConfigDict
@@ -9,6 +13,7 @@ from pydantic.fields import FieldInfo
 from ormar.exceptions import ModelDefinitionError  # noqa: I100, I202
 from ormar.fields import BaseField
 from ormar.models.helpers.rebuild import mark_for_rebuild
+from ormar.warnings import OrmarAnnotationNullabilityWarning
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model
@@ -36,11 +41,237 @@ def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
     potential_fields = {}
 
     potential_fields.update(get_potential_fields(attrs))
+    annotations = attrs["__annotations__"]
     for field_name, field in potential_fields.items():
         field.name = field_name
+        if field_name in annotations:
+            field.declared_annotation = resolve_annotation(
+                annotation=annotations[field_name], namespace=attrs
+            )
         model_fields[field_name] = field
-        attrs["__annotations__"][field_name] = get_field_annotation(field=field)
+        annotations[field_name] = get_field_annotation(field=field)
     return attrs, model_fields
+
+
+def resolve_annotation(annotation: Any, namespace: dict) -> Any:
+    """
+    Evaluates an annotation written as a string or ``ForwardRef`` (e.g. with
+    ``from __future__ import annotations``) in the module of the class and the
+    class namespace. Other annotations are returned as they are. Used to read
+    the annotation of a field before pydantic resolves it.
+
+    Example::
+
+        namespace = {"__module__": "app.models"}  # module imports Optional
+        resolve_annotation(annotation="Optional[int]", namespace=namespace)
+        # Optional[int]
+        resolve_annotation(annotation=ForwardRef("int"), namespace=namespace)
+        # int
+        resolve_annotation(annotation=int, namespace=namespace)  # int
+        resolve_annotation(annotation="NotDefinedYet", namespace=namespace)
+        # None
+
+    :param annotation: annotation from the class body
+    :type annotation: Any
+    :param namespace: namespace of the class being constructed
+    :type namespace: dict
+    :return: the evaluated annotation, None when it cannot be evaluated yet
+    :rtype: Any
+    """
+    if isinstance(annotation, ForwardRef):
+        annotation = annotation.__forward_arg__
+    if not isinstance(annotation, str):
+        return annotation
+    module = sys.modules.get(namespace.get("__module__", ""))
+    module_namespace = vars(module) if module is not None else {}
+    try:
+        return eval(annotation, module_namespace, namespace)  # noqa: S307
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def split_annotation(annotation: Any) -> tuple[Any, Optional[bool]]:
+    """
+    Splits an annotation into its core type and whether it accepts None:
+    ``Optional[T]``, ``T | None`` and ``Union[T, None]`` give ``(T, True)``,
+    ``Annotated`` is stripped, other types give ``(annotation, False)``. When the
+    annotation says nothing (missing, ``Any``, a type variable or a name that is
+    not defined yet) the second value is None.
+
+    Example::
+
+        split_annotation(annotation=Optional[int])  # (int, True)
+        split_annotation(annotation=int | None)  # (int, True)
+        split_annotation(annotation=Annotated[Optional[str], "x"])  # (str, True)
+        split_annotation(annotation=int)  # (int, False)
+        split_annotation(annotation=Union[int, str])  # (Union[int, str], False)
+        split_annotation(annotation=Any)  # (Any, None)
+
+    :param annotation: resolved annotation of a field
+    :type annotation: Any
+    :return: core type and whether None is allowed (None when unknown)
+    :rtype: tuple[Any, Optional[bool]]
+    """
+    if annotation is None or annotation is Any or annotation is object:
+        return annotation, None
+    if isinstance(annotation, (typing.TypeVar, ForwardRef, str)):
+        return annotation, None
+    origin = typing.get_origin(annotation)
+    if origin is typing.Annotated:
+        return split_annotation(annotation=typing.get_args(annotation)[0])
+    if origin in (Union, types.UnionType):
+        members = [arg for arg in typing.get_args(annotation) if arg is not type(None)]
+        core = (
+            split_annotation(annotation=members[0])[0]
+            if len(members) == 1
+            else annotation
+        )
+        return core, len(members) < len(typing.get_args(annotation))
+    return annotation, False
+
+
+def annotation_disagrees(field: BaseField) -> Optional[bool]:
+    """
+    Compares the annotation of a field with its nullability. Primary keys,
+    many to many and reverse relations, fields without a readable annotation
+    and fields whose only default is a server default are not compared (the
+    database fills the latter, so they are not None once saved).
+
+    Example::
+
+        class Album(ormar.Model):
+            ormar_config = base_ormar_config.copy()
+
+            id: int = ormar.Integer(primary_key=True)
+            name: str = ormar.String(max_length=100, nullable=True)
+            year: Optional[int] = ormar.Integer(nullable=False)
+            note: Optional[str] = ormar.String(max_length=10, nullable=True)
+
+
+        fields = Album.ormar_config.model_fields
+        annotation_disagrees(field=fields["name"])  # False
+        annotation_disagrees(field=fields["year"])  # True
+        annotation_disagrees(field=fields["note"])  # None, they agree
+        annotation_disagrees(field=fields["id"])  # None, primary key
+
+    :param field: ormar field of a concrete model
+    :type field: BaseField
+    :return: True when the annotation allows None but the field is NOT NULL,
+        False when it does not but the field is nullable, None when they agree
+    :rtype: Optional[bool]
+    """
+    if field.primary_key or field.virtual or field.is_multi:
+        return None
+    _, allows_none = split_annotation(annotation=field.declared_annotation)
+    if allows_none is None or allows_none == field.nullable:
+        return None
+    if (
+        not allows_none
+        and not field.nullable_explicit
+        and field.server_default is not None
+        and field.ormar_default is None
+    ):
+        return None
+    return allows_none
+
+
+def warn_annotation_nullability(
+    attrs: dict, model_fields: dict, model_name: str
+) -> None:
+    """
+    Emits one ``OrmarAnnotationNullabilityWarning`` for a concrete model whose
+    fields have annotations that disagree with their nullability, listing them.
+    Nothing changes: the nullability comes from the field parameters.
+    Called by the metaclass for every model class.
+
+    Example::
+
+        class Album(ormar.Model):
+            ormar_config = base_ormar_config.copy()
+
+            id: int = ormar.Integer(primary_key=True)
+            name: str = ormar.String(max_length=100, nullable=True)
+            year: Optional[int] = ormar.Integer(nullable=False)
+
+
+        # OrmarAnnotationNullabilityWarning: Model Album: the annotation of
+        # fields name says not None but the field is nullable, and the
+        # annotation of fields year says Optional but the field is NOT NULL.
+        # Make them agree: ...
+
+    :param attrs: namespace of the class being constructed
+    :type attrs: dict
+    :param model_fields: ormar fields of the model, including inherited ones
+    :type model_fields: dict[str, BaseField]
+    :param model_name: name of the model class
+    :type model_name: str
+    :return: None
+    :rtype: None
+    """
+    ormar_config = attrs["ormar_config"]
+    if ormar_config.abstract or ormar_config.proxy:
+        return
+    disagreements = {
+        field_name: annotation_disagrees(field=field)
+        for field_name, field in model_fields.items()
+    }
+    bare_names = [name for name, value in disagreements.items() if value is False]
+    optional_names = [name for name, value in disagreements.items() if value]
+    if not bare_names and not optional_names:
+        return
+    warnings.warn(
+        OrmarAnnotationNullabilityWarning(
+            get_annotation_nullability_message(
+                model_name=model_name,
+                bare_names=bare_names,
+                optional_names=optional_names,
+            )
+        ),
+        stacklevel=3,
+    )
+
+
+def get_annotation_nullability_message(
+    model_name: str, bare_names: list[str], optional_names: list[str]
+) -> str:
+    """
+    Builds the message of ``OrmarAnnotationNullabilityWarning``, with a
+    clause for each kind of disagreement that has fields.
+
+    Example::
+
+        get_annotation_nullability_message(
+            model_name="Album", bare_names=["name"], optional_names=[]
+        )
+        # "Model Album: the annotation of fields name says not None but the
+        # field is nullable. Make them agree: change the annotation, or pass
+        # nullable= to the field (sql_nullable= sets the column only)."
+
+    :param model_name: name of the model class
+    :type model_name: str
+    :param bare_names: nullable fields annotated without None
+    :type bare_names: list[str]
+    :param optional_names: NOT NULL fields annotated as Optional
+    :type optional_names: list[str]
+    :return: warning message
+    :rtype: str
+    """
+    clauses = []
+    if bare_names:
+        clauses.append(
+            f"the annotation of fields {', '.join(bare_names)} says not None "
+            f"but the field is nullable"
+        )
+    if optional_names:
+        clauses.append(
+            f"the annotation of fields {', '.join(optional_names)} says "
+            f"Optional but the field is NOT NULL"
+        )
+    return (
+        f"Model {model_name}: {', and '.join(clauses)}. Make them agree: change "
+        f"the annotation, or pass nullable= to the field (sql_nullable= sets the "
+        f"column only)."
+    )
 
 
 def set_relation_pydantic_field(model: type["Model"], field: BaseField) -> None:

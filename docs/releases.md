@@ -52,10 +52,17 @@
 
     For `Post(tags=[1, 2])`, `Box(items=[1, 2])` and `PostTag(tag=1)` the `mode="before"` model validators and the field validators of the relation now receive the keys instead of key-only models, as for a foreign key above.
 
+### 🆕 Features
+
+* **Warning when an annotation disagrees with the field's nullability**
+
+    The annotation of a field does not decide if it is nullable, the field parameters do. A model whose fields are annotated `Optional[T]` / `T | None` but are `NOT NULL`, or annotated `T` but are nullable (e.g. `author: Author = ormar.ForeignKey(Author)`, or a callable default without `nullable=False`), now emits one `OrmarAnnotationNullabilityWarning` (a `UserWarning`, exported from `ormar`) listing them. Nothing else changes. Make them agree by changing the annotation or by passing `nullable=`; a field whose only default is a `server_default` is not reported. Projects that run with `filterwarnings = error` (e.g. in pytest) fail at import for such models until the annotations agree or the warning is filtered. See [the annotation does not set nullability](fields/common-parameters.md#the-annotation-does-not-set-nullability).
+
 ### 🐛 Fixes
 
 * `post.tags = [tag]` (also `post.tags = tag`, a dict or a key of the tag, and `tag.posts = [post]` on the other side) is written by `post.save_related()` as `post.tags.append(tag)` is: the through model row is created, with the through fields the tag carries. Before, a saved tag got no row. The tag is not saved again, no relation signals are sent, and the tags listed before stay linked, as they stay in the list.
 * A child taken out of its parent's list by hand, e.g. `del album.tracks[0]` or `album.tracks.pop()`, keeps the parent's new key once the parent's primary key (or the field a `to_field` foreign key references) changes and the parent is freed: `track.album` read a pk-only `Album` of the old key, also after the track was listed again.
+* An encrypted field with `nullable=True, sql_nullable=False` gets a `NOT NULL` column; the column used `nullable` and ignored `sql_nullable`.
 * `load_all(exclude=...)` with an excluded field of a related model that is not nullable, e.g. a literal default under `not_null_defaults=True`, no longer raises `ValidationError`. The related models are attached as the query loaded them instead of being dumped and validated again, so the excluded field reads `None`, as with `exclude_fields()`.
 
     Behaviour change: related models are no longer validated again, as with `get()`, and they keep `saved=True` and the fields set by the load. The reloaded model is marked as saved too, as after `load()`, unless an excluded field with `nullable=False` kept a value of its own; then it keeps the save status it had. `save_related(follow=True)` right after `load_all()` no longer rewrites them, nor re-creates a many to many link deleted in the meantime. `load_all()` of a model with many children is also faster: 85 ms instead of 359 ms for 3000 children on SQLite.

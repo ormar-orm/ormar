@@ -43,6 +43,7 @@ from ormar.models.helpers import (
     populate_config_tablename_columns_and_pk,
     populate_default_options_values,
     sqlalchemy_columns_from_model_fields,
+    warn_annotation_nullability,
 )
 from ormar.models.helpers.relations import serialized_relation_value
 from ormar.models.ormar_config import OrmarConfig
@@ -745,6 +746,9 @@ class ModelMetaclass(pydantic._internal._model_construction.ModelMetaclass):
         if "ormar_config" in attrs:
             model_fields = apply_not_null_defaults(
                 attrs=attrs, model_fields=model_fields
+            )
+            warn_annotation_nullability(
+                attrs=attrs, model_fields=model_fields, model_name=name
             )
             attrs["model_config"]["ignored_types"] = (OrmarConfig,)
             attrs["model_config"]["from_attributes"] = True

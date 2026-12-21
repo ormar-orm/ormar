@@ -1,3 +1,5 @@
+from typing import Optional
+
 import sqlalchemy
 
 import ormar
@@ -21,7 +23,7 @@ class PostCategory(ormar.Model):
     ormar_config = ormar_base_config.copy(tablename="posts_x_categories")
 
     id: int = ormar.Integer(primary_key=True)
-    sort_order: int = ormar.Integer(nullable=True)
+    sort_order: Optional[int] = ormar.Integer(nullable=True)
     param_name: str = ormar.String(default="Name", max_length=200)
 
 
