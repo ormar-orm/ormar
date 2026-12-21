@@ -2,6 +2,7 @@ import datetime
 import uuid
 from typing import Any, Optional
 
+import pydantic
 import pytest
 
 import ormar
@@ -480,46 +481,61 @@ WRONG_MEMBERSHIP_KEY_DICTS = [
         {"tenant_id": 1, "member": (1, "alice", "x"), "team": 2},
         id="member_too_long",
     ),
-    pytest.param({"tenant_id": 1, "member": "alice", "team": 2}, id="member_scalar"),
+]
+
+SINGLE_VALUE_MEMBERSHIP_KEY_DICTS = [
+    pytest.param({"tenant_id": 1, "member": "alice", "team": 2}, id="str"),
+    pytest.param({"tenant_id": 1, "member": "1a", "team": 2}, id="str_of_parts"),
+    pytest.param({"tenant_id": 1, "member": 5, "team": 2}, id="int"),
 ]
 
 
-def set_membership(key: Any) -> Any:
+def set_membership(key: Any) -> tuple[Any, Any]:
     """Assigns the key to the membership of a shift."""
     shift = Shift(id=1)
     shift.membership = key
-    return shift.membership
+    return shift, shift.membership
 
 
-TEAMS: list[Team] = []
+def update_membership(key: Any) -> tuple[Any, Any]:
+    """Sets the key as the membership of a shift with ``update_from_dict``."""
+    shift = Shift(id=1).update_from_dict({"membership": key})
+    return shift, shift.membership
 
 
-def list_membership(key: Any) -> Any:
-    """Lists the key under the memberships of a team kept for the test."""
+def list_membership(key: Any) -> tuple[Any, Any]:
+    """Lists the key under the memberships of a team."""
     team = Team(id=2, memberships=[key])
-    TEAMS.append(team)
-    return team.memberships[0]
+    return team, team.memberships[0]
 
 
-KEY_DICT_PATHS = [
-    pytest.param(lambda key: Shift(id=1, membership=key).membership, id="init"),
-    pytest.param(set_membership, id="setattr"),
+VALIDATED_KEY_DICT_PATHS = [
     pytest.param(
-        lambda key: Shift(id=1).update_from_dict({"membership": key}).membership,
-        id="update_from_dict",
+        lambda key: (shift := Shift(id=1, membership=key), shift.membership),
+        id="init",
     ),
     pytest.param(
-        lambda key: Shift.model_validate({"id": 1, "membership": key}).membership,
+        lambda key: (
+            shift := Shift.model_validate({"id": 1, "membership": key}),
+            shift.membership,
+        ),
         id="model_validate",
     ),
     pytest.param(list_membership, id="reverse_list"),
 ]
 
+ASSIGNED_KEY_DICT_PATHS = [
+    pytest.param(set_membership, id="setattr"),
+    pytest.param(update_membership, id="update_from_dict"),
+]
+
+KEY_DICT_PATHS = VALIDATED_KEY_DICT_PATHS + ASSIGNED_KEY_DICT_PATHS
+
 
 @pytest.mark.parametrize("key", MEMBERSHIP_KEY_DICTS)
 @pytest.mark.parametrize("path", KEY_DICT_PATHS)
 def test_key_dict_takes_the_key(key: Any, path: Any) -> None:
-    membership = path(key)
+    _, membership = path(key)
 
     assert membership.__pk_only__
     assert membership.pk == MEMBERSHIP_KEY
@@ -530,6 +546,69 @@ def test_key_dict_takes_the_key(key: Any, path: Any) -> None:
 def test_key_dict_with_a_wrong_key_raises(key: Any, path: Any) -> None:
     with pytest.raises(QueryDefinitionError, match="give one value per column"):
         path(key)
+
+
+@pytest.mark.parametrize("path", KEY_DICT_PATHS)
+def test_key_dict_with_a_mismatched_shared_column_names_the_column(path: Any) -> None:
+    with pytest.raises(QueryDefinitionError, match="column tenant_id gets 1 and 2"):
+        path({"tenant_id": 1, "member": (2, "alice"), "team": 2})
+
+
+@pytest.mark.parametrize("key", SINGLE_VALUE_MEMBERSHIP_KEY_DICTS)
+@pytest.mark.parametrize("path", VALIDATED_KEY_DICT_PATHS)
+def test_validated_key_dict_with_a_single_value_for_several_columns_is_invalid(
+    key: Any, path: Any
+) -> None:
+    with pytest.raises(pydantic.ValidationError, match="member"):
+        path(key)
+
+
+@pytest.mark.parametrize("key", SINGLE_VALUE_MEMBERSHIP_KEY_DICTS)
+@pytest.mark.parametrize("path", ASSIGNED_KEY_DICT_PATHS)
+def test_assigned_key_dict_with_a_single_value_for_several_columns_raises(
+    key: Any, path: Any
+) -> None:
+    with pytest.raises(QueryDefinitionError, match="give one value per column"):
+        path(key)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param({"tenant_id": "abc", "member": (1, "alice"), "team": 2}, id="str"),
+        pytest.param(
+            {"tenant_id": 1, "member": (1, "alice"), "team": (2, 3)}, id="team"
+        ),
+    ],
+)
+@pytest.mark.parametrize("path", VALIDATED_KEY_DICT_PATHS)
+def test_key_dict_with_a_value_of_the_wrong_type_is_invalid(
+    key: Any, path: Any
+) -> None:
+    with pytest.raises(pydantic.ValidationError):
+        path(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param(
+            lambda key: Shift.objects.filter(membership=key).all(), id="filter"
+        ),
+        pytest.param(lambda key: Membership.objects.get(pk=key), id="get"),
+    ],
+)
+@pytest.mark.parametrize("key", SINGLE_VALUE_MEMBERSHIP_KEY_DICTS)
+async def test_filter_with_a_single_value_for_several_columns_raises(
+    key: Any, query: Any
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_rows()
+
+            with pytest.raises(QueryDefinitionError, match="give one value per column"):
+                await query(key)
 
 
 def test_validate_json_key_dict_with_a_mismatched_shared_column_raises() -> None:
@@ -600,3 +679,34 @@ def test_key_dict_of_a_key_without_shared_columns_takes_the_key() -> None:
 
     assert seat_use.seat is not None
     assert seat_use.seat.pk == (1, "alice", 2)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param({"member": "a", "team": 2}, id="str"),
+        pytest.param({"member": "ab", "team": 2}, id="str_of_parts"),
+    ],
+)
+def test_key_dict_of_a_key_without_shared_columns_with_a_single_value_is_invalid(
+    key: Any,
+) -> None:
+    with pytest.raises(pydantic.ValidationError, match="member"):
+        SeatUse(id=1, seat=key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param({"member": "a", "team": 2}, id="str"),
+        pytest.param({"member": "ab", "team": 2}, id="str_of_parts"),
+    ],
+)
+async def test_filter_on_a_key_without_shared_columns_with_a_single_value_raises(
+    key: Any,
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            with pytest.raises(QueryDefinitionError, match="give one value per column"):
+                await SeatUse.objects.filter(seat=key).all()

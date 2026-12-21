@@ -779,9 +779,10 @@ class CompositeKey(PrimaryKey):
         if isinstance(value, self.owner):
             return self.column_parts(data=value)
         if isinstance(value, dict) and set(value) == set(self.fields):
+            model_fields = self.owner.ormar_config.model_fields
             for field, part in value.items():
-                if isinstance(part, (tuple, list)) and len(part) != len(
-                    self.owner.ormar_config.model_fields[field].column_aliases()
+                if not self.fits_columns(
+                    part=part, size=len(model_fields[field].column_aliases())
                 ):
                     raise self.mismatch_error(value=value)
             for column, readers in self.layout().shared_column_readers:
@@ -790,8 +791,13 @@ class CompositeKey(PrimaryKey):
                     for part in (read(value) for read in readers)
                     if part is not None
                 ]
-                if any(part != given[0] for part in given[1:]):
-                    raise self.mismatch_error(value=value)
+                differing = [part for part in given[1:] if part != given[0]]
+                if differing:
+                    raise QueryDefinitionError(
+                        f"{self.owner.__name__} primary key column {column} gets "
+                        f"{given[0]!r} and {differing[0]!r} in {value!r}; give one "
+                        "value per column"
+                    )
             return self.column_parts(data=value)
         layout = self.layout()
         if isinstance(value, (tuple, list)) and len(value) == len(layout.column_fields):
@@ -803,6 +809,35 @@ class CompositeKey(PrimaryKey):
                 for field, part in zip(layout.column_fields, value)
             )
         raise self.mismatch_error(value=value)
+
+    @staticmethod
+    def fits_columns(part: Any, size: int) -> bool:
+        """
+        Tells if the value given for a key field in a dict of the key fields
+        can fill the field's columns: a field of several columns (a foreign
+        key to a composite key) takes a tuple/list of as many values, a dict
+        or a model, never a single value, which would be read character by
+        character. A field of one column takes any value here; its type is
+        checked later.
+
+        Example::
+
+            CompositeKey.fits_columns(part=(1, "alice"), size=2)  # True
+            CompositeKey.fits_columns(part={"login": "alice"}, size=2)  # True
+            CompositeKey.fits_columns(part=(1,), size=2)  # False
+            CompositeKey.fits_columns(part="1a", size=2)  # False
+            CompositeKey.fits_columns(part="1a", size=1)  # True
+
+        :param part: value given for the key field
+        :type part: Any
+        :param size: number of columns of the key field
+        :type size: int
+        :return: whether the value can fill the columns
+        :rtype: bool
+        """
+        if size == 1 or part is None or isinstance(part, (dict, BaseModel)):
+            return True
+        return isinstance(part, (tuple, list)) and len(part) == size
 
     def column_python_value(self, column: str, value: Any) -> Any:
         """

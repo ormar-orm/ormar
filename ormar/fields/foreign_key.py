@@ -38,6 +38,7 @@ from ormar.fields.relation_kind import FOREIGN_KEY_KINDS, RelationKind
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel, OrmarConfig, T
+    from ormar.models.primary_key import CompositeKey
 
 
 class FkParams(NamedTuple):
@@ -1062,13 +1063,13 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :rtype: Model
         """
         if self.is_key_only_dict(value=value):
-            self.check_key_dict(value=value)
             value = self.with_relation_keys(value=value)
             # the through values ride on the related model to its link
             holds_through = (
                 self.is_multi and value.get(self.through.get_name()) is not None
             )
             if to_register or holds_through:
+                self.check_key_dict(value=value)
                 model = cast(
                     "Model",
                     self.to._internal_construct(_pk_only=True, _excluded=None, **value),
@@ -1077,7 +1078,10 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
                     self.register_relation(model=model, child=child)
                 if holds_through:
                     return model
-            return self.to_key_only(**value)
+            # validated first, so a value of the wrong type is a ValidationError
+            key_only_model = self.to_key_only(**value)
+            self.check_key_dict(value=value)
+            return key_only_model
         model = self.to(**self.with_required_back_reference(value=value, parent=child))
         if to_register:
             self.register_relation(model=model, child=child)
@@ -1085,11 +1089,14 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
     def check_key_dict(self, value: dict) -> None:
         """
-        Checks a dict holding only the key of the related model like the key
-        tuple is checked, so a column several key fields share gets one value
-        and a foreign key part gives one value per column. Only a key of
-        several fields with a foreign key of several columns or a shared column
-        is checked; for other keys the dict needs no check here.
+        Checks a dict holding only the key of the related model like a key
+        value is checked in ``get()`` and ``filter()``: a column several key
+        fields share gets one value and a foreign key part stored in several
+        columns gives a tuple/list of one value per column, a dict or a model.
+        Only a key of several fields with a foreign key of several columns or
+        a shared column is checked. When the dict is validated (model init,
+        ``model_validate()``) the check runs after the validation, so a value
+        of the wrong type is still reported as a pydantic ``ValidationError``.
 
         Example::
 
@@ -1102,11 +1109,14 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             field.check_key_dict(
                 value={"tenant_id": 1, "member": (2, "alice"), "team": 2}
             )
-            # QueryDefinitionError: Membership primary key has fields
-            # ('tenant_id', 'member', 'team') ..., give one value per column
+            # QueryDefinitionError: Membership primary key column tenant_id
+            # gets 1 and 2 in {...}; give one value per column
             field.check_key_dict(
                 value={"tenant_id": 1, "member": (1,), "team": 2}
             )  # QueryDefinitionError, too
+            field.check_key_dict(
+                value={"tenant_id": 1, "member": "alice", "team": 2}
+            )  # QueryDefinitionError, a single value for two columns
 
         :param value: dict holding only the key of the related model
         :type value: dict
@@ -1118,7 +1128,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             and not key.layout().simple
             and self.target_field_set() == frozenset(key.fields)
         ):
-            key.flat_parts(value={field: value[field] for field in key.fields})
+            cast("CompositeKey", key).split_value(
+                value={field: value[field] for field in key.fields}
+            )
 
     def with_relation_keys(self, value: dict) -> dict:
         """
