@@ -44,13 +44,17 @@ def server_dialect(
     """
     MySQL dialect that knows its server version, as it does once connected.
 
-    SQLAlchemy brackets a function server default only when the server supports
-    it (MySQL 8.0.13+, MariaDB 10.2.1+), so the DDL depends on the version.
+    SQLAlchemy 2.0 brackets a function server default only when it knows the
+    server supports it (MySQL 8.0.13+, MariaDB 10.2.1+); an unconnected dialect
+    has no version and leaves the brackets out. SQLAlchemy 2.1 always brackets
+    it, so with a version set the DDL is the same on both.
 
     Example::
 
-        server_dialect(server_version_info=(8, 0, 46)).server_version_info
-        # -> (8, 0, 46)
+        column_ddl(dialect=server_dialect(server_version_info=(8, 0, 46)))
+        # -> "... created DATETIME(6) DEFAULT (now()) ..."
+        column_ddl(dialect=mysql.dialect())
+        # -> "... created DATETIME(6) DEFAULT now() ..." on SQLAlchemy 2.0
 
     :param server_version_info: version of the database server
     :type server_version_info: tuple[int, ...]
