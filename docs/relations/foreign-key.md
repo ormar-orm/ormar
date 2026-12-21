@@ -466,6 +466,42 @@ Foreign keys in the primary key are not nullable. A foreign key stored in severa
 columns can be part of the key too (see
 [link tables keyed by foreign keys to several columns](#link-tables-keyed-by-foreign-keys-to-several-columns)).
 
+A primary key can't hold itself. A foreign key to the model itself in its primary key, or
+primary keys of two models referencing each other, raise `ModelDefinitionError`: the key
+would take its own columns. A foreign key to the model itself with `to_field=` a unique field
+can be part of the key, as it references a plain column:
+
+```python
+class Folder(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="folders")
+
+    parent: "Folder" = ormar.ForeignKey(ForwardRef("Folder"), primary_key=True)
+    name: str = ormar.String(max_length=10, primary_key=True)
+
+
+Folder.update_forward_refs()
+# ModelDefinitionError: The primary key of Folder holds itself through
+# Folder.parent -> Folder. ...
+
+class Folder(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="folders")
+
+    parent: "Folder" = ormar.ForeignKey(
+        ForwardRef("Folder"), primary_key=True, to_field="code"
+    )
+    name: str = ormar.String(max_length=10, primary_key=True)
+    code: str = ormar.String(max_length=10, unique=True)
+
+
+Folder.update_forward_refs()
+# PRIMARY KEY (parent, name), parent REFERENCES folders (code): names unique per parent
+```
+
+Such a key has no root: the first row references itself (`Folder(parent="r", name="root", code="r")`), which MySQL refuses with a foreign key error.
+
+A foreign key to a model whose primary key is a foreign key not resolved yet raises
+`ModelDefinitionError` too: call `update_forward_refs()` of that model first.
+
 ## Foreign keys to several columns
 
 A foreign key to a model with a composite primary key, or to a set of columns that is
