@@ -836,6 +836,10 @@ class Model(ModelRow):
 
         Own fields excluded with ``exclude`` are set to None, except the ones
         with nullable=False, which keep their current (also unsaved) values.
+        The model and its related models are marked as saved; when such a
+        field kept its value the model keeps the save status it had.
+        Related models are attached as the query loaded them, so their excluded
+        fields read None.
 
         To not get stuck in an infinite loop as related models also keep a relation
         to parent model visited models set is kept.
@@ -844,6 +848,23 @@ class Model(ModelRow):
         follow them inside. So Model A -> Model B -> Model C -> Model A -> Model X
         will load second Model A but will never follow into Model X.
         Nested relations of those kind need to be loaded manually.
+
+        Example::
+
+            album = await Album.objects.get(name="Rock")
+            album.tracks  # [], not loaded
+            await album.load_all()
+            album.tracks  # [Track(id=1, title="a", length=180, album=album)]
+
+            await album.load_all(exclude=["year", "tracks__length"])
+            album.year, album.tracks[0].length  # (None, None)
+
+            # rank: int = ormar.Integer(default=0), NOT NULL
+            album.rank = 5  # not saved
+            await album.load_all(exclude="rank")
+            album.rank, album.saved  # (5, False), kept and still unsaved
+            await album.load_all()
+            album.rank, album.saved  # (0, True)
 
         :param max_depth: number of relations to follow at most with
             follow=True, forward foreign keys ``DEFAULT_FOLLOW_DEPTH`` (5) deep by
@@ -877,21 +898,41 @@ class Model(ModelRow):
             queryset = queryset.order_by(order_by)
         instance = await queryset.select_related(relations).get(pk=self.persisted_key)
         self._orm.clear()
-        # excluded own fields hold None without validation, a not nullable one
-        # keeps its current value instead of failing validation on the copy
-        excluded_not_null_fields = (
-            {
+        related_names = self.extract_related_names()
+        skipped_fields = set(related_names)
+        if exclude:
+            # excluded own fields hold None without validation, a not nullable
+            # one keeps its current value instead of failing validation
+            skipped_fields.update(
                 field_name
                 for field_name, field in self.ormar_config.model_fields.items()
                 if not field.is_relation
                 and not field.nullable
                 and field_name not in instance.model_fields_set
-            }
-            if exclude
-            else None
-        )
-        self.update_from_dict(instance.model_dump(exclude=excluded_not_null_fields))
+            )
+        kept_own_fields = skipped_fields - related_names
+        was_saved = self.saved
+        self.update_from_dict(instance.model_dump(exclude=skipped_fields))
+        # related models are moved over as loaded, a dump would validate their
+        # excluded fields again; only their side is unlinked from the copy
+        for related_name in related_names:
+            related = getattr(instance, related_name)
+            models = list(related) if isinstance(related, list) else [related]
+            back_name = self.ormar_config.model_fields[related_name].get_related_name()
+            statuses = [(model, model.saved) for model in models if model is not None]
+            for model, _ in statuses:
+                model._orm.remove(name=back_name, child=instance)
+            setattr(
+                self, related_name, models if isinstance(related, list) else related
+            )
+            # the rows hold this model's key already: moving the loaded models
+            # over from the copy changes no foreign key, so they keep their status
+            for model, saved in statuses:
+                model.set_save_status(saved)
         # loaded: the lists assigned from the database are no edits by hand
         self._orm.forget_hand_edits()
+        # as loaded, unless an excluded field kept a value of its own: then the
+        # model keeps the status it had
+        self.set_save_status(was_saved or not kept_own_fields)
         self._reset_change_tracking()
         return self

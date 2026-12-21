@@ -73,6 +73,7 @@ from tests.model_zoo import (
 from tests.relation_invariants import (
     Edge,
     RelationReport,
+    RowKey,
     check_relations,
     foreign_key_values,
     forward_keys,
@@ -1955,6 +1956,36 @@ async def load(world: World, model_name: str, pk: Any) -> list[ormar.Model]:
     return []
 
 
+def load_all_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(instance,)`` for every held instance of a model in ``LOADS``
+    :rtype: list[tuple]
+    """
+    return [
+        (model,)
+        for model_cls in LOADS
+        for model in world.instances(model_cls=model_cls)
+    ]
+
+
+async def load_all(world: World, model: ormar.Model) -> list[ormar.Model]:
+    """
+    Reload a held instance in place with its relations.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model: held instance
+    :type model: ormar.Model
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    await model.load_all(order_by=LOADS[type(model)][1])
+    world.hold(models=[model])
+    return []
+
+
 @dataclass(frozen=True)
 class Op:
     """
@@ -2002,6 +2033,13 @@ CLEAR_SKIPS_TWINS = (
     " or by another twin is judged by its foreign key in memory, not by its row"
 )
 """Reason of ``clear()``, which unlinks only the instances the list holds."""
+LOAD_ALL_KEEPS_OLD_CHILDREN = (
+    "load_all() clears only the side of the reloaded instance (Relation.clear()),"
+    " so children it held before that the database does not link to it keep"
+    " pointing at it while its list no longer holds them, as on 0.31"
+)
+"""Reason of ``load_all()``, whose old children stay one-sided."""
+
 DELETES_ROWS = (
     "the world keeps the deleted rows, so later steps write to rows that are"
     " gone or delete parents of other rows"
@@ -2215,6 +2253,13 @@ OPS = (
         run=save_related,
         worlds=(DATABASE,),
         disabled=TWIN_LINKS,
+    ),
+    Op(
+        name="load_all",
+        candidates=load_all_candidates,
+        run=load_all,
+        worlds=(DATABASE,),
+        disabled=LOAD_ALL_KEEPS_OLD_CHILDREN,
     ),
 )
 """Every operation; ``disabled`` ones run when named in ``ORMAR_INVARIANT_OPS``."""
@@ -3195,4 +3240,32 @@ async def test_pop_dropping_the_kept_link_is_reported(
             list_name=list_name,
             mutation_name="pop_unlinking",
             extra=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_load_all_leaves_old_children_pointing_at_the_owner() -> None:
+    """The reason ``load_all`` is disabled, see ``LOAD_ALL_KEEPS_OLD_CHILDREN``."""
+    async with zoo_config.database:
+        await clear_tables()
+        world = await new_world(kind=DATABASE, seed=0)
+        album, track = world.resolve(
+            value=(
+                Ref(model_name="Album", pk=1, twin=0),
+                Ref(model_name="Track", pk=1, twin=0),
+            )
+        )
+        track.album = album
+        op = OPS_BY_NAME["load_all"]
+        assert (album,) in op.candidates(world)
+        assert await op.run(world, album) == []
+        report = check_relations(models=world.held, exempt_edges=world.exempt_edges())
+        assert (
+            Edge(
+                source=RowKey(model_name="Track", pk=1),
+                field_name="album",
+                back_name="tracks",
+                target=RowKey(model_name="Album", pk=1),
+            )
+            in report.one_sided_edges
         )
