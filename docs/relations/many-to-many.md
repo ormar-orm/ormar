@@ -45,6 +45,8 @@ class Post(ormar.Model):
 post = await Post.objects.create(title="Hello, M2M")
 news = await Category.objects.create(name="News")
 await post.categories.add(news)
+# a saved category can also be given by its key or a dict holding it
+# await post.categories.add(news.id) or await post.categories.add({"id": news.id})
     
 # now you can query and access from both sides:
 post_check = Post.objects.select_related("categories").get()

@@ -8,6 +8,7 @@ from typing import (
     Iterable,
     Optional,
     TypeVar,
+    Union,
     cast,
 )
 from weakref import ProxyTypes
@@ -684,6 +685,43 @@ class RelationProxy(Generic[T], list[T]):
             and referent(value=list.__getitem__(self, position)) is model
         ) or self._find_by_identity(item=model) is not None
 
+    def _related_model(self, item: Any) -> "T":
+        """
+        Turns the child given to ``add()`` or ``remove()`` into the child model:
+        a model as it is, a key or a dict holding only the key into the child
+        the list lists under that key, or else into the model built from it
+        (see ``ForeignKeyField.related_model_of``), as a dict with more fields
+        is.
+
+        Example::
+
+            # post.tags lists news (Tag id=1)
+            post.tags._related_model(item={"id": 1})  # news itself
+            post.tags._related_model(item=2)  # key-only Tag(id=2)
+            post.tags._related_model(item={"id": 1, "name": "x"})  # Tag(id=1, name="x")
+            post.tags._related_model(item=news)  # news
+
+        :param item: child model, dict, key or composite key tuple
+        :type item: Any
+        :raises RelationshipInstanceError: for a model of another class or a key
+            of another type
+        :return: the child model
+        :rtype: Model
+        """
+        field = cast(
+            "ForeignKeyField", self._owner.ormar_config.model_fields[self.field_name]
+        )
+        owner = cast("Model", referent(value=self._owner))
+        model = cast("T", field.related_model_of(value=item, parent=owner))
+        if model is item or not model.__pk_only__:
+            return model
+        position = self.position_of(item=model)
+        # a position past the end is left by an edit bypassing the list
+        if position is None or position >= list.__len__(self):
+            return model
+        listed = referent(value=list.__getitem__(self, position))
+        return model if listed is None else cast("T", listed)
+
     def _child_field(self) -> "ForeignKeyField":
         """
         Returns the field on the children's side of the relation.
@@ -1345,7 +1383,7 @@ class RelationProxy(Generic[T], list[T]):
         return queryset
 
     async def remove(  # type: ignore
-        self, item: "T", keep_reversed: bool = True
+        self, item: Union["T", dict[str, Any], Any], keep_reversed: bool = True
     ) -> None:
         """
         Removes the related from relation with parent.
@@ -1371,15 +1409,21 @@ class RelationProxy(Generic[T], list[T]):
             await album.tracks.remove(item=track)  # unlinked in the database now
 
             await post.tags.remove(item=news)  # the through row is deleted
+            await post.tags.remove(item={"id": 2})  # by the key, as a dict
+            await post.tags.remove(item=3)  # or as the key itself
 
-        :param item: child to remove from relation
-        :type item: Model
+        :param item: child to remove from relation: a model, a dict, its key or
+            a composite key tuple
+        :type item: Union[Model, dict[str, Any], Any]
         :param keep_reversed: flag if the reversed model should be kept or deleted too
         :type keep_reversed: bool
         :raises NoMatch: when the relation does not list ``item``
         :raises ModelPersistenceError: when ``item`` would be kept with its
             required foreign key set to None, before anything changes
+        :raises RelationshipInstanceError: for a model of another class or a key
+            of another type, before anything changes
         """
+        item = self._related_model(item=item)
         self._verify_writable(item=item)
         removed_by_hand = item not in self
         if removed_by_hand and not self._is_removed_by_hand(item=item):
@@ -1957,7 +2001,7 @@ class RelationProxy(Generic[T], list[T]):
             pk=pk, **{self.related_field_name: referent(value=self._owner)}
         )
 
-    async def add(self, item: "T", **kwargs: Any) -> None:
+    async def add(self, item: Union["T", dict[str, Any], Any], **kwargs: Any) -> None:
         """
         Adds child model to relation.
 
@@ -1965,12 +2009,26 @@ class RelationProxy(Generic[T], list[T]):
         adding an already linked child updates the existing through instance.
         For reverse ForeignKey relations child is inserted if it does not exist
         in the database yet (also when its pk is already set), otherwise updated.
+        The child may be given by its key or a dict, as when the relation is
+        assigned; the relation signals get the model built from it.
+
+        Example::
+
+            await post.tags.add(item=news)  # the through row is written
+            await post.tags.add(item={"id": 2}, pinned=True)  # key-only Tag(id=2)
+            await album.tracks.add(item=5)  # only the album column of track 5
+            await plan.tenants.add(item=(1, "a"))  # a composite key
+            await post.tags.add(item=album)  # raises RelationshipInstanceError
 
         :param kwargs: dict of additional keyword arguments for through instance
         :type kwargs: Any
-        :param item: child to add to relation
-        :type item: Model
+        :param item: child to add to relation: a model, a dict, its key or a
+            composite key tuple
+        :type item: Union[Model, dict[str, Any], Any]
+        :raises RelationshipInstanceError: for a model of another class or a key
+            of another type, before anything changes
         """
+        item = self._related_model(item=item)
         self._verify_writable(item=item)
         await self._owner.signals.pre_relation_add.send(
             sender=self._owner.__class__,

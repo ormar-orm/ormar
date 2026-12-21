@@ -1352,6 +1352,50 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             self.register_relation(model=model, child=child)
         return model
 
+    def related_model_of(self, value: Any, parent: "Model") -> "Model":
+        """
+        Turns one value given for the relation into the related model without
+        registering it, as the relation helpers ``add()`` and ``remove()`` take
+        it: a model of the related class as it is, a dict as the related model
+        built from it (a dict holding only the key gives a key-only model), and
+        a key, a composite key tuple or the key-only model of the field as the
+        key-only model. The through model values a dict may hold are not kept.
+
+        Example::
+
+            categories = Post.ormar_config.model_fields["categories"]
+            categories.related_model_of(value={"id": 1}, parent=post)
+            # key-only Category(id=1)
+            categories.related_model_of(value={"id": 1, "name": "a"}, parent=post)
+            # Category(id=1, name="a")
+            categories.related_model_of(value=1, parent=post)  # key-only Category(id=1)
+            categories.related_model_of(value=album, parent=post)
+            # raises RelationshipInstanceError
+
+        :param value: model, dict, key or key-only model of the related model
+        :type value: Any
+        :param parent: model holding the relation
+        :type parent: Model
+        :raises RelationshipInstanceError: for a model of another class or a key
+            of another type
+        :return: the related model
+        :rtype: Model
+        """
+        if isinstance(value, self.to):
+            return value
+        if isinstance(value, ormar.Model):
+            raise RelationshipInstanceError(
+                f"Relationship error - {parent.get_name()}.{self.name} relates "
+                f"{self.to.__name__} models, got {value.__class__.__name__}."
+            )
+        if isinstance(value, dict):
+            value = self._construct_model_from_dict(
+                value=value, child=parent, to_register=False
+            )
+            if isinstance(value, self.to):
+                return value
+        return self.construct_key_only_model(value=value)
+
     def construct_key_only_model(self, value: Any) -> "Model":
         """
         Takes a key value and creates an instance of the related model with

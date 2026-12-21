@@ -186,6 +186,14 @@ assert course.department == department
 assert department.courses[0] == course 
 ```
 
+A child that is already saved can be given by its key or a dict holding it, without loading it first:
+
+```python
+await department.courses.add(2)  # the course with id 2
+await department.courses.add({"id": 3})
+await department.courses.remove(2)
+```
+
 !!!warning
     If you want to add child model on related model the primary key value for parent model **has to exist in database**.
     
