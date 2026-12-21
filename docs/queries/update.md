@@ -309,6 +309,10 @@ await Album.objects.bulk_update([track.album])
 # UPDATE albums SET name=:new_name WHERE albums.id = :new_id
 ```
 
+A model loaded with `fields()` or `exclude_fields()` writes only the columns it was
+loaded with and the ones assigned since. Naming any other column in `columns` raises
+`ModelPersistenceError`.
+
 ```python hl_lines="8"
 # continuing the example from bulk_create
 # update objects

@@ -79,6 +79,38 @@ class ExcludableMixin(RelationMixin):
         return pairs
 
     @classmethod
+    def columns_stored_only_by(cls, field_names: frozenset[str]) -> frozenset[str]:
+        """
+        Returns the columns of the model's table that no other field than the
+        given ones stores, e.g. the columns of fields a model was loaded
+        without, which writes skip. A column also stored by another field
+        is not returned, as writes still need it for that field.
+
+        Example::
+
+            Track.columns_stored_only_by(field_names=frozenset({"title"}))
+            # frozenset({"title"})
+            Track.columns_stored_only_by(field_names=frozenset())
+            # frozenset()
+
+        :param field_names: names of fields
+        :type field_names: frozenset[str]
+        :return: names of the columns only those fields store
+        :rtype: frozenset[str]
+        """
+        if not field_names:
+            return field_names
+        pairs = cls._get_table_column_pairs(cast(type["Model"], cls))
+        stored_by_others = {
+            column for column, field_name in pairs if field_name not in field_names
+        }
+        return frozenset(
+            column
+            for column, field_name in pairs
+            if field_name in field_names and column not in stored_by_others
+        )
+
+    @classmethod
     def own_table_columns(
         cls,
         model: Union[type["Model"], type["ModelRow"]],

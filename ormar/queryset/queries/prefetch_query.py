@@ -437,14 +437,18 @@ class LoadNode(Node):
         also include the through model - hence full rows are unique, but related
         models without through models can be not unique).
         """
-        fields_to_exclude = self.relation_field.to.get_names_to_exclude(
-            excludable=self.excludable, alias=self.exclude_prefix
-        )
         # ``self.table_prefix`` and ``self.exclude_prefix`` can differ, so the
         # plan is built from the sub-query excludable and only amortizes the
-        # column mapping work — exclude set is reused from above.
+        # column mapping work; the rows hold the related model only, so the
+        # fields excluded for it and the ones the plan does not read are not
+        # loaded.
         row_plan = self.relation_field.to.build_row_extraction_plan(
             self.table_prefix, self.query_excludable
+        )
+        fields_to_exclude = row_plan.not_read_field_names.union(
+            self.relation_field.to.get_names_to_exclude(
+                excludable=self.excludable, alias=self.exclude_prefix
+            )
         )
         parsed_rows: dict[tuple, "Model"] = {}
         for row in self.rows:

@@ -70,6 +70,9 @@ from ormar.relations.relation_manager import RelationsManager
 from ormar.relations.utils import is_dead_proxy
 from ormar.warnings import OrmarDeprecatedSince020
 
+# shared empty set of unloaded fields of models read with all their columns
+NO_FIELDS: frozenset[str] = frozenset()
+
 # pydantic model config keys that make validation change a value the column
 # type already converted, so rows of such models must go through ``__init__``
 VALUE_CHANGING_CONFIG = (
@@ -147,6 +150,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         "__pydantic_fields_set__",
         "__setattr_fields__",
         "__json_snapshot__",
+        "__ormar_unloaded__",
     )
 
     if TYPE_CHECKING:  # pragma no cover
@@ -154,6 +158,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         __cached_hash__: Optional[int]
         __setattr_fields__: set[str]
         __json_snapshot__: Optional[builtins.dict[str, Any]]
+        __ormar_unloaded__: frozenset[str]
         _orm: RelationsManager
         _orm_id: int
         _orm_saved: bool
@@ -407,7 +412,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
     @classmethod
     def _construct_from_row(
-        cls, excluded: AbstractSet[str], values: dict[str, Any]
+        cls, excluded: frozenset[str], values: dict[str, Any]
     ) -> typing_extensions.Self:
         """
         Build an instance straight from database row values, which the column
@@ -427,15 +432,24 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         does after validation. An empty reverse relation becomes ``[]``.
         A through model of a many-to-many relation (in rows loaded through
         that relation, e.g. ``post.tags.all()``) is not a pydantic field: it
-        is registered as a relation only, like ``__init__`` does::
+        is registered as a relation only, like ``__init__`` does.
+
+        Example::
 
             book = Book._construct_from_row(
                 excluded=frozenset(), values={"id": 1, "title": "t", "author": 2}
             )
             book.author  # -> pk-only Author(id=2), with book in author.books
 
-        :param excluded: field names excluded from the query
-        :type excluded: AbstractSet[str]
+            album = Album._construct_from_row(
+                excluded=frozenset({"year"}), values={"id": 1, "name": "Rock"}
+            )
+            album  # Album(id=1, name="Rock", year=None)
+            album._unloaded_fields()  # frozenset({"year"})
+
+        :param excluded: field names the query did not read, the model
+            remembers them as unloaded (see ``_unloaded_fields``)
+        :type excluded: frozenset[str]
         :param values: field values of the row, used as the instance's
             ``__dict__`` when it holds every field in field order; relation
             values are replaced with their expanded models
@@ -479,13 +493,15 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             relation_fields[name].expand_relationship(
                 value=model, child=instance, to_register=True
             )
+        if excluded:
+            object.__setattr__(instance, "__ormar_unloaded__", excluded)
         if cls._json_fields and cls.ormar_config.partial_updates:
             instance._snapshot_json_fields()
         return instance
 
     @classmethod
     def _construct_with_excluded(
-        cls, excluded: AbstractSet[str], **kwargs: Any
+        cls, excluded: frozenset[str], **kwargs: Any
     ) -> typing_extensions.Self:
         """
         Constructs model instance and nullifies excluded fields post-construction.
@@ -497,8 +513,17 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         again. JSON fields with an overwritten pydantic type or encryption still
         go through validation.
 
-        :param excluded: collection of field names to nullify after construction
-        :type excluded: AbstractSet[str]
+        Example::
+
+            album = Album._construct_with_excluded(
+                excluded=frozenset({"year"}), id=1, name="Rock", year=1990
+            )
+            album  # Album(id=1, name="Rock", year=None)
+            album._unloaded_fields()  # frozenset({"year"})
+
+        :param excluded: field names the query did not read, nullified after
+            construction and remembered as unloaded (see ``_unloaded_fields``)
+        :type excluded: frozenset[str]
         :param kwargs: field values for the model
         :type kwargs: Any
         :return: constructed model instance
@@ -511,8 +536,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             kwargs[name] = None
         instance = cls(**kwargs)
         instance.__dict__.update(loaded_json)
-        for field_to_nullify in excluded:
-            instance.__dict__[field_to_nullify] = None
+        if excluded:
+            for field_to_nullify in excluded:
+                instance.__dict__[field_to_nullify] = None
+            object.__setattr__(instance, "__ormar_unloaded__", excluded)
         if cls._json_fields and cls.ormar_config.partial_updates:
             instance._snapshot_json_fields()
         return instance
@@ -664,6 +691,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         state["__dict__"].update(**self_dict)
         state["__ormar_persisted__"] = (self._orm_persisted, self._orm_persisted_key)
         state["__ormar_pk_only__"] = self.__pk_only__
+        state["__ormar_unloaded__"] = self._unloaded_fields()
         return state
 
     def __setstate__(self, state: dict[Any, Any]) -> None:
@@ -680,14 +708,19 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         state["__dict__"] = basic_state
         persisted, persisted_key = state.pop("__ormar_persisted__", (False, None))
         pk_only = state.pop("__ormar_pk_only__", False)
+        unloaded = state.pop("__ormar_unloaded__", NO_FIELDS)
         super().__setstate__(state)
         self._initialize_internal_attributes()
         object.__setattr__(self, "__pk_only__", pk_only)
+        object.__setattr__(self, "__ormar_unloaded__", unloaded)
         self._restore_persisted_state(persisted=persisted, persisted_key=persisted_key)
         for name, value in relations.items():
             setattr(self, name, value)
         # restored as loaded: the lists assigned back are no edits by hand
         self._orm.forget_hand_edits()
+        if unloaded:
+            # restoring a foreign key the model was loaded without is no assignment
+            self.__setattr_fields__.difference_update(unloaded)
 
     def _restore_persisted_state(self, persisted: bool, persisted_key: Any) -> None:
         """
@@ -849,6 +882,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         )
         object.__setattr__(copied, "__pk_only__", self.__pk_only__)
         object.__setattr__(copied, "__ormar_excludable__", self.__ormar_excludable__)
+        object.__setattr__(copied, "__ormar_unloaded__", self.__ormar_unloaded__)
         self._orm.copy_to(target=copied._orm, copy_value=copy_value)
 
     def _update_relation_cache(self, prev_hash: int, new_hash: int) -> None:
@@ -933,10 +967,70 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         """
         Marks the model as in sync with its database row: forgets the fields
         assigned since the last load or save and snapshots json fields again.
+        Fields the model was loaded without stop being unloaded once assigned,
+        their value is now the one in the row. Called after ``update()``,
+        ``bulk_update()`` and other writes of the row.
+
+        Example::
+
+            album = await Album.objects.fields(["id", "name"]).get(id=1)
+            album.year = 2000
+            album.__setattr_fields__  # {"year"}
+            album._reset_change_tracking()
+            album.__setattr_fields__  # set()
+            album._unloaded_fields()  # frozenset(), year is now in sync
+
+        :return: None
+        :rtype: None
         """
+        if self.__ormar_unloaded__:
+            object.__setattr__(self, "__ormar_unloaded__", self._unloaded_fields())
         self.__setattr_fields__.clear()
         if self._json_fields and self.ormar_config.partial_updates:
             self._snapshot_json_fields()
+
+    def _unloaded_fields(self) -> frozenset[str]:
+        """
+        Returns the fields the query that built the model did not read
+        (``fields()``, ``exclude_fields()``) and that were not assigned since:
+        they hold ``None`` instead of the row's value, so writes skip them.
+
+        Example::
+
+            album = await Album.objects.fields(["id", "name"]).get(id=1)
+            album._unloaded_fields()  # frozenset({"year"})
+            album.year = 2000
+            album._unloaded_fields()  # frozenset()
+
+        :return: names of unloaded fields
+        :rtype: frozenset[str]
+        """
+        unloaded = self.__ormar_unloaded__
+        if not unloaded or not self.__setattr_fields__:
+            return unloaded
+        return unloaded - self.__setattr_fields__
+
+    def _mark_loaded(self, name: str) -> None:
+        """
+        Marks a field the model was loaded without as holding a set value,
+        e.g. a foreign key set from the other side of the relation
+        (``author.books = [book]``), so writes do not skip it.
+
+        Example::
+
+            track = await Track.objects.fields(["id", "title"]).get(id=1)
+            track._unloaded_fields()  # frozenset({"album"})
+            track._mark_loaded(name="album")
+            track._unloaded_fields()  # frozenset()
+
+        :param name: name of the field
+        :type name: str
+        :return: None
+        :rtype: None
+        """
+        unloaded = self.__ormar_unloaded__
+        if name in unloaded:
+            object.__setattr__(self, "__ormar_unloaded__", unloaded - {name})
 
     def _changed_fields(self) -> set[str]:
         """
@@ -1121,6 +1215,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(self, "__cached_hash__", None)
         object.__setattr__(self, "__setattr_fields__", set())
         object.__setattr__(self, "__json_snapshot__", None)
+        object.__setattr__(self, "__ormar_unloaded__", NO_FIELDS)
         object.__setattr__(self, "__pk_only__", False)
         object.__setattr__(self, "__ormar_excludable__", None)
         object.__setattr__(

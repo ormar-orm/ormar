@@ -278,6 +278,12 @@ await (
     Pk column cannot be excluded - it's always auto added even if explicitly
     excluded.
 
+!!!note
+    A model loaded with some columns only can be updated: `update()`, `upsert()`,
+    `save_related()` and `bulk_update()` write the loaded columns and the ones you
+    assign, never the others. See
+    [models loaded with selected columns](../models/methods.md#models-loaded-with-selected-columns).
+
 !!!note 
     All methods that do not return the rows explicitly returns a QuerySet instance so
     you can chain them together

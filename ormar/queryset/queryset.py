@@ -125,8 +125,9 @@ def rows_by_columns(
 ) -> dict[tuple[str, ...], list[dict[str, Any]]]:
     """
     Group the rows of ``bulk_update`` by the updated columns each row holds, so
-    a model holding only some fields (a key-only model) writes those, as its
-    ``update()`` does. Rows holding none of them are left out.
+    a model holding only some fields (a key-only model, or one loaded without
+    some columns) writes those, as its ``update()`` does. Rows holding none of
+    them are left out.
 
     Example::
 
@@ -2521,13 +2522,31 @@ class QuerySet(Generic[T]):
         with the same pk passed twice the statements run in the order of the
         column sets, not of the list.
 
+        Columns a model was loaded without (``fields()``, ``exclude_fields()``)
+        are not written for it unless assigned since.
+
         No per-model signals are sent; ``post_bulk_update`` is sent once with
         all the passed models, the skipped ones included.
+
+        Example::
+
+            albums = await Album.objects.fields(["id", "name"]).all()
+            for album in albums:
+                album.name = album.name.upper()
+            await Album.objects.bulk_update(objects=albums)
+            # writes name of every album, year (not loaded) keeps its value
+
+            await Album.objects.bulk_update(objects=albums, columns=["year"])
+            # ModelPersistenceError: Album was loaded without year, ...
 
         :param objects: list of ormar models
         :type objects: list[Model]
         :param columns: list of columns to update
         :type columns: list[str]
+        :raises ModelPersistenceError: if ``columns`` names a field a model
+            was loaded without
+        :return: None
+        :rtype: None
         """
         self.model.verify_writable()
         if not objects:
@@ -2536,6 +2555,17 @@ class QuerySet(Generic[T]):
         ready_objects = []
         persisted_keys: list[Any] = []
         key = self.model_config.pk
+        onupdate_fields = self.model._onupdate_fields
+        if columns:
+            # ``on_update`` fields get their value below, like in ``update()``
+            written = [
+                name
+                for name in columns
+                if self.model.get_column_name_from_alias(alias=name)
+                not in onupdate_fields
+            ]
+            for obj in objects:
+                obj.verify_columns_loaded(columns=written)
         columns = (
             list(columns)
             if columns
@@ -2550,7 +2580,6 @@ class QuerySet(Generic[T]):
             if field not in columns:
                 columns.append(field)
 
-        onupdate_fields = self.model._onupdate_fields
         for field_name in onupdate_fields:
             if field_name not in columns:
                 columns.append(field_name)
@@ -2580,8 +2609,16 @@ class QuerySet(Generic[T]):
                 }
             )
             new_kwargs = obj.prepare_model_to_update(new_kwargs)
+            # columns of fields the model was loaded without keep their value
+            skipped = self.model.columns_stored_only_by(
+                field_names=obj._unloaded_fields()
+            )
             ready_objects.append(
-                {"new_" + k: v for k, v in new_kwargs.items() if k in columns}
+                {
+                    "new_" + k: v
+                    for k, v in new_kwargs.items()
+                    if k in columns and k not in skipped
+                }
             )
             persisted_keys.append(obj.persisted_key)
             if i % 100 == 99:  # pragma: no cover
