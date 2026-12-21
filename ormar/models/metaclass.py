@@ -2,7 +2,7 @@ import copy
 import sys
 import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union, cast
 
 import pydantic
 import sqlalchemy
@@ -17,7 +17,12 @@ import ormar.fields.constraints
 from ormar import ModelDefinitionError  # noqa I100
 from ormar.exceptions import ModelError
 from ormar.fields import BaseField
-from ormar.fields.constraints import CheckColumns, IndexColumns, UniqueColumns
+from ormar.fields.constraints import (
+    PARTIAL_INDEX_KWARGS,
+    CheckColumns,
+    IndexColumns,
+    UniqueColumns,
+)
 from ormar.fields.foreign_key import ForeignKeyField
 from ormar.fields.key_only import is_placeholder
 from ormar.fields.many_to_many import ManyToManyField
@@ -167,7 +172,9 @@ def verify_constraint_names(
         x.name: x.get_alias() for x in base_class.ormar_config.model_fields.values()
     }
     old_aliases.update(new_aliases)
-    constraints_columns = [x._pending_colargs for x in parent_value]
+    constraints_columns = [
+        constraint_column_names(columns=x._pending_colargs) for x in parent_value
+    ]
     for column_set in constraints_columns:
         if any(x not in old_aliases.values() for x in column_set):
             raise ModelDefinitionError(
@@ -180,33 +187,101 @@ def verify_constraint_names(
             )
 
 
+def constraint_column_names(columns: Sequence[Any]) -> list[str]:
+    """
+    Return the names of the columns of a constraint, given as names or as the
+    columns sqlalchemy found in its SQL expressions; raw SQL (``text()``) names
+    no column it can be checked by. Used to check that the columns of a
+    constraint are fields of the model.
+
+    Example::
+
+        constraint_column_names(columns=["child", column("title")])
+        # ["child", "title"]
+
+    :param columns: pending columns of the constraint
+    :type columns: Sequence[Any]
+    :return: column names
+    :rtype: list[str]
+    """
+    return [
+        constraint_column
+        if isinstance(constraint_column, str)
+        else constraint_column.name
+        for constraint_column in columns
+        if constraint_column is not None
+    ]
+
+
+def index_copy(index: sqlalchemy.Index) -> IndexColumns:
+    """
+    Copy an index for a model inheriting it, with its uniqueness, condition,
+    ``info`` and dialect keywords; its name is generated again for the new
+    table.
+
+    Example::
+
+        # abstract BaseCode has constraints=[
+        #     IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+        # ]
+        class Code(BaseCode):
+            ormar_config = base_ormar_config.copy(tablename="codes")
+
+
+        # Code gets the copy of the index:
+        # CREATE UNIQUE INDEX ix_codes_code_hash ON codes (code_hash)
+        # WHERE used_at IS NULL
+
+    :param index: index of the parent model
+    :type index: sqlalchemy.Index
+    :return: copy of the index
+    :rtype: IndexColumns
+    """
+    where = getattr(index, "where", None)
+    dialect_kwargs = {
+        key: value
+        for key, value in index.dialect_kwargs.items()
+        if where is None or key not in PARTIAL_INDEX_KWARGS
+    }
+    return IndexColumns(
+        *index.expressions,
+        unique=index.unique,
+        where=where,
+        info=dict(index.info),
+        **dialect_kwargs,
+    )
+
+
 def get_constraint_copy(
-    constraint: ColumnCollectionConstraint,
+    constraint: Union[ColumnCollectionConstraint, sqlalchemy.Index],
 ) -> Union[UniqueColumns, IndexColumns, CheckColumns]:
     """
-    Copy the constraint and unpacking it's values
+    Copy a constraint of a parent model for a model inheriting it, as the
+    same ormar constraint class: a unique constraint by its columns, an index
+    with ``index_copy``, a check by its SQL.
+
+    Example::
+
+        get_constraint_copy(constraint=UniqueColumns("a", "b"))
+        # UniqueColumns("a", "b")
+        get_constraint_copy(constraint=CheckColumns("a > 1"))
+        # CheckColumns("a > 1")
+        get_constraint_copy(constraint="x")
+        # ValueError: x must be a ColumnCollectionMixin!
 
     :raises ValueError: if non subclass of ColumnCollectionConstraint
     :param constraint: an instance of the ColumnCollectionConstraint class
-    :type constraint: Instance of ColumnCollectionConstraint child
+    :type constraint: Union[ColumnCollectionConstraint, sqlalchemy.Index]
     :return: copy ColumnCollectionConstraint ormar constraints
     :rtype: Union[UniqueColumns, IndexColumns, CheckColumns]
     """
-
-    constraints = {
-        sqlalchemy.UniqueConstraint: lambda x: UniqueColumns(*x._pending_colargs),
-        sqlalchemy.Index: lambda x: IndexColumns(*x._pending_colargs),
-        sqlalchemy.CheckConstraint: lambda x: CheckColumns(x.sqltext),
-    }
-    checks = (key if isinstance(constraint, key) else None for key in constraints)
-    target_class = next((target for target in checks if target is not None), None)
-    constructor: Optional[Callable] = (
-        constraints.get(target_class) if target_class else None
-    )
-    if not constructor:
-        raise ValueError(f"{constraint} must be a ColumnCollectionMixin!")
-
-    return constructor(constraint)
+    if isinstance(constraint, sqlalchemy.UniqueConstraint):
+        return UniqueColumns(*cast(list[str], constraint._pending_colargs))
+    if isinstance(constraint, sqlalchemy.Index):
+        return index_copy(index=constraint)
+    if isinstance(constraint, sqlalchemy.CheckConstraint):
+        return CheckColumns(constraint.sqltext)
+    raise ValueError(f"{constraint} must be a ColumnCollectionMixin!")
 
 
 def update_attrs_from_base_config(  # noqa: CCR001
