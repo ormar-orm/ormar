@@ -699,3 +699,117 @@ async def test_pickled_key_only_parent_stays_key_only() -> None:
         book = pickled(await Book.objects.get(id=1))
         assert book.author is not None
         assert (book.author.__pk_only__, book.author.persisted) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_pickled_key_only_children_stay_key_only() -> None:
+    restored = pickled(Author(id=1, name="Ann", books=[1, 2]))
+    assert [(book.pk, book.__pk_only__, book.persisted) for book in restored.books] == [
+        (1, True, False),
+        (2, True, False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pickled_nested_model_loaded_with_all_columns_is_persisted() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        author = pickled(await Book.objects.select_related("author").get(id=1)).author
+        assert author._unloaded_fields() is NO_FIELDS
+        assert author.persisted
+
+
+@pytest.mark.asyncio
+async def test_pickled_nested_model_upsert_updates_without_lookup() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        book = pickled(await Author.objects.select_related("books").get(id=1)).books[0]
+        await Book.objects.delete(id=book.pk)
+        # a model without a row would be looked up and inserted again
+        await book.upsert()
+        assert [book.id for book in await Book.objects.all()] == [2]
+
+
+@pytest.mark.asyncio
+async def test_pickled_nested_model_with_composite_key_keeps_its_state() -> None:
+    async with base_ormar_config.database:
+        await Badge.objects.delete(each=True)
+        await Member.objects.delete(each=True)
+        member = await Member(tenant_id=1, login="ann").save()
+        await Badge(id=1, tenant_id=1, label="a", member=member).save()
+        badge = await Badge.objects.select_related("member").get(id=1)
+        restored = pickled(await Member.objects.select_related("badges").get())
+        assert pickled(badge).member.persisted
+        assert [
+            (badge._unloaded_fields(), badge.persisted) for badge in restored.badges
+        ] == [(NO_FIELDS, True)]
+
+
+@pytest.mark.asyncio
+async def test_state_pickled_without_nested_states_loads() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        book = (
+            await Book.objects.select_related("author")
+            .exclude_fields(["year", "author__bio"])
+            .get(id=1)
+        )
+        state = book.__getstate__()
+        del state["__ormar_nested__"]
+        restored = Book.__new__(Book)
+        restored.__setstate__(state)
+        assert restored._unloaded_fields() == {"year"}
+        assert restored.author is not None
+        assert (restored.author._unloaded_fields(), restored.author.persisted) == (
+            NO_FIELDS,
+            False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_pickled_children_without_keys_keep_their_own_states() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        books = await Book.objects.exclude_fields("year").order_by("id").all()
+        for book in books:
+            book.pk = None
+        restored = pickled(Author(id=9, name="H", books=books))
+        assert [book._orm_persisted_key for book in restored.books] == [1, 2]
+        await restored.books[0].delete()
+        assert [book.id for book in await Book.objects.all()] == [2]
+
+
+@pytest.mark.asyncio
+async def test_pickled_unsaved_parents_keep_states_of_their_children() -> None:
+    async with base_ormar_config.database:
+        await seed_nested()
+        await Review(id=2, text="r2", book=2, author=1).save()
+        first = await Review.objects.exclude_fields("text").get(id=1)
+        second = await Review.objects.exclude_fields(["text", "author"]).get(id=2)
+        author = Author(
+            id=7,
+            name="C",
+            books=[Book(title="x", reviews=[first]), Book(title="y", reviews=[second])],
+        )
+        restored = pickled(author)
+        assert [book.reviews[0]._unloaded_fields() for book in restored.books] == [
+            {"text"},
+            {"text", "author"},
+        ]
+
+
+@pytest.mark.asyncio
+async def test_pickled_children_rebuilt_differently_keep_no_state() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        books = await Book.objects.exclude_fields("author").order_by("id").all()
+        for book in books:
+            book.pk = None
+        author = Author(id=9, name="H", books=books)
+        # equal dicts in the dump are rebuilt as one book
+        books[1].title, books[1].year = books[0].title, books[0].year
+        books[1].note, books[1].rank = books[0].note, books[0].rank
+        restored = pickled(author)
+        assert [
+            (book.persisted, book._orm_persisted_key) for book in restored.books
+        ] == [(False, None)]
