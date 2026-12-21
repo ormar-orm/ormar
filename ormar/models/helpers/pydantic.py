@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ForwardRef, Optional, Union
 
 import pydantic
+import sqlalchemy
 from pydantic import ConfigDict
 from pydantic.fields import FieldInfo
 
@@ -48,6 +49,7 @@ def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
             field.declared_annotation = resolve_annotation(
                 annotation=annotations[field_name], namespace=attrs
             )
+            apply_literal_annotation(field=field)
         model_fields[field_name] = field
         annotations[field_name] = get_field_annotation(field=field)
     return attrs, model_fields
@@ -88,6 +90,69 @@ def resolve_annotation(annotation: Any, namespace: dict) -> Any:
         return eval(annotation, module_namespace, namespace)  # noqa: S307
     except Exception:  # noqa: BLE001
         return None
+
+
+LITERAL_VALUE_TYPES = {str: (str,), int: (int,)}
+"""Python types of the fields that take a ``Literal`` annotation, with the
+types its values may have."""
+
+
+def apply_literal_annotation(field: BaseField) -> None:
+    """
+    Keeps a ``Literal`` annotation of a string (``String``, ``Text``) or integer
+    field as its pydantic type, and stores its values for the column CHECK
+    constraint. An explicit ``overwrite_pydantic_type`` wins and gets no CHECK.
+    On other field types the annotation is ignored, as any other annotation.
+
+    Example::
+
+        class Album(ormar.Model):
+            ormar_config = base_ormar_config.copy()
+
+            id: int = ormar.Integer(primary_key=True)
+            status: Literal["draft", "published"] = ormar.String(max_length=10)
+            stars: Optional[Literal[1, 2, 3]] = ormar.Integer(nullable=True)
+
+
+        fields = Album.ormar_config.model_fields
+        fields["status"].literal_values  # ("draft", "published")
+        fields["stars"].literal_values  # (1, 2, 3)
+        Album(status="archived")  # ValidationError
+        # Literal["draft", "much-too-long-value"] on String(max_length=10)
+        # raises ModelDefinitionError
+
+    :param field: ormar field with its declared annotation resolved
+    :type field: BaseField
+    :raises ModelDefinitionError: if a value does not fit the field type or is
+        longer than its ``max_length``
+    :return: None
+    :rtype: None
+    """
+    literal, _ = split_annotation(annotation=field.declared_annotation)
+    value_types = LITERAL_VALUE_TYPES.get(field.__type__)
+    if (
+        typing.get_origin(literal) is not typing.Literal
+        or value_types is None
+        or field.is_relation
+        or field.pydantic_type_explicit
+        or not isinstance(field.column_type, (sqlalchemy.String, sqlalchemy.Integer))
+    ):
+        return
+    values = typing.get_args(literal)
+    max_length = getattr(field, "max_length", None)
+    if any(
+        type(value) is bool
+        or not isinstance(value, value_types)
+        or (max_length is not None and len(value) > max_length)
+        for value in values
+    ):
+        raise ModelDefinitionError(
+            f"Literal annotation of field {field.name} has values {values!r} that "
+            f"do not fit the field: a string field takes str values up to its "
+            f"max_length, an integer field takes int values."
+        )
+    field.literal_values = values
+    field.__pydantic_type__ = literal
 
 
 def split_annotation(annotation: Any) -> tuple[Any, Optional[bool]]:
@@ -297,19 +362,32 @@ def set_relation_pydantic_field(model: type["Model"], field: BaseField) -> None:
 def get_field_annotation(field: BaseField) -> Any:
     """
     Returns the pydantic annotation of an ormar field: the overwritten pydantic
-    type if one was given, otherwise the field type, Optional when nullable.
+    type if one was given (a ``Literal`` annotation included), otherwise the
+    field type, Optional when nullable.
+
+    Example::
+
+        fields = Album.ormar_config.model_fields
+        # status: Literal["draft", "published"] = ormar.String(max_length=10)
+        get_field_annotation(field=fields["status"])
+        # Literal["draft", "published"]
+        # stars: Optional[Literal[1, 2, 3]] = ormar.Integer(nullable=True)
+        get_field_annotation(field=fields["stars"])  # Optional[Literal[1, 2, 3]]
+        # name: str = ormar.String(max_length=10)
+        get_field_annotation(field=fields["name"])  # str
 
     :param field: ormar field
     :type field: BaseField
     :return: annotation used by pydantic
     :rtype: Any
     """
-    if (
-        field.__pydantic_type__ is not None
+    annotation = (
+        field.__pydantic_type__
+        if field.__pydantic_type__ is not None
         and field.__type__ != field.__pydantic_type__
-    ):
-        return field.__pydantic_type__
-    return field.__type__ if not field.nullable else Optional[field.__type__]
+        else field.__type__
+    )
+    return Optional[annotation] if field.nullable else annotation
 
 
 def apply_not_null_defaults(attrs: dict, model_fields: dict) -> dict:

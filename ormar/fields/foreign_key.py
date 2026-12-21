@@ -756,8 +756,29 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             return (self.get_alias(),)
         return self.link.source_columns()
 
-    def construct_table_constraints(self) -> list:
+    def construct_table_constraints(self, table_name: str) -> list:
         """
+        Builds the table-level items of a foreign key stored in several
+        columns, which a single column cannot declare: the foreign key
+        constraint itself and, when asked for, the unique constraint or index
+        over its columns. A foreign key of one column declares them on its
+        column instead.
+
+        Example::
+
+            # Team key (tenant_id, code)
+            # team: Optional[Team] = ormar.ForeignKey(Team, unique=True)
+            field = Album.ormar_config.model_fields["team"]
+            field.construct_table_constraints(table_name="albums")
+            # [ForeignKeyConstraint "fk_albums_teams_team",
+            #  UniqueConstraint "uc_albums_team"], in DDL:
+            # CONSTRAINT fk_albums_teams_team FOREIGN KEY(team_tenant_id,
+            #   team_code) REFERENCES teams (tenant_id, code),
+            # CONSTRAINT uc_albums_team UNIQUE (team_tenant_id, team_code)
+
+        :param table_name: name of the table of the field, unused as the
+            foreign key constraints are named by their own rules
+        :type table_name: str
         :return: the table-level items of a foreign key of several columns:
             its ``FOREIGN KEY (a, b) REFERENCES t (x, y)``, and a composite
             unique constraint / index when the field is unique / indexed;

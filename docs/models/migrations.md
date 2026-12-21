@@ -407,6 +407,13 @@ def upgrade() -> None:
 PostgreSQL and MySQL it runs a plain `ALTER TABLE`. To keep a field nullable instead, set
 `nullable=True` on it.
 
+### `CHECK` constraints of `Literal` fields
+
+A field annotated with a `Literal` gets a `CHECK` of its values, see
+[Literal values](../fields/field-types.md#literal-values). Alembic autogenerate adds it with a new
+table, but does not detect a changed or added `CHECK` on an existing table: write
+`op.drop_constraint(...)` and `op.create_check_constraint(...)` in the migration.
+
 ### Excluding tables
 
 You can also include/exclude specific tables with `include_object` parameter passed to `context.configure`. That should be a function returning `True/False` for given objects.

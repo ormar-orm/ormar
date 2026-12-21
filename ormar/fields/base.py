@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, Union, overload
 
 import sqlalchemy
 from pydantic.fields import FieldInfo, _Unset
+from sqlalchemy.sql.naming import conv
 
 import ormar  # noqa I101
 from ormar import ModelDefinitionError
@@ -46,6 +47,7 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         self.sql_nullable: bool = kwargs.pop("sql_nullable", False)
         self.nullable_explicit: bool = kwargs.pop("nullable_explicit", False)
         self.sql_nullable_explicit: bool = kwargs.pop("sql_nullable_explicit", False)
+        self.pydantic_type_explicit: bool = kwargs.pop("pydantic_type_explicit", False)
         self.index: bool = kwargs.pop("index", False)
         self.unique: bool = kwargs.pop("unique", False)
 
@@ -60,6 +62,8 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         self.is_through: bool = kwargs.pop("is_through", False)  # ThroughFields
         # annotation written on the model class, resolved when it could be
         self.declared_annotation: Any = None
+        # values of a Literal annotation, limited by a CHECK constraint
+        self.literal_values: tuple = ()
         # reverse relations: name of the not nullable foreign key on the related
         # model that leads back here, set when the reverse field is registered
         self.required_back_reference: Optional[str] = kwargs.pop(
@@ -326,12 +330,41 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         """
         return (self.get_alias(),)
 
-    def construct_table_constraints(self) -> list:
+    def construct_table_constraints(self, table_name: str) -> list:
         """
-        :return: table-level constraints of the field, none for plain fields
+        Builds the table-level constraints a field adds to its table. For a
+        plain field that is the CHECK limiting a ``Literal`` annotated column
+        to its values; subclasses add their own (unsigned integers, foreign
+        keys of several columns). Called when the model's table is built.
+
+        Example::
+
+            # status: Literal["draft", "published"] = ormar.String(max_length=10)
+            field = Album.ormar_config.model_fields["status"]
+            field.construct_table_constraints(table_name="albums")
+            # [CheckConstraint named "ck_albums_status_in"], in DDL:
+            # CONSTRAINT ck_albums_status_in CHECK (status IN ('draft', 'published'))
+            # name: str = ormar.String(max_length=10)
+            name_field = Album.ormar_config.model_fields["name"]
+            name_field.construct_table_constraints(table_name="albums")  # []
+
+        :param table_name: name of the table of the field, which named
+            constraints include as MySQL needs their names unique per schema
+        :type table_name: str
+        :return: table-level constraints of the field: the CHECK limiting a
+            ``Literal`` annotated column to its values (not for encrypted
+            columns, which store ciphertext), none otherwise
         :rtype: list
         """
-        return []
+        if not self.literal_values or self.encrypt_secret:
+            return []
+        column: sqlalchemy.ColumnClause = sqlalchemy.column(self.get_alias())
+        return [
+            sqlalchemy.CheckConstraint(
+                column.in_(self.literal_values),
+                name=conv(f"ck_{table_name}_{self.get_alias()}_in"),
+            )
+        ]
 
     def get_column(self, name: str) -> sqlalchemy.Column:
         """
