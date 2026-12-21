@@ -82,6 +82,21 @@ class Badge(ormar.Model):
     )
 
 
+class Shelf(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="unloaded_shelves")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=20)
+
+
+class Slot(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="unloaded_slots")
+
+    shelf: Shelf = ormar.ForeignKey(Shelf, primary_key=True, related_name="slots")
+    position: int = ormar.Integer(primary_key=True)
+    label: Optional[str] = ormar.String(max_length=20, nullable=True)
+
+
 class Tag(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="unloaded_tags")
 
@@ -813,3 +828,28 @@ async def test_pickled_children_rebuilt_differently_keep_no_state() -> None:
         assert [
             (book.persisted, book._orm_persisted_key) for book in restored.books
         ] == [(False, None)]
+
+
+@pytest.mark.asyncio
+async def test_pickled_children_with_the_parent_in_their_key_keep_their_state() -> None:
+    async with base_ormar_config.database:
+        await Slot.objects.delete(each=True)
+        await Shelf.objects.delete(each=True)
+        shelf = await Shelf(id=1, name="s").save()
+        await Slot(shelf=shelf, position=1, label="a").save()
+        await Slot(shelf=shelf, position=2, label="b").save()
+        loaded = (
+            await Shelf.objects.select_related("slots")
+            .exclude_fields("slots__label")
+            .order_by("slots__position")
+            .get(id=1)
+        )
+        restored = pickled(loaded)
+        slots = restored.slots
+        assert [(slot._unloaded_fields(), slot.persisted) for slot in slots] == [
+            ({"label"}, True),
+            ({"label"}, True),
+        ]
+        await slots[0].update()
+        stored = await Slot.objects.order_by("position").all()
+        assert [slot.label for slot in stored] == ["a", "b"]

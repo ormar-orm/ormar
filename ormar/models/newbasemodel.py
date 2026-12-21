@@ -34,6 +34,7 @@ from ormar.exceptions import (
 )
 from ormar.fields.foreign_key import ForeignKeyField
 from ormar.fields.key_only import is_placeholder
+from ormar.fields.link import column_value
 from ormar.fields.parsers import decode_bytes, encode_json
 from ormar.models.excludable import (
     FlattenMap,
@@ -115,7 +116,9 @@ class NestedDescent:
 # the most common models: ``True`` for a model whose row exists under its key
 # and that was loaded with all its columns and has no related model to
 # restore, ``(unloaded, nested)`` for a model whose row exists under its key,
-# else ``(unloaded, nested, persisted, persisted_key)``; ``nested`` is None or
+# else ``(unloaded, nested, persisted, persisted_key)`` (tuples on purpose: a
+# builtins-only pickle format, readable by any ormar version and not tied to
+# ormar class names); ``nested`` is None or
 # maps relation names to the states of the dumped related models, in the
 # dump's order (None for a model with nothing to restore), or to one state
 # when it is equal for all of them
@@ -796,10 +799,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: load states of the dumped related models by relation name
         :rtype: NestedLoadStates
         """
-        relation_names = self.extract_related_names() | self.extract_through_names()
+        related_names = self.extract_related_names()
+        through_names = self.extract_through_names()
         states: NestedLoadStates = {}
         for name, value in dump.items():
-            if name not in relation_names or not value:
+            if not value or (name not in related_names and name not in through_names):
                 continue
             related = getattr(self, name)
             models = related if isinstance(related, list) else [related]
@@ -857,8 +861,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             models = related if isinstance(related, list) else [related]
             value = dump[name]
             dumps = value if isinstance(value, list) else [value]
-            if len(models) != len(dumps) or any(
-                model.pk != model.ormar_config.pk.value_from(data=model_dump)
+            if len(models) != len(dumps) or not all(
+                model._has_key_of(dump=model_dump)
                 for model, model_dump in zip(models, dumps)
             ):
                 continue
@@ -867,6 +871,34 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             for model, model_state, model_dump in zip(models, relation_states, dumps):
                 if model_state is not None:
                     model._restore_load_state(state=model_state, dump=model_dump)
+
+    def _has_key_of(self, dump: builtins.dict[str, Any]) -> bool:
+        """
+        Checks that the model holds the key of ``dump``, the dict it was
+        rebuilt from by ``pickle``, column by column. Key columns the dump
+        leaves out or holds None for are skipped: a dump leaves out the
+        back-reference to the parent, which the rebuild sets, and the models
+        of one relation share it.
+
+        Example::
+
+            # Profile key: (owner, slot), owner a foreign key to Owner
+            profile._has_key_of(dump={"slot": 1, "info": None})  # True
+            profile._has_key_of(dump={"slot": 2, "info": None})  # False
+
+        :param dump: the dict the model was rebuilt from
+        :type dump: dict[str, Any]
+        :return: whether no key column of the dump differs from the model's
+        :rtype: bool
+        """
+        cls = cast(type["Model"], type(self))
+        for column in cls.ormar_config.pk.column_aliases():
+            dumped = column_value(model=cls, data=dump, column=column)
+            if dumped is not None and dumped != column_value(
+                model=cls, data=self, column=column
+            ):
+                return False
+        return True
 
     def _restore_persisted_state(self, persisted: bool, persisted_key: Any) -> None:
         """
