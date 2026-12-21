@@ -46,8 +46,9 @@ def server_dialect(
 
     SQLAlchemy 2.0 brackets a function server default only when it knows the
     server supports it (MySQL 8.0.13+, MariaDB 10.2.1+); an unconnected dialect
-    has no version and leaves the brackets out. SQLAlchemy 2.1 always brackets
-    it, so with a version set the DDL is the same on both.
+    has no version and leaves the brackets out. SQLAlchemy 2.1 brackets it
+    unless a connection reports an older server, so with a version set by hand
+    the DDL is the same on both.
 
     Example::
 
