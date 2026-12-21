@@ -1,5 +1,4 @@
 import datetime
-import re
 from typing import Optional
 
 import pytest
@@ -39,11 +38,40 @@ def column_ddl(dialect: sqlalchemy.Dialect) -> str:
     return str(CreateTable(Reading.ormar_config.table).compile(dialect=dialect))
 
 
+def server_dialect(
+    server_version_info: tuple[int, ...], is_mariadb: bool = False
+) -> sqlalchemy.Dialect:
+    """
+    MySQL dialect that knows its server version, as it does once connected.
+
+    SQLAlchemy brackets a function server default only when the server supports
+    it (MySQL 8.0.13+, MariaDB 10.2.1+), so the DDL depends on the version.
+
+    Example::
+
+        server_dialect(server_version_info=(8, 0, 46)).server_version_info
+        # -> (8, 0, 46)
+
+    :param server_version_info: version of the database server
+    :type server_version_info: tuple[int, ...]
+    :param is_mariadb: whether the server is MariaDB
+    :type is_mariadb: bool
+    :return: the MySQL dialect with the server version set
+    :rtype: sqlalchemy.Dialect
+    """
+    dialect = mysql.dialect(is_mariadb=is_mariadb)
+    dialect.server_version_info = server_version_info
+    return dialect
+
+
 @pytest.mark.parametrize(
     "dialect",
     [
-        pytest.param(mysql.dialect(), id="mysql"),
-        pytest.param(mysql.dialect(is_mariadb=True), id="mariadb"),
+        pytest.param(server_dialect(server_version_info=(8, 0, 46)), id="mysql"),
+        pytest.param(
+            server_dialect(server_version_info=(10, 11, 0), is_mariadb=True),
+            id="mariadb",
+        ),
     ],
 )
 def test_mysql_columns_keep_microseconds(dialect: sqlalchemy.Dialect) -> None:
@@ -52,8 +80,7 @@ def test_mysql_columns_keep_microseconds(dialect: sqlalchemy.Dialect) -> None:
     assert "taken_at DATETIME(6) NOT NULL" in ddl
     assert "taken_at_tz DATETIME(6)" in ddl
     assert "clock TIME(6) NOT NULL" in ddl
-    # SQLAlchemy 2.1 wraps the server default in brackets, 2.0 does not
-    assert re.search(pattern=r"created DATETIME\(6\) DEFAULT \(?now\(\)\)?", string=ddl)
+    assert "created DATETIME(6) DEFAULT (now())" in ddl
 
 
 @pytest.mark.parametrize(

@@ -361,7 +361,7 @@ revisions like any other change.
     ```
 
     MySQL `MODIFY` restates the whole column, so pass `existing_server_default`
-    when the column has a server default, or the default is dropped. A
+    when the column has a server default, or the default is dropped. On MySQL a
     `CURRENT_TIMESTAMP` default must become `CURRENT_TIMESTAMP(6)` in the same
     statement. A `DATETIME` primary key referenced by foreign keys needs the
     referencing columns altered together with it.
