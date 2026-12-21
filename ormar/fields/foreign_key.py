@@ -119,7 +119,7 @@ def populate_fk_params_based_on_to_model(
     key = to.ormar_config.pk
     names = to_field_names(to_field=to_field)
     if names is None:
-        validate_key_chain(to=to)
+        validate_key_chain(model=to)
         target_fields = key.fields
         value_type = key.python_type()
     else:
@@ -339,14 +339,15 @@ def unique_column_sets(config: "OrmarConfig") -> list[set[str]]:
     ]
 
 
-def validate_key_chain(to: type["Model"]) -> None:
+def validate_key_chain(model: type["Model"]) -> None:
     """
-    Checks that the primary key of a foreign key's target ends in plain
-    columns. A key part that is a foreign key to another model's primary key
-    takes that key's columns, so following such parts must not come back to
-    a model on the way: the key would need itself. Parts with ``to_field``
-    reference plain columns and end the chain, parts still pointing at a
-    forward reference are checked when it resolves.
+    Checks that the primary key of a model ends in plain columns. A key part
+    that is a foreign key to another model's primary key takes that key's
+    columns, so following such parts must not come back to a model on the
+    way: the key would need itself. A part still pointing at a forward
+    reference to a model on the way closes such a loop too. Parts with
+    ``to_field`` reference plain columns and end the chain, other parts
+    pointing at a forward reference are checked when it resolves.
 
     Example::
 
@@ -361,10 +362,10 @@ def validate_key_chain(to: type["Model"]) -> None:
         # Node.parent -> Node ...
 
     :raises ModelDefinitionError: if the key chain loops
-    :param to: target model of the foreign key
-    :type to: type[Model]
+    :param model: model whose primary key is checked
+    :type model: type[Model]
     """
-    walk_key_chain(model=to, path=(to,), steps=())
+    walk_key_chain(model=model, path=(model,), steps=())
 
 
 def walk_key_chain(
@@ -380,27 +381,42 @@ def walk_key_chain(
         # follows Enrollment.student -> Student and Enrollment.course -> Course,
         # whose keys are plain columns: returns None
 
+        # First.second -> ForwardRef("Second") and Second.first -> First
+        walk_key_chain(model=Second, path=(Second,), steps=())
+        # ModelDefinitionError: The primary key of Second holds itself through
+        # Second.first -> First.second -> Second ...
+
     :raises ModelDefinitionError: if the chain loops
     :param model: model whose key parts are followed
     :type model: type[Model]
-    :param path: models on the way from the target to ``model``
+    :param path: models on the way to ``model``, ``model`` included
     :type path: tuple[type[Model], ...]
     :param steps: the key parts followed so far, as ``Model.field``
     :type steps: tuple[str, ...]
     """
     for name, field in model.ormar_config.pk.relation_parts.items():
-        if field.to_field is not None or field.has_unresolved_forward_refs():
-            # plain columns, or checked once the forward reference resolves
+        if field.to_field is not None:
             continue
-        target = field.to
         chain = (*steps, f"{model.__name__}.{name}")
-        if target in path:
+        if field.has_unresolved_forward_refs():
+            looped = next(
+                (
+                    on_path
+                    for on_path in path
+                    if on_path.__name__ == field.to.__forward_arg__
+                ),
+                None,
+            )
+        else:
+            looped = field.to if field.to in path else None
+        if looped is not None:
             raise ModelDefinitionError(
-                f"The primary key of {target.__name__} holds itself through "
-                f"{' -> '.join(chain)} -> {target.__name__}. Use a primary key "
+                f"The primary key of {looped.__name__} holds itself through "
+                f"{' -> '.join(chain)} -> {looped.__name__}. Use a primary key "
                 "of its own, or reference a unique field with to_field=."
             )
-        walk_key_chain(model=target, path=(*path, target), steps=chain)
+        if not field.has_unresolved_forward_refs():
+            walk_key_chain(model=field.to, path=(*path, field.to), steps=chain)
 
 
 def validate_not_allowed_fields(kwargs: dict) -> None:
@@ -928,6 +944,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             validate_view_target(
                 to=self.to, virtual=self.virtual, db_constraint=self.db_constraint
             )
+            if self.primary_key:
+                # the key of the owner now leads to the resolved model
+                validate_key_chain(model=self.owner)
             params = populate_fk_params_based_on_to_model(
                 to=self.to,
                 nullable=self.nullable,
@@ -1518,7 +1537,8 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
 
             # ModelDefinitionError: The foreign key holder of Badge leads to
-            # Holder, which is not resolved yet. ...
+            # Holder, which is not resolved yet, so the key of Badge is not
+            # known. Declare Holder and call Badge.update_forward_refs() ...
 
         :raises ModelDefinitionError: if the relation points at a forward
             reference not resolved yet
@@ -1528,10 +1548,13 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         if self.has_unresolved_forward_refs():
             owner = self.owner.__name__
+            target = self.to.__forward_arg__
             raise ModelDefinitionError(
-                f"The foreign key {self.name} of {owner} leads to "
-                f"{self.to.__forward_arg__}, which is not resolved yet. Call "
-                f"{owner}.update_forward_refs() before referencing {owner}."
+                f"The foreign key {self.name} of {owner} leads to {target}, which "
+                f"is not resolved yet, so the key of {owner} is not known. "
+                f"Declare {target} and call {owner}.update_forward_refs() before "
+                f"a foreign key references {owner}; primary keys referencing each "
+                "other can't be resolved."
             )
         names = to_field_names(to_field=self.to_field)
         if names is None:

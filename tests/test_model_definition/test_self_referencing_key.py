@@ -1,5 +1,6 @@
-from typing import Callable, ForwardRef, Optional
+from typing import Awaitable, Callable, ForwardRef, Optional
 
+import pydantic
 import pytest
 
 import ormar
@@ -50,6 +51,26 @@ class Folder(ormar.Model):
 
 
 Folder.update_forward_refs()
+
+
+class Drawer(ormar.Model):
+    """``Folder`` without the database constraint, so its root row can be stored
+    on MySQL too, which refuses a row referencing itself."""
+
+    ormar_config = base_ormar_config.copy(tablename="srk_drawers")
+
+    parent = ormar.ForeignKey(
+        ForwardRef("Drawer"),
+        primary_key=True,
+        to_field="code",
+        related_name="kids",
+        db_constraint=False,
+    )
+    name: str = ormar.String(max_length=10, primary_key=True)
+    code: str = ormar.String(max_length=10, unique=True)
+
+
+Drawer.update_forward_refs()
 
 
 class Leaf(ormar.Model):
@@ -152,7 +173,9 @@ def test_primary_keys_referencing_each_other_are_rejected() -> None:
     with pytest.raises(
         ModelDefinitionError,
         match="The foreign key second of First leads to Second, which is not "
-        "resolved yet",
+        "resolved yet, so the key of First is not known. Declare Second and call "
+        r"First.update_forward_refs\(\) before a foreign key references First; "
+        "primary keys referencing each other can't be resolved.",
     ):
 
         class Second(ormar.Model):
@@ -161,6 +184,40 @@ def test_primary_keys_referencing_each_other_are_rejected() -> None:
             first: First = ormar.ForeignKey(
                 First, primary_key=True, related_name="seconds"
             )
+
+
+@pytest.mark.parametrize(
+    "resolved, chain",
+    [
+        pytest.param("First", "First.second -> Second.first -> First", id="first"),
+        pytest.param("Second", "Second.first -> First.second -> Second", id="second"),
+    ],
+)
+def test_forward_primary_keys_referencing_each_other_are_rejected(
+    resolved: str, chain: str
+) -> None:
+    config = create_config()
+
+    class First(ormar.Model):
+        ormar_config = config.copy(tablename="srk_firsts")
+
+        second = ormar.ForeignKey(
+            ForwardRef("Second"), primary_key=True, related_name="firsts"
+        )
+
+    class Second(ormar.Model):
+        ormar_config = config.copy(tablename="srk_seconds")
+
+        first = ormar.ForeignKey(
+            ForwardRef("First"), primary_key=True, related_name="seconds"
+        )
+
+    models = {"First": First, "Second": Second}
+    with pytest.raises(
+        ModelDefinitionError,
+        match=f"The primary key of {resolved} holds itself through {chain}",
+    ):
+        models[resolved].update_forward_refs(**models)
 
 
 def test_foreign_key_to_a_key_not_resolved_yet_is_rejected() -> None:
@@ -175,7 +232,8 @@ def test_foreign_key_to_a_key_not_resolved_yet_is_rejected() -> None:
 
     with pytest.raises(
         ModelDefinitionError,
-        match=r"Call Badge.update_forward_refs\(\) before referencing Badge",
+        match=r"Declare Holder and call Badge.update_forward_refs\(\) before a "
+        "foreign key references Badge",
     ):
 
         class Award(ormar.Model):
@@ -266,3 +324,86 @@ async def test_foreign_key_to_its_model_with_unique_columns_saves() -> None:
 
             assert low.parent is not None
             assert low.parent.code == "top"
+
+
+@pytest.mark.asyncio
+async def test_foreign_key_to_its_model_in_the_key_saves_and_loads() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            root = await Drawer(parent="r", name="root", code="r").save()
+            await Drawer(parent=root, name="docs", code="d").save()
+            await Drawer(parent=root, name="pics", code="p").save()
+
+            kids = await Drawer.objects.filter(parent="r").order_by("name").all()
+            docs = await Drawer.objects.select_related("parent").get(code="d")
+
+            assert [(kid.pk, kid.code) for kid in kids] == [
+                (("r", "docs"), "d"),
+                (("r", "pics"), "p"),
+                (("r", "root"), "r"),
+            ]
+            assert docs.parent is not None
+            assert (docs.parent.pk, docs.parent.code) == (("r", "root"), "r")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rebuild",
+    [
+        pytest.param(lambda dump, _: Drawer(**dump), id="init"),
+        pytest.param(
+            lambda _, kid: Drawer.model_validate_json(kid.model_dump_json()),
+            id="model_validate_json",
+        ),
+    ],
+)
+async def test_parent_in_the_key_selected_with_its_child_does_not_dump_its_parent(
+    rebuild: Callable[..., Drawer],
+) -> None:
+    # a self relation is dumped once: the selected parent leaves out its own
+    # parent, a part of its key, as documented in foreign-key.md
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            root = await Drawer(parent="r", name="root", code="r").save()
+            await Drawer(parent=root, name="docs", code="d").save()
+            docs = await Drawer.objects.select_related("parent").get(code="d")
+
+            assert docs.model_dump()["parent"] == {"name": "root", "code": "r"}
+            with pytest.raises(pydantic.ValidationError, match="parent"):
+                rebuild(docs.model_dump(), docs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "load",
+    [
+        pytest.param(lambda: Drawer.objects.get(code="d"), id="not_selected"),
+        pytest.param(
+            lambda: (
+                Drawer.objects.select_related("parent")
+                .exclude_fields("parent__name")
+                .get(code="d")
+            ),
+            id="parent_key_only",
+        ),
+    ],
+)
+async def test_parent_in_the_key_dumped_as_its_key_round_trips(
+    load: Callable[[], Awaitable[Drawer]],
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            root = await Drawer(parent="r", name="root", code="r").save()
+            await Drawer(parent=root, name="docs", code="d").save()
+            docs = await load()
+
+            dump = docs.model_dump(exclude={"parent": {"name"}})
+            again = Drawer(**dump)
+            from_json = Drawer.model_validate_json(
+                docs.model_dump_json(exclude={"parent": {"name"}})
+            )
+
+            assert dump["parent"] == {"code": "r"}
+            assert again.pk == from_json.pk == ("r", "docs")
+            assert again.parent is not None
+            assert again.parent.code == "r"

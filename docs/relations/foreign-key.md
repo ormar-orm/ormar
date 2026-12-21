@@ -497,10 +497,22 @@ Folder.update_forward_refs()
 # PRIMARY KEY (parent, name), parent REFERENCES folders (code): names unique per parent
 ```
 
-Such a key has no root: the first row references itself (`Folder(parent="r", name="root", code="r")`), which MySQL refuses with a foreign key error.
+Such a key has no root: the first row references itself (`Folder(parent="r", name="root", code="r")`).
+MySQL refuses that row with a foreign key error unless the foreign key has `db_constraint=False`.
+
+A folder loaded with `select_related("parent")` dumps its parent without the parent's own `parent`, as a self relation is dumped once.
+That `parent` is a part of the parent's key, so `Folder(**folder.model_dump())` and `Folder.model_validate_json(folder.model_dump_json())` raise `ValidationError` (`parent` field required).
+Dump the parent as its key to rebuild the folder:
+
+```python
+folder = await Folder.objects.select_related("parent").get(code="d")
+folder.model_dump()["parent"]  # {"name": "root", "code": "r"}, no parent of its own
+Folder(**folder.model_dump(exclude={"parent": {"name"}}))  # parent {"code": "r"}: works
+```
 
 A foreign key to a model whose primary key is a foreign key not resolved yet raises
-`ModelDefinitionError` too: call `update_forward_refs()` of that model first.
+`ModelDefinitionError` too: declare the model it leads to and call `update_forward_refs()`
+of the model first. Primary keys of two models referencing each other can't be resolved.
 
 ## Foreign keys to several columns
 
