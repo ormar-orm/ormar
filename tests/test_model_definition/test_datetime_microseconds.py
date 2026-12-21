@@ -1,4 +1,5 @@
 import datetime
+import re
 from typing import Optional
 
 import pytest
@@ -51,7 +52,8 @@ def test_mysql_columns_keep_microseconds(dialect: sqlalchemy.Dialect) -> None:
     assert "taken_at DATETIME(6) NOT NULL" in ddl
     assert "taken_at_tz DATETIME(6)" in ddl
     assert "clock TIME(6) NOT NULL" in ddl
-    assert "created DATETIME(6) DEFAULT (now())" in ddl
+    # SQLAlchemy 2.1 wraps the server default in brackets, 2.0 does not
+    assert re.search(pattern=r"created DATETIME\(6\) DEFAULT \(?now\(\)\)?", string=ddl)
 
 
 @pytest.mark.parametrize(
