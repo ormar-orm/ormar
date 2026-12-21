@@ -714,6 +714,38 @@ async def init_child_by_key(
     return []
 
 
+def through_dict_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(tag,)`` for every held tag, to be given to a new post as a
+        dict of its key and the values of the through model
+    :rtype: list[tuple]
+    """
+    return [(tag,) for tag in world.instances(model_cls=Tag)]
+
+
+async def init_m2m_through_dict(world: World, tag: Tag) -> list[ormar.Model]:
+    """
+    Build a new post in memory with a tag given as a dict of the tag's key and
+    the values of the through model, so the post gets a key-only tag holding
+    the through values.
+
+    :param world: world of the sequence
+    :type world: World
+    :param tag: tag whose key is given
+    :type tag: Tag
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    post = Post(
+        id=world.fresh_pk(model_cls=Post),
+        tags=[{"id": tag.id, POST_TAG.get_name(): {}}],
+    )
+    world.hold(models=[post])
+    return []
+
+
 async def create_child(
     world: World, model_name: str, field_name: str, parent: Optional[ormar.Model]
 ) -> list[ormar.Model]:
@@ -2029,6 +2061,12 @@ OPS = (
         worlds=(MEMORY,),
     ),
     Op(
+        name="init_m2m_through_dict",
+        candidates=through_dict_candidates,
+        run=init_m2m_through_dict,
+        worlds=(MEMORY,),
+    ),
+    Op(
         name="create_child",
         candidates=new_child_candidates,
         run=create_child,
@@ -2249,6 +2287,66 @@ REGRESSION_TRAILS = {
                 ),
             ),
             Step(op_name="save_owner", args=(Ref(model_name="Album", pk=1, twin=0),)),
+        ],
+    ),
+    # changing the key of a post listing a tag (given at init, here as a dict
+    # with the through values) left the post under its old key in tag.posts
+    "change_pk_of_post_built_with_tags": (
+        MEMORY,
+        [
+            Step(
+                op_name="init_m2m_through_dict",
+                args=(Ref(model_name="Tag", pk=2, twin=0),),
+            ),
+            Step(
+                op_name="change_pk_plain",
+                args=(Ref(model_name="Post", pk=101, twin=0),),
+            ),
+        ],
+    ),
+    # changing the key of a post that popped a tag by hand left the post under
+    # its old key in tag.posts, which lists it until save_related()
+    "change_pk_of_post_after_a_hand_pop": (
+        MEMORY,
+        [
+            Step(
+                op_name="assign_list",
+                args=(
+                    Ref(model_name="Post", pk=1, twin=0),
+                    "tags",
+                    (Ref(model_name="Tag", pk=2, twin=0),),
+                ),
+            ),
+            Step(
+                op_name="pop_last",
+                args=(Ref(model_name="Post", pk=1, twin=0), "tags", "pop_last", None),
+            ),
+            Step(
+                op_name="change_pk_plain",
+                args=(Ref(model_name="Post", pk=1, twin=0),),
+            ),
+        ],
+    ),
+    # the same from the other side of the many to many relation
+    "change_pk_of_tag_after_a_hand_pop": (
+        MEMORY,
+        [
+            Step(
+                op_name="assign_list",
+                args=(
+                    Ref(model_name="Tag", pk=2, twin=0),
+                    "posts",
+                    (Ref(model_name="Post", pk=1, twin=0),),
+                ),
+            ),
+            Step(
+                op_name="pop_first",
+                args=(Ref(model_name="Tag", pk=2, twin=0), "posts", "pop_first", None),
+            ),
+            Step(
+                op_name="change_pk_plain",
+                args=(Ref(model_name="Tag", pk=2, twin=0),),
+            ),
         ],
     ),
     # a child listed by its parent and then given that parent again held it

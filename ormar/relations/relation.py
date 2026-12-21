@@ -1,5 +1,16 @@
+import itertools
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, TypeVar, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Generic,
+    Iterator,
+    Optional,
+    TypeVar,
+    Union,
+    cast,
+)
 from weakref import ProxyTypes
 from weakref import proxy as weak_proxy
 
@@ -227,6 +238,54 @@ class Relation(Generic[T]):
             proxy = self._new_proxy(data=None)
             self.related_models = proxy
         return proxy
+
+    @property
+    def is_many_to_many(self) -> bool:
+        """
+        Tells if the relation is a many to many one. Its related models list
+        the owner back, so a changed key of the owner re-keys their lists too
+        (see ``_update_cache_of_relations``).
+
+        Example::
+
+            post = Post(id=1, title="t", tags=[{"id": 1}])
+            post._orm._relations["tags"].is_many_to_many  # True
+            track = Track(id=1, album=1)
+            track._orm._relations["album"].is_many_to_many  # False
+
+        :return: whether the relation is a many to many relation, whose related
+            models list the owner back
+        :rtype: bool
+        """
+        return self._type == RelationType.MULTIPLE
+
+    def models_listing_owner(self) -> Iterator["Model"]:
+        """
+        Yields the models of a many to many relation that list the owner back:
+        the live models of the list and the live ones removed from it by hand
+        (they list the owner until ``save_related()``). Called for a many to
+        many relation whose list is built, when the owner's key changes.
+
+        Example::
+
+            post = Post(id=1, title="t", tags=[{"id": 1}, {"id": 2}])
+            list(post._orm._relations["tags"].models_listing_owner())
+            # [Tag(id=1), Tag(id=2)]
+
+        :return: the live models of the list and the live models removed from
+            it by hand, as those list the owner back until ``save_related()``
+        :rtype: Iterator[Model]
+        """
+        entries: Iterator[Any] = list.__iter__(cast(RelationProxy, self.related_models))
+        if self.hand_edits is not None:
+            entries = itertools.chain(
+                entries,
+                (removal.entry for removal in self.hand_edits.removed.values()),
+            )
+        for entry in entries:
+            model = referent(value=entry)
+            if model is not None:
+                yield model
 
     def clear(self) -> None:
         if self._type in SINGLE_MODEL_TYPES:

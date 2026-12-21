@@ -1892,18 +1892,39 @@ class RelationProxy(Generic[T], list[T]):
 
     def through_values(self, item: "T") -> dict[str, Any]:
         """
+        Gives the values of the through model an item of a many to many list
+        carries, used to fill the through row when the item is linked. A
+        generated primary key of the through model and its relations are left
+        out; a natural key is kept.
+
+        Example::
+
+            post = Post(
+                id=1, title="t", tags=[{"id": 1, "posttag": {"sort": 5}}, {"id": 2}]
+            )
+            post.tags.through_values(item=post.tags[0])  # {"sort": 5}
+            post.tags.through_values(item=post.tags[1])  # {}
+
         :param item: item of a many to many list
         :type item: Model
         :return: the fields of the through model the item carries, without
-            its primary key and its relations, for the through row
+            its generated primary key and its relations, for the through row
         :rtype: dict[str, Any]
         """
         through = getattr(item, self.relation.through.get_name(), None)
         if not through:
             return {}
+        # a generated key of the through row is left out, so a link of another
+        # owner dumped with it can't collide with it; a natural key is kept
+        through_key = through.ormar_config.pk
+        through_fields = through.ormar_config.model_fields
         return through.model_dump(
             exclude={
-                *through.ormar_config.pk.fields,
+                *(
+                    name
+                    for name in through_key.fields
+                    if through_key.autoincrement or through_fields[name].has_default()
+                ),
                 *through.extract_related_names(),
             }
         )
