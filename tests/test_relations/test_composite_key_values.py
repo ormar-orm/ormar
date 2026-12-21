@@ -509,7 +509,7 @@ def list_membership(key: Any) -> tuple[Any, Any]:
     return team, team.memberships[0]
 
 
-VALIDATED_KEY_DICT_PATHS = [
+KEY_DICT_PATHS = [
     pytest.param(
         lambda key: (shift := Shift(id=1, membership=key), shift.membership),
         id="init",
@@ -522,14 +522,9 @@ VALIDATED_KEY_DICT_PATHS = [
         id="model_validate",
     ),
     pytest.param(list_membership, id="reverse_list"),
-]
-
-ASSIGNED_KEY_DICT_PATHS = [
     pytest.param(set_membership, id="setattr"),
     pytest.param(update_membership, id="update_from_dict"),
 ]
-
-KEY_DICT_PATHS = VALIDATED_KEY_DICT_PATHS + ASSIGNED_KEY_DICT_PATHS
 
 
 @pytest.mark.parametrize("key", MEMBERSHIP_KEY_DICTS)
@@ -555,20 +550,11 @@ def test_key_dict_with_a_mismatched_shared_column_names_the_column(path: Any) ->
 
 
 @pytest.mark.parametrize("key", SINGLE_VALUE_MEMBERSHIP_KEY_DICTS)
-@pytest.mark.parametrize("path", VALIDATED_KEY_DICT_PATHS)
-def test_validated_key_dict_with_a_single_value_for_several_columns_is_invalid(
+@pytest.mark.parametrize("path", KEY_DICT_PATHS)
+def test_key_dict_with_a_single_value_for_several_columns_is_invalid(
     key: Any, path: Any
 ) -> None:
     with pytest.raises(pydantic.ValidationError, match="member"):
-        path(key)
-
-
-@pytest.mark.parametrize("key", SINGLE_VALUE_MEMBERSHIP_KEY_DICTS)
-@pytest.mark.parametrize("path", ASSIGNED_KEY_DICT_PATHS)
-def test_assigned_key_dict_with_a_single_value_for_several_columns_raises(
-    key: Any, path: Any
-) -> None:
-    with pytest.raises(QueryDefinitionError, match="give one value per column"):
         path(key)
 
 
@@ -576,17 +562,31 @@ def test_assigned_key_dict_with_a_single_value_for_several_columns_raises(
     "key",
     [
         pytest.param({"tenant_id": "abc", "member": (1, "alice"), "team": 2}, id="str"),
+        pytest.param({"tenant_id": 1.9, "member": (1, "alice"), "team": 2}, id="float"),
+        pytest.param({"tenant_id": [1], "member": (1, "alice"), "team": 2}, id="list"),
         pytest.param(
             {"tenant_id": 1, "member": (1, "alice"), "team": (2, 3)}, id="team"
         ),
     ],
 )
-@pytest.mark.parametrize("path", VALIDATED_KEY_DICT_PATHS)
+@pytest.mark.parametrize("path", KEY_DICT_PATHS)
 def test_key_dict_with_a_value_of_the_wrong_type_is_invalid(
     key: Any, path: Any
 ) -> None:
     with pytest.raises(pydantic.ValidationError):
         path(key)
+
+
+def test_mismatched_shared_column_error_shows_the_given_dict() -> None:
+    with pytest.raises(QueryDefinitionError, match="'login': 'alice'"):
+        Shift(
+            id=1,
+            membership={
+                "tenant_id": 1,
+                "member": {"tenant_id": 2, "login": "alice"},
+                "team": 2,
+            },
+        )
 
 
 @pytest.mark.asyncio

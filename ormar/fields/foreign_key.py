@@ -1063,25 +1063,25 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :rtype: Model
         """
         if self.is_key_only_dict(value=value):
+            given = value
             value = self.with_relation_keys(value=value)
             # the through values ride on the related model to its link
             holds_through = (
                 self.is_multi and value.get(self.through.get_name()) is not None
             )
-            if to_register or holds_through:
-                self.check_key_dict(value=value)
-                model = cast(
-                    "Model",
-                    self.to._internal_construct(_pk_only=True, _excluded=None, **value),
-                )
-                if to_register:
-                    self.register_relation(model=model, child=child)
-                if holds_through:
-                    return model
-            # validated first, so a value of the wrong type is a ValidationError
-            key_only_model = self.to_key_only(**value)
-            self.check_key_dict(value=value)
-            return key_only_model
+            # the key-only model validates the values first, so a value of the
+            # wrong type is a ValidationError and not a mismatch of the key
+            key_only_model = None if holds_through else self.to_key_only(**value)
+            self.check_key_dict(value=given)
+            if not (to_register or holds_through):
+                return cast("Model", key_only_model)
+            model = cast(
+                "Model",
+                self.to._internal_construct(_pk_only=True, _excluded=None, **value),
+            )
+            if to_register:
+                self.register_relation(model=model, child=child)
+            return model if holds_through else cast("Model", key_only_model)
         model = self.to(**self.with_required_back_reference(value=value, parent=child))
         if to_register:
             self.register_relation(model=model, child=child)
@@ -1094,9 +1094,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         fields share gets one value and a foreign key part stored in several
         columns gives a tuple/list of one value per column, a dict or a model.
         Only a key of several fields with a foreign key of several columns or
-        a shared column is checked. When the dict is validated (model init,
-        ``model_validate()``) the check runs after the validation, so a value
-        of the wrong type is still reported as a pydantic ``ValidationError``.
+        a shared column is checked. The check runs after the related model is
+        validated, so a value of the wrong type is still reported as a pydantic
+        ``ValidationError``.
 
         Example::
 
