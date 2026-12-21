@@ -89,6 +89,10 @@ await Order.objects.order_by("pk").all()  # by tenant_id, then number
 
 await Membership.objects.get(pk=(1, "alice", "core"))  # one part per column
 await Membership.objects.get(pk=(1, (1, "alice"), "core"))  # one part per field
+
+# an instance of the model stands for its key
+await Order.objects.get(pk=order)  # as pk=(1, 7) when order.pk == (1, 7)
+await Order.objects.filter(pk__in=[order, other_order]).all()
 ```
 
 `pk` lookups also work inside `ormar.or_()` / `ormar.and_()` groups and through

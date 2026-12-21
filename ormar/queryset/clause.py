@@ -321,6 +321,8 @@ def pk_filter_actions(
         pk__gt=4         -> id__gt=4
         pk=(1, 7)        -> (tenant_id, number) IN ((1, 7))  (composite key)
         pk__in=[(1, 7)]  -> (tenant_id, number) IN ((1, 7))  (composite key)
+        pk=order         -> (tenant_id, number) IN ((1, 7))  (order.pk == (1, 7))
+        pk__in=[album]   -> id IN (1)                        (album.pk == 1)
 
     :raises QueryDefinitionError: for operators other than ``in`` on a
         composite key, values not matching the key, or ``pk`` after a field
@@ -363,6 +365,8 @@ def pk_filter_actions(
             )
         ]
     if not key.is_composite:
+        if operator == "in" and isinstance(value, (list, tuple, set)):
+            value = [key_parts_of(key=key, value=item)[0] for item in value]
         return [
             FilterAction(
                 filter_str=f"{prefix}{key.fields[0]}__{operator}",

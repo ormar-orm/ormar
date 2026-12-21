@@ -572,11 +572,25 @@ class SingleColumnKey(PrimaryKey):
 
     def flat_parts(self, value: Any) -> tuple[Any, ...]:
         """
+        Turns a key value into the one-item tuple of its column value. An
+        instance of the key's own model gives its key, a related model in a
+        key that is a foreign key the value its foreign key stores.
+
+        Example::
+
+            # Profile.user = ormar.ForeignKey(User, primary_key=True)
+            key = Profile.ormar_config.pk
+            key.flat_parts(value=1)  # -> (1,)
+            key.flat_parts(value=User(id=1))  # -> (1,)
+            key.flat_parts(value=Profile(user=User(id=1)))  # -> (1,)
+
         :param value: key value
         :type value: Any
-        :return: ``(value,)``, a related model replaced by its raw value
+        :return: ``(value,)``, a model replaced by its raw value
         :rtype: tuple[Any, ...]
         """
+        if isinstance(value, self.owner):
+            return (self.value(instance=value),)
         return (self.part_value(field=self.field, value=value),)
 
     def bind_params(self, value: Any) -> dict[str, Any]:
@@ -744,7 +758,17 @@ class CompositeKey(PrimaryKey):
     def split_value(self, value: Any) -> tuple[Any, ...]:
         """
         ``flat_parts`` without checking that each column gets a single value,
-        for key values ormar built itself (e.g. a model's ``pk``).
+        for key values ormar built itself (e.g. a model's ``pk``). An instance
+        of the key's own model gives its key.
+
+        Example::
+
+            # Membership pk is (user, group), two foreign keys
+            key = Membership.ormar_config.pk
+            key.split_value(value=(1, 2))  # -> (1, 2)
+            key.split_value(value={"user": User(id=1), "group": 2})  # -> (1, 2)
+            key.split_value(value=Membership(user=User(id=1), group=Group(id=2)))
+            # -> (1, 2)
 
         :raises QueryDefinitionError: if the value does not match the key
         :param value: key value
@@ -752,6 +776,8 @@ class CompositeKey(PrimaryKey):
         :return: the value of each key column, in key order
         :rtype: tuple[Any, ...]
         """
+        if isinstance(value, self.owner):
+            return self.column_parts(data=value)
         if isinstance(value, dict) and set(value) == set(self.fields):
             for field, part in value.items():
                 if isinstance(part, (tuple, list)) and len(part) != len(
