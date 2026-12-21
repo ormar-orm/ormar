@@ -88,7 +88,7 @@ User(is_active=None)  # ValidationError
 
 !!!warning
     Without the flag (`not_null_defaults=None`) the fields stay nullable and each model with
-    such fields emits one `DeprecationWarning` listing them: **in 0.32 the default changes to
+    such fields emits one `DeprecationWarning` listing them: **in 0.33 the default changes to
     `True`**. Set `not_null_defaults=True` to opt in now, `not_null_defaults=False` to keep the
     old behaviour without the warning, or `nullable=True` on single fields. Switching an existing
     project on needs a migration, see
