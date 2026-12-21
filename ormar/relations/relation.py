@@ -97,7 +97,9 @@ class ParentKey:
     weakly, shared by all of them and kept current by the parent (see
     ``RelationsManager.refresh_children_keys``). A child restores a key-only
     parent of this key once the parent is dropped (see ``Relation.get``), also
-    a child no longer in the parent's list, e.g. one taken out by hand::
+    a child no longer in the parent's list, e.g. one taken out by hand.
+
+    Example::
 
         album.tracks = [track]
         del album.tracks[0]
@@ -112,6 +114,14 @@ class ParentKey:
 
     def __init__(self, field: "ForeignKeyField", parent: Any) -> None:
         """
+        Creates the key cell of ``parent`` for the children of ``field`` and
+        reads its current key; built by ``RelationsManager.key_cell``.
+
+        Example::
+
+            field = Track.ormar_config.model_fields["album"]
+            ParentKey(field=field, parent=Album(id=5, name="Blue")).value  # -> 5
+
         :param field: the children's foreign key
         :type field: ForeignKeyField
         :param parent: the parent, or a weak proxy to it
@@ -124,6 +134,14 @@ class ParentKey:
     def refresh(self, parent: Any) -> None:
         """
         Reads the key of ``parent`` again, after it changed.
+
+        Example::
+
+            key = ParentKey(field=field, parent=album)  # album.id == 5
+            album.id = 7
+            key.value  # -> 5, only the cells of ``key_cell`` refresh themselves
+            key.refresh(parent=album)
+            key.value  # -> 7
 
         :param parent: the parent, or a weak proxy to it
         :type parent: Any
@@ -330,6 +348,18 @@ class Relation(Generic[T]):
 
     def hand_edits_record(self) -> HandEdits:
         """
+        Returns the record of the edits made to the list by hand, creating it
+        on the first edit; ``hand_edits`` stays None for a list never edited
+        by hand, so ``save_related()`` skips it.
+
+        Example::
+
+            relation = album._orm._relations["tracks"]
+            relation.hand_edits  # -> None
+            record = relation.hand_edits_record()
+            relation.hand_edits is record  # -> True
+            relation.hand_edits_record() is record  # -> True
+
         :return: the models removed from or put into the list by hand, built on
             first use
         :rtype: HandEdits
@@ -786,6 +816,17 @@ class Relation(Generic[T]):
         then (see ``get``). The key is shared with the parent, which keeps it
         current (see ``ParentKey``). The reverse side of a one-to-one holds no
         column and keeps no key.
+
+        Example::
+
+            field = Track.ormar_config.model_fields["album"]
+            album = await Album.objects.select_related(related="tracks").get()  # id 1
+            track = album.tracks[0]  # holds a weak proxy to album
+            relation = track._orm._relations["album"]
+            relation._parent_key is album._orm.key_cell(field=field)  # -> True
+            relation._parent_key.value  # -> 1
+            del album
+            track.album  # -> Album(id=1), key-only, restored from the key
 
         :param parent: weak proxy to the parent
         :type parent: Model

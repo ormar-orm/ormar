@@ -13,12 +13,28 @@ class ManyToManyDescriptor(RelationDescriptor):
     Descriptor of a many to many relation, on both of its sides. The items an
     assignment (``post.tags = [tag]``) puts into the list are recorded as put
     there by hand, so ``save_related()`` writes their through rows, as after
-    ``post.tags.append(tag)``.
+    ``post.tags.append(item=tag)``.
+
+    Example::
+
+        post = await Post.objects.create(title="Hello")
+        post.tags = [news]  # news is a stored Tag
+        await post.save_related()  # -> 1, the through row of news is written
+        await PostTag.objects.count()  # -> 1
     """
 
     def __set__(self, instance: ormar.Model, value: Any) -> None:
         """
-        Assigns the relation and records the items it puts into the list.
+        Assigns the relation and records the items it puts into the list,
+        i.e. those not listed before the assignment.
+
+        Example::
+
+            post = await Post.objects.create(title="Hello")
+            post.tags = [news, tech]  # both are recorded as added
+            await post.save_related()  # -> 2, both through rows are written
+            post.tags = [news, tech]  # listed already: nothing is recorded
+            post._orm._relations["tags"].hand_edits  # -> None
 
         :param instance: owner of the relation
         :type instance: Model
@@ -31,6 +47,13 @@ class ManyToManyDescriptor(RelationDescriptor):
 
     def _items(self, instance: ormar.Model) -> RelationProxy:
         """
+        Reads the list of the relation from the relations manager of the
+        owner, not through the descriptor.
+
+        Example::
+
+            Post.__dict__["tags"]._items(instance=post) is post.tags  # -> True
+
         :param instance: owner of the relation
         :type instance: Model
         :return: the current list of the relation
@@ -41,6 +64,18 @@ class ManyToManyDescriptor(RelationDescriptor):
 
 def relation_descriptor(name: str, field: BaseField) -> RelationDescriptor:
     """
+    Picks the descriptor set on the model class for a relation field: many
+    to many fields get ``ManyToManyDescriptor``, others ``RelationDescriptor``.
+
+    Example::
+
+        fields = Post.ormar_config.model_fields
+        relation_descriptor(name="tags", field=fields["tags"])
+        # -> a ManyToManyDescriptor
+        fields = Track.ormar_config.model_fields
+        relation_descriptor(name="album", field=fields["album"])
+        # -> a RelationDescriptor
+
     :param name: name of the relation field
     :type name: str
     :param field: the relation field
