@@ -47,6 +47,7 @@ news = await Category.objects.create(name="News")
 await post.categories.add(news)
 # a saved category can also be given by its key or a dict holding it
 # await post.categories.add(news.id) or await post.categories.add({"id": news.id})
+# through model fields go as keyword arguments, not inside the dict
     
 # now you can query and access from both sides:
 post_check = Post.objects.select_related("categories").get()

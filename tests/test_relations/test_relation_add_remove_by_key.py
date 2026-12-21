@@ -219,6 +219,64 @@ async def test_reverse_add_and_remove_take_model_dict_or_key(database, form):
     assert len(album.tracks) == 0
 
 
+async def listed_track_edited_by_hand_and_by_another_writer() -> tuple[Album, Track]:
+    album = await Album(id=1).save()
+    track = await Track(id=5, title="five").save()
+    await album.tracks.add(track)
+    track.title = "local-unsaved"
+    await Track.objects.filter(id=5).update(title="by-other")
+    return album, track
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", [{"id": 5}, 5], ids=["key_dict", "key"])
+@pytest.mark.parametrize("method", ["add", "remove"])
+async def test_key_of_a_listed_child_writes_only_the_foreign_key(
+    database, form, method
+):
+    album, track = await listed_track_edited_by_hand_and_by_another_writer()
+
+    await getattr(album.tracks, method)(form)
+
+    stored = await Track.objects.get(id=5)
+    assert stored.title == "by-other"
+    assert track.title == "local-unsaved"
+    assert (stored.album is None) == (method == "remove")
+
+
+@pytest.mark.asyncio
+async def test_key_with_two_listed_copies_writes_only_the_foreign_key(database):
+    album = await Album(id=1).save()
+    await Track(id=5, title="five", album=album).save()
+    loaded = await Album.objects.select_related("tracks").get(id=1)
+    loaded.tracks.append(await Track.objects.get(id=5))
+    loaded.tracks[0].title = "dirty"
+
+    await loaded.tracks.add(5)
+
+    assert (await Track.objects.get(id=5)).title == "five"
+
+
+@pytest.mark.asyncio
+async def test_remove_dict_with_more_fields_writes_none_of_them(database):
+    album, track = await listed_track_edited_by_hand_and_by_another_writer()
+
+    await album.tracks.remove({"id": 5, "title": "zz"})
+
+    stored = await Track.objects.get(id=5)
+    assert (stored.title, stored.album) == ("by-other", None)
+    assert track.album is None
+    assert len(album.tracks) == 0
+
+
+@pytest.mark.asyncio
+async def test_remove_dict_without_the_key_raises(database):
+    album, _ = await listed_track_edited_by_hand_and_by_another_writer()
+
+    with pytest.raises(RelationshipInstanceError):
+        await album.tracks.remove({"title": "five"})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("form", [{"id": 5}, 5], ids=["key_dict", "key"])
 async def test_key_of_a_listed_child_takes_the_listed_instance(database, form):

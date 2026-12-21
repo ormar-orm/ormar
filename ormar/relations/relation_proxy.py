@@ -685,28 +685,30 @@ class RelationProxy(Generic[T], list[T]):
             and referent(value=list.__getitem__(self, position)) is model
         ) or self._find_by_identity(item=model) is not None
 
-    def _related_model(self, item: Any) -> "T":
+    def _related_model(self, item: Any) -> tuple["T", bool]:
         """
         Turns the child given to ``add()`` or ``remove()`` into the child model:
         a model as it is, a key or a dict holding only the key into the child
-        the list lists under that key, or else into the model built from it
-        (see ``ForeignKeyField.related_model_of``), as a dict with more fields
-        is.
+        the list lists under that key, or else into the key-only model built
+        from it, and a dict with more fields into the full model (see
+        ``ForeignKeyField.related_model_of``). Tells also whether the child was
+        given by its key, so only its foreign key is written.
 
         Example::
 
             # post.tags lists news (Tag id=1)
-            post.tags._related_model(item={"id": 1})  # news itself
-            post.tags._related_model(item=2)  # key-only Tag(id=2)
-            post.tags._related_model(item={"id": 1, "name": "x"})  # Tag(id=1, name="x")
-            post.tags._related_model(item=news)  # news
+            post.tags._related_model(item={"id": 1})  # (news, True)
+            post.tags._related_model(item=2)  # (key-only Tag(id=2), True)
+            post.tags._related_model(item={"id": 1, "name": "x"})
+            # (Tag(id=1, name="x"), False)
+            post.tags._related_model(item=news)  # (news, False)
 
         :param item: child model, dict, key or composite key tuple
         :type item: Any
         :raises RelationshipInstanceError: for a model of another class or a key
             of another type
-        :return: the child model
-        :rtype: Model
+        :return: the child model, and whether it was given by its key
+        :rtype: tuple[Model, bool]
         """
         field = cast(
             "ForeignKeyField", self._owner.ormar_config.model_fields[self.field_name]
@@ -714,13 +716,13 @@ class RelationProxy(Generic[T], list[T]):
         owner = cast("Model", referent(value=self._owner))
         model = cast("T", field.related_model_of(value=item, parent=owner))
         if model is item or not model.__pk_only__:
-            return model
+            return model, False
         position = self.position_of(item=model)
         # a position past the end is left by an edit bypassing the list
         if position is None or position >= list.__len__(self):
-            return model
+            return model, True
         listed = referent(value=list.__getitem__(self, position))
-        return model if listed is None else cast("T", listed)
+        return (model if listed is None else cast("T", listed)), True
 
     def _child_field(self) -> "ForeignKeyField":
         """
@@ -1411,6 +1413,8 @@ class RelationProxy(Generic[T], list[T]):
             await post.tags.remove(item=news)  # the through row is deleted
             await post.tags.remove(item={"id": 2})  # by the key, as a dict
             await post.tags.remove(item=3)  # or as the key itself
+            await album.tracks.remove(item={"id": 4, "title": "x"})
+            # only the key of a dict is read; only the album column is written
 
         :param item: child to remove from relation: a model, a dict, its key or
             a composite key tuple
@@ -1423,7 +1427,10 @@ class RelationProxy(Generic[T], list[T]):
         :raises RelationshipInstanceError: for a model of another class or a key
             of another type, before anything changes
         """
-        item = self._related_model(item=item)
+        if isinstance(item, dict):
+            # only the key of the dict names the child to remove
+            item = self._to.ormar_config.pk.value_from(data=item)
+        item, by_key = self._related_model(item=item)
         self._verify_writable(item=item)
         removed_by_hand = item not in self
         if removed_by_hand and not self._is_removed_by_hand(item=item):
@@ -1439,7 +1446,7 @@ class RelationProxy(Generic[T], list[T]):
             child=item,
             relation_name=self.field_name,
         )
-        await self._unlink(item=item, keep_reversed=keep_reversed)
+        await self._unlink(item=item, keep_reversed=keep_reversed, by_key=by_key)
         if removed_by_hand:
             self._forget_hand_removal(item=item)
         await self._owner.signals.post_relation_remove.send(
@@ -1476,7 +1483,9 @@ class RelationProxy(Generic[T], list[T]):
                 field_name=self.related_field_name,
             )
 
-    async def _unlink(self, item: "T", keep_reversed: bool) -> None:
+    async def _unlink(
+        self, item: "T", keep_reversed: bool, by_key: bool = False
+    ) -> None:
         """
         Unlinks ``item`` from the owner in the database and in memory, without
         the relation signals (``remove()`` sends them): deletes the through
@@ -1498,6 +1507,9 @@ class RelationProxy(Generic[T], list[T]):
         :param keep_reversed: keep a reverse child, unlinked, instead of
             deleting it
         :type keep_reversed: bool
+        :param by_key: the child was given by its key, so only its foreign key
+            is written
+        :type by_key: bool
         """
         if self.type_ == ormar.RelationType.MULTIPLE:
             await self.queryset_proxy.delete_through_instance(child_pk=item.pk)
@@ -1507,12 +1519,33 @@ class RelationProxy(Generic[T], list[T]):
         if self.type_ != ormar.RelationType.MULTIPLE:
             if keep_reversed:
                 setattr(item, self.related_field_name, None)
-                # a key-only child holds no other values to write
                 await item.update(
-                    _columns=[self.related_field_name] if item.__pk_only__ else None
+                    _columns=self._written_columns(item=item, by_key=by_key)
                 )
             else:
                 await item.delete()
+
+    def _written_columns(self, item: "T", by_key: bool) -> Optional[list[str]]:
+        """
+        Names the columns a link change of a reverse child writes: only its
+        foreign key when the child holds only its key or was given by its key
+        (its other values may be edits not meant to be saved), else all.
+
+        Example::
+
+            album.tracks._written_columns(item=track, by_key=True)  # ["album"]
+            album.tracks._written_columns(item=track, by_key=False)  # None, all
+
+        :param item: reverse child linked or unlinked
+        :type item: Model
+        :param by_key: the child was given by its key
+        :type by_key: bool
+        :return: the foreign key field, or None for all columns
+        :rtype: Optional[list[str]]
+        """
+        if item.__pk_only__ or by_key:
+            return [self.related_field_name]
+        return None
 
     def _unlink_in_memory(self, item: "T") -> None:
         """
@@ -2010,7 +2043,10 @@ class RelationProxy(Generic[T], list[T]):
         For reverse ForeignKey relations child is inserted if it does not exist
         in the database yet (also when its pk is already set), otherwise updated.
         The child may be given by its key or a dict, as when the relation is
-        assigned; the relation signals get the model built from it.
+        assigned; the relation signals get the model built from it. A child
+        given by its key gets only its foreign key written, also when the list
+        lists it. Through model values inside a dict are ignored: pass them as
+        keyword arguments.
 
         Example::
 
@@ -2028,7 +2064,7 @@ class RelationProxy(Generic[T], list[T]):
         :raises RelationshipInstanceError: for a model of another class or a key
             of another type, before anything changes
         """
-        item = self._related_model(item=item)
+        item, by_key = self._related_model(item=item)
         self._verify_writable(item=item)
         await self._owner.signals.pre_relation_add.send(
             sender=self._owner.__class__,
@@ -2037,7 +2073,7 @@ class RelationProxy(Generic[T], list[T]):
             relation_name=self.field_name,
             passed_kwargs=kwargs,
         )
-        await self._link(item=item, **kwargs)
+        await self._link(item=item, by_key=by_key, through_values=kwargs)
         await self._owner.signals.post_relation_add.send(
             sender=self._owner.__class__,
             instance=self._owner,
@@ -2046,7 +2082,12 @@ class RelationProxy(Generic[T], list[T]):
             passed_kwargs=kwargs,
         )
 
-    async def _link(self, item: "T", **kwargs: Any) -> None:
+    async def _link(
+        self,
+        item: "T",
+        by_key: bool = False,
+        through_values: Optional[dict[str, Any]] = None,
+    ) -> None:
         """
         Links ``item`` to the owner in the database and in memory, without the
         relation signals (``add()`` sends them): upserts the through model of
@@ -2057,17 +2098,24 @@ class RelationProxy(Generic[T], list[T]):
 
             await album.tracks._link(item=track)
             track.album  # -> album, and the row of track holds the album
-            await post.tags._link(item=news, pinned=True)
+            await album.tracks._link(item=track, by_key=True)
+            # only the album column of the row is written
+            await post.tags._link(item=news, through_values={"pinned": True})
             # the through row of news is written with pinned=True
 
         :param item: child to link
         :type item: Model
-        :param kwargs: fields of the through model
-        :type kwargs: Any
+        :param by_key: the child was given by its key, so only its foreign key
+            is written
+        :type by_key: bool
+        :param through_values: fields of the through model
+        :type through_values: Optional[dict[str, Any]]
         """
         self._check_if_model_saved()
         if self.type_ == ormar.RelationType.MULTIPLE:
-            await self.queryset_proxy.upsert_through_instance(child=item, **kwargs)
+            await self.queryset_proxy.upsert_through_instance(
+                child=item, **(through_values or {})
+            )
             self._register_on_owner(item=item)
         else:
             # a saved child is known to exist, so only an unsaved one (i.e. with
@@ -2076,4 +2124,7 @@ class RelationProxy(Generic[T], list[T]):
             check_exists = not item.saved
             setattr(item, self.related_field_name, self._owner)
             self._hold(child=item, owner=referent(value=self._owner))
-            await item.upsert(__force_save__=check_exists)
+            await item.upsert(
+                __force_save__=check_exists,
+                _columns=self._written_columns(item=item, by_key=by_key),
+            )

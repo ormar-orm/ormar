@@ -186,7 +186,8 @@ assert course.department == department
 assert department.courses[0] == course 
 ```
 
-A child that is already saved can be given by its key or a dict holding it, without loading it first:
+A child that is already saved can be given by its key or a dict holding it, without loading it first.
+Only the foreign key column of the child is written then, also when the list holds the child with unsaved edits:
 
 ```python
 await department.courses.add(2)  # the course with id 2
