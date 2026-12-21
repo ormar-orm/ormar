@@ -726,8 +726,8 @@ for related models loaded with `select_related()` or `prefetch_related()`.
 was loaded without.
 
 Copies and pickled models remember the columns they were loaded without.
-Related models nested in a pickled model are rebuilt from its dump and forget them,
-like nested models reloaded by `load_all(exclude="relation__field")`.
+So do the related models nested in a pickled model.
+Nested models reloaded by `load_all(exclude="relation__field")` are rebuilt from a dump and forget them (a later fix).
 
 ## upsert()
 

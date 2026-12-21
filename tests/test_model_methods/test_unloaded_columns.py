@@ -87,6 +87,7 @@ class Tag(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=20)
+    color: Optional[str] = ormar.String(max_length=20, nullable=True)
 
 
 class PostTag(ormar.Model):
@@ -574,3 +575,127 @@ async def test_unloaded_foreign_key_set_from_reverse_side_is_written(
         assert book.author is not None
         assert book.author.pk == expected
         assert await book_row() == {**FULL_ROW, "author": expected}
+
+
+async def seed_nested() -> None:
+    await seed()
+    await Review(id=1, text="r1", book=1, author=1).save()
+    post = await Post(id=1, title="p").save()
+    tag = await Tag(id=1, name="t", color="red").save()
+    await post.tags.add(tag, weight=3)
+
+
+def pickled(model: ormar.Model) -> Any:
+    return pickle.loads(pickle.dumps(model))
+
+
+async def stored_row(model: ormar.Model) -> dict[str, Any]:
+    rows = await type(model).objects.filter(id=model.pk).values()
+    return rows[0]
+
+
+NESTED_PICKLES = {
+    "foreign_key": (
+        lambda: (
+            Book.objects.select_related("author")
+            .exclude_fields("author__bio")
+            .get(id=1)
+        ),
+        lambda book: book.author,
+        {"bio"},
+        True,
+    ),
+    "reverse_select_related": (
+        lambda: (
+            Author.objects.select_related("books")
+            .exclude_fields(["books__year", "books__note"])
+            .get(id=1)
+        ),
+        lambda author: author.books[0],
+        {"year", "note"},
+        True,
+    ),
+    "reverse_prefetch_related": (
+        lambda: (
+            Author.objects.prefetch_related("books")
+            .exclude_fields(["books__year", "books__note"])
+            .get(id=1)
+        ),
+        lambda author: author.books[0],
+        {"year", "note"},
+        True,
+    ),
+    "many_to_many": (
+        lambda: Post.objects.select_related("tags").exclude_fields("tags__color").get(),
+        lambda post: post.tags[0],
+        {"color"},
+        True,
+    ),
+    "through": (
+        lambda: (
+            Post.objects.select_related("tags")
+            .exclude_fields("tags__posttag__weight")
+            .get()
+        ),
+        lambda post: post.tags[0].posttag,
+        {"weight", "post", "tag"},
+        # through models are loaded without their persisted state
+        False,
+    ),
+    "two_levels": (
+        lambda: (
+            Book.objects.select_related("reviews__author")
+            .exclude_fields("reviews__author__bio")
+            .get(id=1)
+        ),
+        lambda book: book.reviews[0].author,
+        {"bio"},
+        True,
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", NESTED_PICKLES)
+async def test_pickled_nested_model_keeps_unloaded_columns(case: str) -> None:
+    load, nested_of, unloaded, persisted = NESTED_PICKLES[case]
+    async with base_ormar_config.database:
+        await seed_nested()
+        nested = nested_of(pickled(await load()))
+        assert (nested._unloaded_fields(), nested.persisted) == (unloaded, persisted)
+        row = await stored_row(nested)
+        await nested.update()
+        assert await stored_row(nested) == row
+
+
+@pytest.mark.asyncio
+async def test_pickled_nested_model_with_changed_key_moves_its_row() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        author = await Author.objects.select_related("books").get(id=1)
+        author.books[0].id = 5
+        book = pickled(author).books[0]
+        await book.update()
+        assert sorted(book.id for book in await Book.objects.all()) == [2, 5]
+
+
+@pytest.mark.asyncio
+async def test_pickled_model_built_in_code_keeps_states_of_loaded_children() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        loaded = await Book.objects.exclude_fields(["year", "author"]).get(id=1)
+        author = pickled(Author(id=3, name="C", books=[loaded, Book(title="new")]))
+        assert [(book._unloaded_fields(), book.persisted) for book in author.books] == [
+            ({"year"}, True),
+            (NO_FIELDS, False),
+        ]
+        assert not author.persisted
+
+
+@pytest.mark.asyncio
+async def test_pickled_key_only_parent_stays_key_only() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        book = pickled(await Book.objects.get(id=1))
+        assert book.author is not None
+        assert (book.author.__pk_only__, book.author.persisted) == (True, False)
