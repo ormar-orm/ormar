@@ -34,7 +34,6 @@ from ormar.exceptions import (
 )
 from ormar.fields.foreign_key import ForeignKeyField
 from ormar.fields.key_only import is_placeholder
-from ormar.fields.link import column_value
 from ormar.fields.parsers import decode_bytes, encode_json
 from ormar.models.excludable import (
     FlattenMap,
@@ -827,9 +826,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         """
         Restores how an unpickled model was loaded, and the related models
         rebuilt from its dump. The states of a relation are restored by
-        position only when the rebuilt relation has one model per dumped dict
-        and each model has the key of the dict at its position; otherwise the
-        relation is left as rebuilt.
+        position only when the rebuilt relation has one model per dumped dict;
+        otherwise the relation is left as rebuilt.
 
         Example::
 
@@ -861,44 +859,15 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             models = related if isinstance(related, list) else [related]
             value = dump[name]
             dumps = value if isinstance(value, list) else [value]
-            if len(models) != len(dumps) or not all(
-                model._has_key_of(dump=model_dump)
-                for model, model_dump in zip(models, dumps)
-            ):
+            # the rebuild keeps the dump's order and only merges equal or
+            # same-key dicts, which leaves fewer models than dumped dicts
+            if len(models) != len(dumps):
                 continue
             if not isinstance(relation_states, list):
                 relation_states = [relation_states] * len(models)
             for model, model_state, model_dump in zip(models, relation_states, dumps):
                 if model_state is not None:
                     model._restore_load_state(state=model_state, dump=model_dump)
-
-    def _has_key_of(self, dump: builtins.dict[str, Any]) -> bool:
-        """
-        Checks that the model holds the key of ``dump``, the dict it was
-        rebuilt from by ``pickle``, column by column. Key columns the dump
-        leaves out or holds None for are skipped: a dump leaves out the
-        back-reference to the parent, which the rebuild sets, and the models
-        of one relation share it.
-
-        Example::
-
-            # Profile key: (owner, slot), owner a foreign key to Owner
-            profile._has_key_of(dump={"slot": 1, "info": None})  # True
-            profile._has_key_of(dump={"slot": 2, "info": None})  # False
-
-        :param dump: the dict the model was rebuilt from
-        :type dump: dict[str, Any]
-        :return: whether no key column of the dump differs from the model's
-        :rtype: bool
-        """
-        cls = cast(type["Model"], type(self))
-        for column in cls.ormar_config.pk.column_aliases():
-            dumped = column_value(model=cls, data=dump, column=column)
-            if dumped is not None and dumped != column_value(
-                model=cls, data=self, column=column
-            ):
-                return False
-        return True
 
     def _restore_persisted_state(self, persisted: bool, persisted_key: Any) -> None:
         """
