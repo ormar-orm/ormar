@@ -486,7 +486,7 @@ post = await Post(
 await post.save_related()  # -> 2
 # links category 1 with sort_order=2 and category 2 with the defaults,
 # leaves the rows of both categories as they are
-await post.save_related()  # -> 1, only the link of category 1 is updated again
+await post.save_related()  # -> 0, both links hold their values already
 ```
 
 A key with no row raises `IntegrityError`, and a through model with a required field without a default raises `ValidationError` when the dict does not give it.

@@ -3142,6 +3142,11 @@ async def test_database_ops(seed: str) -> None:
 
 
 def test_owner_given_a_child_a_twin_of_its_parent_lists_is_twin_linked() -> None:
+    """
+    ``twin_lists_added_child()`` finds the twin listing the added child. The
+    random sequences reached that branch only by chance, and adding ops
+    shifts their choices, so the branch is covered here on every backend.
+    """
     world = World(kind=MEMORY, rng=random.Random(0))
     parent = Album(id=2)
     twin = Album(id=2)

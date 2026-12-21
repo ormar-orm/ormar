@@ -308,27 +308,71 @@ async def test_save_related_links_a_model_given_by_its_key(
             assert await stored_links() == [(post.id, 1, sort_order)]
 
 
+async def built_post(value: Any, assign: bool) -> Post:
+    """
+    A saved post holding ``value`` in its categories: given at init, or
+    assigned by hand to the saved post.
+    """
+    if not assign:
+        return await Post(title="a", categories=[value]).save()
+    post = await Post(title="a").save()
+    post.categories = [value]  # type: ignore[assignment]
+    return post
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("assign", [False, True], ids=["init", "assign"])
 @pytest.mark.parametrize(
-    "value, counts",
+    "value",
     [
-        pytest.param({"id": 1}, (1, 0), id="defaults"),
-        pytest.param({"id": 1, "postcategory": {"sort_order": 7}}, (1, 1), id="values"),
+        pytest.param({"id": 1}, id="defaults"),
+        pytest.param({"id": 1, "postcategory": {"sort_order": 3}}, id="values"),
     ],
 )
-async def test_save_related_counts_the_written_links_of_key_only_models(
-    value: dict, counts: tuple[int, int]
+async def test_save_related_counts_a_written_link_once(
+    value: dict, assign: bool
 ) -> None:
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             await Category.objects.create(id=1, name="news", hits=5)
-            post = await Post(title="a", categories=[value]).save()
+            post = await built_post(value=value, assign=assign)
 
             first = await post.save_related()
             again = await post.save_related()
 
-            assert (first, again) == counts
+            assert (first, again) == (1, 0)
             assert len(await stored_links()) == 1
+
+
+@pytest.mark.asyncio
+async def test_save_related_counts_a_link_whose_through_values_change() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await Category.objects.create(id=1, name="news", hits=5)
+            post = await Post(
+                title="a", categories=[{"id": 1, "postcategory": {"sort_order": 3}}]
+            ).save()
+            await post.save_related()
+
+            post.categories[0].postcategory = {"sort_order": 4}  # type: ignore
+
+            assert await post.save_related() == 1
+            assert await stored_links() == [(post.id, 1, 4)]
+
+
+@pytest.mark.asyncio
+async def test_save_related_counts_no_link_stored_before() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            category = await Category.objects.create(id=1, name="news", hits=5)
+            post = await Post.objects.create(title="a")
+            await post.categories.add(category, sort_order=3)
+
+            again = await Post.objects.get(id=post.id)
+            again.categories = [{"id": 1, "postcategory": {"sort_order": 3}}]  # type: ignore[assignment]
+
+            assert await again.save_related() == 0
+            assert await stored_links() == [(post.id, 1, 3)]
 
 
 @pytest.mark.asyncio

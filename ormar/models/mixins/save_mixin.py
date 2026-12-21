@@ -628,7 +628,7 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
             await post.save_related(save_all=True)  # -> 3
             # Tags 1 and 2 are key-only, so they are not written (names stay),
             # but PostTag rows link them: tag 1 with sort=7, tag 2 with defaults
-            await post.save_related()  # -> 1, only the row of tag 1 is updated
+            await post.save_related()  # -> 0, both rows hold their values
 
         :param instance: current model to upsert
         :type instance: Model
@@ -640,8 +640,8 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :type previous_model: Model
         :param update_count: no of updated models
         :type update_count: int
-        :return: no of updated models, a key-only instance counts when its
-            through row is written
+        :return: no of updated models; a key-only instance counts when its
+            through row is inserted or its values change
         :rtype: int
         """
         saves_instance = (
@@ -669,7 +669,7 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         """
         Writes the through model row linking ``instance`` to ``previous_model``
         in a many to many relation, with the through values the instance
-        carries, unless the row exists and there is nothing to update.
+        carries, unless the row exists and holds those values already.
 
         Example::
 
@@ -677,7 +677,7 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
             await Post._upsert_through_model(
                 instance=post.tags[0], previous_model=post, relation_field=field
             )  # -> True, PostTag(post=post.id, tag=1) inserted
-            await Post._upsert_through_model(...)  # -> False, the row exists
+            await Post._upsert_through_model(...)  # -> False, nothing to write
 
         :param instance: current model to upsert
         :type instance: Model
@@ -689,7 +689,7 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :rtype: bool
         """
         items = getattr(previous_model, relation_field.name)
-        return await items.queryset_proxy.upsert_through_instance(
+        return await items.queryset_proxy.link_through_instance(
             child=instance, **items.through_values(item=instance)
         )
 

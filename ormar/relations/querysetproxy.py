@@ -184,28 +184,15 @@ class QuerysetProxy(Generic[T]):
             )
         await model_cls(**final_kwargs).save()
 
-    async def update_through_instance(self, child: "T", **kwargs: Any) -> bool:
+    async def update_through_instance(self, child: "T", **kwargs: Any) -> None:
         """
         Updates a through model instance in the database for m2m relations.
         Without kwargs only checks that the through instance exists.
 
-        Example::
-
-            await post.tags.add(item=news, sort=1)
-            await post.tags.queryset_proxy.update_through_instance(child=news, sort=2)
-            # -> True, the through row of news has sort=2
-            await post.tags.queryset_proxy.update_through_instance(child=news)
-            # -> False, the row exists and is not written
-            await post.tags.queryset_proxy.update_through_instance(child=other)
-            # NoMatch: other is not linked
-
-        :raises NoMatch: if the owner and the child are not linked
         :param kwargs: dict of additional keyword arguments for through instance
         :type kwargs: Any
         :param child: child model instance
         :type child: Model
-        :return: whether the through row was written
-        :rtype: bool
         """
         model_cls = self.relation.through
         through_model = await model_cls.objects.get(
@@ -213,34 +200,60 @@ class QuerysetProxy(Generic[T]):
         )
         if kwargs:
             await through_model.update(_partial=True, **kwargs)
-        return bool(kwargs)
 
-    async def upsert_through_instance(self, child: "T", **kwargs: Any) -> bool:
+    async def upsert_through_instance(self, child: "T", **kwargs: Any) -> None:
         """
         Updates a through model instance in the database for m2m relations if
         it already exists, else creates one.
-
-        Example::
-
-            await post.tags.queryset_proxy.upsert_through_instance(child=news)
-            # -> True, the through row of news is inserted with the defaults
-            await post.tags.queryset_proxy.upsert_through_instance(child=news)
-            # -> False, the row exists and nothing is written
-            await post.tags.queryset_proxy.upsert_through_instance(child=news, sort=2)
-            # -> True, the row is updated with sort=2
 
         :param kwargs: dict of additional keyword arguments for through instance
         :type kwargs: Any
         :param child: child model instance
         :type child: Model
-        :return: whether the through row was written
+        """
+        try:
+            await self.update_through_instance(child=child, **kwargs)
+        except NoMatch:
+            await self.create_through_instance(child=child, **kwargs)
+
+    async def link_through_instance(self, child: "T", **kwargs: Any) -> bool:
+        """
+        Writes the through model row linking the owner with ``child`` for
+        ``save_related()``: inserts it, or writes the given fields whose
+        stored value differs, and tells whether it wrote anything, so a link
+        whose row already holds the values is not written again.
+
+        Example::
+
+            await post.tags.queryset_proxy.link_through_instance(child=news, sort=1)
+            # -> True, the through row of news is inserted with sort=1
+            await post.tags.queryset_proxy.link_through_instance(child=news, sort=1)
+            # -> False, the row holds sort=1 already
+            await post.tags.queryset_proxy.link_through_instance(child=news, sort=2)
+            # -> True, UPDATE ... SET sort=2
+
+        :param child: child model instance
+        :type child: Model
+        :param kwargs: fields of the through model
+        :type kwargs: Any
+        :return: whether the through row was inserted or updated
         :rtype: bool
         """
         try:
-            return await self.update_through_instance(child=child, **kwargs)
+            through_model = await self.relation.through.objects.get(
+                **self._get_through_link_kwargs(child_pk=child.pk)
+            )
         except NoMatch:
             await self.create_through_instance(child=child, **kwargs)
             return True
+        changed = {
+            name: value
+            for name, value in kwargs.items()
+            if getattr(through_model, name) != value
+        }
+        if changed:
+            await through_model.update(_partial=True, **changed)
+        return bool(changed)
 
     async def delete_through_instance(self, child_pk: Any) -> int:
         """
