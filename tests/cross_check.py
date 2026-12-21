@@ -524,7 +524,7 @@ def back_references(instance: Any) -> Dict[str, bool]:
 
 
 def checked_construct_row_instance(
-    cls: Any, plan: RowExtractionPlan, item: Dict[str, Any]
+    cls: Any, plan: RowExtractionPlan, item: Dict[str, Any], excluded: frozenset[str]
 ) -> Any:
     """
     ``ModelRow.construct_row_instance`` where a trusted build must hold the
@@ -537,16 +537,18 @@ def checked_construct_row_instance(
     :type plan: RowExtractionPlan
     :param item: field values of the row
     :type item: Dict[str, Any]
+    :param excluded: fields the row does not hold
+    :type excluded: frozenset[str]
     :raises AssertionError: when trusted and regular builds differ
     :return: model instance
     :rtype: Any
     """
     checked = ENABLED and cls.constructs_from_row(item=item)
     values = detached_values(cls=cls, item=item) if checked else {}
-    instance = ORIGINAL_CONSTRUCT_ROW(cls, plan=plan, item=item)
+    instance = ORIGINAL_CONSTRUCT_ROW(cls, plan=plan, item=item, excluded=excluded)
     if not checked:
         return instance
-    built = cls._construct_with_excluded(excluded=plan.excluded_field_names, **values)
+    built = cls._construct_with_excluded(excluded=excluded, **values)
     if (
         instance.__dict__ != built.__dict__
         or value_types(values=instance.__dict__) != value_types(values=built.__dict__)

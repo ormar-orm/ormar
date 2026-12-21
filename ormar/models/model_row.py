@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover
 from ormar.models import NewBaseModel  # noqa: I202
 from ormar.models.excludable import ExcludableItems
 from ormar.models.helpers.models import group_related_list
+from ormar.models.newbasemodel import NO_FIELDS
 from ormar.models.row_registry import RegistryKey, RowRegistry, selects_multi_relation
 from ormar.relations.aliases import alias_for
 from ormar.relations.relation_manager import RelationsManager
@@ -37,6 +38,21 @@ class RowExtractionPlan:
     that ``from_row`` used to redo for every row: which columns to read from
     the SA row (already prefixed and filtered), which field names to nullify
     after construction, and how to read the model's primary key.
+
+    Example::
+
+        plan = build_shared_row_plan(
+            model_cls=Track,  # id, title, album = ForeignKey(Album)
+            table_prefix="",
+            include=frozenset({"id", "title"}),
+            exclude=frozenset(),
+            pk_only=False,
+        )
+        plan.column_mappings  # (("id", "id"), ("title", "title"))
+        plan.pk_columns  # ("id",)
+        plan.excluded_field_names  # frozenset()
+        plan.unread_relation_names  # ("album",)
+        plan.not_read_field_names  # frozenset({"album"})
 
     :ivar column_mappings: ordered ``(prefixed_db_column, field_name)`` pairs
         the row reader iterates over to populate the model dict
@@ -55,6 +71,10 @@ class RowExtractionPlan:
         the mapped fields, so every row built with this plan holds them
     :ivar multi_column_keys: ``(field_name, prefixed_db_columns)`` of foreign
         keys stored in several columns, read as one tuple value
+    :ivar unread_relation_names: foreign keys some of whose columns are not
+        read, filled in only by a selected related model
+    :ivar not_read_field_names: ``excluded_field_names`` and
+        ``unread_relation_names`` together
     """
 
     column_mappings: tuple[tuple[str, str], ...]
@@ -65,6 +85,46 @@ class RowExtractionPlan:
     foreign_key_names: tuple[str, ...] = ()
     holds_required_fields: bool = False
     multi_column_keys: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    unread_relation_names: tuple[str, ...] = ()
+    not_read_field_names: frozenset[str] = frozenset()
+
+    def excluded_from(self, item: Mapping[str, Any]) -> frozenset[str]:
+        """
+        Returns the fields of a row's model the query did not read, which the
+        model is built without (see ``_unloaded_fields``): the excluded ones
+        and the foreign keys whose columns are not read, unless a selected
+        related model filled them in.
+
+        Example::
+
+            # plan of Track(id, title, album) read with
+            # fields(["id", "title"]), see the class example
+            plan.excluded_from(item={"id": 1, "title": "a"})
+            # frozenset({"album"})
+            # with select_related("album") the related model fills it in
+            plan.excluded_from(
+                item={"id": 1, "title": "a", "album": Album(id=1, name="Rock")}
+            )
+            # frozenset()
+
+        :param item: field values of the row
+        :type item: Mapping[str, Any]
+        :return: names of fields not read
+        :rtype: frozenset[str]
+        """
+        filled = 0
+        for field_name in self.unread_relation_names:
+            if item.get(field_name) is not None:
+                filled += 1
+        if not filled:
+            return self.not_read_field_names
+        if filled == len(self.unread_relation_names):
+            return self.excluded_field_names
+        return self.not_read_field_names.difference(
+            field_name
+            for field_name in self.unread_relation_names
+            if item.get(field_name) is not None
+        )
 
 
 def read_multi_column_keys(
@@ -247,6 +307,8 @@ class ModelRow(NewBaseModel):
         mappings = plan.column_mappings
         foreign_keys = plan.foreign_key_names
         read_pk = cast(Callable[[Mapping[str, Any]], Any], plan.read_pk_from_item)
+        # rows of the main model only: no related model fills a foreign key
+        excluded = plan.not_read_field_names
         seen: set[Any] = set()
         instances: list["Model"] = []
         for row in rows:
@@ -261,7 +323,10 @@ class ModelRow(NewBaseModel):
                 cls._share_pk_only_models(
                     plan=plan, item=item, registry=registry, position=(None, "")
                 )
-            instance = cast("Model", cls.construct_row_instance(plan=plan, item=item))
+            instance = cast(
+                "Model",
+                cls.construct_row_instance(plan=plan, item=item, excluded=excluded),
+            )
             object.__setattr__(instance, "_orm_saved", True)
             object.__setattr__(instance, "_orm_persisted", True)
             object.__setattr__(instance, "__ormar_excludable__", excludable)
@@ -341,6 +406,7 @@ class ModelRow(NewBaseModel):
             set_attribute(instance, "__cached_hash__", None)
             set_attribute(instance, "__setattr_fields__", set())
             set_attribute(instance, "__json_snapshot__", None)
+            set_attribute(instance, "__ormar_unloaded__", NO_FIELDS)
             set_attribute(
                 instance, "_orm", RelationsManager(field_map=field_map, owner=instance)
             )
@@ -355,7 +421,7 @@ class ModelRow(NewBaseModel):
 
     @classmethod
     def construct_row_instance(
-        cls, plan: RowExtractionPlan, item: dict[str, Any]
+        cls, plan: RowExtractionPlan, item: dict[str, Any], excluded: frozenset[str]
     ) -> "ModelRow":
         """
         Build the model instance of one row.
@@ -370,20 +436,30 @@ class ModelRow(NewBaseModel):
         the model is enough and the row is not checked again; a model whose
         trust was reset (``reset_relation_caches``) is checked again first.
 
+        Example::
+
+            # plan of Album(id, name, year) read with fields(["id", "name"])
+            album = Album.construct_row_instance(
+                plan=plan, item={"id": 1, "name": "Rock"}, excluded=frozenset({"year"})
+            )
+            album  # Album(id=1, name="Rock", year=None)
+            album._unloaded_fields()  # frozenset({"year"})
+
         :param plan: extraction plan of the row position
         :type plan: RowExtractionPlan
         :param item: field values of the row
         :type item: dict[str, Any]
+        :param excluded: fields the row does not hold (see
+            ``RowExtractionPlan.excluded_from``)
+        :type excluded: frozenset[str]
         :return: model instance
         :rtype: ModelRow
         """
         if (
             plan.holds_required_fields and cls.__dict__.get("_trusted_rows")
         ) or cls.constructs_from_row(item=item):
-            return cls._construct_from_row(
-                excluded=plan.excluded_field_names, values=item
-            )
-        return cls._construct_with_excluded(excluded=plan.excluded_field_names, **item)
+            return cls._construct_from_row(excluded=excluded, values=item)
+        return cls._construct_with_excluded(excluded=excluded, **item)
 
     @classmethod
     def constructs_from_row(cls, item: dict[str, Any]) -> bool:
@@ -497,7 +573,15 @@ class ModelRow(NewBaseModel):
             plan.read_pk_from_item is not None
             and plan.read_pk_from_item(item) is not None
         ):
-            instance = cast("Model", cls.construct_row_instance(plan=plan, item=item))
+            excluded = (
+                plan.excluded_from(item=item)
+                if related_models and plan.unread_relation_names
+                else plan.not_read_field_names
+            )
+            instance = cast(
+                "Model",
+                cls.construct_row_instance(plan=plan, item=item, excluded=excluded),
+            )
             instance.set_save_status(True)
             if key is not None:
                 registry.instances[key] = instance  # type: ignore[union-attr]
@@ -808,7 +892,7 @@ class ModelRow(NewBaseModel):
         plan = model_cls.get_or_build_row_plan(table_prefix, excludable, plan_cache)
         child_dict = model_cls.apply_row_plan(plan, row, {})
         child = model_cls._construct_with_excluded(  # type: ignore
-            plan.excluded_field_names, **child_dict
+            plan.not_read_field_names, **child_dict
         )
         return child
 
@@ -860,6 +944,17 @@ class ModelRow(NewBaseModel):
         excluded = frozenset(
             cls.get_names_to_exclude(excludable=excludable, alias=table_prefix)
         )
+        read_columns = {
+            column for column, field_name in column_pairs if field_name in column_counts
+        }
+        unread_relation_names = tuple(
+            dict.fromkeys(
+                field_name
+                for column, field_name in column_pairs
+                if column not in read_columns
+                and cls.ormar_config.model_fields[field_name].is_relation
+            )
+        )
         key = cls.ormar_config.pk
         pk_columns: Optional[tuple[str, ...]] = None
         read_pk_from_row = None
@@ -888,6 +983,8 @@ class ModelRow(NewBaseModel):
             foreign_key_names=foreign_key_names,
             holds_required_fields=cls._required_row_fields.issubset(column_counts),
             multi_column_keys=multi_column_keys,
+            unread_relation_names=unread_relation_names,
+            not_read_field_names=excluded.union(unread_relation_names),
         )
 
     @classmethod

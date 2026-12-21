@@ -1,6 +1,5 @@
 import copy
 import sys
-import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
 
@@ -9,7 +8,6 @@ import sqlalchemy
 from pydantic import field_serializer
 from pydantic._internal._generics import PydanticGenericMetadata
 from pydantic.fields import ComputedFieldInfo, FieldInfo
-from pydantic_core.core_schema import SerializerFunctionWrapHandler
 from sqlalchemy.sql.schema import ColumnCollectionConstraint
 
 import ormar  # noqa I100
@@ -19,13 +17,12 @@ from ormar.exceptions import ModelError
 from ormar.fields import BaseField
 from ormar.fields.constraints import CheckColumns, IndexColumns, UniqueColumns
 from ormar.fields.foreign_key import ForeignKeyField
-from ormar.fields.key_only import is_placeholder
 from ormar.fields.many_to_many import ManyToManyField
 from ormar.models.descriptors import (
     JsonDescriptor,
     PkDescriptor,
     PydanticDescriptor,
-    RelationDescriptor,
+    relation_descriptor,
 )
 from ormar.models.descriptors.descriptors import BytesDescriptor
 from ormar.models.helpers import (
@@ -44,7 +41,7 @@ from ormar.models.helpers import (
     populate_default_options_values,
     sqlalchemy_columns_from_model_fields,
 )
-from ormar.models.helpers.relations import serialized_relation_value
+from ormar.models.helpers.relations import relation_serializer
 from ormar.models.ormar_config import OrmarConfig
 from ormar.models.quick_access_views import quick_access_set
 from ormar.queryset import FieldAccessor, QuerySet
@@ -631,64 +628,13 @@ def add_field_descriptor(
     :type new_model: type["Model]
     """
     if field.is_relation:
-        setattr(new_model, name, RelationDescriptor(name=name))
+        setattr(new_model, name, relation_descriptor(name=name, field=field))
     elif field.__type__ == pydantic.Json:
         setattr(new_model, name, JsonDescriptor(name=name))
     elif field.__type__ is bytes:
         setattr(new_model, name, BytesDescriptor(name=name))
     else:
         setattr(new_model, name, PydanticDescriptor(name=name))
-
-
-def get_serializer(field_name: str) -> Callable:
-    """
-    Build the serializer of a relation field, used by pydantic-core
-    (``TypeAdapter``, a FastAPI ``response_model``), which reads the value
-    from the model's ``__dict__``.
-
-    :param field_name: name of the relation field
-    :type field_name: str
-    :return: wrap serializer of the field
-    :rtype: Callable
-    """
-
-    def serialize(
-        self: "Model",
-        value: Optional["Model"],
-        handler: SerializerFunctionWrapHandler,
-    ) -> Any:
-        """
-        Serialize the value resolved by ``serialized_relation_value``: a weak
-        reference to a dropped parent gives the key-only parent the relation
-        restores (see ``Relation.get``). The placeholder of a required relation
-        of a key-only model is serialized as ``None``, as ``model_dump`` leaves
-        it out.
-        """
-        value = serialized_relation_value(
-            model=self, field_name=field_name, value=value
-        )
-        if self.__pk_only__ and is_placeholder(model=value):
-            return None
-        try:
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore", message="Pydantic serializer warnings"
-                )
-                return handler(value)
-        except ValueError as exc:
-            if not str(exc).startswith("Circular reference"):
-                raise exc
-            # Pydantic >= 2.13 dispatches the wrap serializer with
-            # broader value types (e.g. QuerysetProxy for M2M reverse
-            # accessors) where 2.12 unwrapped to Model first. Earlier
-            # pydantic versions never reach this branch with a non-
-            # Model value, so the None return is uncovered on the
-            # 2.11 floor pinned in CI.
-            if value is None or not hasattr(value, "ormar_config"):
-                return None  # pragma: no cover
-            return value.reference_dict()
-
-    return serialize
 
 
 class ModelMetaclass(pydantic._internal._model_construction.ModelMetaclass):
@@ -752,7 +698,7 @@ class ModelMetaclass(pydantic._internal._model_construction.ModelMetaclass):
                 if field.is_relation:
                     decorator = field_serializer(
                         field_name, mode="wrap", check_fields=False
-                    )(get_serializer(field_name=field_name))
+                    )(relation_serializer(field_name=field_name))
                     attrs[f"serialize_{field_name}"] = decorator
 
         with building_schemas():

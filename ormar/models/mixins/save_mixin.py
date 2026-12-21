@@ -615,7 +615,18 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
 
         and instance is not __pk_only__.
 
-        If relation leading to instance is a ManyToMany also the through model is saved
+        If relation leading to instance is a ManyToMany also the through model is
+        saved, also for a key-only instance holding values of the through model
+        (given as a dict with the key and the through field).
+        Called by ``save_related`` for every related model it walks.
+
+        Example::
+
+            post = Post(id=1, title="t", tags=[{"id": 1, "posttag": {"sort": 7}}])
+            await post.save()
+            await post.save_related(save_all=True)
+            # Tag 1 is key-only, so it is not written (its name stays),
+            # but the PostTag row linking it is saved with sort=7
 
         :param instance: current model to upsert
         :type instance: Model
@@ -630,19 +641,22 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :return: no of updated models
         :rtype: int
         """
-        if (
+        saves_instance = (
             save_all or not instance.pk or not instance.saved
-        ) and not instance.__pk_only__:
-            if not instance.ormar_config.view:
-                await instance.upsert(__force_save__=True)
-            if relation_field and relation_field.is_multi:
+        ) and not instance.__pk_only__
+        if saves_instance and not instance.ormar_config.view:
+            await instance.upsert(__force_save__=True)
+        if relation_field and relation_field.is_multi:
+            through_name = relation_field.through.get_name()
+            if saves_instance or (
+                instance.__pk_only__ and instance.__dict__.get(through_name)
+            ):
                 await instance._upsert_through_model(
                     instance=instance,
                     relation_field=relation_field,
                     previous_model=cast("Model", previous_model),
                 )
-            update_count += 1
-        return update_count
+        return update_count + int(saves_instance)
 
     @staticmethod
     async def _upsert_through_model(
@@ -658,17 +672,10 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :param previous_model: previous model from which method came
         :type previous_model: Model
         """
-        through_name = previous_model.ormar_config.model_fields[
-            relation_field.name
-        ].through.get_name()
-        through = getattr(instance, through_name)
-        if through:
-            through_dict = through.model_dump(exclude=through.extract_related_names())
-        else:
-            through_dict = {}
-        await getattr(
-            previous_model, relation_field.name
-        ).queryset_proxy.upsert_through_instance(instance, **through_dict)
+        items = getattr(previous_model, relation_field.name)
+        await items.queryset_proxy.upsert_through_instance(
+            child=instance, **items.through_values(item=instance)
+        )
 
     async def _update_relation_list(
         self,

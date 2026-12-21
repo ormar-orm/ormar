@@ -30,6 +30,7 @@ from ormar.fields.link import (
     column_value,
     key_from_json,
     key_parts,
+    key_value,
     qualified_fk_reference,
 )
 from ormar.fields.referential_actions import ReferentialAction
@@ -908,12 +909,32 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         Takes a dictionary, creates a instance and registers it for parent.
         If dictionary holds only the referenced key fields it is a __pk_only__
-        model. Related fields may be present if they are None, empty or the
-        relation back to the child (as in serialized responses), any other
-        related value makes it a full model, so nested related models are kept.
+        model (see ``is_key_only_dict``). Related fields may be present if they
+        are None, empty, the relation back to the child (as in serialized
+        responses) or the through model of a many to many relation, whose
+        values the key-only model keeps for its link; any other related value
+        makes it a full model, so nested related models are kept.
         Registration is mutual, so children have also reference to parent.
 
         Used in normal FK for dictionaries.
+
+        Example::
+
+            # tags = ormar.ManyToMany(Tag, through=PostTag), PostTag has sort
+            field = Post.ormar_config.model_fields["tags"]
+            post = Post(id=1, title="t")
+            field._construct_model_from_dict(
+                value={"id": 1}, child=post, to_register=False
+            )
+            # PkOnlyTag(id=1), the key-only pydantic model
+            field._construct_model_from_dict(
+                value={"id": 2, "posttag": {"sort": 2}}, child=post, to_register=False
+            )
+            # key-only Tag(id=2) holding PostTag(sort=2) for its link
+            field._construct_model_from_dict(
+                value={"id": 3, "name": "x"}, child=post, to_register=True
+            )
+            # full Tag(id=3, name="x"), now in post.tags
 
         :param value: dictionary of a Model
         :type value: dict
@@ -925,17 +946,62 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :rtype: Model
         """
         if self.is_key_only_dict(value=value):
-            key_only_model = self.to_key_only(**value)
-            if to_register:
-                model = self.to._internal_construct(
-                    _pk_only=True, _excluded=None, **value
+            value = self.with_relation_keys(value=value)
+            # the through values ride on the related model to its link
+            holds_through = (
+                self.is_multi and value.get(self.through.get_name()) is not None
+            )
+            if to_register or holds_through:
+                model = cast(
+                    "Model",
+                    self.to._internal_construct(_pk_only=True, _excluded=None, **value),
                 )
-                self.register_relation(model=cast("Model", model), child=child)
-            return key_only_model
+                if to_register:
+                    self.register_relation(model=model, child=child)
+                if holds_through:
+                    return model
+            return self.to_key_only(**value)
         model = self.to(**self.with_required_back_reference(value=value, parent=child))
         if to_register:
             self.register_relation(model=model, child=child)
         return model
+
+    def with_relation_keys(self, value: dict) -> dict:
+        """
+        Replaces the dicts of a key-only dict that give key fields which are
+        relations by the keys they hold, so the related models of the key are
+        built key-only as well. The passed dictionary is not modified.
+
+        Example::
+
+            # Widget.settings -> Settings, whose key is profile -> Profile,
+            # whose key is member -> Member(tenant_id, login)
+            field = Widget.ormar_config.model_fields["settings"]
+            field.with_relation_keys(
+                value={"profile": {"member": {"tenant_id": 1, "login": "a"}}}
+            )
+            # {"profile": (1, "a")}
+            field.with_relation_keys(value={"profile": (1, "a")})
+            # the same dict, nothing to replace
+
+        :param value: dict holding only the key of the related model
+        :type value: dict
+        :return: the dictionary, or its copy with the keys
+        :rtype: dict
+        """
+        model_fields = self.to.ormar_config.model_fields
+        relation_keys = {
+            field: key_value(
+                parts=tuple(
+                    cast("ForeignKeyField", model_fields[field])
+                    .link.values_for(related=value[field])
+                    .values()
+                )
+            )
+            for field in self.target_field_set()
+            if value[field].__class__ is dict
+        }
+        return {**value, **relation_keys} if relation_keys else value
 
     def with_required_back_reference(self, value: dict, parent: "Model") -> dict:
         """
@@ -973,11 +1039,57 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         self.__dict__["target_field_set_cache"] = (self.to, target_fields)
         return target_fields
 
+    def other_relation_names(self) -> frozenset[str]:
+        """
+        Relations of the related model a dict holding only its key may name
+        besides the key: those that are not key fields, and the through model
+        of a many to many relation. Built once per target, like
+        ``target_field_set``. Used by ``is_key_only_dict``.
+
+        Example::
+
+            # tags = ormar.ManyToMany(Tag, through=PostTag)
+            Post.ormar_config.model_fields["tags"].other_relation_names()
+            # frozenset({"posts", "posttag"})
+            # settings = ormar.ForeignKey(Settings, related_name="widgets")
+            Widget.ormar_config.model_fields["settings"].other_relation_names()
+            # frozenset({"widgets"})
+
+        :return: names of the relations
+        :rtype: frozenset[str]
+        """
+        cached = self.__dict__.get("other_relation_names_cache")
+        if cached is not None and cached[0] is self.to:
+            return cached[1]
+        names = set(self.to.extract_related_names()) - self.target_field_set()
+        if self.is_multi:
+            names.add(self.through.get_name())
+        other_names = frozenset(names)
+        self.__dict__["other_relation_names_cache"] = (self.to, other_names)
+        return other_names
+
     def is_key_only_dict(self, value: dict) -> bool:
         """
         Checks if a dict of a related model holds only the referenced key fields
-        (all set), with other relations empty or only the relation back to the
-        owner. Such a dict builds a key-only model without validation.
+        (all set, a key field that is a relation by its key, a model or a dict
+        holding only its key), with other relations empty or only the relation
+        back to the owner or the through model of a many to many relation. Such
+        a dict builds a key-only model without validation.
+
+        Example::
+
+            tags = Post.ormar_config.model_fields["tags"]
+            tags.is_key_only_dict(value={"id": 1})  # True
+            tags.is_key_only_dict(value={"id": 1, "posttag": {"sort": 2}})  # True
+            tags.is_key_only_dict(value={"id": 1, "posts": []})  # True
+            tags.is_key_only_dict(value={"id": 1, "name": "a"})  # False
+
+            settings = Widget.ormar_config.model_fields["settings"]
+            member = {"tenant_id": 1, "login": "a"}
+            settings.is_key_only_dict(value={"profile": {"member": member}})  # True
+            settings.is_key_only_dict(
+                value={"profile": {"member": member, "bio": "x"}}
+            )  # False, builds a full Settings
 
         :param value: dictionary of a related Model
         :type value: dict
@@ -987,16 +1099,29 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         if self.is_through:
             return False
         target_fields = self.target_field_set()
-        related_names = self.to.extract_related_names()
-        if value.keys() - related_names != target_fields:
+        other_relations = self.other_relation_names()
+        if value.keys() - other_relations != target_fields:
             return False
+        target_model_fields = self.to.ormar_config.model_fields
         for field in target_fields:
-            if value[field] is None:
+            part = value[field]
+            if part is None or (
+                part.__class__ is dict
+                and target_model_fields[field].is_relation
+                and not cast(
+                    "ForeignKeyField", target_model_fields[field]
+                ).is_key_only_dict(value=part)
+            ):
                 return False
         back_reference = self.get_related_name()
-        for name in value.keys() & related_names:
+        through_name = self.through.get_name() if self.is_multi else None
+        for name in value.keys() & other_relations:
             nested = value[name]
-            if name != back_reference and nested is not None and nested != []:
+            if (
+                name not in (back_reference, through_name)
+                and nested is not None
+                and nested != []
+            ):
                 return False
         return True
 

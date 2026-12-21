@@ -140,13 +140,16 @@ def test_stale_cache_is_reported() -> None:
 
 
 def test_dead_entry_is_reported() -> None:
+    # appended past the relation, so neither reading the list nor the views of
+    # the album drop it
     album, tracks = linked_album()
     gone = Track(id=3)
     list.append(album.tracks, weakref.proxy(gone))
     del gone
     gc.collect()
     assert check_relations(models=[album]) == RelationReport(
-        dead_entries={Slot(owner=ALBUM, field_name="tracks")}
+        dead_entries={Slot(owner=ALBUM, field_name="tracks")},
+        dead_in_views={Slot(owner=ALBUM, field_name="tracks")},
     )
 
 

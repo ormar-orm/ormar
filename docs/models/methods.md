@@ -699,13 +699,45 @@ assert terminator.year == 1984
 !!!warning
     Note that `update()` does not refresh the instance of the Model, so if you change more columns than you pass in `_columns` list your Model instance will have different values than the database!
 
+### Models loaded with selected columns
+
+A model loaded with [`fields()` or `exclude_fields()`](../queries/select-columns.md)
+holds `None` in the columns the query did not read.
+`update()` never writes those columns, whichever of the rules above applies.
+A column you assign after loading is written again.
+
+```python
+book = await Book.objects.fields(["id", "title"]).get(id=1)
+book.title = "New title"
+# UPDATE books SET title=... WHERE id = 1 - year and author keep their values
+await book.update()
+
+book.year = 1999
+await book.update()  # writes title and year
+```
+
+Naming a column that was not loaded and not assigned in `_columns` raises
+`ModelPersistenceError`, as its `None` is not the value in the database.
+`load()` reads all columns, after it every column is written again.
+`upsert()`, `save_related()` and `QuerySet.bulk_update()` follow the same rule, also
+for related models loaded with `select_related()` or `prefetch_related()`.
+
+`save()` always inserts the values the model holds, also `None` of the columns it
+was loaded without.
+
+Copies and pickled models remember the columns they were loaded without.
+Related models nested in a pickled model are rebuilt from its dump and forget them,
+like nested models reloaded by `load_all(exclude="relation__field")`.
+
 ## upsert()
 
 `upsert(**kwargs) -> self`
 
 It's a proxy to either `save()` or `update(**kwargs)` methods described above:
 
-* a model loaded from the database or already saved -> `update(**kwargs)`,
+* a model loaded from the database or already saved -> `update(**kwargs)` (columns
+  it was loaded without are not written, see
+  [selected columns](#models-loaded-with-selected-columns)),
 * a model without a primary key -> `save()`,
 * a model never saved but with its key set (uuid default, natural or composite key)
   is looked up by key first -> `update(**kwargs)` if the row exists, `save()`
@@ -750,6 +782,19 @@ But you can specify the `follow=True` parameter to traverse through nested model
 By default save_related saves only model that has not `saved` status, meaning that they were modified in current scope.
 
 If you want to force saving all of the related methods use `save_all=True` flag, which will upsert all related models, regardless of their save status.
+
+Edits made by hand to the lists of reverse and many to many relations it visits are saved too, as a safety net.
+A child removed from such a list is unlinked, and a child put into it is linked, without relation signals.
+Prefer `add()` and `remove()` of the relation over editing the list by hand.
+
+```python
+del department.courses[0]  # the course keeps its department for now
+department.courses.append(Course(course_name="new", completed=False))
+await department.save_related()
+# the first course is unlinked, the new one is inserted with the department
+```
+
+Read more in [editing the list by hand][editing the list by hand].
 
 If you want to skip saving some of the relations you can pass `exclude` parameter. 
 
@@ -854,3 +899,4 @@ assert department_check.model_dump(exclude=to_exclude) == to_save
 [save status]:  index.md#model-save-status
 [Internals]:  #internals
 [exclude_fields]: ../queries/select-columns.md#exclude_fields
+[editing the list by hand]: ../relations/foreign-key.md#editing-the-list-by-hand
