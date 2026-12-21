@@ -3,6 +3,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union, cast
 
 import sqlalchemy
+from pydantic import BaseModel
 from sqlalchemy import ColumnElement
 
 import ormar  # noqa I100
@@ -365,8 +366,14 @@ def pk_filter_actions(
             )
         ]
     if not key.is_composite:
-        if operator == "in" and isinstance(value, (list, tuple, set)):
-            value = [key_parts_of(key=key, value=item)[0] for item in value]
+        if operator == "in" and holds_model(values=value):
+            # only models need converting; other keys bind as given
+            value = [
+                key_parts_of(key=key, value=item)[0]
+                if isinstance(item, BaseModel)
+                else item
+                for item in value
+            ]
         return [
             FilterAction(
                 filter_str=f"{prefix}{key.fields[0]}__{operator}",
@@ -455,6 +462,29 @@ def multi_column_filter_actions(
             columns=relation_field.link.source_columns(),
         )
     ]
+
+
+def holds_model(values: Any) -> bool:
+    """
+    Tells if a list, tuple or set of filter values holds a model, checking
+    each distinct type once, so a long list of plain keys costs one pass.
+
+    Example::
+
+        holds_model(values=[1, 2, 3])  # False
+        holds_model(values=[1, Album(id=2)])  # True
+        holds_model(values=Func("abs", F("id")))  # False, not a collection
+
+    :param values: value of an ``__in`` filter
+    :type values: Any
+    :return: whether one of the values is a pydantic model (an ormar model)
+    :rtype: bool
+    """
+    if not isinstance(values, (list, tuple, set)):
+        return False
+    return any(
+        issubclass(value_type, BaseModel) for value_type in set(map(type, values))
+    )
 
 
 def key_parts_of(key: "PrimaryKey", value: Any) -> tuple[Any, ...]:

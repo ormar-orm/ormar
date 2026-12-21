@@ -5,6 +5,7 @@ import pytest_asyncio
 
 import ormar
 from ormar.exceptions import QueryDefinitionError
+from ormar.queryset.expressions import F, Func
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -113,6 +114,10 @@ INSTANCE_FILTERS: dict[str, tuple[QuerySetOf, list[Any]]] = {
         lambda rows: User.objects.filter(pk__in=[rows["users"][1]]),
         [(2,)],
     ),
+    "single_pk_in_models_and_keys": (
+        lambda rows: User.objects.filter(pk__in=(rows["users"][0], 2)),
+        [(1,), (2,)],
+    ),
     "through_relation_pk": (
         lambda rows: User.objects.filter(memberships__pk=rows["memberships"][1]),
         [(2,)],
@@ -156,6 +161,12 @@ async def test_composite_key_instance_without_all_parts_raises(rows):
 
     with pytest.raises(QueryDefinitionError, match="cannot contain None"):
         await Membership.objects.get(pk=partial)
+
+
+@pytest.mark.asyncio
+async def test_pk_in_an_expression_is_left_to_the_filter(rows):
+    with pytest.raises(QueryDefinitionError, match="not 'in'"):
+        await User.objects.filter(pk__in=Func("abs", F("id"))).all()
 
 
 def test_key_to_dict_takes_an_instance():
