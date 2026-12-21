@@ -853,3 +853,18 @@ async def test_pickled_children_with_the_parent_in_their_key_keep_their_state() 
         await slots[0].update()
         stored = await Slot.objects.order_by("position").all()
         assert [slot.label for slot in stored] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "dump, expected",
+    [
+        pytest.param({"position": 1, "label": None}, True, id="same-key"),
+        pytest.param({"position": 2, "label": None}, False, id="other-key"),
+        pytest.param({"shelf": {"id": 2}, "position": 1}, False, id="other-parent"),
+    ],
+)
+def test_rebuilt_model_holds_the_key_of_its_dump(
+    dump: dict[str, Any], expected: bool
+) -> None:
+    slot = Slot(shelf=Shelf(id=1, name="s"), position=1)
+    assert slot._has_key_of(dump=dump) is expected
