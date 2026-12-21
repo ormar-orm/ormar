@@ -12,7 +12,7 @@ import pytest
 import pytest_asyncio
 
 import ormar
-from ormar.exceptions import NoMatch, RelationshipInstanceError
+from ormar.exceptions import RelationshipInstanceError
 from ormar.relations.relation_proxy import RelationProxy
 from ormar.relations.utils import referent
 from tests.lifespan import init_tests
@@ -969,10 +969,54 @@ async def test_relation_changes_after_editing_the_list(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("load, name", LOADERS)
-async def test_removing_a_child_popped_by_hand_raises(database, load, name):
+async def test_removing_a_child_popped_by_hand_unlinks_it(database, load, name):
     owner, _ = await load()
     relation = getattr(owner, name)
     popped = relation.pop(-1)
 
-    with pytest.raises(NoMatch):
-        await relation.remove(item=popped)
+    await relation.remove(item=popped)
+
+    assert sorted(child.pk for child in await relation.all()) == [1, 2]
+    back_name = owner.ormar_config.model_fields[name].get_related_name()
+    assert not getattr(popped, back_name)
+
+
+HAND_REMOVALS = [
+    pytest.param(lambda proxy, other: proxy.pop(), id="pop"),
+    pytest.param(lambda proxy, other: proxy.pop(0), id="pop_first"),
+    pytest.param(lambda proxy, other: proxy.__delitem__(0), id="del"),
+    pytest.param(lambda proxy, other: proxy.__setitem__(0, other), id="setitem"),
+]
+
+
+@pytest.mark.parametrize("edit", HAND_REMOVALS)
+@pytest.mark.parametrize("name, back_name", [("tags", "posts"), ("posts", "tags")])
+def test_key_change_after_a_hand_removal_rekeys_the_list_of_the_removed_model(
+    name: str, back_name: str, edit: Callable[[RelationProxy, Any], Any]
+):
+    post, tag = Post(id=1), Tag(id=2)
+    owner, removed, other = (
+        (post, tag, Tag(id=3)) if name == "tags" else (tag, post, Post(id=4))
+    )
+    setattr(owner, name, [removed])
+    edit(getattr(owner, name), other)
+
+    owner.id = 10
+
+    # the removed model lists the owner until save_related() unlinks it
+    assert cache_is_right(owner=removed, name=back_name)
+    assert getattr(removed, back_name).index(owner) == 0
+
+
+@pytest.mark.asyncio
+async def test_key_change_after_a_hand_removal_and_a_load_rekeys_the_list(database):
+    tag = await Tag.objects.create(id=2)
+    post = await Post.objects.create(id=1)
+    await post.tags.add(tag)
+    post.tags.pop()
+    await post.load()
+
+    post.id = 10
+
+    assert cache_is_right(owner=tag, name="posts")
+    assert tag.posts.index(post) == 0

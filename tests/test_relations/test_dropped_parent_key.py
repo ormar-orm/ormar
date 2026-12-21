@@ -406,6 +406,26 @@ async def test_dropped_parent_serializes_like_a_loaded_key_only_parent(
     assert serialized == serialize(loaded)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("build", SAVED_BUILDS)
+async def test_views_of_a_child_show_the_key_only_parent_of_a_dropped_one(
+    build: Callable[[], Awaitable[tuple]],
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await seed_rows()
+            held = await drop_parent(build=build)
+
+            shown = str(held.child)
+            parent = dict(held.child)[held.field_name]
+
+    field = cast(
+        ForeignKeyField, type(held.child).ormar_config.model_fields[held.field_name]
+    )
+    assert "to NoneType" not in shown
+    assert field.link.values_for(related=parent) == held.expected
+
+
 def shallow_copy(child: Any) -> Any:
     return copy.copy(child)
 
@@ -790,3 +810,86 @@ def test_relation_list_finds_a_child_whose_key_was_set_through_pk() -> None:
     book.pk = 9
 
     assert Book(id=9) in author.books
+
+
+class KeyChange(NamedTuple):
+    """A parent listing two children, and a change of the key they store."""
+
+    parent: Any
+    list_name: str
+    field_name: str
+    change: Callable[[Any], None]
+    expected: dict[str, Any]
+
+
+def author_pk_change() -> KeyChange:
+    return KeyChange(
+        parent=Author(id=1, books=[Book(id=1), Book(id=2)]),
+        list_name="books",
+        field_name="author",
+        change=lambda author: setattr(author, "id", 5),
+        expected={"author": 5},
+    )
+
+
+def country_iso_change() -> KeyChange:
+    return KeyChange(
+        parent=Country(id=1, iso="PL", cities=[City(id=1), City(id=2)]),
+        list_name="cities",
+        field_name="country",
+        change=lambda country: setattr(country, "iso", "DE"),
+        expected={"country": "DE"},
+    )
+
+
+def order_key_change() -> KeyChange:
+    return KeyChange(
+        parent=Order(tenant_id=1, number=7, lines=[Line(id=1), Line(id=2)]),
+        list_name="lines",
+        field_name="order",
+        change=lambda order: setattr(order, "number", 8),
+        expected={"ord_tenant": 1, "ord_no": 8},
+    )
+
+
+HAND_REMOVALS: dict[str, Callable[[Any], None]] = {
+    "del": lambda children: children.__delitem__(0),
+    "del-slice": lambda children: children.__delitem__(slice(0, 1)),
+    "pop": lambda children: children.pop(0),
+    "setitem": lambda children: children.__setitem__(0, children[1]),
+}
+
+
+@pytest.mark.parametrize("removal", HAND_REMOVALS)
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(author_pk_change, id="pk"),
+        pytest.param(country_iso_change, id="to-field-target"),
+        pytest.param(order_key_change, id="composite-key"),
+    ],
+)
+def test_child_taken_out_by_hand_keeps_the_new_key_of_its_dropped_parent(
+    build: Callable[[], KeyChange], removal: str
+) -> None:
+    parent, list_name, field_name, change, expected = build()
+    child = getattr(parent, list_name)[0]
+    HAND_REMOVALS[removal](getattr(parent, list_name))
+
+    change(parent)
+    del parent
+    gc.collect()
+
+    assert key_values(model=child, field_name=field_name) == expected
+
+
+def test_child_listed_again_keeps_the_new_key_of_its_dropped_parent() -> None:
+    author = Author(id=1, books=[Book(id=1), Book(id=2)])
+    book = author.books.pop(0)
+    author.id = 5
+    author.books = [book]
+
+    del author
+    gc.collect()
+
+    assert key_values(model=book, field_name="author") == {"author": 5}

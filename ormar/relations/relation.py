@@ -1,5 +1,16 @@
+import itertools
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, TypeVar, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Generic,
+    Iterator,
+    Optional,
+    TypeVar,
+    Union,
+    cast,
+)
 from weakref import ProxyTypes
 from weakref import proxy as weak_proxy
 
@@ -13,6 +24,7 @@ from ormar.fields.relation_kind import (
     REVERSE_ONE_TO_ONE,
     THROUGH,
 )
+from ormar.relations.hand_edits import HandEdits
 from ormar.relations.pending_entries import PendingEntries
 from ormar.relations.relation_proxy import RelationProxy
 from ormar.relations.utils import (
@@ -60,9 +72,6 @@ RELATION_TYPE_BY_KIND = {
 SINGLE_MODEL_TYPES = (RelationType.PRIMARY, RelationType.THROUGH)
 """Types of the relations holding one model, not a list."""
 
-_UNSET = object()
-"""Marks a key not read yet, as None is a key too."""
-
 
 def entry_died_callback(relation: "Relation") -> Callable[[Any], None]:
     """
@@ -93,19 +102,81 @@ def entry_died_callback(relation: "Relation") -> Callable[[Any], None]:
     return entry_died
 
 
+class ParentKey:
+    """
+    The key the children of one foreign key store for a parent they refer to
+    weakly, shared by all of them and kept current by the parent (see
+    ``RelationsManager.refresh_children_keys``). A child restores a key-only
+    parent of this key once the parent is dropped (see ``Relation.get``), also
+    a child no longer in the parent's list, e.g. one taken out by hand.
+
+    Example::
+
+        album.tracks = [track]
+        del album.tracks[0]
+        album.id = 101
+        del album
+        track.album  # -> Album(id=101), key-only
+
+    It holds no model, so the parent and its children form no reference cycle.
+    """
+
+    __slots__ = ("field", "value")
+
+    def __init__(self, field: "ForeignKeyField", parent: Any) -> None:
+        """
+        Creates the key cell of ``parent`` for the children of ``field`` and
+        reads its current key; built by ``RelationsManager.key_cell``.
+
+        Example::
+
+            field = Track.ormar_config.model_fields["album"]
+            ParentKey(field=field, parent=Album(id=5, name="Blue")).value  # -> 5
+
+        :param field: the children's foreign key
+        :type field: ForeignKeyField
+        :param parent: the parent, or a weak proxy to it
+        :type parent: Any
+        """
+        self.field = field
+        self.value: Any = None
+        self.refresh(parent=parent)
+
+    def refresh(self, parent: Any) -> None:
+        """
+        Reads the key of ``parent`` again, after it changed.
+
+        Example::
+
+            key = ParentKey(field=field, parent=album)  # album.id == 5
+            album.id = 7
+            key.value  # -> 5, only the cells of ``key_cell`` refresh themselves
+            key.refresh(parent=album)
+            key.value  # -> 7
+
+        :param parent: the parent, or a weak proxy to it
+        :type parent: Any
+        """
+        self.value = self.field.parent_key(parent=parent)
+
+
 class Relation(Generic[T]):
     """
     Keeps related Models and handles adding/removing of the children.
     """
 
-    # key of the parent a foreign key relation refers to weakly (see
-    # ``_remember_parent_key``); a class default, so relations holding no weak
-    # parent do not store it
-    _parent_key: Any = None
+    # key of the parent a foreign key relation refers to weakly, shared with
+    # the parent (see ``_remember_parent_key``); a class default, so relations
+    # holding no weak parent do not store it
+    _parent_key: Optional[ParentKey] = None
     # called when the model of a weak entry of the list dies (see
     # ``_weak_entry``); a class default, so relations with no weak entry in
     # a list do not store it
     _entry_died: Optional[Callable[[Any], None]] = None
+    # models removed from or put into the list by hand, waiting for
+    # ``save_related()`` (see ``RelationProxy.save_hand_edits``); a class
+    # default, so relations never edited by hand do not store it
+    hand_edits: Optional[HandEdits] = None
 
     def __init__(
         self,
@@ -167,6 +238,54 @@ class Relation(Generic[T]):
             proxy = self._new_proxy(data=None)
             self.related_models = proxy
         return proxy
+
+    @property
+    def is_many_to_many(self) -> bool:
+        """
+        Tells if the relation is a many to many one. Its related models list
+        the owner back, so a changed key of the owner re-keys their lists too
+        (see ``_update_cache_of_relations``).
+
+        Example::
+
+            post = Post(id=1, title="t", tags=[{"id": 1}])
+            post._orm._relations["tags"].is_many_to_many  # True
+            track = Track(id=1, album=1)
+            track._orm._relations["album"].is_many_to_many  # False
+
+        :return: whether the relation is a many to many relation, whose related
+            models list the owner back
+        :rtype: bool
+        """
+        return self._type == RelationType.MULTIPLE
+
+    def models_listing_owner(self) -> Iterator["Model"]:
+        """
+        Yields the models of a many to many relation that list the owner back:
+        the live models of the list and the live ones removed from it by hand
+        (they list the owner until ``save_related()``). Called for a many to
+        many relation whose list is built, when the owner's key changes.
+
+        Example::
+
+            post = Post(id=1, title="t", tags=[{"id": 1}, {"id": 2}])
+            list(post._orm._relations["tags"].models_listing_owner())
+            # [Tag(id=1), Tag(id=2)]
+
+        :return: the live models of the list and the live models removed from
+            it by hand, as those list the owner back until ``save_related()``
+        :rtype: Iterator[Model]
+        """
+        entries: Iterator[Any] = list.__iter__(cast(RelationProxy, self.related_models))
+        if self.hand_edits is not None:
+            entries = itertools.chain(
+                entries,
+                (removal.entry for removal in self.hand_edits.removed.values()),
+            )
+        for entry in entries:
+            model = referent(value=entry)
+            if model is not None:
+                yield model
 
     def clear(self) -> None:
         if self._type in SINGLE_MODEL_TYPES:
@@ -285,6 +404,28 @@ class Relation(Generic[T]):
         :rtype: bool
         """
         return self._pending is not None
+
+    def hand_edits_record(self) -> HandEdits:
+        """
+        Returns the record of the edits made to the list by hand, creating it
+        on the first edit; ``hand_edits`` stays None for a list never edited
+        by hand, so ``save_related()`` skips it.
+
+        Example::
+
+            relation = album._orm._relations["tracks"]
+            relation.hand_edits  # -> None
+            record = relation.hand_edits_record()
+            relation.hand_edits is record  # -> True
+            relation.hand_edits_record() is record  # -> True
+
+        :return: the models removed from or put into the list by hand, built on
+            first use
+        :rtype: HandEdits
+        """
+        if self.hand_edits is None:
+            self.hand_edits = HandEdits()
+        return self.hand_edits
 
     def _pending_entries(self) -> PendingEntries:
         """
@@ -441,8 +582,8 @@ class Relation(Generic[T]):
                     and self._parent_key is not None
                     and referent(value=previous) is child
                 ):
-                    # the same parent, referred to weakly already: its key is
-                    # kept current (see ``refresh_children_keys``)
+                    # the same parent, referred to weakly already: it keeps
+                    # the key current (see ``ParentKey``)
                     return False
                 child = self._weak_entry(model=child)
             if (
@@ -492,6 +633,9 @@ class Relation(Generic[T]):
                         # would otherwise grow the list without bound
                         self._drop_pending()
                         proxy = cast("RelationProxy", self.related_models)
+                    if self.hand_edits is not None:
+                        # a child removed by hand and linked again is not unlinked
+                        self.hand_edits.forget_removal(model=child)
                     proxy._append_entry(
                         item=self._weak_entry(model=child) if weak else child
                     )
@@ -624,6 +768,9 @@ class Relation(Generic[T]):
         if isinstance(proxy, RelationProxy):
             proxy._clear()
             self._pending = None
+            if self.hand_edits is not None:
+                # the list is the database's again: unsaved edits by hand are gone
+                self.hand_edits = None
 
     def get(self) -> Optional[Union[list["Model"], "Model"]]:
         """
@@ -725,15 +872,27 @@ class Relation(Generic[T]):
         Keeps the key of ``parent``, held through a weak proxy, when this is a
         foreign key relation (the side holding the columns): the parent holds
         the owner and may be dropped first, and the owner keeps its foreign key
-        then (see ``get``). The reverse side of a one-to-one holds no column
-        and keeps no key.
+        then (see ``get``). The key is shared with the parent, which keeps it
+        current (see ``ParentKey``). The reverse side of a one-to-one holds no
+        column and keeps no key.
+
+        Example::
+
+            field = Track.ormar_config.model_fields["album"]
+            album = await Album.objects.select_related(related="tracks").get()  # id 1
+            track = album.tracks[0]  # holds a weak proxy to album
+            relation = track._orm._relations["album"]
+            relation._parent_key is album._orm.key_cell(field=field)  # -> True
+            relation._parent_key.value  # -> 1
+            del album
+            track.album  # -> Album(id=1), key-only, restored from the key
 
         :param parent: weak proxy to the parent
         :type parent: Model
         """
         field = self._relation_field()
         if not field.virtual:
-            self._parent_key = field.parent_key(parent=parent)
+            self._parent_key = parent._orm.key_cell(field=field)
 
     def _restore_parent(self) -> bool:
         """
@@ -750,53 +909,18 @@ class Relation(Generic[T]):
         :rtype: bool
         """
         field = self._relation_field()
+        key = cast(ParentKey, self._parent_key).value
+        self._parent_key = None
+        if key is None:
+            return False
         try:
-            parent = field.construct_key_only_model(value=self._parent_key)
+            parent = field.construct_key_only_model(value=key)
         except RelationshipInstanceError:
             # a key of another type, set with ``model_construct()``: read as
             # None, as the dropped parent was before
-            self._parent_key = None
             return False
         field.register_relation(model=parent, child=referent(value=self._owner))
         return True
-
-    def refresh_children_keys(self, field: "ForeignKeyField") -> None:
-        """
-        Passes the new key of the owner to the children this reverse relation
-        holds, so a child referring to the owner weakly keeps the current key
-        (see ``get``). Many-to-many relations hold no such children.
-
-        :param field: the owner's field of this reverse relation
-        :type field: ForeignKeyField
-        """
-        related = self.related_models
-        # a weak one to one child holds the owner itself, and may be dead
-        if (
-            related is None
-            or type(related) in ProxyTypes
-            or self._type in (RelationType.MULTIPLE, RelationType.THROUGH)
-        ):
-            return
-        owner = referent(value=self._owner)
-        back_name = field.get_related_name()
-        key: Any = _UNSET
-        entries = (
-            list.__iter__(related) if isinstance(related, RelationProxy) else (related,)
-        )
-        for entry in entries:
-            # weak entries are children holding the owner themselves
-            if type(entry) in ProxyTypes:
-                continue
-            relation = entry._orm._relations.get(back_name)
-            if (
-                relation is not None
-                and type(relation.related_models) in ProxyTypes
-                and referent(value=relation.related_models) is owner
-            ):
-                if key is _UNSET:
-                    # read once, and only when a child refers to the owner
-                    key = relation._relation_field().parent_key(parent=owner)
-                relation._parent_key = key
 
     def __repr__(self) -> str:  # pragma no cover
         if self._pending is not None:

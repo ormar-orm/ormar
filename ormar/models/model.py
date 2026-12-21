@@ -466,6 +466,11 @@ class Model(ModelRow):
         if the instances are not already saved.
         By default saves only the directly related ones.
 
+        Edits made by hand to the lists of reverse and many to many relations
+        it visits are saved too: a child removed from a list is unlinked (a
+        reverse child keeps its row, with the foreign key set to None), and a
+        child put into a list is linked. Order is not saved.
+
         If follow=True is set it saves also related models of related models.
 
         To not get stuck in an infinite loop as related models also keep a relation
@@ -475,6 +480,16 @@ class Model(ModelRow):
         follow them inside. So Model A -> Model B -> Model A -> Model C will save second
         Model A but will never follow into Model C.
         Nested relations of those kind need to be persisted manually.
+
+        Example::
+
+            album = await Album.objects.select_related(related="tracks").get()
+            # tracks in the database: One and Two, both of this album
+            track = album.tracks.pop(index=0)  # One, removed by hand
+            album.tracks.append(Track(title="Three"))  # a new track
+            await album.save_related()  # -> 2
+            await Track.objects.values_list(fields=["title", "album"])
+            # -> [("One", None), ("Two", 1), ("Three", 1)]
 
         :param relation_field: field with relation leading to this model
         :type relation_field: Optional[ForeignKeyField]
@@ -493,6 +508,8 @@ class Model(ModelRow):
         :param update_count: internal parameter for recursive calls -
         number of updated instances
         :type update_count: int
+        :raises ModelPersistenceError: when a child removed from a list by
+            hand has a required foreign key, before anything is written
         :return: number of updated/saved models
         :rtype: int
         """
@@ -515,6 +532,15 @@ class Model(ModelRow):
                 for field in fields_to_visit
                 if not field.virtual and not field.is_multi
             }
+            post_save = fields_to_visit - pre_save
+            edited_lists = [
+                edited
+                for field in post_save
+                if (edited := self._orm.hand_edited_list(name=field.name)) is not None
+            ]
+            plans = [
+                (edited, await edited.plan_hand_edits()) for edited in edited_lists
+            ]
 
             update_count = await self._update_relation_list(
                 fields_list=pre_save,
@@ -532,7 +558,10 @@ class Model(ModelRow):
                 update_count=update_count,
             )
 
-            post_save = fields_to_visit - pre_save
+            for edited, plan in plans:
+                update_count += await edited.save_hand_edits(
+                    plan=plan, save_all=save_all
+                )
 
             update_count = await self._update_relation_list(
                 fields_list=post_save,
@@ -563,7 +592,8 @@ class Model(ModelRow):
         Performs update of Model instance in the database.
         Fields can be updated before or you can pass them as kwargs.
 
-        Which columns are written:
+        Which columns are written (never the ones the model was loaded
+        without, see ``fields()``, unless assigned since):
 
         * ``_columns`` given: only those (and ``onupdate`` fields),
         * nothing changed since the model was loaded or saved: all columns,
@@ -581,12 +611,24 @@ class Model(ModelRow):
 
         Sets model save status to True.
 
+        Example::
+
+            album = await Album.objects.fields(["id", "name"]).get(id=1)
+            album.name = "Jazz"
+            await album.update()  # writes name, not year (not loaded)
+            await Album.objects.get(id=1)  # Album(id=1, name="Jazz", year=1990)
+
+            await album.update(name="Blues", _columns=["name"])  # name only
+            await album.update(_columns=["year"])
+            # ModelPersistenceError: Album was loaded without year, ...
+
         :param _columns: list of columns to update
         :type _columns: Optional[list[str]]
         :param _partial: write only changed fields (``True``) or all columns
             (``False``), ``None`` follows ``partial_updates`` of the config
         :type _partial: Optional[bool]
-        :raises ModelPersistenceError: If the pk column is not set
+        :raises ModelPersistenceError: If the pk column is not set, or
+            ``_columns`` names a field the model was loaded without
 
         :param kwargs: list of fields to update as field=value pairs
         :type kwargs: Any
@@ -609,6 +651,14 @@ class Model(ModelRow):
 
         await self._emit_signal("pre_update", instance=self, passed_args=kwargs)
         self_fields = self._extract_model_db_fields()
+        unloaded = self._unloaded_fields()
+        if unloaded:
+            if _columns:
+                self.verify_columns_loaded(columns=_columns)
+            self_fields = self._select_update_columns(
+                self_fields=self_fields,
+                field_names=self.ormar_config.model_fields.keys() - unloaded,
+            )
         key_fields = {
             value_key
             for field in self.ormar_config.pk.fields
@@ -692,6 +742,44 @@ class Model(ModelRow):
                 stacklevel=3,
             )
         return self_fields
+
+    def verify_columns_loaded(self, columns: list[str]) -> None:
+        """
+        Checks that the columns named to be written were loaded or assigned:
+        a field the model was loaded without (``fields()``,
+        ``exclude_fields()``) holds ``None``, not the value in the database.
+        Used by ``update(_columns=...)`` and ``bulk_update(columns=...)``
+        before writing.
+
+        Example::
+
+            album = await Album.objects.fields(["id", "name"]).get(id=1)
+            album.verify_columns_loaded(columns=["name"])  # None, loaded
+            album.verify_columns_loaded(columns=["year"])
+            # ModelPersistenceError: Album was loaded without year, so it
+            # holds None instead of the values in the database. ...
+            album.year = 2000
+            album.verify_columns_loaded(columns=["year"])  # None, assigned
+
+        :param columns: field or column names to write
+        :type columns: list[str]
+        :raises ModelPersistenceError: if a named field is not loaded
+        :return: None
+        :rtype: None
+        """
+        unloaded = self._unloaded_fields()
+        if not unloaded:
+            return
+        not_loaded = unloaded.intersection(
+            self.get_column_name_from_alias(alias=name) for name in columns
+        )
+        if not_loaded:
+            raise ModelPersistenceError(
+                f"{self.get_name(lower=False)} was loaded without "
+                f"{', '.join(sorted(not_loaded))}, so it holds None instead of the "
+                "values in the database. Assign them or load() the model before "
+                "writing them."
+            )
 
     def _select_update_columns(
         self, self_fields: builtins.dict[str, Any], field_names: set[str]
@@ -872,5 +960,17 @@ class Model(ModelRow):
             else None
         )
         self.update_from_dict(instance.model_dump(exclude=excluded_not_null_fields))
+        # loaded: the lists assigned from the database are no edits by hand
+        self._orm.forget_hand_edits()
         self._reset_change_tracking()
+        if instance.__ormar_unloaded__:
+            object.__setattr__(
+                self,
+                "__ormar_unloaded__",
+                self.__ormar_unloaded__.union(
+                    instance.__ormar_unloaded__.difference(
+                        excluded_not_null_fields or ()
+                    )
+                ),
+            )
         return self

@@ -234,6 +234,15 @@ def read_repr(linked: Linked, shape: Shape) -> Any:
     return pks(getattr(linked.parent, shape.list_name))
 
 
+def read_dict(linked: Linked, shape: Shape) -> Any:
+    return pks(dict(linked.parent)[shape.list_name])
+
+
+def read_str(linked: Linked, shape: Shape) -> Any:
+    assert "to NoneType" not in str(linked.parent)
+    return pks(getattr(linked.parent, shape.list_name))
+
+
 READS = {
     "len": read_len,
     "iter": read_iter,
@@ -248,6 +257,8 @@ READS = {
     "copy": read_copy,
     "deepcopy": read_deepcopy,
     "repr": read_repr,
+    "dict": read_dict,
+    "str": read_str,
 }
 
 

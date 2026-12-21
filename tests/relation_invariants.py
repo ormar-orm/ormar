@@ -13,6 +13,8 @@ The checks:
   separately share their links)
 - the index cache of a relation list matches the list
 - no dead weak reference is visible in a relation list
+- ``dict(model)`` and ``str(model)`` show no dead weak reference, checked
+  before the relations are read (reading drops dead references)
 - the foreign key slot in ``__dict__`` holds the related model of the relation,
   and a relation list slot holds that list or an empty placeholder (the list
   is built lazily)
@@ -93,6 +95,8 @@ class RelationReport:
     :param stale_caches: relation lists whose index cache does not match them,
         mapped to ``(cache, expected)``
     :param dead_entries: relation lists showing a dead weak reference
+    :param dead_in_views: relations shown by ``dict(model)`` or ``str(model)``
+        as a dead weak reference or a list holding one
     :param unsynced_slots: relations whose ``__dict__`` slot holds something
         else than the relation
     :param lost_keys: foreign keys holding a dead weak reference: the parent
@@ -104,6 +108,7 @@ class RelationReport:
     one_sided_edges: set[Edge] = field(default_factory=set)
     stale_caches: dict[Slot, tuple[dict, dict]] = field(default_factory=dict)
     dead_entries: set[Slot] = field(default_factory=set)
+    dead_in_views: set[Slot] = field(default_factory=set)
     unsynced_slots: set[Slot] = field(default_factory=set)
     lost_keys: set[Slot] = field(default_factory=set)
     vanished_exemptions: set[Edge] = field(default_factory=set)
@@ -424,7 +429,52 @@ def unsynced_slots(model: ormar.Model) -> set[Slot]:
     }
 
 
-def lost_keys(model: ormar.Model) -> set[Slot]:
+def dead_foreign_keys(model: ormar.Model) -> set[str]:
+    """
+    :param model: model instance
+    :type model: ormar.Model
+    :return: foreign keys whose relation holds a dead weak reference
+    :rtype: set[str]
+    """
+    return {
+        relation_name
+        for relation_name in forward_keys(model=model)
+        if is_dead_proxy(value=stored_value(model=model, relation_name=relation_name))
+    }
+
+
+def shows_dead_reference(value: Any) -> bool:
+    """
+    :param value: value of a relation as a view of the model shows it
+    :type value: Any
+    :return: whether it is a dead weak reference or a list holding one
+    :rtype: bool
+    """
+    entries = value if isinstance(value, list) else [value]
+    return any(is_dead_proxy(value=entry) for entry in entries)
+
+
+def dead_in_views(model: ormar.Model) -> set[Slot]:
+    """
+    Relations that ``dict(model)`` or ``str(model)`` (built from
+    ``__repr_args__``) show as a dead weak reference.
+
+    :param model: model instance
+    :type model: ormar.Model
+    :return: relations shown dead
+    :rtype: set[Slot]
+    """
+    related_names = model.extract_related_names()
+    views = (dict(model), dict(model.__repr_args__()))
+    return {
+        Slot(owner=row_key(model=model), field_name=relation_name)
+        for view in views
+        for relation_name, value in view.items()
+        if relation_name in related_names and shows_dead_reference(value=value)
+    }
+
+
+def lost_keys(model: ormar.Model, dead: set[str]) -> set[Slot]:
     """
     Foreign keys of the instance whose parent went out of scope and that read
     as None: the relation holds a dead weak reference, and the instance keeps
@@ -435,14 +485,13 @@ def lost_keys(model: ormar.Model) -> set[Slot]:
 
     :param model: model instance
     :type model: ormar.Model
+    :param dead: foreign keys found dead before anything read the relations
+        (see ``dead_foreign_keys``)
+    :type dead: set[str]
     :return: lost keys
     :rtype: set[Slot]
     """
-    dead = {
-        relation_name
-        for relation_name in forward_keys(model=model)
-        if is_dead_proxy(value=stored_value(model=model, relation_name=relation_name))
-    }
+    dead = dead | dead_foreign_keys(model=model)
     read = {
         relation_name: getattr(model, relation_name)
         for relation_name in forward_keys(model=model)
@@ -485,7 +534,10 @@ def check_relations(
     :return: findings, equal to ``RelationReport()`` when all invariants hold
     :rtype: RelationReport
     """
-    for model in reachable_models(roots=models):
+    roots = reachable_models(roots=models)
+    dead_keys = {id(model): dead_foreign_keys(model=model) for model in roots}
+    shown_dead = {slot for model in roots for slot in dead_in_views(model=model)}
+    for model in roots:
         read_relation_lists(model=model)
     checked = reachable_models(roots=models)
     edges = graph_edges(roots=checked)
@@ -499,10 +551,15 @@ def check_relations(
             for slot, caches in stale_caches(model=model).items()
         },
         dead_entries={slot for model in checked for slot in dead_entries(model=model)},
+        dead_in_views=shown_dead,
         unsynced_slots={
             slot for model in checked for slot in unsynced_slots(model=model)
         },
-        lost_keys={slot for model in checked for slot in lost_keys(model=model)},
+        lost_keys={
+            slot
+            for model in checked
+            for slot in lost_keys(model=model, dead=dead_keys.get(id(model), set()))
+        },
         vanished_exemptions=set(exempt_edges - edges),
     )
 

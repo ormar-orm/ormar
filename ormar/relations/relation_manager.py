@@ -1,7 +1,8 @@
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union, cast
 from weakref import proxy
 
-from ormar.relations.relation import RELATION_TYPE_BY_KIND, Relation
+from ormar.relations.relation import RELATION_TYPE_BY_KIND, ParentKey, Relation
+from ormar.relations.relation_proxy import RelationProxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.fields import ForeignKeyField
@@ -12,6 +13,11 @@ class RelationsManager:
     """
     Manages relations on a Model, each Model has it's own instance.
     """
+
+    # keys of the owner stored by the children referring to it weakly, one per
+    # foreign key (see ``key_cell``); a class default, so a model no child
+    # refers to weakly does not store it
+    _parent_keys: Optional[dict["ForeignKeyField", ParentKey]] = None
 
     def __init__(
         self,
@@ -87,6 +93,13 @@ class RelationsManager:
         """
         back_relation = parent._orm._get(field.get_related_name())
         owner_relation = child._orm._get(field.name)
+        # the model storing the foreign key holds the set value, also when it
+        # was loaded without the key (see ``_unloaded_fields``)
+        key_owner = parent if field.virtual else child
+        if key_owner.__ormar_unloaded__:
+            key_owner._mark_loaded(
+                name=field.get_related_name() if field.virtual else field.name
+            )
         held = False
         if back_relation is not None and not field.virtual:
             held = back_relation.add(child=child, weak=True)
@@ -121,18 +134,54 @@ class RelationsManager:
         if relation is not None:
             relation.unlink(child=child)
 
+    def key_cell(self, field: "ForeignKeyField") -> ParentKey:
+        """
+        Returns the ``ParentKey`` of the owner for the children of ``field``:
+        one shared object per foreign key, which the children that hold the
+        owner weakly keep, so they still know its key once it is dropped.
+
+        Example::
+
+            field = Track.ormar_config.model_fields["album"]
+            key = album._orm.key_cell(field=field)  # album.id == 1
+            key.value  # -> 1
+            album._orm.key_cell(field=field) is key  # -> True
+
+        :param field: foreign key of a child referring to the owner weakly
+        :type field: ForeignKeyField
+        :return: the key of the owner shared by the children of ``field``,
+            built on first use
+        :rtype: ParentKey
+        """
+        keys = self._parent_keys
+        if keys is None:
+            keys = self._parent_keys = {}
+        key = keys.get(field)
+        if key is None:
+            key = keys[field] = ParentKey(field=field, parent=self.owner)
+        return key
+
     def refresh_children_keys(self) -> None:
         """
         Passes the new key of the owner (its primary key, or a field a
-        ``to_field`` foreign key references) to the loaded children that refer
-        to it weakly, so they keep the current key once the owner is dropped.
+        ``to_field`` foreign key references) to the children that refer to it
+        weakly, listed or not, so they keep the current key once the owner is
+        dropped. Called when a field of the owner changes its key.
+
+        Example::
+
+            key = album._orm.key_cell(field=Track.ormar_config.model_fields["album"])
+            key.value  # -> 1
+            album.id = 101  # setting the field calls refresh_children_keys()
+            key.value  # -> 101
+
+        :return: None
+        :rtype: None
         """
-        field_map = self._field_map
-        for name, relation in self._relations.items():
-            field = field_map[name]
-            # only reverse relations hold children
-            if field.virtual:
-                relation.refresh_children_keys(field=field)
+        if self._parent_keys is not None:
+            owner = self.owner
+            for key in self._parent_keys.values():
+                key.refresh(parent=owner)
 
     def remove(
         self, name: str, child: Union["NewBaseModel", type["NewBaseModel"]]
@@ -202,6 +251,49 @@ class RelationsManager:
                 copy_values[name] = target._relations[name].related_models
             else:
                 copy_values[name] = copy_value(value)
+
+    def hand_edited_list(self, name: str) -> Optional[RelationProxy]:
+        """
+        Returns the list of a relation edited by hand, so ``save_related()``
+        plans and writes its edits; other relations are skipped without
+        building them.
+
+        Example::
+
+            album = await Album.objects.select_related(related="tracks").get()
+            album._orm.hand_edited_list(name="tracks")  # -> None
+            track = album.tracks.pop(index=0)
+            album._orm.hand_edited_list(name="tracks") is album.tracks  # -> True
+
+        :param name: name of a reverse or many to many relation
+        :type name: str
+        :return: the list of the relation when it was edited by hand since it
+            was loaded or saved, else None; no relation is built for it
+        :rtype: Optional[RelationProxy]
+        """
+        relation = self._relations.get(name)
+        if relation is None or relation.hand_edits is None:
+            return None
+        return cast(RelationProxy, relation.get())
+
+    def forget_hand_edits(self) -> None:
+        """
+        Drops the edits made by hand to every relation list, so
+        ``save_related()`` writes none of them; used after ``load()`` and
+        unpickling, as the lists they assign are no edits by hand.
+
+        Example::
+
+            track = album.tracks.pop(index=0)
+            album._orm.forget_hand_edits()
+            album._orm.hand_edited_list(name="tracks")  # -> None
+            await album.save_related()  # track keeps its album in the database
+
+        :return: None
+        :rtype: None
+        """
+        for relation in self._relations.values():
+            relation.hand_edits = None
 
     def _get(self, name: str) -> Optional[Relation]:
         """
