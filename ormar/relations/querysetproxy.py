@@ -184,15 +184,28 @@ class QuerysetProxy(Generic[T]):
             )
         await model_cls(**final_kwargs).save()
 
-    async def update_through_instance(self, child: "T", **kwargs: Any) -> None:
+    async def update_through_instance(self, child: "T", **kwargs: Any) -> bool:
         """
         Updates a through model instance in the database for m2m relations.
         Without kwargs only checks that the through instance exists.
 
+        Example::
+
+            await post.tags.add(item=news, sort=1)
+            await post.tags.queryset_proxy.update_through_instance(child=news, sort=2)
+            # -> True, the through row of news has sort=2
+            await post.tags.queryset_proxy.update_through_instance(child=news)
+            # -> False, the row exists and is not written
+            await post.tags.queryset_proxy.update_through_instance(child=other)
+            # NoMatch: other is not linked
+
+        :raises NoMatch: if the owner and the child are not linked
         :param kwargs: dict of additional keyword arguments for through instance
         :type kwargs: Any
         :param child: child model instance
         :type child: Model
+        :return: whether the through row was written
+        :rtype: bool
         """
         model_cls = self.relation.through
         through_model = await model_cls.objects.get(
@@ -200,21 +213,34 @@ class QuerysetProxy(Generic[T]):
         )
         if kwargs:
             await through_model.update(_partial=True, **kwargs)
+        return bool(kwargs)
 
-    async def upsert_through_instance(self, child: "T", **kwargs: Any) -> None:
+    async def upsert_through_instance(self, child: "T", **kwargs: Any) -> bool:
         """
         Updates a through model instance in the database for m2m relations if
         it already exists, else creates one.
+
+        Example::
+
+            await post.tags.queryset_proxy.upsert_through_instance(child=news)
+            # -> True, the through row of news is inserted with the defaults
+            await post.tags.queryset_proxy.upsert_through_instance(child=news)
+            # -> False, the row exists and nothing is written
+            await post.tags.queryset_proxy.upsert_through_instance(child=news, sort=2)
+            # -> True, the row is updated with sort=2
 
         :param kwargs: dict of additional keyword arguments for through instance
         :type kwargs: Any
         :param child: child model instance
         :type child: Model
+        :return: whether the through row was written
+        :rtype: bool
         """
         try:
-            await self.update_through_instance(child=child, **kwargs)
+            return await self.update_through_instance(child=child, **kwargs)
         except NoMatch:
             await self.create_through_instance(child=child, **kwargs)
+            return True
 
     async def delete_through_instance(self, child_pk: Any) -> int:
         """

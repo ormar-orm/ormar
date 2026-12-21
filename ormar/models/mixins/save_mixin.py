@@ -616,17 +616,19 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         and instance is not __pk_only__.
 
         If relation leading to instance is a ManyToMany also the through model is
-        saved, also for a key-only instance holding values of the through model
-        (given as a dict with the key and the through field).
+        saved, also for a key-only instance (given by its key or a dict with
+        it), which is linked with the through values it carries or the through
+        model defaults; the key-only instance itself is never written.
         Called by ``save_related`` for every related model it walks.
 
         Example::
 
-            post = Post(id=1, title="t", tags=[{"id": 1, "posttag": {"sort": 7}}])
+            post = Post(id=1, title="t", tags=[{"id": 1, "posttag": {"sort": 7}}, 2])
             await post.save()
-            await post.save_related(save_all=True)
-            # Tag 1 is key-only, so it is not written (its name stays),
-            # but the PostTag row linking it is saved with sort=7
+            await post.save_related(save_all=True)  # -> 3
+            # Tags 1 and 2 are key-only, so they are not written (names stay),
+            # but PostTag rows link them: tag 1 with sort=7, tag 2 with defaults
+            await post.save_related()  # -> 1, only the row of tag 1 is updated
 
         :param instance: current model to upsert
         :type instance: Model
@@ -638,7 +640,8 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :type previous_model: Model
         :param update_count: no of updated models
         :type update_count: int
-        :return: no of updated models
+        :return: no of updated models, a key-only instance counts when its
+            through row is written
         :rtype: int
         """
         saves_instance = (
@@ -646,24 +649,35 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         ) and not instance.__pk_only__
         if saves_instance and not instance.ormar_config.view:
             await instance.upsert(__force_save__=True)
-        if relation_field and relation_field.is_multi:
-            through_name = relation_field.through.get_name()
-            if saves_instance or (
-                instance.__pk_only__ and instance.__dict__.get(through_name)
-            ):
-                await instance._upsert_through_model(
-                    instance=instance,
-                    relation_field=relation_field,
-                    previous_model=cast("Model", previous_model),
-                )
-        return update_count + int(saves_instance)
+        linked = False
+        if (
+            relation_field
+            and relation_field.is_multi
+            and (saves_instance or instance.__pk_only__)
+        ):
+            linked = await instance._upsert_through_model(
+                instance=instance,
+                relation_field=relation_field,
+                previous_model=cast("Model", previous_model),
+            )
+        return update_count + int(saves_instance or linked)
 
     @staticmethod
     async def _upsert_through_model(
         instance: "Model", previous_model: "Model", relation_field: "ForeignKeyField"
-    ) -> None:
+    ) -> bool:
         """
-        Upsert through model for m2m relation.
+        Writes the through model row linking ``instance`` to ``previous_model``
+        in a many to many relation, with the through values the instance
+        carries, unless the row exists and there is nothing to update.
+
+        Example::
+
+            post = await Post(title="t", tags=[{"id": 1}]).save()
+            await Post._upsert_through_model(
+                instance=post.tags[0], previous_model=post, relation_field=field
+            )  # -> True, PostTag(post=post.id, tag=1) inserted
+            await Post._upsert_through_model(...)  # -> False, the row exists
 
         :param instance: current model to upsert
         :type instance: Model
@@ -671,9 +685,11 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :type relation_field: Optional[ForeignKeyField]
         :param previous_model: previous model from which method came
         :type previous_model: Model
+        :return: whether the through row was written
+        :rtype: bool
         """
         items = getattr(previous_model, relation_field.name)
-        await items.queryset_proxy.upsert_through_instance(
+        return await items.queryset_proxy.upsert_through_instance(
             child=instance, **items.through_values(item=instance)
         )
 

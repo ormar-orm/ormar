@@ -783,6 +783,9 @@ By default save_related saves only model that has not `saved` status, meaning th
 
 If you want to force saving all of the related methods use `save_all=True` flag, which will upsert all related models, regardless of their save status.
 
+A related model given only by its key (e.g. `Post(categories=[1])` or `Track(album={"id": 1})`) is never written, so its row stays as it is.
+A many to many one is linked: `save_related()` writes its through model row.
+
 Edits made by hand to the lists of reverse and many to many relations it visits are saved too, as a safety net.
 A child removed from such a list is unlinked, and a child put into it is linked, without relation signals.
 Prefer `add()` and `remove()` of the relation over editing the list by hand.
