@@ -126,12 +126,25 @@ def rows_by_columns(
     """
     Group the rows of ``bulk_update`` by the updated columns each row holds, so
     a model holding only some fields (a key-only model) writes those, as its
-    ``update()`` does. Rows holding none of them are left out::
+    ``update()`` does. Rows holding none of them are left out.
+
+    Example::
 
         rows_by_columns(
             rows=[{"new_id": 1, "new_name": "a"}, {"new_id": 2}],
             columns=("name",),
         )  # -> {("name",): [{"new_id": 1, "new_name": "a"}]}
+        rows_by_columns(
+            rows=[
+                {"new_id": 1, "new_name": "a", "new_title": "t"},
+                {"new_id": 2, "new_title": "u"},
+            ],
+            columns=("name", "title"),
+        )
+        # -> {
+        #     ("name", "title"): [{"new_id": 1, "new_name": "a", "new_title": "t"}],
+        #     ("title",): [{"new_id": 2, "new_title": "u"}],
+        # }
 
     :param rows: parameters of each row, keyed ``new_<column>``
     :type rows: list[dict[str, Any]]
