@@ -787,7 +787,8 @@ A related model given only by its key (e.g. `Post(categories=[1])` or `Track(alb
 A many to many one is linked: `save_related()` writes its through model row.
 
 `save_related()` returns the number of models it saved, plus the through model rows it inserted or whose through values it changed.
-A link counts once per call, also when an edit by hand and the save of the list both reach it, and a link whose row already holds its values counts 0:
+A link counts once per call, also when an edit by hand and the save of the list both reach it.
+A through row that already holds the given values is not written again and counts 0, so the through model's `pre_update` and `post_update` signals are not sent for it (`add()` still writes the through values it is given):
 
 ```python
 post = await Post(title="a", categories=[{"id": 1, "postcategory": {"sort_order": 7}}]).save()
