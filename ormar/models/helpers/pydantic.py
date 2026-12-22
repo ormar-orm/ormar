@@ -160,12 +160,12 @@ def get_not_null_defaults_message(model_name: str, fields: list[BaseField]) -> s
     if not_null_names:
         changes.append(
             f"with a literal default ({', '.join(not_null_names)}) are nullable; "
-            f"in Ormar 0.32 they become NOT NULL and non-Optional by default."
+            f"in Ormar 0.33 they become NOT NULL and non-Optional by default."
         )
     if optional_names:
         changes.append(
             f"with a literal default and an explicit sql_nullable "
-            f"({', '.join(optional_names)}) are Optional; in Ormar 0.32 they "
+            f"({', '.join(optional_names)}) are Optional; in Ormar 0.33 they "
             f"become non-Optional by default."
         )
     return (
