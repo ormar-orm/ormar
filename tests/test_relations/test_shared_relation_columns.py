@@ -535,8 +535,13 @@ async def test_key_values_need_one_value_per_column(data):
         "alice",
         "core",
     )
+    # one item per key field, the foreign keys given by their own keys
+    assert (await Seat.objects.get(pk=(1, (1, "alice"), (1, "core")))).pk == (
+        1,
+        "alice",
+        "core",
+    )
     for value in (
-        (1, (1, "alice"), (1, "core")),
         (1, alice, "core"),
         (1, ["alice"], "core"),
         (1, "alice", {"code": "core"}),

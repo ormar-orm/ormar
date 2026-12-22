@@ -642,7 +642,11 @@ shift.model_dump(flatten_fields={"membership"})["membership"]
   column names are `<field>_<key column>`.
 * A key value is the flat tuple of the key columns (`membership.pk`). A dict of the
   key fields works too, with a foreign key in the key given as a model, a dict of its
-  fields or its own key tuple.
+  fields or its own key tuple. So does a tuple with one item per key field, each
+  foreign key of several columns given the same way:
+  `membership=(1, (1, "alice"), "core")`.
+* A key value with too many or too few parts raises `QueryDefinitionError`, in
+  `filter()` too.
 * Flattened output (`flatten_fields`, `get_pydantic(flatten_fields=...)`) and
   `values()` give the dict of the key fields, where a foreign key in the key is
   represented by its own flattened value (nested dicts above). `values_list()` gives
