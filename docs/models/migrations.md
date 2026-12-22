@@ -341,6 +341,31 @@ revisions like any other change.
     for the full list of caveats (some dialect-specific type swaps still need a custom
     `compare_type` callable).
 
+!!!warning
+    Alembic does not see the precision of MySQL `DATETIME` and `TIME` columns, even
+    with `compare_type=True`. Since ormar 0.32 `DateTime` and `Time` are
+    `DATETIME(6)` and `TIME(6)` on MySQL and MariaDB; tables created before keep
+    rounding to whole seconds until you change them by hand:
+
+    ```python
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import mysql
+
+    op.alter_column(
+        "readings",
+        "taken_at",
+        type_=sa.DateTime().with_variant(mysql.DATETIME(fsp=6), "mysql", "mariadb"),
+        existing_nullable=False,
+        existing_server_default=sa.text("CURRENT_TIMESTAMP(6)"),  # if it has one
+    )
+    ```
+
+    MySQL `MODIFY` restates the whole column, so pass `existing_server_default`
+    when the column has a server default, or the default is dropped. On MySQL a
+    `CURRENT_TIMESTAMP` default must become `CURRENT_TIMESTAMP(6)` in the same
+    statement. A `DATETIME` primary key referenced by foreign keys needs the
+    referencing columns altered together with it.
+
 ### Column defaults (`compare_server_default`)
 
 Since 0.31.0 a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a

@@ -14,6 +14,9 @@ from ormar.models.helpers.related_names_validation import (
 )
 from ormar.models.primary_key import build_primary_key
 
+# metadata.info key of the database enum types of the tables in the metadata
+ENUM_TYPES_KEY = "ormar_enum_types"
+
 if TYPE_CHECKING:  # pragma no cover
     from ormar import BaseField, ForeignKeyField, ManyToManyField, Model
     from ormar.models import NewBaseModel
@@ -547,6 +550,8 @@ def populate_config_sqlalchemy_table_if_required(config: "OrmarConfig") -> None:
         config=config
     ):
         set_constraint_names(config=config)
+        if not config.view:
+            register_enum_types(config=config)
         # a view gets its own metadata so create_all and Alembic leave it alone
         table = sqlalchemy.Table(
             config.tablename,
@@ -569,6 +574,91 @@ def populate_config_sqlalchemy_table_if_required(config: "OrmarConfig") -> None:
             comment=config.comment,
         )
         config.table = table
+
+
+def inherits_schema(enum_type: sqlalchemy.Enum) -> bool:
+    """
+    Reads whether an enum type takes the schema of its table, without the
+    ``inherit_schema`` property SQLAlchemy 2.1 deprecates (2.0 keeps the
+    flag as ``inherit_schema``, 2.1 as ``_inherit_schema``). Used by
+    ``register_enum_types`` to find the schema the type is created in.
+
+    Example::
+
+        inherits_schema(enum_type=sqlalchemy.Enum(Color))  # False
+        inherits_schema(enum_type=sqlalchemy.Enum(Color, schema="other"))  # False
+        inherits_schema(enum_type=sqlalchemy.Enum(Color, inherit_schema=True))
+        # True
+
+    :param enum_type: column type of an enum column
+    :type enum_type: sqlalchemy.Enum
+    :return: whether the type takes the table's schema
+    :rtype: bool
+    """
+    attributes = vars(enum_type)
+    return bool(
+        attributes.get("_inherit_schema", attributes.get("inherit_schema", False))
+    )
+
+
+def register_enum_types(config: "OrmarConfig") -> None:
+    """
+    Registers the database enum types of the model's columns in its metadata
+    and checks that columns sharing a type name share its values. On
+    PostgreSQL such columns share one type, so the values of the column
+    created first would reject the values of the other one, e.g. one enum
+    class stored by member names in one column and by values in another.
+    Runs before the table is built and registers nothing when a type clashes,
+    so a failed model leaves no trace.
+
+    Example::
+
+        class Car(ormar.Model):
+            ormar_config = base_ormar_config.copy(tablename="cars")
+
+            id: int = ormar.Integer(primary_key=True)
+            color: Color = ormar.Enum(enum_class=Color)  # type "color", names
+
+
+        # metadata.info["ormar_enum_types"]
+        # {(None, "color"): (("RED", "GREEN"), "cars.color")}
+        # a model of the same metadata with
+        # color: Color = ormar.Enum(enum_class=Color, store_values=True)
+        # raises ModelDefinitionError: Columns cars.color and bikes.color use
+        # the database enum type 'color' with different values (['RED',
+        # 'GREEN'] and ['r', 'g']). Pass enum_name= to ormar.Enum ...
+
+    :raises ModelDefinitionError: if a type name is taken with other values
+    :param config: OrmarConfig of the model whose table is about to be built
+    :type config: OrmarConfig
+    :return: None
+    :rtype: None
+    """
+    registered = config.metadata.info.setdefault(ENUM_TYPES_KEY, {})
+    table_schema = config.schema or config.metadata.schema
+    found: dict[tuple[Optional[str], str], tuple[tuple[str, ...], str]] = {}
+    for column in config.columns:
+        column_type = column.type
+        if not isinstance(column_type, sqlalchemy.Enum) or not column_type.native_enum:
+            continue
+        schema = (
+            table_schema
+            if inherits_schema(enum_type=column_type)
+            else column_type.schema
+        )
+        key = (schema, cast(str, column_type.name))
+        labels = tuple(column_type.enums)
+        owner = f"{config.tablename}.{column.name}"
+        taken = registered.get(key) or found.setdefault(key, (labels, owner))
+        if taken[0] != labels:
+            raise ormar.ModelDefinitionError(
+                f"Columns {taken[1]} and {owner} use the database enum type "
+                f"{column_type.name!r} with different values ({list(taken[0])} "
+                f"and {list(labels)}). Pass enum_name= to ormar.Enum to give "
+                "one of them its own type."
+            )
+    for key, entry in found.items():
+        registered.setdefault(key, entry)
 
 
 def index_name_fragment(expression: Any) -> str:
