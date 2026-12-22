@@ -209,8 +209,12 @@ class String(ModelFieldFactory, str):
             )
 
 
-# dialects with UNSIGNED integer columns
-UNSIGNED_INTEGER_DIALECTS = ("mysql", "mariadb")
+# MySQL and MariaDB: UNSIGNED integer columns, fractional seconds only when
+# DATETIME / TIME are given a precision
+MYSQL_DIALECTS = ("mysql", "mariadb")
+
+# microseconds, the precision of python datetime and time
+FRACTIONAL_SECONDS_PRECISION = 6
 
 
 def unsigned_on_mysql(column_type: Any, mysql_type: Any, unsigned: bool) -> Any:
@@ -233,9 +237,7 @@ def unsigned_on_mysql(column_type: Any, mysql_type: Any, unsigned: bool) -> Any:
     """
     if not unsigned:
         return column_type
-    return column_type.with_variant(
-        mysql_type(unsigned=True), *UNSIGNED_INTEGER_DIALECTS
-    )
+    return column_type.with_variant(mysql_type(unsigned=True), *MYSQL_DIALECTS)
 
 
 def creates_unsigned_check(ddl: Any, target: Any, bind: Any, **kwargs: Any) -> bool:
@@ -254,7 +256,7 @@ def creates_unsigned_check(ddl: Any, target: Any, bind: Any, **kwargs: Any) -> b
     :return: True on databases without unsigned integers
     :rtype: bool
     """
-    return kwargs["dialect"].name not in UNSIGNED_INTEGER_DIALECTS
+    return kwargs["dialect"].name not in MYSQL_DIALECTS
 
 
 class IntegerField(BaseField):
@@ -433,6 +435,20 @@ class Boolean(ModelFieldFactory, int):
 class DateTime(ModelFieldFactory, datetime.datetime):
     """
     DateTime field factory that construct Field classes and populated their values.
+    On MySQL and MariaDB the column is ``DATETIME(6)``, so microseconds are kept.
+
+    Example::
+
+        class Event(ormar.Model):
+            ormar_config = base_ormar_config.copy(tablename="events")
+
+            id: int = ormar.Integer(primary_key=True)
+            starts: datetime.datetime = ormar.DateTime(timezone=True)
+
+
+        # MySQL:      starts DATETIME(6) NOT NULL
+        # PostgreSQL: starts TIMESTAMP WITH TIME ZONE NOT NULL
+        # SQLite:     starts DATETIME NOT NULL
     """
 
     _type = datetime.datetime
@@ -462,7 +478,11 @@ class DateTime(ModelFieldFactory, datetime.datetime):
         :return: initialized column with proper options
         :rtype: sqlalchemy Column
         """
-        return sqlalchemy.DateTime(timezone=kwargs.get("timezone", False))
+        timezone = kwargs.get("timezone", False)
+        return sqlalchemy.DateTime(timezone=timezone).with_variant(
+            mysql.DATETIME(timezone=timezone, fsp=FRACTIONAL_SECONDS_PRECISION),
+            *MYSQL_DIALECTS,
+        )
 
 
 class Date(ModelFieldFactory, datetime.date):
@@ -490,6 +510,20 @@ class Date(ModelFieldFactory, datetime.date):
 class Time(ModelFieldFactory, datetime.time):
     """
     Time field factory that construct Field classes and populated their values.
+    On MySQL and MariaDB the column is ``TIME(6)``, so microseconds are kept.
+
+    Example::
+
+        class Event(ormar.Model):
+            ormar_config = base_ormar_config.copy(tablename="events")
+
+            id: int = ormar.Integer(primary_key=True)
+            at: datetime.time = ormar.Time()
+
+
+        # MySQL:      at TIME(6) NOT NULL
+        # PostgreSQL: at TIME WITHOUT TIME ZONE NOT NULL
+        # SQLite:     at TIME NOT NULL
     """
 
     _type = datetime.time
@@ -519,7 +553,11 @@ class Time(ModelFieldFactory, datetime.time):
         :return: initialized column with proper options
         :rtype: sqlalchemy Column
         """
-        return sqlalchemy.Time(timezone=kwargs.get("timezone", False))
+        timezone = kwargs.get("timezone", False)
+        return sqlalchemy.Time(timezone=timezone).with_variant(
+            mysql.TIME(timezone=timezone, fsp=FRACTIONAL_SECONDS_PRECISION),
+            *MYSQL_DIALECTS,
+        )
 
 
 class JSON(ModelFieldFactory, pydantic.Json):
