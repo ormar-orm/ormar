@@ -466,6 +466,54 @@ Foreign keys in the primary key are not nullable. A foreign key stored in severa
 columns can be part of the key too (see
 [link tables keyed by foreign keys to several columns](#link-tables-keyed-by-foreign-keys-to-several-columns)).
 
+A primary key can't hold itself. A foreign key to the model itself in its primary key, or
+primary keys of two models referencing each other, raise `ModelDefinitionError`: the key
+would take its own columns. A foreign key to the model itself with `to_field=` a unique field
+can be part of the key, as it references a plain column:
+
+```python
+class Folder(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="folders")
+
+    parent: "Folder" = ormar.ForeignKey(ForwardRef("Folder"), primary_key=True)
+    name: str = ormar.String(max_length=10, primary_key=True)
+
+
+Folder.update_forward_refs()
+# ModelDefinitionError: The primary key of Folder holds itself through
+# Folder.parent -> Folder. ...
+
+class Folder(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="folders")
+
+    parent: "Folder" = ormar.ForeignKey(
+        ForwardRef("Folder"), primary_key=True, to_field="code"
+    )
+    name: str = ormar.String(max_length=10, primary_key=True)
+    code: str = ormar.String(max_length=10, unique=True)
+
+
+Folder.update_forward_refs()
+# PRIMARY KEY (parent, name), parent REFERENCES folders (code): names unique per parent
+```
+
+Such a key has no root: the first row references itself (`Folder(parent="r", name="root", code="r")`).
+MySQL refuses that row with a foreign key error unless the foreign key has `db_constraint=False`.
+
+A folder loaded with `select_related("parent")` dumps its parent without the parent's own `parent`, as a self relation is dumped once.
+That `parent` is a part of the parent's key, so `Folder(**folder.model_dump())` and `Folder.model_validate_json(folder.model_dump_json())` raise `ValidationError` (`parent` field required).
+Dump the parent as its key to rebuild the folder:
+
+```python
+folder = await Folder.objects.select_related("parent").get(code="d")
+folder.model_dump()["parent"]  # {"name": "root", "code": "r"}, no parent of its own
+Folder(**folder.model_dump(exclude={"parent": {"name"}}))  # parent {"code": "r"}: works
+```
+
+A foreign key to a model whose primary key is a foreign key not resolved yet raises
+`ModelDefinitionError` too: declare the model it leads to and call `update_forward_refs()`
+of the model first. Primary keys of two models referencing each other can't be resolved.
+
 ## Foreign keys to several columns
 
 A foreign key to a model with a composite primary key, or to a set of columns that is
