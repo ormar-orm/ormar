@@ -28,7 +28,7 @@ from tests.settings import create_config
 
 base_ormar_config = create_config()
 
-_IS_MYSQL = "mysql" in base_ormar_config.database.url
+_IS_MYSQL = base_ormar_config.engine.dialect.name == "mysql"
 
 
 class ServerDefaultPk(ormar.Model):
