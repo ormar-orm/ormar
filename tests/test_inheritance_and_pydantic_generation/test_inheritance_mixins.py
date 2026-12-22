@@ -86,14 +86,6 @@ def test_field_redefining_in_second() -> None:
     )
 
 
-def round_date_to_seconds(
-    date: datetime.datetime,
-) -> datetime.datetime:  # pragma: no cover
-    if date.microsecond >= 500000:
-        date = date + datetime.timedelta(seconds=1)
-    return date.replace(microsecond=0)
-
-
 @pytest.mark.asyncio
 async def test_fields_inherited_from_mixin() -> None:
     async with base_ormar_config.database:
@@ -146,14 +138,10 @@ async def test_fields_inherited_from_mixin() -> None:
                 .exclude_fields("updated_date")
                 .get()
             )
-            assert round_date_to_seconds(sub2.created_date) == round_date_to_seconds(
-                sub.created_date
-            )
+            assert sub2.created_date == sub.created_date
             assert sub2.category is not None
             assert sub2.category.updated_date is not None
-            assert round_date_to_seconds(
-                sub2.category.created_date
-            ) == round_date_to_seconds(cat.created_date)
+            assert sub2.category.created_date == cat.created_date
             assert sub2.updated_date is None
             assert sub2.category.created_by == "Sam"
             assert sub2.category.updated_by == cat.updated_by

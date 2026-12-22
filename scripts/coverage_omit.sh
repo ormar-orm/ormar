@@ -6,7 +6,7 @@
 NATIVE="*/ormar/databases/native"
 TESTS="*/tests/test_databases"
 
-pg="$NATIVE/adapters/asyncpg.py,$TESTS/test_native_adapter_asyncpg.py"
+pg="$NATIVE/adapters/asyncpg.py,$TESTS/test_native_adapter_asyncpg.py,$TESTS/test_postgresql_enum_types.py"
 mysql="$NATIVE/adapters/asyncmy.py,$TESTS/test_native_adapter_asyncmy.py,$TESTS/test_mysql_transactions.py"
 sqlite="$NATIVE/adapters/aiosqlite.py,$TESTS/test_native_adapter_aiosqlite.py"
 

@@ -550,3 +550,43 @@ async def test_through_model_key_is_kept_for_a_list_edited_by_hand(
             stored = [tuple(getattr(row, column) for column in columns) for row in rows]
             assert stored == [tuple(values[column] for column in columns)]
             assert (await Category.objects.get(id=1)).name == "news"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "load",
+    [
+        pytest.param(lambda: Widget.objects.get(id=1), id="get"),
+        pytest.param(
+            lambda: Widget.objects.select_related("settings").get(id=1),
+            id="settings",
+        ),
+        pytest.param(
+            lambda: Widget.objects.select_related("settings__profile").get(id=1),
+            id="profile",
+        ),
+        pytest.param(
+            lambda: Widget.objects.select_related("settings__profile__member").get(
+                id=1
+            ),
+            id="member",
+        ),
+        pytest.param(
+            lambda: Settings.objects.select_related("widgets").get(),
+            id="reverse",
+        ),
+    ],
+)
+async def test_loads_a_chain_of_foreign_keys_in_the_key(load: Callable) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            member = await Member.objects.create(tenant_id=1, login="alice")
+            profile = await Profile.objects.create(member=member)
+            settings = await Settings.objects.create(profile=profile)
+            await Widget.objects.create(id=1, settings=settings)
+
+            loaded = await load()
+
+            widget = loaded if isinstance(loaded, Widget) else loaded.widgets[0]
+            assert widget.settings is not None
+            assert widget.settings.profile.member.pk == (1, "alice")
