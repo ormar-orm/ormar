@@ -806,7 +806,12 @@ class Enum(ModelFieldFactory):
     _sample = None
 
     def __new__(  # type: ignore # noqa CFQ002
-        cls, *, enum_class: type[E], store_values: bool = False, **kwargs: Any
+        cls,
+        *,
+        enum_class: type[E],
+        store_values: bool = False,
+        enum_name: Optional[str] = None,
+        **kwargs: Any,
     ) -> Self:
         kwargs = {
             **kwargs,
@@ -839,6 +844,32 @@ class Enum(ModelFieldFactory):
         With ``store_values=True`` the column stores member values: an ``int``
         enum gets an ``INTEGER`` column (see ``IntegerEnum``), any other enum
         a ``sqlalchemy.Enum`` of its values as strings.
+
+        ``enum_name`` names the database enum type (PostgreSQL), which is the
+        lowercased enum class name by default.
+
+        Example::
+
+            class Color(enum.Enum):
+                RED = "r"
+                GREEN = "g"
+
+
+            Enum.get_column_type(enum_class=Color)
+            # sqlalchemy Enum("RED", "GREEN", name="color")
+            Enum.get_column_type(enum_class=Color, store_values=True).enums
+            # ["r", "g"]
+            Enum.get_column_type(enum_class=Color, enum_name="paint").name
+            # "paint"
+            Enum.get_column_type(enum_class=Priority, store_values=True)
+            # IntegerEnum(), for class Priority(enum.IntEnum)
+
+        :param kwargs: key, value pairs of the field parameters
+            (``enum_class``, ``store_values``, ``enum_name`` and the forwarded
+            SQLAlchemy Enum options)
+        :type kwargs: Any
+        :return: column type of the enum
+        :rtype: Any
         """
         enum_cls = kwargs.get("enum_class")
         if kwargs.get("store_values") and issubclass(enum_cls, int):
@@ -848,6 +879,8 @@ class Enum(ModelFieldFactory):
             for key, value in kwargs.items()
             if key in _SQLALCHEMY_ENUM_KWARGS
         }
+        if kwargs.get("enum_name"):
+            enum_kwargs["name"] = kwargs["enum_name"]
         if kwargs.get("store_values"):
             enum_kwargs["values_callable"] = lambda enum: [
                 str(member.value) for member in enum
