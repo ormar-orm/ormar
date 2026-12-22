@@ -55,6 +55,14 @@ class Pet(ormar.Model):
     owner: Optional[Owner] = ormar.ForeignKey(Owner)
 
 
+class Visit(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="trusted_visits")
+
+    id: int = ormar.Integer(primary_key=True)
+    owner: Optional[Owner] = ormar.ForeignKey(Owner, related_name="owned_visits")
+    sitter: Optional[Owner] = ormar.ForeignKey(Owner, related_name="sat_visits")
+
+
 class Validated(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="trusted_validated")
 
@@ -264,6 +272,17 @@ async def test_cross_check_detects_trusted_mismatch(connected, monkeypatch, excl
         )
         with pytest.raises(AssertionError, match="Trusted row construction"):
             await Plain.objects.exclude_fields(exclude).all()
+
+
+def test_detached_copy_copies_a_model_reached_twice_once():
+    owner = Owner(id=1)
+    visit = Visit(id=1, owner=owner, sitter=owner)
+
+    copy = cross_check.detached_copy(model=visit)
+
+    assert copy.owner is copy.sitter
+    assert copy.owner is not owner
+    assert copy.owner.id == 1
 
 
 def test_reverse_relation_resets_eligibility():
