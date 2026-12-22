@@ -1,5 +1,14 @@
 import base64
-from typing import TYPE_CHECKING, Any, Collection, NamedTuple, Optional, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Collection,
+    NamedTuple,
+    Optional,
+    TypeGuard,
+    Union,
+    cast,
+)
 
 from pydantic.plugin._schema_validator import (
     PluggableSchemaValidator,
@@ -599,6 +608,71 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
             return main_schema["schema"]["fields"]
 
     @staticmethod
+    def _saves_related_instance(instance: "Model", save_all: bool) -> bool:
+        """
+        Tells if ``save_related()`` writes the row of a related model: one not
+        saved yet or without a key, or any under ``save_all=True``. A key-only
+        model (given by its key or a dict with it) is never written.
+
+        Example::
+
+            category = await Category.objects.get(id=1)
+            SavePrepareMixin._saves_related_instance(category, save_all=False)
+            # -> False
+            SavePrepareMixin._saves_related_instance(category, save_all=True)
+            # -> True
+            key_only = Post(categories=[1]).categories[0]
+            SavePrepareMixin._saves_related_instance(key_only, save_all=True)
+            # -> False
+
+        :param instance: related model reached by ``save_related()``
+        :type instance: Model
+        :param save_all: flag if all models should be saved or only not saved ones
+        :type save_all: bool
+        :return: True if the row of ``instance`` is written
+        :rtype: bool
+        """
+        if instance.__pk_only__:
+            return False
+        return save_all or not instance.pk or not instance.saved
+
+    @staticmethod
+    def _links_through_row(
+        relation_field: Optional["ForeignKeyField"],
+        instance: "Model",
+        saves_instance: bool,
+    ) -> TypeGuard["ForeignKeyField"]:
+        """
+        Tells if ``save_related()`` writes the through model row linking a many
+        to many child: a child it writes, or a key-only child, which it links
+        without writing the child itself.
+
+        Example::
+
+            key_only = Post(categories=[1]).categories[0]
+            field = Post.ormar_config.model_fields["categories"]
+            SavePrepareMixin._links_through_row(field, key_only, False)  # -> True
+            category = await Category.objects.get(id=1)
+            SavePrepareMixin._links_through_row(field, category, False)  # -> False
+            author_field = Post.ormar_config.model_fields["author"]
+            SavePrepareMixin._links_through_row(author_field, category, True)
+            # -> False, not a many to many relation
+
+        :param relation_field: field of the relation leading to ``instance``
+        :type relation_field: Optional[ForeignKeyField]
+        :param instance: related model reached by ``save_related()``
+        :type instance: Model
+        :param saves_instance: flag if the row of ``instance`` is written
+        :type saves_instance: bool
+        :return: True if the through model row is written, which also tells
+            type checkers that ``relation_field`` is set
+        :rtype: TypeGuard[ForeignKeyField]
+        """
+        if relation_field is None or not relation_field.is_multi:
+            return False
+        return saves_instance or instance.__pk_only__
+
+    @staticmethod
     async def _upsert_model(
         instance: "Model",
         save_all: bool,
@@ -644,17 +718,11 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
             through row is inserted or its values change
         :rtype: int
         """
-        saves_instance = (
-            save_all or not instance.pk or not instance.saved
-        ) and not instance.__pk_only__
+        saves_instance = instance._saves_related_instance(instance, save_all)
         if saves_instance and not instance.ormar_config.view:
             await instance.upsert(__force_save__=True)
         linked = False
-        if (
-            relation_field
-            and relation_field.is_multi
-            and (saves_instance or instance.__pk_only__)
-        ):
+        if instance._links_through_row(relation_field, instance, saves_instance):
             linked = await instance._upsert_through_model(
                 instance=instance,
                 relation_field=relation_field,
