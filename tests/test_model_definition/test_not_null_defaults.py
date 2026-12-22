@@ -257,16 +257,16 @@ def test_unset_flag_warns_once_per_model_listing_the_fields():
     assert len(messages) == 2
     assert messages[0] == (
         "Model Product: fields with a literal default (stock, visible) are "
-        "nullable; in Ormar 0.32 they become NOT NULL and non-Optional by default. "
+        "nullable; in Ormar 0.33 they become NOT NULL and non-Optional by default. "
         "Fields with a literal default and an explicit sql_nullable (loose) are "
-        "Optional; in Ormar 0.32 they become non-Optional by default. "
+        "Optional; in Ormar 0.33 they become non-Optional by default. "
         "Set not_null_defaults=True in OrmarConfig to opt in now, "
         "not_null_defaults=False to keep the current behaviour, or nullable=True "
-        "on single fields. Deprecated in Ormar V0.31, the default changes in V0.32."
+        "on single fields. Deprecated in Ormar V0.31, the default changes in V0.33."
     )
     assert messages[1].startswith(
         "Model Article: fields with a literal default (ready) are nullable; "
-        "in Ormar 0.32 they become NOT NULL and non-Optional by default. Set "
+        "in Ormar 0.33 they become NOT NULL and non-Optional by default. Set "
     )
     assert caught[0].filename == __file__
     assert caught[0].message.expected_removal == (1, 0)

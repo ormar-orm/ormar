@@ -702,8 +702,9 @@ async def test_uuid_like_filters_match_the_stored_form(field, operator, part):
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             value = uuid.UUID("12345678-9abc-def0-1234-56789abcdef0")
+            other = uuid.UUID("00000000-0000-4000-8000-000000000000")
             await NullableUuid.objects.create(name="a", **{field: value})
-            await NullableUuid.objects.create(name="b", **{field: uuid.uuid4()})
+            await NullableUuid.objects.create(name="b", **{field: other})
             lookup = {f"{field}__{operator}": part}
             loaded = await NullableUuid.objects.filter(**lookup).all()
             assert [row.name for row in loaded] == ["a"]
