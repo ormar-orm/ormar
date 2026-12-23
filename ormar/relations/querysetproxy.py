@@ -216,6 +216,45 @@ class QuerysetProxy(Generic[T]):
         except NoMatch:
             await self.create_through_instance(child=child, **kwargs)
 
+    async def link_through_instance(self, child: "T", **kwargs: Any) -> bool:
+        """
+        Writes the through model row linking the owner with ``child`` for
+        ``save_related()``: inserts it, or writes the given fields whose
+        stored value differs, and tells whether it wrote anything, so a link
+        whose row already holds the values is not written again.
+
+        Example::
+
+            await post.tags.queryset_proxy.link_through_instance(child=news, sort=1)
+            # -> True, the through row of news is inserted with sort=1
+            await post.tags.queryset_proxy.link_through_instance(child=news, sort=1)
+            # -> False, the row holds sort=1 already
+            await post.tags.queryset_proxy.link_through_instance(child=news, sort=2)
+            # -> True, UPDATE ... SET sort=2
+
+        :param child: child model instance
+        :type child: Model
+        :param kwargs: fields of the through model
+        :type kwargs: Any
+        :return: whether the through row was inserted or updated
+        :rtype: bool
+        """
+        try:
+            through_model = await self.relation.through.objects.get(
+                **self._get_through_link_kwargs(child_pk=child.pk)
+            )
+        except NoMatch:
+            await self.create_through_instance(child=child, **kwargs)
+            return True
+        changed = {
+            name: value
+            for name, value in kwargs.items()
+            if getattr(through_model, name) != value
+        }
+        if changed:
+            await through_model.update(_partial=True, **changed)
+        return bool(changed)
+
     async def delete_through_instance(self, child_pk: Any) -> int:
         """
         Removes the through model instances linking the owner with the child of

@@ -746,6 +746,30 @@ async def init_m2m_through_dict(world: World, tag: Tag) -> list[ormar.Model]:
     return []
 
 
+async def create_m2m_by_key(world: World, tag: Tag, as_dict: bool) -> list[ormar.Model]:
+    """
+    Build a new post with a tag given by its key only, without the values of
+    the through model, save it and its relations: the tag is linked with the
+    through model defaults and its row is not written.
+
+    :param world: world of the sequence
+    :type world: World
+    :param tag: tag whose key is given
+    :type tag: Tag
+    :param as_dict: give the key as a dict with the through field set to
+        None instead of the bare key
+    :type as_dict: bool
+    :return: the created post
+    :rtype: list[ormar.Model]
+    """
+    value = {"id": tag.id, POST_TAG.get_name(): None} if as_dict else tag.id
+    post = await Post(id=world.fresh_pk(model_cls=Post), tags=[value]).save()
+    await post.save_related()
+    assert await stored_pks(owner=post, list_name="tags") == {tag.id}
+    world.hold(models=[post])
+    return [post]
+
+
 async def create_child(
     world: World, model_name: str, field_name: str, parent: Optional[ormar.Model]
 ) -> list[ormar.Model]:
@@ -2067,6 +2091,18 @@ OPS = (
         worlds=(MEMORY,),
     ),
     Op(
+        name="create_m2m_by_key",
+        candidates=through_dict_candidates,
+        run=partial(create_m2m_by_key, as_dict=False),
+        worlds=(DATABASE,),
+    ),
+    Op(
+        name="create_m2m_by_key_dict",
+        candidates=through_dict_candidates,
+        run=partial(create_m2m_by_key, as_dict=True),
+        worlds=(DATABASE,),
+    ),
+    Op(
         name="create_child",
         candidates=new_child_candidates,
         run=create_child,
@@ -2265,6 +2301,21 @@ ENABLED_OPS = tuple(
 )
 
 REGRESSION_TRAILS = {
+    # a post given a tag by its key only, without through values, got no
+    # through row from save_related()
+    "save_related_links_tag_given_by_key": (
+        DATABASE,
+        [
+            Step(
+                op_name="create_m2m_by_key",
+                args=(Ref(model_name="Tag", pk=2, twin=0),),
+            ),
+            Step(
+                op_name="create_m2m_by_key_dict",
+                args=(Ref(model_name="Tag", pk=1, twin=0),),
+            ),
+        ],
+    ),
     # a saved child given to another album by ``album.tracks = [track]`` stayed
     # marked as saved, so ``save_related()`` kept its old album in the database
     "assign_list_move_then_save": (
@@ -3088,6 +3139,27 @@ async def test_database_ops(seed: str) -> None:
         await clear_tables()
         world = await new_world(kind=DATABASE, seed=int(seed.removeprefix("seed_")))
         await run_sequence(world=world)
+
+
+def test_owner_given_a_child_a_twin_of_its_parent_lists_is_twin_linked() -> None:
+    """
+    ``twin_lists_added_child()`` finds the twin listing the added child. The
+    random sequences reached that branch only by chance, and adding ops
+    shifts their choices, so the branch is covered here on every backend.
+    """
+    world = World(kind=MEMORY, rng=random.Random(0))
+    parent = Album(id=2)
+    twin = Album(id=2)
+    track = Track(id=1, album=parent)
+    twin.tracks.append(track)
+    owner = Album(id=1)
+    owner.tracks.append(track)
+    world.hold(models=[owner, parent, twin, track])
+
+    # the owner and the track have no twins: only the twin listing the track
+    # makes the owner twin linked
+    candidates = save_related_candidates(world=world, twin_linked=True)
+    assert any(candidate is owner for (candidate,) in candidates)
 
 
 @pytest.mark.asyncio

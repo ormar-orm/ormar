@@ -1832,7 +1832,8 @@ class RelationProxy(Generic[T], list[T]):
         Links ``item``, put into the list by hand, without relation signals.
         A many to many item stored in the database and not changed since, or
         a key-only one, gets its through model row, with the through model
-        fields it carries, unless the loop saves it anyway. A key-only
+        fields it carries, unless the loop saves it anyway; a row already
+        holding those values is not written and counts 0. A key-only
         reverse child, which the loop skips, gets its foreign key written.
         Other children are linked in memory, and the loop of
         ``save_related()`` over the list saves them, with their own relations
@@ -1842,6 +1843,8 @@ class RelationProxy(Generic[T], list[T]):
 
             await post.tags._link_added(item=news, save_all=False)
             # -> 1, news is saved: its through row is written here
+            await post.tags._link_added(item=news, save_all=False)
+            # -> 0, the row is stored already
             await post.tags._link_added(item=Tag(name="new"), save_all=False)
             # -> 0, registered in memory, saved by the loop
             await album.tracks._link_added(item=Track(title="Three"), save_all=False)
@@ -1851,16 +1854,20 @@ class RelationProxy(Generic[T], list[T]):
         :type item: Model
         :param save_all: whether the loop saves every child of the list
         :type save_all: bool
-        :return: number of children linked in the database here
+        :return: number of through rows inserted or changed, or of children
+            linked in the database, here
         :rtype: int
         """
         if self.type_ == ormar.RelationType.MULTIPLE:
+            written = False
             if item.__pk_only__ or (item.persisted and item.saved and not save_all):
-                # the loop skips key-only and saved items
-                await self._link(item=item, **self.through_values(item=item))
-                return 1
+                # the loop skips saved items: their row is written here
+                self._check_if_model_saved()
+                written = await self.queryset_proxy.link_through_instance(
+                    child=item, **self.through_values(item=item)
+                )
             self._register_on_owner(item=item)
-            return 0
+            return int(written)
         setattr(item, self.related_field_name, self._owner)
         self._hold(child=item, owner=referent(value=self._owner))
         if not item.__pk_only__:

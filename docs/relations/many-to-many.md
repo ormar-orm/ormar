@@ -475,15 +475,21 @@ assert category.postcategory is None
 assert category.posts[0].postcategory is not None
 ```
 
-A dict with the key of a related model and its through field links the model by its key and keeps the values of the through model.
+A key of a related model, or a dict holding only the key, links the model by its key.
+The through model gets the values the dict gives in its through field, or its defaults.
 The other columns of the related row are not written:
 
 ```python
 post = await Post(
-    title="a", categories=[{"id": 1, "postcategory": {"sort_order": 2}}]
+    title="a", categories=[{"id": 1, "postcategory": {"sort_order": 2}}, 2]
 ).save()
-await post.save_related()  # links category 1 with sort_order=2, leaves its row as is
+await post.save_related()  # -> 2
+# links category 1 with sort_order=2 and category 2 with the defaults,
+# leaves the rows of both categories as they are
+await post.save_related()  # -> 0, both links hold their values already
 ```
+
+A key with no row raises `IntegrityError`, and a through model with a required field without a default raises `ValidationError` when the dict does not give it.
 
 A through model dumped with its key, e.g. from `model_dump()` of a loaded post, links a new post without that key, so the link gets a key of its own.
 

@@ -190,7 +190,8 @@ async def test_assigned_linked_tag_of_a_list_not_loaded_is_not_linked_twice(data
 
     post.tags = [await Tag.objects.get(id=1)]
 
-    assert await post.save_related() == 1
+    # the stored link holds its values already: nothing is written or counted
+    assert await post.save_related() == 0
     assert await stored_links() == [(1, 1, None)]
 
 
