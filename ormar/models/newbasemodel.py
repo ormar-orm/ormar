@@ -111,6 +111,22 @@ class NestedDescent:
     exclude: Union[set, builtins.dict, None]
 
 
+# load state of a model as ``pickle`` keeps it, in builtins only, shortest for
+# the most common models: ``True`` for a model whose row exists under its key
+# and that was loaded with all its columns and has no related model to
+# restore, ``(unloaded, nested)`` for a model whose row exists under its key,
+# else ``(unloaded, nested, persisted, persisted_key)`` (tuples on purpose: a
+# builtins-only pickle format, readable by any ormar version and not tied to
+# ormar class names); ``nested`` is None or
+# maps relation names to the states of the dumped related models, in the
+# dump's order (None for a model with nothing to restore), or to one state
+# when it is equal for all of them
+PickledLoadState = Union[Literal[True], tuple[Any, ...]]
+NestedLoadStates = builtins.dict[
+    str, Union[PickledLoadState, list[Optional[PickledLoadState]]]
+]
+
+
 class DumpOptions(TypedDict):
     """
     ``model_dump`` options that apply to the whole tree, so they are forwarded
@@ -692,6 +708,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         state["__ormar_persisted__"] = (self._orm_persisted, self._orm_persisted_key)
         state["__ormar_pk_only__"] = self.__pk_only__
         state["__ormar_unloaded__"] = self._unloaded_fields()
+        nested = self._nested_load_states(dump=self_dict)
+        if nested:
+            state["__ormar_nested__"] = nested
         return state
 
     def __setstate__(self, state: dict[Any, Any]) -> None:
@@ -709,18 +728,146 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         persisted, persisted_key = state.pop("__ormar_persisted__", (False, None))
         pk_only = state.pop("__ormar_pk_only__", False)
         unloaded = state.pop("__ormar_unloaded__", NO_FIELDS)
+        nested = state.pop("__ormar_nested__", None)
         super().__setstate__(state)
         self._initialize_internal_attributes()
         object.__setattr__(self, "__pk_only__", pk_only)
-        object.__setattr__(self, "__ormar_unloaded__", unloaded)
-        self._restore_persisted_state(persisted=persisted, persisted_key=persisted_key)
         for name, value in relations.items():
             setattr(self, name, value)
         # restored as loaded: the lists assigned back are no edits by hand
         self._orm.forget_hand_edits()
+        # restored after the relation loop: it rebuilds the related models
+        # from the dump, and assigning a relation marks its foreign key as set
+        self._restore_load_state(
+            state=(unloaded, nested, persisted, persisted_key), dump=relations
+        )
+
+    def _load_state(self, dump: builtins.dict[str, Any]) -> Optional[PickledLoadState]:
+        """
+        Returns how the model was loaded, for ``pickle`` to restore it in the
+        model rebuilt from ``dump`` (the model's part of the pickled dump):
+        ``True``, ``(unloaded, nested)`` or ``(unloaded, nested, persisted,
+        persisted_key)`` (see ``PickledLoadState``), or None for a model
+        built in code that holds nothing to restore. Only builtins, so pickles
+        do not refer to ormar internals.
+
+        Example::
+
+            author = await Author.objects.get(id=1)
+            author._load_state(dump={"id": 1, "name": "Ann"})  # True
+            author = await Author.objects.exclude_fields("bio").get(id=1)
+            author._load_state(dump={"id": 1, "name": "Ann"})
+            # (frozenset({"bio"}), None)
+            Author(name="Ann")._load_state(dump={"name": "Ann"})  # None
+
+        :param dump: the model's dict in the pickled dump
+        :type dump: dict[str, Any]
+        :return: load state of the model and the related models in its dump
+        :rtype: Optional[PickledLoadState]
+        """
+        unloaded = self._unloaded_fields()
+        nested = self._nested_load_states(dump=dump) or None
+        persisted = self._orm_persisted
+        if persisted and self._orm_persisted_key is None:
+            return (unloaded, nested) if unloaded or nested else True
+        if not (unloaded or nested or persisted):
+            return None
+        return (unloaded, nested, persisted, self._orm_persisted_key)
+
+    def _nested_load_states(self, dump: builtins.dict[str, Any]) -> NestedLoadStates:
+        """
+        Collects the load states of the related and through models in
+        ``dump`` by relation name, one per dumped model in the dump's order,
+        as ``pickle`` rebuilds them from the dump, or one state when it is
+        equal for all the models (e.g. loaded by one query). Only relations
+        present in the dump are followed, and relations without a state to
+        restore are left out.
+
+        Example::
+
+            book = (
+                await Book.objects.select_related("author")
+                .exclude_fields("author__bio")
+                .get(id=1)
+            )
+            book._nested_load_states(dump=book.model_dump())
+            # {"author": (frozenset({"bio"}), None)}
+
+        :param dump: the model's dict in the pickled dump
+        :type dump: dict[str, Any]
+        :return: load states of the dumped related models by relation name
+        :rtype: NestedLoadStates
+        """
+        related_names = self.extract_related_names()
+        through_names = self.extract_through_names()
+        states: NestedLoadStates = {}
+        for name, value in dump.items():
+            if not value or (name not in related_names and name not in through_names):
+                continue
+            related = getattr(self, name)
+            models = related if isinstance(related, list) else [related]
+            # a dump holds one dict per related model, in the list's order
+            dumps = value if isinstance(value, list) else [value]
+            relation_states = [
+                model._load_state(dump=model_dump)
+                for model, model_dump in zip(models, dumps)
+            ]
+            first = relation_states[0]
+            if first is not None and all(state == first for state in relation_states):
+                # one state equal for all the models, e.g. of one query
+                states[name] = first
+            elif any(relation_states):
+                states[name] = relation_states
+        return states
+
+    def _restore_load_state(
+        self, state: PickledLoadState, dump: builtins.dict[str, Any]
+    ) -> None:
+        """
+        Restores how an unpickled model was loaded, and the related models
+        rebuilt from its dump. The states of a relation are restored by
+        position only when the rebuilt relation has one model per dumped dict;
+        otherwise the relation is left as rebuilt.
+
+        Example::
+
+            restored = pickle.loads(pickle.dumps(book))
+            # __setstate__ calls restored._restore_load_state(state=..., dump=...)
+            restored.author._unloaded_fields()  # frozenset({"bio"})
+            restored.author.persisted  # True
+
+        :param state: pickled load state of the model
+        :type state: PickledLoadState
+        :param dump: the model's dict in the pickled dump, its relations at least
+        :type dump: dict[str, Any]
+        :return: None
+        :rtype: None
+        """
+        if state is True:
+            self._restore_persisted_state(persisted=True, persisted_key=None)
+            return
+        unloaded, nested, persisted, persisted_key = (
+            state if len(state) == 4 else (*state, True, None)
+        )
         if unloaded:
+            object.__setattr__(self, "__ormar_unloaded__", unloaded)
             # restoring a foreign key the model was loaded without is no assignment
             self.__setattr_fields__.difference_update(unloaded)
+        self._restore_persisted_state(persisted=persisted, persisted_key=persisted_key)
+        for name, relation_states in (nested or {}).items():
+            related = getattr(self, name)
+            models = related if isinstance(related, list) else [related]
+            value = dump[name]
+            dumps = value if isinstance(value, list) else [value]
+            # the rebuild keeps the dump's order and only merges equal or
+            # same-key dicts, which leaves fewer models than dumped dicts
+            if len(models) != len(dumps):
+                continue
+            if not isinstance(relation_states, list):
+                relation_states = [relation_states] * len(models)
+            for model, model_state, model_dump in zip(models, relation_states, dumps):
+                if model_state is not None:
+                    model._restore_load_state(state=model_state, dump=model_dump)
 
     def _restore_persisted_state(self, persisted: bool, persisted_key: Any) -> None:
         """
