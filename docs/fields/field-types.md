@@ -140,7 +140,7 @@ You can use either `length` and `precision` parameters or `max_digits` and `deci
 
 You can pass `timezone=True` for timezone aware database column.
 
-* Sqlalchemy column: `sqlalchemy.Time`  
+* Sqlalchemy column: `sqlalchemy.Time`, `TIME(6)` on MySQL and MariaDB  
 * Type (used for pydantic): `datetime.time` 
 
 ### DateTime
@@ -149,8 +149,18 @@ You can pass `timezone=True` for timezone aware database column.
 
 You can pass `timezone=True` for timezone aware database column.
 
-* Sqlalchemy column: `sqlalchemy.DateTime`  
+* Sqlalchemy column: `sqlalchemy.DateTime`, `DATETIME(6)` on MySQL and MariaDB  
 * Type (used for pydantic): `datetime.datetime` 
+
+`DateTime` and `Time` keep microseconds on every database.
+MySQL and MariaDB need the precision in the column type (`DATETIME(6)`), without it they round the value to whole seconds.
+For a server default of the current time:
+
+* `func.now()` works on every database (MySQL from 8.0.13), but on MySQL and SQLite the default value has no microseconds.
+* `text("CURRENT_TIMESTAMP(6)")` keeps microseconds on MySQL, MariaDB and PostgreSQL; SQLite rejects it. `func.now(6)` does the same on MySQL and MariaDB only.
+* `text("CURRENT_TIMESTAMP")` fails to create the table on MySQL (MariaDB accepts it).
+
+MySQL and SQLite store no time zone, so `timezone=True` gives back a naive datetime there.
 
 ### JSON
 
@@ -272,6 +282,24 @@ country: Country = ormar.Enum(enum_class=Country, store_values=True)
 * Any other enum gets `sqlalchemy.Enum` of its values as strings, the same as `values_callable` above.
 
 `store_values` and `values_callable` can't be used together.
+
+On PostgreSQL the column is a database enum type named after the enum class (`Color` gets the type `color`), and all columns of the type share it.
+Columns of one metadata that store other values under one type name raise `ModelDefinitionError` when the model is defined.
+That happens when one enum class is stored by names in one column and by values in another, or when two enum classes have the same name.
+Pass `enum_name` to give a column its own type:
+
+```python
+class Color(str, Enum):
+    RED = "r"
+    BLUE = "b"
+
+by_name: Color = ormar.Enum(enum_class=Color)  # type color: RED, BLUE
+by_value: Color = ormar.Enum(
+    enum_class=Color, store_values=True, enum_name="color_values"
+)  # type color_values: r, b
+```
+
+MySQL and SQLite have no named enum types and ignore `enum_name`.
 
 !!!note
     Alembic autogenerate does not detect changes in check constraints, so adding a member to an `int` enum stored with `store_values=True` needs a hand-written migration that replaces the constraint.

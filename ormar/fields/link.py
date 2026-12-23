@@ -14,9 +14,15 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, cast
 
 from pydantic import BaseModel
 
+from ormar.exceptions import QueryDefinitionError
+
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.fields import BaseField, ForeignKeyField
     from ormar.models import Model
+
+
+# values that are not a single column value
+NOT_SCALAR = (tuple, list, dict, BaseModel)
 
 
 def qualified_fk_reference(target: type["Model"], column_alias: str) -> str:
@@ -53,16 +59,38 @@ def key_value(parts: tuple[Any, ...]) -> Any:
 
 def key_parts(value: Any, size: int) -> tuple[Any, ...]:
     """
-    Unpack a key value into its parts, the inverse of ``key_value``.
+    Unpack a key value into its parts, the inverse of ``key_value``. Used to
+    read the columns of a link from a raw key given for the related model.
+
+    Example::
+
+        key_parts(value=5, size=1)  # (5,)
+        key_parts(value=[1, "alice"], size=2)  # (1, "alice")
+        key_parts(value=(1,), size=2)
+        # QueryDefinitionError: A key of 2 columns needs one value per
+        # column, got (1,)
+        key_parts(value=(1, (2, 3)), size=2)  # QueryDefinitionError, too
 
     :param value: key value
     :type value: Any
     :param size: number of key columns
     :type size: int
+    :raises QueryDefinitionError: if a key of several columns is not a tuple or
+        list of one single value per column
     :return: key parts in key order
     :rtype: tuple[Any, ...]
     """
-    return (value,) if size == 1 else tuple(value)
+    if size == 1:
+        return (value,)
+    if (
+        not isinstance(value, (tuple, list))
+        or len(value) != size
+        or any(isinstance(part, NOT_SCALAR) for part in value)
+    ):
+        raise QueryDefinitionError(
+            f"A key of {size} columns needs one value per column, got {value!r}"
+        )
+    return tuple(value)
 
 
 def key_from_json(value: Any) -> Any:
@@ -303,11 +331,69 @@ class RelationLink:
         """
         if related is None:
             parts: tuple[Any, ...] = (None,) * len(self.pairs)
+        elif self.targets_key and self.is_key_value(related=related):
+            parts = self.target.ormar_config.pk.flat_parts(value=related)
         elif isinstance(related, (BaseModel, dict)):
             parts = tuple([read(related) for read in self.target_readers])
         else:
             parts = key_parts(value=related, size=len(self.pairs))
         return dict(zip(self.source_keys(), parts))
+
+    def is_key_value(self, related: Any) -> bool:
+        """
+        Tells if a value given for a link that ``targets_key`` is the key of
+        the target, so it can be split into the link columns, and not a model
+        or a dict of a model.
+
+        Example::
+
+            # Shift.membership -> Membership, key (tenant_id, member, team)
+            link = Shift.ormar_config.model_fields["membership"].link
+            link.is_key_value(related=(1, "alice", 2))  # True
+            link.is_key_value(
+                related={"tenant_id": 1, "member": (1, "alice"), "team": 2}
+            )  # True
+            link.is_key_value(related={"tenant_id": 1})  # False
+            link.is_key_value(
+                related=Membership(tenant_id=1, member=(1, "alice"), team=2)
+            )  # False
+
+        :param related: related value given for a link that ``targets_key``
+        :type related: Any
+        :return: whether the value is a key of the target: a raw value or a
+            dict of exactly the key fields (not a model or a dict of a model)
+        :rtype: bool
+        """
+        if isinstance(related, dict):
+            return related.keys() == set(self.target.ormar_config.pk.fields)
+        return not isinstance(related, BaseModel)
+
+    @cached_property
+    def targets_key(self) -> bool:
+        """
+        Tells if the link is stored in several columns that reference the
+        primary key of the target, so a raw value given for it is the
+        target's key. Computed once per link.
+
+        Example::
+
+            # Membership key (tenant_id, member -> Member, team)
+            Shift.ormar_config.model_fields["membership"].link.targets_key  # True
+            # Member key (tenant_id, login)
+            Profile.ormar_config.model_fields["member"].link.targets_key  # True
+            # to_field=["tenant_id", "sku"], not the key of Product
+            Stock.ormar_config.model_fields["product"].link.targets_key  # False
+            # one column
+            Membership.ormar_config.model_fields["team"].link.targets_key  # False
+
+        :return: whether the link is stored in several columns that reference
+            the primary key of the target, so a raw value is the target's key
+        :rtype: bool
+        """
+        return (
+            len(self.pairs) > 1
+            and self.target_columns() == self.target.ormar_config.pk.column_aliases()
+        )
 
     @cached_property
     def source_readers(self) -> tuple[ColumnReader, ...]:

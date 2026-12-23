@@ -454,16 +454,54 @@ def detached_copy(model: Any) -> Any:
     model.
 
     The models the copy points at through its foreign keys are registered on
-    it as bare copies (one level), as a required foreign key, e.g. one in the
-    primary key, would otherwise read ``None`` and fail validation. Reverse
-    and many-to-many relations stay empty.
+    it as detached copies too, as deep as the chain of foreign keys goes: a
+    required foreign key, e.g. one in the primary key, would otherwise read
+    ``None`` and fail validation or differ from the trusted build (in
+    ``Widget -> Settings -> Profile -> Member``, where each key is the foreign
+    key to the next model, ``settings.profile.member`` must be there). A
+    model reached twice is copied once. Reverse and many-to-many relations
+    stay empty.
+
+    Example::
+
+        copy = detached_copy(model=settings)  # Settings(profile=Profile(...))
+        copy.profile is settings.profile  # False, a copy
+        copy.profile.member.pk == settings.profile.member.pk  # True
 
     :param model: related model
     :type model: Any
     :return: detached copy
     :rtype: Any
     """
+    return copy_with_parents(model=model, copies={})
+
+
+def copy_with_parents(model: Any, copies: Dict[int, Any]) -> Any:
+    """
+    Build the copy of ``detached_copy`` for one model of the chain and, through
+    its foreign keys, for the models it points at. Each model is copied once:
+    ``copies`` holds the copies made so far by the ``id`` of the model, so a
+    model reached through two foreign keys gets one copy.
+
+    Example::
+
+        # Visit.owner and Visit.sitter are the same Owner instance
+        copy = copy_with_parents(model=visit, copies={})
+        copy.owner is copy.sitter  # True
+        copy.owner is visit.owner  # False
+
+    :param model: model to copy
+    :type model: Any
+    :param copies: copies made so far, by the ``id`` of the copied model
+    :type copies: Dict[int, Any]
+    :return: detached copy
+    :rtype: Any
+    """
+    copy = copies.get(id(model))
+    if copy is not None:
+        return copy
     copy = bare_copy(model=model)
+    copies[id(model)] = copy
     fields = type(model).ormar_config.model_fields
     for name in type(model).extract_related_names():
         field = fields[name]
@@ -471,7 +509,9 @@ def detached_copy(model: Any) -> Any:
             continue
         related = model._orm.get(name)
         if isinstance(related, ormar.Model):
-            field.expand_relationship(value=bare_copy(model=related), child=copy)
+            field.expand_relationship(
+                value=copy_with_parents(model=related, copies=copies), child=copy
+            )
     return copy
 
 

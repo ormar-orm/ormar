@@ -37,7 +37,7 @@ from ormar.fields.referential_actions import ReferentialAction
 from ormar.fields.relation_kind import FOREIGN_KEY_KINDS, RelationKind
 
 if TYPE_CHECKING:  # pragma no cover
-    from ormar.models import Model, NewBaseModel, T
+    from ormar.models import Model, NewBaseModel, OrmarConfig, T
 
 
 class FkParams(NamedTuple):
@@ -119,6 +119,7 @@ def populate_fk_params_based_on_to_model(
     key = to.ormar_config.pk
     names = to_field_names(to_field=to_field)
     if names is None:
+        validate_key_chain(model=to)
         target_fields = key.fields
         value_type = key.python_type()
     else:
@@ -290,11 +291,7 @@ def validate_to_field(to: type["Model"], fields: tuple[str, ...]) -> None:
                 f"to_field '{name}' is not a column field of {to.__name__}."
             )
     aliases = {model_fields[name].get_alias() for name in fields}
-    unique_sets = [
-        {column.name for column in constraint.columns}
-        for constraint in to.ormar_config.table.constraints
-        if isinstance(constraint, sqlalchemy.UniqueConstraint)
-    ]
+    unique_sets = unique_column_sets(config=to.ormar_config)
     if not (
         set(to.ormar_config.pk.fields) == set(fields)
         or (len(fields) == 1 and model_fields[fields[0]].unique)
@@ -304,6 +301,122 @@ def validate_to_field(to: type["Model"], fields: tuple[str, ...]) -> None:
             f"to_field {list(fields)} of {to.__name__} must be unique "
             "(primary key, unique=True or a UniqueColumns constraint)."
         )
+
+
+def unique_column_sets(config: "OrmarConfig") -> list[set[str]]:
+    """
+    Gives the column names of each unique constraint of a model's table. A
+    model referencing itself through a forward reference has no table yet
+    while the reference resolves, so the names come from the constraints
+    declared in its config then.
+
+    Example::
+
+        class Label(ormar.Model):
+            ormar_config = base_ormar_config.copy(
+                constraints=[ormar.UniqueColumns("shop", "code")]
+            )
+            ...
+
+
+        unique_column_sets(config=Label.ormar_config)  # [{"shop", "code"}]
+
+    :param config: config of the model
+    :type config: OrmarConfig
+    :return: the column names of each unique constraint
+    :rtype: list[set[str]]
+    """
+    if config.table is None:
+        return [
+            {str(column) for column in constraint._pending_colargs}
+            for constraint in config.constraints
+            if isinstance(constraint, sqlalchemy.UniqueConstraint)
+        ]
+    return [
+        {column.name for column in constraint.columns}
+        for constraint in config.table.constraints
+        if isinstance(constraint, sqlalchemy.UniqueConstraint)
+    ]
+
+
+def validate_key_chain(model: type["Model"]) -> None:
+    """
+    Checks that the primary key of a model ends in plain columns. A key part
+    that is a foreign key to another model's primary key takes that key's
+    columns, so following such parts must not come back to a model on the
+    way: the key would need itself. A part still pointing at a forward
+    reference to a model on the way closes such a loop too. Parts with
+    ``to_field`` reference plain columns and end the chain, other parts
+    pointing at a forward reference are checked when it resolves.
+
+    Example::
+
+        class Node(ormar.Model):
+            ormar_config = base_ormar_config.copy()
+
+            parent = ormar.ForeignKey(ForwardRef("Node"), primary_key=True)
+
+
+        Node.update_forward_refs()
+        # ModelDefinitionError: The primary key of Node holds itself through
+        # Node.parent -> Node ...
+
+    :raises ModelDefinitionError: if the key chain loops
+    :param model: model whose primary key is checked
+    :type model: type[Model]
+    """
+    walk_key_chain(model=model, path=(model,), steps=())
+
+
+def walk_key_chain(
+    model: type["Model"], path: tuple[type["Model"], ...], steps: tuple[str, ...]
+) -> None:
+    """
+    Follows the key parts of ``model`` that reference another primary key,
+    for ``validate_key_chain``.
+
+    Example::
+
+        walk_key_chain(model=Enrollment, path=(Enrollment,), steps=())
+        # follows Enrollment.student -> Student and Enrollment.course -> Course,
+        # whose keys are plain columns: returns None
+
+        # First.second -> ForwardRef("Second") and Second.first -> First
+        walk_key_chain(model=Second, path=(Second,), steps=())
+        # ModelDefinitionError: The primary key of Second holds itself through
+        # Second.first -> First.second -> Second ...
+
+    :raises ModelDefinitionError: if the chain loops
+    :param model: model whose key parts are followed
+    :type model: type[Model]
+    :param path: models on the way to ``model``, ``model`` included
+    :type path: tuple[type[Model], ...]
+    :param steps: the key parts followed so far, as ``Model.field``
+    :type steps: tuple[str, ...]
+    """
+    for name, field in model.ormar_config.pk.relation_parts.items():
+        if field.to_field is not None:
+            continue
+        chain = (*steps, f"{model.__name__}.{name}")
+        if field.has_unresolved_forward_refs():
+            looped = next(
+                (
+                    on_path
+                    for on_path in path
+                    if on_path.__name__ == field.to.__forward_arg__
+                ),
+                None,
+            )
+        else:
+            looped = field.to if field.to in path else None
+        if looped is not None:
+            raise ModelDefinitionError(
+                f"The primary key of {looped.__name__} holds itself through "
+                f"{' -> '.join(chain)} -> {looped.__name__}. Use a primary key "
+                "of its own, or reference a unique field with to_field=."
+            )
+        if not field.has_unresolved_forward_refs():
+            walk_key_chain(model=field.to, path=(*path, field.to), steps=chain)
 
 
 def validate_not_allowed_fields(kwargs: dict) -> None:
@@ -831,6 +944,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             validate_view_target(
                 to=self.to, virtual=self.virtual, db_constraint=self.db_constraint
             )
+            if self.primary_key:
+                # the key of the owner now leads to the resolved model
+                validate_key_chain(model=self.owner)
             params = populate_fk_params_based_on_to_model(
                 to=self.to,
                 nullable=self.nullable,
@@ -1398,10 +1514,48 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
     def target_value_type(self) -> Any:
         """
+        Gives the python type of a raw value of the relation: the type of the
+        ``to_field`` field, or of the related model's key. A relation still
+        pointing at a forward reference has no such type yet, e.g. the key of
+        a model whose primary key is that relation, read by a foreign key to
+        it declared before the reference resolves.
+
+        Example::
+
+            Track.ormar_config.model_fields["album"].target_value_type()  # int
+            Sticker.ormar_config.model_fields["label"].target_value_type()  # str
+
+
+            class Badge(ormar.Model):
+                ...
+                holder = ormar.ForeignKey(ForwardRef("Holder"), primary_key=True)
+
+
+            class Award(ormar.Model):
+                ...
+                badge = ormar.ForeignKey(Badge)
+
+
+            # ModelDefinitionError: The foreign key holder of Badge leads to
+            # Holder, which is not resolved yet, so the key of Badge is not
+            # known. Declare Holder and call Badge.update_forward_refs() ...
+
+        :raises ModelDefinitionError: if the relation points at a forward
+            reference not resolved yet
         :return: python type of a raw value of the relation: the ``to_field``
             type or the related model's key type
         :rtype: Any
         """
+        if self.has_unresolved_forward_refs():
+            owner = self.owner.__name__
+            target = self.to.__forward_arg__
+            raise ModelDefinitionError(
+                f"The foreign key {self.name} of {owner} leads to {target}, which "
+                f"is not resolved yet, so the key of {owner} is not known. "
+                f"Declare {target} and call {owner}.update_forward_refs() before "
+                f"a foreign key references {owner}; primary keys referencing each "
+                "other can't be resolved."
+            )
         names = to_field_names(to_field=self.to_field)
         if names is None:
             return self.to.ormar_config.pk.python_type()

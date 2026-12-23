@@ -783,6 +783,19 @@ By default save_related saves only model that has not `saved` status, meaning th
 
 If you want to force saving all of the related methods use `save_all=True` flag, which will upsert all related models, regardless of their save status.
 
+A related model given only by its key (e.g. `Post(categories=[1])` or `Track(album={"id": 1})`) is never written, so its row stays as it is.
+A many to many one is linked: `save_related()` writes its through model row.
+
+`save_related()` returns the number of models it saved, plus the through model rows it inserted or whose through values it changed.
+A link counts once per call, also when an edit by hand and the save of the list both reach it.
+A through row that already holds the given values is not written again and counts 0, so the through model's `pre_update` and `post_update` signals are not sent for it (`add()` still writes the through values it is given):
+
+```python
+post = await Post(title="a", categories=[{"id": 1, "postcategory": {"sort_order": 7}}]).save()
+await post.save_related()  # -> 1, the through row is inserted
+await post.save_related()  # -> 0, the row holds sort_order=7 already
+```
+
 Edits made by hand to the lists of reverse and many to many relations it visits are saved too, as a safety net.
 A child removed from such a list is unlinked, and a child put into it is linked, without relation signals.
 Prefer `add()` and `remove()` of the relation over editing the list by hand.

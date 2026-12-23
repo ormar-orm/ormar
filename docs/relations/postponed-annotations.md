@@ -81,6 +81,26 @@ ann = Person.model_validate_json('{"name": "Ann", "supervisor": {"id": 1}}')
 ann.supervisor.pk  # 1
 ```
 
+A foreign key to the model itself can reference a unique field with `to_field`, as any other foreign key:
+
+```python
+class Branch(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="branches")
+
+    id: int = ormar.Integer(primary_key=True)
+    code: str = ormar.String(max_length=10, unique=True)
+    parent: Optional["Branch"] = ormar.ForeignKey(
+        ForwardRef("Branch"), to_field="code", related_name="children"
+    )
+
+
+Branch.update_forward_refs()
+# CREATE TABLE branches (..., parent VARCHAR(10) REFERENCES branches (code))
+```
+
+A foreign key to the model itself can't be part of its primary key without `to_field`, see
+[foreign keys in the primary key](foreign-key.md#foreign-keys-in-the-primary-key).
+
 Of course the same can be done with ManyToMany relations in exactly same way, both for to
 and through parameters.
 
