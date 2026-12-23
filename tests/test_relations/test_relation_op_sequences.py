@@ -1587,7 +1587,18 @@ LIST_CHANGES = {
     "add_move_twin_linked": ListChange(
         apply=lambda items, item: items.add(item), pick="moving_twin"
     ),
+    # a key takes the listed child; an unlisted key builds an instance the
+    # world does not hold, so only listed items are given by their key
+    "add_listed_by_key": ListChange(
+        apply=lambda items, item: items.add(cast(ormar.Model, item).pk),
+        pick="listed",
+        links_row=True,
+    ),
     "remove": ListChange(apply=lambda items, item: items.remove(item), pick="listed"),
+    "remove_by_key": ListChange(
+        apply=lambda items, item: items.remove(cast(ormar.Model, item).pk),
+        pick="listed",
+    ),
     "remove_delete": ListChange(
         apply=lambda items, item: items.remove(item, keep_reversed=False),
         pick="listed",
@@ -2256,7 +2267,9 @@ OPS = (
         )
         for change_name, disabled in (
             ("add", ""),
+            ("add_listed_by_key", ""),
             ("remove", ""),
+            ("remove_by_key", ""),
             ("remove_delete", DELETES_ROWS),
             ("add_twin", ""),
             ("remove_twin_linked", TWIN_LINKS),
@@ -3256,6 +3269,19 @@ async def test_moving_off_a_key_only_stub_is_twin_linked(move_name: str) -> None
             ]
         ]
     assert picked_by == [op_names[1]]
+
+
+def test_child_put_by_hand_into_a_list_while_a_twin_parent_lists_it() -> None:
+    world = World(kind=MEMORY, rng=random.Random(0))
+    listing_twin = Album(id=1)
+    track = Track(id=1, album=listing_twin)
+    parent = Album(id=1, tracks=[track])
+    owner = Album(id=2)
+    owner.tracks.append(track)
+    world.hold(models=[listing_twin, track, parent, owner])
+
+    assert twin_lists_added_child(world=world, owner=owner)
+    assert save_related_candidates(world=world, twin_linked=True) == [(owner,)]
 
 
 @pytest.mark.asyncio

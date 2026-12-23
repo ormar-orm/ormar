@@ -1029,7 +1029,8 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         model (see ``is_key_only_dict``). Related fields may be present if they
         are None, empty, the relation back to the child (as in serialized
         responses) or the through model of a many to many relation, whose
-        values the key-only model keeps for its link; any other related value
+        values the key-only model keeps for the link ``save_related()`` writes
+        (``add()`` ignores them); any other related value
         makes it a full model, so nested related models are kept.
         Registration is mutual, so children have also reference to parent.
 
@@ -1062,7 +1063,10 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :return: (if needed) registered Model
         :rtype: Model
         """
-        if self.is_key_only_dict(value=value):
+        key_only = self.is_key_only_dict(value=value)
+        holds_through = False
+        key_only_model = None
+        if key_only:
             given = value
             value = self.with_relation_keys(value=value)
             # the through values ride on the related model to its link
@@ -1075,16 +1079,11 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             self.check_key_dict(value=given)
             if not (to_register or holds_through):
                 return cast("Model", key_only_model)
-            model = cast(
-                "Model",
-                self.to._internal_construct(_pk_only=True, _excluded=None, **value),
-            )
-            if to_register:
-                self.register_relation(model=model, child=child)
-            return model if holds_through else cast("Model", key_only_model)
-        model = self.to(**self.with_required_back_reference(value=value, parent=child))
+        model = self.model_of_dict(value=value, parent=child, key_only=key_only)
         if to_register:
             self.register_relation(model=model, child=child)
+        if key_only_model is not None:
+            return cast("Model", key_only_model)
         return model
 
     def check_key_dict(self, value: dict) -> None:
@@ -1124,7 +1123,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         if self._key_dict_shape_matters():
             key = cast("CompositeKey", self.to.ormar_config.pk)
-            key.split_value(value={field: value[field] for field in key.fields})
+            key.split_value(value={field: value.get(field) for field in key.fields})
 
     def _key_dict_shape_matters(self) -> bool:
         """
@@ -1148,6 +1147,59 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             and not key.layout().simple
             and self.target_field_set() == frozenset(key.fields)
         )
+
+    def model_of_dict(self, value: dict, parent: "Model", key_only: bool) -> "Model":
+        """
+        Makes the related model from a dict. With ``key_only=True`` (the dict
+        holds only the key) it gives a model with just that key, without
+        validating it. Otherwise it gives a full model validated from the
+        dict. When the related model requires the relation back to ``parent``
+        (for example because it is part of its key), ``parent`` is filled in
+        if the dict does not give it.
+
+        Example::
+
+            # Membership's key is (tenant_id, member, team), and team is the
+            # foreign key back to Team
+            field = Team.ormar_config.model_fields["memberships"]
+            team = Team(id=2)
+
+            field.model_of_dict(
+                value={"tenant_id": 1, "member": (1, "alice"), "team": 2},
+                parent=team,
+                key_only=True,
+            )
+            # -> Membership with only the key (1, "alice", 2)
+
+            field.model_of_dict(
+                value={"tenant_id": 1, "member": (1, "alice")},
+                parent=team,
+                key_only=False,
+            )
+            # -> full Membership with team=team, now listed in team.memberships
+
+            field.model_of_dict(
+                value={"tenant_id": "x", "member": (1, "alice"), "team": 2},
+                parent=team,
+                key_only=True,
+            )
+            # -> Membership with tenant_id "x": the key is not validated
+
+        :param value: values of the related model
+        :type value: dict
+        :param parent: model holding the relation
+        :type parent: Model
+        :param key_only: whether the dict holds only the key (``is_key_only_dict``)
+        :type key_only: bool
+        :return: the related model
+        :rtype: Model
+        """
+        if key_only:
+            return cast(
+                "Model",
+                self.to._internal_construct(_pk_only=True, _excluded=None, **value),
+            )
+        return self.to(**self.with_required_back_reference(value=value, parent=parent))
 
     def with_relation_keys(self, value: dict) -> dict:
         """
@@ -1351,6 +1403,53 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         if to_register:
             self.register_relation(model=model, child=child)
         return model
+
+    def related_model_of(self, value: Any, parent: "Model") -> "Model":
+        """
+        Turns one value given for the relation into the related model without
+        registering it, as the relation helpers ``add()`` and ``remove()`` take
+        it: a model of the related class as it is, a dict as the related model
+        built from it (a dict holding only the key gives a key-only model), and
+        a key, a composite key tuple or the key-only model of the field as the
+        key-only model. Through model values a many to many dict holds stay on
+        the model, ``add()`` takes them as its keyword arguments only.
+
+        Example::
+
+            categories = Post.ormar_config.model_fields["categories"]
+            categories.related_model_of(value={"id": 1}, parent=post)
+            # key-only Category(id=1)
+            categories.related_model_of(value={"id": 1, "name": "a"}, parent=post)
+            # Category(id=1, name="a")
+            categories.related_model_of(value=1, parent=post)  # key-only Category(id=1)
+            categories.related_model_of(value=album, parent=post)
+            # raises RelationshipInstanceError
+
+        :param value: model, dict, key or key-only model of the related model
+        :type value: Any
+        :param parent: model holding the relation
+        :type parent: Model
+        :raises RelationshipInstanceError: for a model of another class or a key
+            of another type
+        :raises QueryDefinitionError: for a composite key dict giving its columns
+            conflicting values or too few values (see ``check_key_dict``)
+        :return: the related model
+        :rtype: Model
+        """
+        if isinstance(value, self.to):
+            return value
+        if isinstance(value, ormar.Model):
+            raise RelationshipInstanceError(
+                f"Relationship error - {parent.get_name()}.{self.name} relates "
+                f"{self.to.__name__} models, got {value.__class__.__name__}."
+            )
+        if isinstance(value, dict):
+            key_only = self.is_key_only_dict(value=value)
+            if key_only:
+                self.check_key_dict(value=value)
+                value = self.with_relation_keys(value=value)
+            return self.model_of_dict(value=value, parent=parent, key_only=key_only)
+        return self.construct_key_only_model(value=value)
 
     def construct_key_only_model(self, value: Any) -> "Model":
         """
