@@ -1089,32 +1089,33 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
     def check_key_dict(self, value: dict) -> None:
         """
-        Raises ``QueryDefinitionError`` when a dict holding only the related
-        model's key is not a key that ``get()`` and ``filter()`` accept. A
-        column shared by several key fields must get the same value from each
-        field, and a field stored in several columns needs one value per column.
+        Raises ``QueryDefinitionError`` when a dict with the related model's
+        composite key gives its columns conflicting or missing values. Two key
+        fields that share a column must give it the same value, and a key
+        field stored in two columns needs a value for each of them.
 
         Example::
 
             # Shift.membership is a foreign key to Membership, whose key is
-            # (tenant_id, member, team). member is a
-            # foreign key to Member stored in two columns: tenant_id, which
-            # it shares with the key, and member_login.
+            # (tenant_id, member, team). member is a foreign key to Member
+            # stored in two columns, tenant_id and member_login, so tenant_id
+            # is set both by the tenant_id field and by member.
             field = Shift.ormar_config.model_fields["membership"]
             field.check_key_dict(
                 value={"tenant_id": 1, "member": (1, "alice"), "team": 2}
-            )  # None, the key is fine
+            )  # None: both give tenant_id the value 1
             field.check_key_dict(
                 value={"tenant_id": 1, "member": (2, "alice"), "team": 2}
             )
-            # QueryDefinitionError: Membership primary key column tenant_id
-            # gets 1 and 2 in {...}; give one value per column
+            # QueryDefinitionError: tenant_id gets 1 from the field and 2 from
+            # member ("Membership primary key column tenant_id gets 1 and 2
+            # in {...}; give one value per column")
             field.check_key_dict(
                 value={"tenant_id": 1, "member": (1,), "team": 2}
-            )  # QueryDefinitionError, a tuple of one value for two columns
+            )  # QueryDefinitionError: no value for member_login
             field.check_key_dict(
                 value={"tenant_id": 1, "member": "alice", "team": 2}
-            )  # QueryDefinitionError, a single value for two columns
+            )  # QueryDefinitionError: one value for two columns
 
         :param value: dict holding only the key of the related model
         :type value: dict
