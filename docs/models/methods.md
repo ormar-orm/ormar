@@ -729,6 +729,16 @@ Copies and pickled models remember the columns they were loaded without.
 So do the related models nested in a pickled model.
 Nested models reloaded by `load_all(exclude="relation__field")` are rebuilt from a dump and forget them (a later fix).
 
+A pickled model keeps all the related models it holds, also the ones `model_dump()`
+leaves out to break cycles: a foreign key to a model already nested above (`review.author`
+after `Author.objects.select_related("books__reviews")`) and the deeper levels of a self relation
+(`select_related("children__children")`).
+Only the relation back to the model a related model was reached from is not pickled: the
+unpickled model fills it again, so after `Book.objects.select_related("author__books")` the
+unpickled `book.author.books` holds only that book.
+A model that is reached again while it is being pickled (e.g. `review.author` is the pickled
+author itself) is pickled as its key and loads back as a key-only model.
+
 ## upsert()
 
 `upsert(**kwargs) -> self`
