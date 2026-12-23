@@ -1150,23 +1150,39 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
     def model_of_dict(self, value: dict, parent: "Model", key_only: bool) -> "Model":
         """
-        Builds the related model of a dict, without registering it: a key-only
-        model without validation for a dict holding only the key (its key
-        fields that are relations already given by their keys, see
-        ``with_relation_keys``), else the full model validated from the dict,
-        with the parent added when the related model requires it.
+        Makes the related model from a dict. A dict holding only the key gives
+        a model with just that key, which is not validated. Any other dict
+        gives a full model validated from the dict. When the related model's
+        key includes the relation back to ``parent``, ``parent`` is filled in
+        if the dict lacks it.
 
         Example::
 
-            categories = Post.ormar_config.model_fields["categories"]
-            categories.model_of_dict(value={"id": 1}, parent=post, key_only=True)
-            # key-only Category(id=1)
-            categories.model_of_dict(
-                value={"id": 1, "name": "a"}, parent=post, key_only=False
+            # Membership's key is (tenant_id, member, team), and team is the
+            # foreign key back to Team
+            field = Team.ormar_config.model_fields["memberships"]
+            team = Team(id=2)
+            field.model_of_dict(
+                value={"tenant_id": 1, "member": (1, "alice"), "team": 2},
+                parent=team,
+                key_only=True,
             )
-            # Category(id=1, name="a")
+            # Membership with only the key (1, "alice", 2)
+            field.model_of_dict(
+                value={"tenant_id": 1, "member": (1, "alice")},
+                parent=team,
+                key_only=False,
+            )
+            # full Membership with team=team, now listed in team.memberships
+            field.model_of_dict(
+                value={"tenant_id": "x", "member": (1, "alice"), "team": 2},
+                parent=team,
+                key_only=True,
+            )
+            # Membership with tenant_id "x": the key is not validated
 
-        :param value: dictionary of a related model
+        :param value: values of the related model; a relation in the key must
+            already be given as its key (``with_relation_keys`` does that)
         :type value: dict
         :param parent: model holding the relation
         :type parent: Model
