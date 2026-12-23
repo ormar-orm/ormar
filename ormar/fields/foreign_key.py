@@ -1089,14 +1089,15 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
     def check_key_dict(self, value: dict) -> None:
         """
-        Raises when a dict holding only the related model's key gives the key
-        in a shape that ``get()`` and ``filter()`` reject. A column shared by
-        several key fields must get the same value from each of them, and a
-        key field stored in several columns needs one value per column.
+        Raises ``QueryDefinitionError`` when a dict holding only the related
+        model's key is not a key that ``get()`` and ``filter()`` accept. A
+        column shared by several key fields must get the same value from each
+        field, and a field stored in several columns needs one value per column.
 
         Example::
 
-            # Membership's key is (tenant_id, member, team). member is a
+            # Shift.membership is a foreign key to Membership, whose key is
+            # (tenant_id, member, team). member is a
             # foreign key to Member stored in two columns: tenant_id, which
             # it shares with the key, and member_login.
             field = Shift.ormar_config.model_fields["membership"]
@@ -1110,10 +1111,10 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             # gets 1 and 2 in {...}; give one value per column
             field.check_key_dict(
                 value={"tenant_id": 1, "member": (1,), "team": 2}
-            )  # QueryDefinitionError, one value for two columns
+            )  # QueryDefinitionError, a tuple of one value for two columns
             field.check_key_dict(
                 value={"tenant_id": 1, "member": "alice", "team": 2}
-            )  # QueryDefinitionError, one value for two columns
+            )  # QueryDefinitionError, a single value for two columns
 
         :param value: dict holding only the key of the related model
         :type value: dict
@@ -1125,10 +1126,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
     def _key_dict_shape_matters(self) -> bool:
         """
-        Tells if a dict holding only the related model's key can give the key
-        in a wrong shape. That needs a key of several fields where some field
-        is stored in more than one column, and a relation that targets the
-        whole key.
+        Tells if ``check_key_dict()`` has anything to check. That is true only
+        for a relation to the whole key of the related model, where the key
+        has several fields and at least one field is stored in several columns.
 
         Example::
 

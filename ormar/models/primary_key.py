@@ -813,12 +813,12 @@ class CompositeKey(PrimaryKey):
     @staticmethod
     def fits_columns(part: Any, size: int) -> bool:
         """
-        Tells if the value given for a key field in a dict of the key fields
-        can fill the field's columns: a field of several columns (a foreign
-        key to a composite key) takes a tuple/list of as many values, a dict
-        or a model, never a single value, which would be read character by
-        character. A field of one column takes any value here; its type is
-        checked later.
+        Tells if the value given for a key field can fill that field's columns.
+        A field stored in one column takes any value here; its type is checked
+        later. A field stored in several columns (a foreign key to a composite
+        key) takes a tuple or list with one value per column, a dict or a
+        model, but not a single value such as ``"1a"``, which would be split
+        into characters.
 
         Example::
 
@@ -835,9 +835,11 @@ class CompositeKey(PrimaryKey):
         :return: whether the value can fill the columns
         :rtype: bool
         """
-        if size == 1 or part is None or isinstance(part, (dict, BaseModel)):
+        if size == 1:
             return True
-        return isinstance(part, (tuple, list)) and len(part) == size
+        if isinstance(part, (tuple, list)):
+            return len(part) == size
+        return part is None or isinstance(part, (dict, BaseModel))
 
     def column_python_value(self, column: str, value: Any) -> Any:
         """
