@@ -158,7 +158,9 @@ class RelationsManager:
             keys = self._parent_keys = {}
         key = keys.get(field)
         if key is None:
-            key = keys[field] = ParentKey(field=field, parent=self.owner)
+            key = keys[field] = ParentKey(
+                field=field, value=field.parent_key(parent=self.owner)
+            )
         return key
 
     def refresh_children_keys(self) -> None:

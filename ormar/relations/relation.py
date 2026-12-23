@@ -102,6 +102,21 @@ def entry_died_callback(relation: "Relation") -> Callable[[Any], None]:
     return entry_died
 
 
+class DroppedParent:
+    """
+    Stands for the parent of a model unpickled without it, only to be dropped
+    at once (see ``DROPPED_PARENT``).
+    """
+
+
+DROPPED_PARENT: Any = weak_proxy(DroppedParent())
+"""Weak proxy to a model that no longer exists (see ``Relation.refer_to_key``)."""
+
+UNREAD_KEY = ...
+"""Key of a parent whose row exists, but whose referenced ``to_field`` value was
+not read from the database (see ``Relation.stored_key``)."""
+
+
 class ParentKey:
     """
     The key the children of one foreign key store for a parent they refer to
@@ -123,24 +138,25 @@ class ParentKey:
 
     __slots__ = ("field", "value")
 
-    def __init__(self, field: "ForeignKeyField", parent: Any) -> None:
+    def __init__(self, field: "ForeignKeyField", value: Any) -> None:
         """
-        Creates the key cell of ``parent`` for the children of ``field`` and
-        reads its current key; built by ``RelationsManager.key_cell``.
+        Creates the key cell the children of ``field`` share for one parent;
+        built by ``RelationsManager.key_cell`` for a live parent, and with
+        a pickled key for a parent left out of the pickle.
 
         Example::
 
             field = Track.ormar_config.model_fields["album"]
-            ParentKey(field=field, parent=Album(id=5, name="Blue")).value  # -> 5
+            ParentKey(field=field, value=5).value
+            # -> 5
 
         :param field: the children's foreign key
         :type field: ForeignKeyField
-        :param parent: the parent, or a weak proxy to it
-        :type parent: Any
+        :param value: current key of the parent (see ``parent_key``)
+        :type value: Any
         """
         self.field = field
-        self.value: Any = None
-        self.refresh(parent=parent)
+        self.value = value
 
     def refresh(self, parent: Any) -> None:
         """
@@ -148,7 +164,7 @@ class ParentKey:
 
         Example::
 
-            key = ParentKey(field=field, parent=album)  # album.id == 5
+            key = ParentKey(field=field, value=5)
             album.id = 7
             key.value  # -> 5, only the cells of ``key_cell`` refresh themselves
             key.refresh(parent=album)
@@ -893,6 +909,67 @@ class Relation(Generic[T]):
         field = self._relation_field()
         if not field.virtual:
             self._parent_key = parent._orm.key_cell(field=field)
+
+    def stored_key(self, field: "ForeignKeyField") -> Any:
+        """
+        Returns the key of the parent a foreign key relation holds, for
+        ``pickle`` to keep it when the parent itself is not pickled. A parent
+        that was dropped is not built again only to read its key.
+
+        Example::
+
+            # a track of Album(id=5)
+            relation.stored_key(field=field)
+            # -> 5
+
+            # a track of Album(name="Blue"), not saved yet
+            relation.stored_key(field=field)
+            # -> None
+
+            # City.country (to_field="iso"), the country loaded without "iso"
+            relation.stored_key(field=field)
+            # -> UNREAD_KEY
+
+        :param field: the owner's field of this relation, passed in as it is
+            the same for all the models of a list
+        :type field: ForeignKeyField
+        :return: key of the parent, None without a parent or for a parent
+            without a key, ``UNREAD_KEY`` for a key that was not loaded
+        :rtype: Any
+        """
+        parent = self.related_models
+        if parent is None:
+            return None
+        if self._parent_key is not None:
+            # the parent is referred to weakly and may be dropped already
+            key = self._parent_key.value
+        else:
+            key = field.parent_key(parent=parent)
+        if key is None and getattr(referent(value=parent), "_orm_persisted", False):
+            return UNREAD_KEY
+        return key
+
+    def refer_to_key(self, key: ParentKey) -> None:
+        """
+        Makes a foreign key relation of an unpickled model refer to a parent
+        that was not pickled, as if that parent was loaded and dropped since:
+        the first read of the relation builds the key-only parent (see
+        ``_restore_parent``), so models whose parent is never read do not pay
+        for it.
+
+        Example::
+
+            field = Track.ormar_config.model_fields["album"]
+            relation = track._orm._get("album")
+            relation.refer_to_key(key=ParentKey(field=field, value=5))
+            track.album
+            # -> Album(id=5), key-only, built by this read
+
+        :param key: key of the parent, may be shared by many relations
+        :type key: ParentKey
+        """
+        self.related_models = DROPPED_PARENT
+        self._parent_key = key
 
     def _restore_parent(self) -> bool:
         """
