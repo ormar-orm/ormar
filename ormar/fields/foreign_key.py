@@ -1160,21 +1160,30 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         Example::
 
             # Membership's key is (tenant_id, member, team), and team is the
-            # foreign key back to Team.
+            # foreign key back to Team
             field = Team.ormar_config.model_fields["memberships"]
             team = Team(id=2)
 
-            key = {"tenant_id": 1, "member": (1, "alice"), "team": 2}
-            field.model_of_dict(value=key, parent=team, key_only=True)
+            field.model_of_dict(
+                value={"tenant_id": 1, "member": (1, "alice"), "team": 2},
+                parent=team,
+                key_only=True,
+            )
             # -> Membership with only the key (1, "alice", 2)
 
-            values = {"tenant_id": 1, "member": (1, "alice")}
-            field.model_of_dict(value=values, parent=team, key_only=False)
-            # -> full Membership with team=team, now in team.memberships
+            field.model_of_dict(
+                value={"tenant_id": 1, "member": (1, "alice")},
+                parent=team,
+                key_only=False,
+            )
+            # -> full Membership with team=team, now listed in team.memberships
 
-            key = {"tenant_id": "x", "member": (1, "alice"), "team": 2}
-            field.model_of_dict(value=key, parent=team, key_only=True)
-            # -> Membership with the key ("x", "alice", 2), not validated
+            field.model_of_dict(
+                value={"tenant_id": "x", "member": (1, "alice"), "team": 2},
+                parent=team,
+                key_only=True,
+            )
+            # -> Membership with tenant_id "x": the key is not validated
 
         :param value: values of the related model
         :type value: dict
