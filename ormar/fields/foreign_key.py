@@ -1090,9 +1090,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
     def check_key_dict(self, value: dict) -> None:
         """
         Raises ``QueryDefinitionError`` when a dict with the related model's
-        composite key gives its columns conflicting or missing values. Two key
-        fields that share a column must give it the same value, and a key
-        field stored in two columns needs a value for each of them.
+        composite key gives its columns conflicting values or too few values.
+        Two key fields that share a column must give it the same value, and a
+        key field stored in two columns needs a value for each of them.
 
         Example::
 
@@ -1119,7 +1119,8 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
         :param value: dict holding only the key of the related model
         :type value: dict
-        :raises QueryDefinitionError: if the dict does not match the key
+        :raises QueryDefinitionError: if two key fields give a shared column
+            different values, or a key field has fewer values than columns
         """
         if self._key_dict_shape_matters():
             key = cast("CompositeKey", self.to.ormar_config.pk)
