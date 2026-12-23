@@ -1089,23 +1089,20 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
     def check_key_dict(self, value: dict) -> None:
         """
-        Checks a dict holding only the key of the related model like a key
-        value is checked in ``get()`` and ``filter()``: a column several key
-        fields share gets one value and a foreign key part stored in several
-        columns gives a tuple/list of one value per column, a dict or a model.
-        Only a key of several fields with a foreign key of several columns or
-        a shared column is checked. The check runs after the related model is
-        validated, so a value of the wrong type is still reported as a pydantic
-        ``ValidationError``.
+        Raises when a dict holding only the related model's key gives the key
+        in a shape that ``get()`` and ``filter()`` reject. A column shared by
+        several key fields must get the same value from each of them, and a
+        key field stored in several columns needs one value per column.
 
         Example::
 
-            # Shift.membership -> Membership, key (tenant_id, member -> Member
-            # stored in tenant_id and member_login, team)
+            # Membership's key is (tenant_id, member, team). member is a
+            # foreign key to Member stored in two columns: tenant_id, which
+            # it shares with the key, and member_login.
             field = Shift.ormar_config.model_fields["membership"]
             field.check_key_dict(
                 value={"tenant_id": 1, "member": (1, "alice"), "team": 2}
-            )  # None
+            )  # None, the key is fine
             field.check_key_dict(
                 value={"tenant_id": 1, "member": (2, "alice"), "team": 2}
             )
@@ -1113,24 +1110,42 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             # gets 1 and 2 in {...}; give one value per column
             field.check_key_dict(
                 value={"tenant_id": 1, "member": (1,), "team": 2}
-            )  # QueryDefinitionError, too
+            )  # QueryDefinitionError, one value for two columns
             field.check_key_dict(
                 value={"tenant_id": 1, "member": "alice", "team": 2}
-            )  # QueryDefinitionError, a single value for two columns
+            )  # QueryDefinitionError, one value for two columns
 
         :param value: dict holding only the key of the related model
         :type value: dict
         :raises QueryDefinitionError: if the dict does not match the key
         """
+        if self._key_dict_shape_matters():
+            key = cast("CompositeKey", self.to.ormar_config.pk)
+            key.split_value(value={field: value[field] for field in key.fields})
+
+    def _key_dict_shape_matters(self) -> bool:
+        """
+        Tells if a dict holding only the related model's key can give the key
+        in a wrong shape. That needs a key of several fields where some field
+        is stored in more than one column, and a relation that targets the
+        whole key.
+
+        Example::
+
+            Shift.ormar_config.model_fields["membership"]._key_dict_shape_matters()
+            # True: member is stored in tenant_id and member_login
+            Widget.ormar_config.model_fields["settings"]._key_dict_shape_matters()
+            # False: the key of Settings is the one field profile
+
+        :return: True if ``check_key_dict()`` has a shape to check
+        :rtype: bool
+        """
         key = self.to.ormar_config.pk
-        if (
+        return (
             len(key.fields) > 1
             and not key.layout().simple
             and self.target_field_set() == frozenset(key.fields)
-        ):
-            cast("CompositeKey", key).split_value(
-                value={field: value[field] for field in key.fields}
-            )
+        )
 
     def with_relation_keys(self, value: dict) -> dict:
         """
