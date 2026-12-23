@@ -37,6 +37,8 @@ from ormar.fields.foreign_key import ForeignKeyField
 from ormar.fields.key_only import is_placeholder
 from ormar.fields.parsers import decode_bytes, encode_json
 from ormar.models.excludable import (
+    NO_FLATTEN,
+    ExcludableItems,
     FlattenMap,
     convert_all,
     filter_not_excluded_fields,
@@ -704,7 +706,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
     def __getstate__(self) -> dict[Any, Any]:
         state = super().__getstate__()
-        self_dict = self.model_dump()
+        # the related models are kept also when model_dump() flattens them
+        self_dict = self.model_dump(flatten_fields=NO_FLATTEN)
         if self.__pk_only__:
             # a key-only model is pickled as it is dumped: with the relations
             # it dumps only, not its reverse relations or placeholders
@@ -721,6 +724,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         nested = self._nested_load_states(dump=self_dict)
         if nested:
             state["__ormar_nested__"] = nested
+        excludable = self.__ormar_excludable__
+        if excludable is not None and excludable.flatten_paths:
+            state["__ormar_flatten__"] = excludable.flatten_paths
         return state
 
     def __setstate__(self, state: dict[Any, Any]) -> None:
@@ -739,8 +745,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         pk_only = state.pop("__ormar_pk_only__", False)
         unloaded = state.pop("__ormar_unloaded__", NO_FIELDS)
         nested = state.pop("__ormar_nested__", None)
+        flatten_paths = state.pop("__ormar_flatten__", None)
         super().__setstate__(state)
         self._initialize_internal_attributes()
+        if flatten_paths:
+            excludable = ExcludableItems.from_flatten_paths(flatten_paths=flatten_paths)
+            object.__setattr__(self, "__ormar_excludable__", excludable)
         object.__setattr__(self, "__pk_only__", pk_only)
         for name, value in relations.items():
             setattr(self, name, value)
@@ -849,15 +859,17 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         Example::
 
-            author = await Author.objects.select_related("books__reviews").get()
-            book = author.books[0]
-            # a review is dumped as {"id": 1, "text": "r"}, without its author
+            # Ann (id 1) wrote the book, Bob (id 2) wrote its reviews
+            ann = await Author.objects.select_related("books__reviews").get(id=1)
+            book = ann.books[0]
+            # a review is dumped as {"id": 5, "text": "r"}, without Bob
             states = {}
             book._add_left_out_keys(
                 states=states, field=reviews_field, models=book.reviews, dumps=dumps
             )
             states
-            # -> {("reviews", "author"): 1}, all the reviews have author 1
+            # -> {("reviews", "author"): 2}, Bob wrote all the reviews
+            # review.book is not added, the rebuild of book.reviews fills it
 
         :param states: load states of the related models, changed in place
         :type states: NestedLoadStates
@@ -953,9 +965,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         Example::
 
-            book._restore_left_out_keys(models=book.reviews, name="author", keys=[1])
+            book._restore_left_out_keys(models=book.reviews, name="author", keys=[2])
             book.reviews[0].author
-            # -> Author(id=1), key-only
+            # -> Author(id=2), key-only
 
         :param models: unpickled related models
         :type models: list
@@ -2161,7 +2173,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             )
         include_dict = normalize_to_dict(include)
         exclude_dict = normalize_to_dict(exclude)
-        if flatten_map is not None:
+        if flatten_map:
             flatten_map.check_vs_selector(include_dict, "include")
             flatten_map.check_vs_selector(exclude_dict, "exclude")
 
@@ -2264,6 +2276,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: resolved FlattenMap, or None when nothing should flatten
         :rtype: Optional[FlattenMap]
         """
+        if flatten_fields is NO_FLATTEN:
+            return NO_FLATTEN
         if flatten_fields is None and not flatten_all:
             excludable = getattr(self, "__ormar_excludable__", None)
             return excludable.flatten_map() if excludable is not None else None

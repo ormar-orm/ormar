@@ -356,6 +356,20 @@ posts[0].model_dump()['categories']  # [1, 2, 3]
     foreign keys are added to `select_related()`, many-to-many and reverse
     relations to `prefetch_related()`. You don't have to load them yourself.
 
+A pickled model keeps its flattened related models with their columns, and the
+unpickled model is dumped flattened too:
+
+```python
+car = await Car.objects.flatten_fields('manufacturer').get(name='Corolla')
+restored = pickle.loads(pickle.dumps(car))
+
+restored.manufacturer.name             # "Toyota"
+restored.model_dump()['manufacturer']  # 1
+```
+
+A flattened model that you put into a model loaded by another query keeps its
+data in the pickle of that model, but is no longer flattened after unpickling.
+
 ### flatten_all on model_dump
 
 `model.model_dump(flatten_all=True)` collapses every related model at every depth

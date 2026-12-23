@@ -159,13 +159,15 @@ class FlattenMap:
         Return the flatten sub-map for the nested model reached via ``field``,
         or ``None`` when there is no sub-map. Callers must check
         ``is_field_flattened`` first — ``flatten_all`` instances short-circuit
-        there before reaching ``descend``.
+        there before reaching ``descend``. ``NO_FLATTEN`` descends into itself.
 
         :param field: relation name to descend into
         :type field: str
         :return: nested FlattenMap or None
         :rtype: Optional[FlattenMap]
         """
+        if self is NO_FLATTEN:
+            return self
         value = self._data.get(field) if self._data else None
         if isinstance(value, dict):
             return FlattenMap(data=value)
@@ -200,6 +202,11 @@ class FlattenMap:
 
     def __repr__(self) -> str:
         return f"FlattenMap(data={self._data!r}, flatten_all={self._flatten_all!r})"
+
+
+# flattens no relation at any depth, unlike None, which leaves it to the
+# flatten_fields() of the query each model was loaded by
+NO_FLATTEN = FlattenMap()
 
 
 def walk_flatten_vs_selector(
@@ -391,6 +398,39 @@ class ExcludableItems:
         :rtype: set[str]
         """
         return {"__".join(path_parts) for path_parts in self._included_relation_paths}
+
+    @classmethod
+    def from_flatten_paths(cls, flatten_paths: set[PathParts]) -> "ExcludableItems":
+        """
+        Builds items that only flatten the given relation paths, for an
+        unpickled model to be dumped flattened as the pickled one was. The
+        paths are not validated, as the query of the pickled model did it.
+
+        Example::
+
+            items = ExcludableItems.from_flatten_paths(flatten_paths={("author",)})
+            items.flatten_map()
+            # -> FlattenMap(data={"author": ...}, flatten_all=False)
+
+        :param flatten_paths: relation paths split into parts
+        :type flatten_paths: set[tuple[str, ...]]
+        :return: items flattening the paths
+        :rtype: ExcludableItems
+        """
+        items = cls()
+        items._flatten_paths = flatten_paths
+        return items
+
+    @property
+    def flatten_paths(self) -> set[PathParts]:
+        """
+        Returns the relation paths given to ``flatten_fields()``, split into
+        parts, e.g. ``{("book", "author")}`` for ``flatten_fields("book__author")``.
+
+        :return: relation paths rendered as primary keys
+        :rtype: set[tuple[str, ...]]
+        """
+        return self._flatten_paths
 
     def flatten_map(self) -> Optional[FlattenMap]:
         """
