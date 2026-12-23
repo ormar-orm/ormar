@@ -710,9 +710,7 @@ class RelationProxy(Generic[T], list[T]):
         :return: the child model, and whether it was given by its key
         :rtype: tuple[Model, bool]
         """
-        field = cast(
-            "ForeignKeyField", self._owner.ormar_config.model_fields[self.field_name]
-        )
+        field = self._owner_field()
         owner = cast("Model", referent(value=self._owner))
         model = cast("T", field.related_model_of(value=item, parent=owner))
         if model is item or not model.__pk_only__:
@@ -723,6 +721,23 @@ class RelationProxy(Generic[T], list[T]):
             return model, True
         listed = referent(value=list.__getitem__(self, position))
         return (model if listed is None else cast("T", listed)), True
+
+    def _owner_field(self) -> "ForeignKeyField":
+        """
+        Returns the field on the owner's side of the relation, the one this
+        list is the value of.
+
+        Example::
+
+            album.tracks._owner_field()  # -> Album.ormar_config.model_fields["tracks"]
+            post.tags._owner_field()  # -> Post.ormar_config.model_fields["tags"]
+
+        :return: the relation field of the owner
+        :rtype: ForeignKeyField
+        """
+        return cast(
+            "ForeignKeyField", self._owner.ormar_config.model_fields[self.field_name]
+        )
 
     def _child_field(self) -> "ForeignKeyField":
         """
@@ -1426,9 +1441,12 @@ class RelationProxy(Generic[T], list[T]):
             required foreign key set to None, before anything changes
         :raises RelationshipInstanceError: for a model of another class or a key
             of another type, before anything changes
+        :raises QueryDefinitionError: for a composite key dict giving its columns
+            conflicting values or too few values, before anything changes
         """
         if isinstance(item, dict):
             # only the key of the dict names the child to remove
+            self._owner_field().check_key_dict(value=item)
             item = self._to.ormar_config.pk.value_from(data=item)
         item, by_key = self._related_model(item=item)
         self._verify_writable(item=item)
@@ -2063,6 +2081,8 @@ class RelationProxy(Generic[T], list[T]):
         :type item: Union[Model, dict[str, Any], Any]
         :raises RelationshipInstanceError: for a model of another class or a key
             of another type, before anything changes
+        :raises QueryDefinitionError: for a composite key dict giving its columns
+            conflicting values or too few values, before anything changes
         """
         item, by_key = self._related_model(item=item)
         self._verify_writable(item=item)

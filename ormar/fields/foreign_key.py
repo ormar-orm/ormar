@@ -1123,7 +1123,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         if self._key_dict_shape_matters():
             key = cast("CompositeKey", self.to.ormar_config.pk)
-            key.split_value(value={field: value[field] for field in key.fields})
+            key.split_value(value={field: value.get(field) for field in key.fields})
 
     def _key_dict_shape_matters(self) -> bool:
         """
@@ -1412,6 +1412,8 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :type parent: Model
         :raises RelationshipInstanceError: for a model of another class or a key
             of another type
+        :raises QueryDefinitionError: for a composite key dict giving its columns
+            conflicting values or too few values (see ``check_key_dict``)
         :return: the related model
         :rtype: Model
         """
@@ -1425,6 +1427,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         if isinstance(value, dict):
             key_only = self.is_key_only_dict(value=value)
             if key_only:
+                self.check_key_dict(value=value)
                 value = self.with_relation_keys(value=value)
             return self.model_of_dict(value=value, parent=parent, key_only=key_only)
         return self.construct_key_only_model(value=value)
