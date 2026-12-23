@@ -1150,11 +1150,12 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
     def model_of_dict(self, value: dict, parent: "Model", key_only: bool) -> "Model":
         """
-        Makes the related model from a dict. A dict holding only the key gives
-        a model with just that key, which is not validated. Any other dict
-        gives a full model validated from the dict. When the related model's
-        key includes the relation back to ``parent``, ``parent`` is filled in
-        if the dict lacks it.
+        Makes the related model from a dict. With ``key_only=True`` (the dict
+        holds only the key) it gives a model with just that key, without
+        validating it. Otherwise it gives a full model validated from the
+        dict. When the related model requires the relation back to ``parent``
+        (for example because it is part of its key), ``parent`` is filled in
+        if the dict does not give it.
 
         Example::
 
@@ -1181,8 +1182,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             )
             # Membership with tenant_id "x": the key is not validated
 
-        :param value: values of the related model; a relation in the key must
-            already be given as its key (``with_relation_keys`` does that)
+        :param value: values of the related model
         :type value: dict
         :param parent: model holding the relation
         :type parent: Model
