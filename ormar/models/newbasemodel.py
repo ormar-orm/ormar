@@ -10,6 +10,7 @@ from typing import (
     Any,
     Callable,
     Generator,
+    Hashable,
     Iterable,
     Literal,
     Mapping,
@@ -65,7 +66,12 @@ from ormar.models.metaclass import ModelMetaclass
 from ormar.models.modelproxy import ModelTableProxy
 from ormar.models.utils import Extra
 from ormar.queryset.field_accessor import FieldAccessor
-from ormar.relations.relation import Relation
+from ormar.relations.relation import (
+    DROPPED_PARENT,
+    UNREAD_KEY,
+    ParentKey,
+    Relation,
+)
 from ormar.relations.relation_manager import RelationsManager
 from ormar.relations.utils import is_dead_proxy
 from ormar.warnings import OrmarDeprecatedSince020
@@ -120,10 +126,14 @@ class NestedDescent:
 # ormar class names); ``nested`` is None or
 # maps relation names to the states of the dumped related models, in the
 # dump's order (None for a model with nothing to restore), or to one state
-# when it is equal for all of them
+# when it is equal for all of them. A ``(relation, foreign key)`` name holds the
+# keys of a foreign key the dumps of that relation leave out to break cycles,
+# e.g. ``("reviews", "author")``, one per model (None for a model without one)
+# or one key when it is equal for all of them
 PickledLoadState = Union[Literal[True], tuple[Any, ...]]
 NestedLoadStates = builtins.dict[
-    str, Union[PickledLoadState, list[Optional[PickledLoadState]]]
+    Union[str, tuple[str, str]],
+    Union[PickledLoadState, list[Optional[PickledLoadState]], Hashable, list[Hashable]],
 ]
 
 
@@ -781,7 +791,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         as ``pickle`` rebuilds them from the dump, or one state when it is
         equal for all the models (e.g. loaded by one query). Only relations
         present in the dump are followed, and relations without a state to
-        restore are left out.
+        restore are left out. The keys of foreign keys the dump leaves out are
+        collected too (see ``_add_left_out_keys``).
 
         Example::
 
@@ -798,11 +809,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: load states of the dumped related models by relation name
         :rtype: NestedLoadStates
         """
-        related_names = self.extract_related_names()
-        through_names = self.extract_through_names()
         states: NestedLoadStates = {}
-        for name, value in dump.items():
-            if not value or (name not in related_names and name not in through_names):
+        for name, field in self.extract_related_field_map().items():
+            value = dump.get(name)
+            if not value:
                 continue
             related = getattr(self, name)
             models = related if isinstance(related, list) else [related]
@@ -813,15 +823,69 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 for model, model_dump in zip(models, dumps)
             ]
             first = relation_states[0]
-            if first is not None and all(state == first for state in relation_states):
+            if first is not None and relation_states.count(first) == len(models):
                 # one state equal for all the models, e.g. of one query
                 states[name] = first
             elif any(relation_states):
                 states[name] = relation_states
+            if not field.is_through:
+                self._add_left_out_keys(
+                    states=states, field=field, models=models, dumps=dumps
+                )
         return states
 
+    @staticmethod
+    def _add_left_out_keys(
+        states: NestedLoadStates,
+        field: ForeignKeyField,
+        models: list,
+        dumps: list[builtins.dict[str, Any]],
+    ) -> None:
+        """
+        Adds to ``states`` the keys of the foreign keys that ``model_dump()``
+        leaves out of the related models to break cycles, so they are not lost
+        in a pickle. The foreign key back to the model holding the relation is
+        not added, as the rebuild fills it.
+
+        Example::
+
+            author = await Author.objects.select_related("books__reviews").get()
+            book = author.books[0]
+            # a review is dumped as {"id": 1, "text": "r"}, without its author
+            states = {}
+            book._add_left_out_keys(
+                states=states, field=reviews_field, models=book.reviews, dumps=dumps
+            )
+            states
+            # -> {("reviews", "author"): 1}, all the reviews have author 1
+
+        :param states: load states of the related models, changed in place
+        :type states: NestedLoadStates
+        :param field: relation leading to the related models
+        :type field: ForeignKeyField
+        :param models: related models
+        :type models: list
+        :param dumps: dumps of the related models, in the same order
+        :type dumps: list[dict[str, Any]]
+        """
+        back_name = field.get_related_name()
+        for name, foreign_key in field.to.extract_related_field_map().items():
+            if name == back_name or not foreign_key.kind.holds_columns:
+                continue
+            keys = [
+                relation.stored_key(field=foreign_key)
+                if name not in dump
+                and (relation := model._orm._relations.get(name)) is not None
+                else None
+                for model, dump in zip(models, dumps)
+            ]
+            if keys.count(keys[0]) != len(keys):
+                states[(field.name, name)] = keys
+            elif keys[0] is not None:
+                states[(field.name, name)] = keys[0]
+
     def _restore_load_state(
-        self, state: PickledLoadState, dump: builtins.dict[str, Any]
+        self, state: tuple[Any, ...], dump: builtins.dict[str, Any]
     ) -> None:
         """
         Restores how an unpickled model was loaded, and the related models
@@ -836,16 +900,13 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             restored.author._unloaded_fields()  # frozenset({"bio"})
             restored.author.persisted  # True
 
-        :param state: pickled load state of the model
-        :type state: PickledLoadState
+        :param state: pickled load state of the model, a tuple
+        :type state: tuple[Any, ...]
         :param dump: the model's dict in the pickled dump, its relations at least
         :type dump: dict[str, Any]
         :return: None
         :rtype: None
         """
-        if state is True:
-            self._restore_persisted_state(persisted=True, persisted_key=None)
-            return
         unloaded, nested, persisted, persisted_key = (
             state if len(state) == 4 else (*state, True, None)
         )
@@ -854,7 +915,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             # restoring a foreign key the model was loaded without is no assignment
             self.__setattr_fields__.difference_update(unloaded)
         self._restore_persisted_state(persisted=persisted, persisted_key=persisted_key)
-        for name, relation_states in (nested or {}).items():
+        for relation_name, relation_states in (nested or {}).items():
+            name, foreign_key = (
+                relation_name
+                if isinstance(relation_name, tuple)
+                else (relation_name, None)
+            )
             related = getattr(self, name)
             models = related if isinstance(related, list) else [related]
             value = dump[name]
@@ -865,9 +931,54 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 continue
             if not isinstance(relation_states, list):
                 relation_states = [relation_states] * len(models)
+            if foreign_key is not None:
+                self._restore_left_out_keys(
+                    models=models, name=foreign_key, keys=relation_states
+                )
+                continue
             for model, model_state, model_dump in zip(models, relation_states, dumps):
-                if model_state is not None:
+                if model_state is True:
+                    # the most common state, restored without a call per model
+                    object.__setattr__(model, "_orm_persisted", True)
+                elif model_state is not None:
                     model._restore_load_state(state=model_state, dump=model_dump)
+
+    @staticmethod
+    def _restore_left_out_keys(models: list, name: str, keys: list) -> None:
+        """
+        Gives unpickled related models the keys of a foreign key their dumps
+        left out (see ``_add_left_out_keys``). The related models of these keys
+        are built on the first read (see ``Relation.refer_to_key``). A foreign
+        key whose value was not loaded is marked as unloaded, so writes skip it.
+
+        Example::
+
+            book._restore_left_out_keys(models=book.reviews, name="author", keys=[1])
+            book.reviews[0].author
+            # -> Author(id=1), key-only
+
+        :param models: unpickled related models
+        :type models: list
+        :param name: name of their foreign key
+        :type name: str
+        :param keys: key per model, None for a model without one
+        :type keys: list
+        """
+        field = models[0].ormar_config.model_fields[name]
+        parent_keys: builtins.dict[Any, ParentKey] = {}
+        for model, key in zip(models, keys):
+            if key is None:
+                continue
+            if key is UNREAD_KEY:
+                unloaded = model.__ormar_unloaded__ | {name}
+                object.__setattr__(model, "__ormar_unloaded__", unloaded)
+                continue
+            parent_key = parent_keys.get(key)
+            if parent_key is None:
+                parent_key = parent_keys[key] = ParentKey(field=field, value=key)
+            model._orm._get(name).refer_to_key(key=parent_key)
+            model.__dict__[name] = DROPPED_PARENT
+            model.__pydantic_fields_set__.add(name)
 
     def _restore_persisted_state(self, persisted: bool, persisted_key: Any) -> None:
         """

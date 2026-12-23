@@ -102,6 +102,53 @@ def entry_died_callback(relation: "Relation") -> Callable[[Any], None]:
     return entry_died
 
 
+class DroppedParent:
+    """
+    Stands for the parent of a model unpickled without it, only to be dropped
+    at once (see ``DROPPED_PARENT``).
+    """
+
+
+DROPPED_PARENT: Any = weak_proxy(DroppedParent())
+"""Weak proxy to a model that no longer exists (see ``Relation.refer_to_key``)."""
+
+UNREAD_KEY = ...
+"""Key of a parent whose row exists, but whose referenced ``to_field`` value was
+not read from the database (see ``Relation.stored_key``)."""
+
+
+def is_key_unread(field: "ForeignKeyField", parent: Any) -> bool:
+    """
+    Tells why ``parent`` holds no value for ``field``: the value was not read
+    from its database row, or there is none (a model not saved yet, or a row
+    storing ``NULL``).
+
+    Example::
+
+        # City.country references Country.iso (to_field="iso")
+        country = await Country.objects.exclude_fields("iso").get(id=5)
+        is_key_unread(field=field, parent=country)
+        # -> True
+
+        country = await Country.objects.get(id=6)  # its iso is NULL
+        is_key_unread(field=field, parent=country)
+        # -> False
+
+    :param field: foreign key referencing ``parent``
+    :type field: ForeignKeyField
+    :param parent: related model without a key, or a weak proxy to one
+    :type parent: Any
+    :return: whether the row of ``parent`` exists, but its key was not read
+    :rtype: bool
+    """
+    model = referent(value=parent)
+    if model is None or not model._orm_persisted:
+        return False
+    return model.__pk_only__ or not model._unloaded_fields().isdisjoint(
+        field.target_fields()
+    )
+
+
 class ParentKey:
     """
     The key the children of one foreign key store for a parent they refer to
@@ -123,24 +170,25 @@ class ParentKey:
 
     __slots__ = ("field", "value")
 
-    def __init__(self, field: "ForeignKeyField", parent: Any) -> None:
+    def __init__(self, field: "ForeignKeyField", value: Any) -> None:
         """
-        Creates the key cell of ``parent`` for the children of ``field`` and
-        reads its current key; built by ``RelationsManager.key_cell``.
+        Creates the key cell the children of ``field`` share for one parent;
+        built by ``RelationsManager.key_cell`` for a live parent, and with
+        a pickled key for a parent left out of the pickle.
 
         Example::
 
             field = Track.ormar_config.model_fields["album"]
-            ParentKey(field=field, parent=Album(id=5, name="Blue")).value  # -> 5
+            ParentKey(field=field, value=5).value
+            # -> 5
 
         :param field: the children's foreign key
         :type field: ForeignKeyField
-        :param parent: the parent, or a weak proxy to it
-        :type parent: Any
+        :param value: current key of the parent (see ``parent_key``)
+        :type value: Any
         """
         self.field = field
-        self.value: Any = None
-        self.refresh(parent=parent)
+        self.value = value
 
     def refresh(self, parent: Any) -> None:
         """
@@ -148,7 +196,7 @@ class ParentKey:
 
         Example::
 
-            key = ParentKey(field=field, parent=album)  # album.id == 5
+            key = ParentKey(field=field, value=5)
             album.id = 7
             key.value  # -> 5, only the cells of ``key_cell`` refresh themselves
             key.refresh(parent=album)
@@ -538,8 +586,11 @@ class Relation(Generic[T]):
         ``track`` after ``track.album = None``. Relations holding many models are
         left unchanged.
         """
-        previous = self.related_models
-        if previous is None or self._type != RelationType.PRIMARY:
+        if self._type != RelationType.PRIMARY:
+            return
+        # a dropped parent is restored first (see ``get``)
+        previous = self.get()
+        if previous is None:
             return
         self._unlink_owner_from(
             previous=previous,  # type: ignore[arg-type]
@@ -750,7 +801,8 @@ class Relation(Generic[T]):
         """
         relation_name = self.field_name
         if self._type == RelationType.PRIMARY:
-            if self.related_models == child:
+            # a dropped parent is restored first (see ``get``)
+            if self.get() == child:
                 self.related_models = None
                 self._parent_key = None
                 del self._owner.__dict__[relation_name]
@@ -790,8 +842,9 @@ class Relation(Generic[T]):
         if self._type == RelationType.PRIMARY and is_dead_proxy(
             value=self.related_models
         ):
-            if self._parent_key is None or not self._restore_parent():
+            if not self._restore_parent():
                 self.related_models = None
+                self._parent_key = None
                 self._owner.__dict__.pop(self.field_name, None)
         if self.related_models is None and self._type in (
             RelationType.REVERSE,
@@ -894,6 +947,67 @@ class Relation(Generic[T]):
         if not field.virtual:
             self._parent_key = parent._orm.key_cell(field=field)
 
+    def stored_key(self, field: "ForeignKeyField") -> Any:
+        """
+        Returns the key of the parent a foreign key relation holds, for
+        ``pickle`` to keep it when the parent itself is not pickled. A parent
+        that was dropped is not built again only to read its key.
+
+        Example::
+
+            # a track of Album(id=5)
+            relation.stored_key(field=field)
+            # -> 5
+
+            # a track of Album(name="Blue"), not saved yet
+            relation.stored_key(field=field)
+            # -> None
+
+            # City.country (to_field="iso"), the country loaded without "iso"
+            relation.stored_key(field=field)
+            # -> UNREAD_KEY
+
+        :param field: the owner's field of this relation, passed in as it is
+            the same for all the models of a list
+        :type field: ForeignKeyField
+        :return: key of the parent, None without a parent or for a parent
+            without a key, ``UNREAD_KEY`` for a key that was not loaded
+        :rtype: Any
+        """
+        parent = self.related_models
+        if parent is None:
+            return None
+        if self._parent_key is not None:
+            # the parent is referred to weakly and may be dropped already
+            key = self._parent_key.value
+        else:
+            key = field.parent_key(parent=parent)
+        if key is None and is_key_unread(field=field, parent=parent):
+            return UNREAD_KEY
+        return key
+
+    def refer_to_key(self, key: ParentKey) -> None:
+        """
+        Makes a foreign key relation of an unpickled model refer to a parent
+        that was not pickled, as if that parent was loaded and dropped since:
+        the first read of the relation builds the key-only parent (see
+        ``_restore_parent``), so models whose parent is never read do not pay
+        for it.
+
+        Example::
+
+            field = Track.ormar_config.model_fields["album"]
+            relation = track._orm._get("album")
+            relation.refer_to_key(key=ParentKey(field=field, value=5))
+            track.album
+            # -> Album(id=5), key-only, built by this read
+
+        :param key: key of the parent, may be shared by many relations
+        :type key: ParentKey
+        """
+        self.related_models = DROPPED_PARENT
+        self._parent_key = key
+
     def _restore_parent(self) -> bool:
         """
         Replaces the weak proxy to a dropped parent with a key-only parent of
@@ -905,16 +1019,21 @@ class Relation(Generic[T]):
             del author
             book.author  # -> Author(id=1), key-only
 
-        :return: whether the parent was restored
+        The key is kept until ``add`` holds the restored parent, so another
+        thread reading the relation meanwhile finds the key or the parent.
+
+        :return: whether the relation holds a restored parent
         :rtype: bool
         """
-        field = self._relation_field()
-        key = cast(ParentKey, self._parent_key).value
-        self._parent_key = None
-        if key is None:
+        parent_key = self._parent_key
+        if parent_key is None:
+            # no key was remembered, or another thread restored the parent
+            return not is_dead_proxy(value=self.related_models)
+        if parent_key.value is None:
             return False
+        field = self._relation_field()
         try:
-            parent = field.construct_key_only_model(value=key)
+            parent = field.construct_key_only_model(value=parent_key.value)
         except RelationshipInstanceError:
             # a key of another type, set with ``model_construct()``: read as
             # None, as the dropped parent was before

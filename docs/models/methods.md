@@ -729,6 +729,33 @@ Copies and pickled models remember the columns they were loaded without.
 So do the related models nested in a pickled model.
 Nested models reloaded by `load_all(exclude="relation__field")` are rebuilt from a dump and forget them (a later fix).
 
+A model is pickled with the related models `model_dump()` gives.
+To break cycles, `model_dump()` leaves out a related model of a class already nested above it.
+Pickle keeps the key of such a foreign key, so `update()` does not erase it.
+It loads back as a key-only model, also when the original was loaded with all its columns:
+
+```python
+author = await Author.objects.select_related("books__reviews__author").get(id=1)
+restored = pickle.loads(pickle.dumps(author))
+
+review = restored.books[0].reviews[0]
+review.author.pk    # 1
+review.author.name  # None, only the key was pickled
+await review.author.load()
+review.author.name  # "Ann"
+```
+
+Lists that `model_dump()` leaves out are not pickled.
+After `Category.objects.select_related("children__children")` the unpickled `category.children[0].children` is empty.
+The same applies to the reverse side of a one-to-one relation, which is `None` after unpickling.
+Both can be read from the database again, as the foreign key is on the other side.
+
+A foreign key with `to_field` may refer to a model loaded without that field, so there is no key to pickle.
+It is `None` after unpickling and counts as not loaded: `update()` skips its column.
+
+If a list holds the same row twice (e.g. appended twice), unpickling merges the two models.
+The foreign keys `model_dump()` left out of that list are `None` then.
+
 ## upsert()
 
 `upsert(**kwargs) -> self`
