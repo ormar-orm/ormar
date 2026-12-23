@@ -10,6 +10,7 @@ from typing import (
     Any,
     Callable,
     Generator,
+    Hashable,
     Iterable,
     Literal,
     Mapping,
@@ -130,7 +131,10 @@ class NestedDescent:
 # e.g. ``("reviews", "author")``, one per model (None for a model without one)
 # or one key when it is equal for all of them
 PickledLoadState = Union[Literal[True], tuple[Any, ...]]
-NestedLoadStates = builtins.dict[Union[str, tuple[str, str]], Any]
+NestedLoadStates = builtins.dict[
+    Union[str, tuple[str, str]],
+    Union[PickledLoadState, list[Optional[PickledLoadState]], Hashable, list[Hashable]],
+]
 
 
 class DumpOptions(TypedDict):

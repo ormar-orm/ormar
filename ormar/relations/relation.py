@@ -117,6 +117,38 @@ UNREAD_KEY = ...
 not read from the database (see ``Relation.stored_key``)."""
 
 
+def is_key_unread(field: "ForeignKeyField", parent: Any) -> bool:
+    """
+    Tells why ``parent`` holds no value for ``field``: the value was not read
+    from its database row, or there is none (a model not saved yet, or a row
+    storing ``NULL``).
+
+    Example::
+
+        # City.country references Country.iso (to_field="iso")
+        country = await Country.objects.exclude_fields("iso").get(id=5)
+        is_key_unread(field=field, parent=country)
+        # -> True
+
+        country = await Country.objects.get(id=6)  # its iso is NULL
+        is_key_unread(field=field, parent=country)
+        # -> False
+
+    :param field: foreign key referencing ``parent``
+    :type field: ForeignKeyField
+    :param parent: related model without a key, or a weak proxy to one
+    :type parent: Any
+    :return: whether the row of ``parent`` exists, but its key was not read
+    :rtype: bool
+    """
+    model = referent(value=parent)
+    if model is None or not model._orm_persisted:
+        return False
+    return model.__pk_only__ or not model._unloaded_fields().isdisjoint(
+        field.target_fields()
+    )
+
+
 class ParentKey:
     """
     The key the children of one foreign key store for a parent they refer to
@@ -554,8 +586,11 @@ class Relation(Generic[T]):
         ``track`` after ``track.album = None``. Relations holding many models are
         left unchanged.
         """
-        previous = self.related_models
-        if previous is None or self._type != RelationType.PRIMARY:
+        if self._type != RelationType.PRIMARY:
+            return
+        # a dropped parent is restored first (see ``get``)
+        previous = self.get()
+        if previous is None:
             return
         self._unlink_owner_from(
             previous=previous,  # type: ignore[arg-type]
@@ -766,7 +801,8 @@ class Relation(Generic[T]):
         """
         relation_name = self.field_name
         if self._type == RelationType.PRIMARY:
-            if self.related_models == child:
+            # a dropped parent is restored first (see ``get``)
+            if self.get() == child:
                 self.related_models = None
                 self._parent_key = None
                 del self._owner.__dict__[relation_name]
@@ -806,8 +842,9 @@ class Relation(Generic[T]):
         if self._type == RelationType.PRIMARY and is_dead_proxy(
             value=self.related_models
         ):
-            if self._parent_key is None or not self._restore_parent():
+            if not self._restore_parent():
                 self.related_models = None
+                self._parent_key = None
                 self._owner.__dict__.pop(self.field_name, None)
         if self.related_models is None and self._type in (
             RelationType.REVERSE,
@@ -945,7 +982,7 @@ class Relation(Generic[T]):
             key = self._parent_key.value
         else:
             key = field.parent_key(parent=parent)
-        if key is None and getattr(referent(value=parent), "_orm_persisted", False):
+        if key is None and is_key_unread(field=field, parent=parent):
             return UNREAD_KEY
         return key
 
@@ -982,16 +1019,21 @@ class Relation(Generic[T]):
             del author
             book.author  # -> Author(id=1), key-only
 
-        :return: whether the parent was restored
+        The key is kept until ``add`` holds the restored parent, so another
+        thread reading the relation meanwhile finds the key or the parent.
+
+        :return: whether the relation holds a restored parent
         :rtype: bool
         """
-        field = self._relation_field()
-        key = cast(ParentKey, self._parent_key).value
-        self._parent_key = None
-        if key is None:
+        parent_key = self._parent_key
+        if parent_key is None:
+            # no key was remembered, or another thread restored the parent
+            return not is_dead_proxy(value=self.related_models)
+        if parent_key.value is None:
             return False
+        field = self._relation_field()
         try:
-            parent = field.construct_key_only_model(value=key)
+            parent = field.construct_key_only_model(value=parent_key.value)
         except RelationshipInstanceError:
             # a key of another type, set with ``model_construct()``: read as
             # None, as the dropped parent was before

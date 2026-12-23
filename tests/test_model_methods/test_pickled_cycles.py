@@ -326,6 +326,19 @@ async def test_key_not_loaded_is_not_written() -> None:
 
 
 @pytest.mark.asyncio
+async def test_loaded_empty_key_is_not_marked_as_unloaded() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        await Country(id=6).save()
+        country = await Country.objects.select_related("cities__addresses").get(id=5)
+        address = country.cities[0].addresses[0]
+        address.country = await Country.objects.get(id=6)
+        restored = pickled(country).cities[0].addresses[0]
+        assert restored.country is None
+        assert restored._unloaded_fields() == frozenset()
+
+
+@pytest.mark.asyncio
 async def test_key_not_loaded_of_a_parent_listing_the_model_is_not_written() -> None:
     async with base_ormar_config.database:
         await seed()
@@ -400,6 +413,54 @@ async def test_unread_foreign_key_can_be_assigned(author_id: Optional[int]) -> N
         await review.update()
         query = Review.objects.filter(id=review.id)
         assert await query.values_list("author", flatten=True) == [author_id]
+
+
+async def unread_review() -> Any:
+    author = pickled(await author_with_reviews())
+    return author.books[1].reviews[0]
+
+
+async def review_of_a_dropped_author() -> Any:
+    author = await Author.objects.select_related("reviews").get(id=2)
+    return author.reviews[0]
+
+
+KEYS_WITHOUT_A_MODEL = [unread_review, review_of_a_dropped_author]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("build", KEYS_WITHOUT_A_MODEL)
+@pytest.mark.parametrize("keep_reversed", [True, False])
+async def test_model_whose_parent_is_not_built_is_removed_from_a_list(
+    build: Callable, keep_reversed: bool
+) -> None:
+    async with base_ormar_config.database:
+        await seed()
+        review = await build()
+        author = await Author.objects.select_related("reviews").get(id=2)
+        await author.reviews.remove(review, keep_reversed=keep_reversed)
+        assert review.author is None
+        assert review not in author.reviews
+        stored = Review.objects.filter(id=review.id)
+        expected = [None] if keep_reversed else []
+        assert await stored.values_list("author", flatten=True) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("build", KEYS_WITHOUT_A_MODEL)
+async def test_parent_that_is_not_built_is_removed_from_its_child(
+    build: Callable,
+) -> None:
+    async with base_ormar_config.database:
+        await seed()
+        review = await build()
+        author = await Author.objects.select_related("reviews").get(id=2)
+        review.remove(Author(id=1, name="Ann"), name="author")
+        assert review.author.pk == 2
+        review = await build()
+        review.remove(author, name="author")
+        assert review.author is None
+        assert review not in author.reviews
 
 
 async def bulk_update(author: Any) -> None:
@@ -555,3 +616,18 @@ def test_lists_with_the_same_row_twice_are_merged_without_left_out_keys() -> Non
     assert len(author.books) == 2
     restored = pickled(author)
     assert [book.editor for book in restored.books] == [None]
+
+
+@pytest.mark.asyncio
+async def test_pickle_of_ormar_0_31_is_loaded() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        state = (await author_with_reviews()).__getstate__()
+    # 0.31 pickled neither the unloaded columns nor the nested states
+    del state["__ormar_unloaded__"], state["__ormar_nested__"]
+    author = Author.__new__(Author)
+    author.__setstate__(state)
+    assert (author.name, author.persisted) == ("Ann", True)
+    review = author.books[1].reviews[0]
+    assert (review.text, review.author) == ("r", None)
+    assert pickled(author).model_dump() == author.model_dump()

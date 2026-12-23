@@ -747,6 +747,11 @@ review.author.name  # "Ann"
 
 Lists that `model_dump()` leaves out are not pickled.
 After `Category.objects.select_related("children__children")` the unpickled `category.children[0].children` is empty.
+The same applies to the reverse side of a one-to-one relation, which is `None` after unpickling.
+Both can be read from the database again, as the foreign key is on the other side.
+
+A foreign key with `to_field` may refer to a model loaded without that field, so there is no key to pickle.
+It is `None` after unpickling and counts as not loaded: `update()` skips its column.
 
 If a list holds the same row twice (e.g. appended twice), unpickling merges the two models.
 The foreign keys `model_dump()` left out of that list are `None` then.
