@@ -37,11 +37,11 @@ from ormar.fields.foreign_key import ForeignKeyField
 from ormar.fields.key_only import is_placeholder
 from ormar.fields.parsers import decode_bytes, encode_json
 from ormar.models.excludable import (
-    NO_FLATTEN,
     ExcludableItems,
     FlattenMap,
     convert_all,
     filter_not_excluded_fields,
+    keep_related_var,
     normalize_to_dict,
     resolve_flatten_map,
     skip_ellipsis,
@@ -707,7 +707,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
     def __getstate__(self) -> dict[Any, Any]:
         state = super().__getstate__()
         # the related models are kept also when model_dump() flattens them
-        self_dict = self.model_dump(flatten_fields=NO_FLATTEN)
+        token = keep_related_var.set(True)
+        try:
+            self_dict = self.model_dump()
+        finally:
+            keep_related_var.reset(token)
         if self.__pk_only__:
             # a key-only model is pickled as it is dumped: with the relations
             # it dumps only, not its reverse relations or placeholders
@@ -717,7 +721,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 for name, value in state["__dict__"].items()
                 if name not in related_names or name in self_dict
             }
-        state["__dict__"].update(**self_dict)
+        # a new dict, as pydantic gives the live __dict__ of the model
+        state["__dict__"] = {**state["__dict__"], **self_dict}
         state["__ormar_persisted__"] = (self._orm_persisted, self._orm_persisted_key)
         state["__ormar_pk_only__"] = self.__pk_only__
         state["__ormar_unloaded__"] = self._unloaded_fields()
@@ -828,6 +833,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             models = related if isinstance(related, list) else [related]
             # a dump holds one dict per related model, in the list's order
             dumps = value if isinstance(value, list) else [value]
+            if not isinstance(dumps[0], dict):
+                # keys, when an overridden model_dump() flattens the relation
+                continue
             relation_states = [
                 model._load_state(dump=model_dump)
                 for model, model_dump in zip(models, dumps)
@@ -2173,7 +2181,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             )
         include_dict = normalize_to_dict(include)
         exclude_dict = normalize_to_dict(exclude)
-        if flatten_map:
+        if flatten_map is not None:
             flatten_map.check_vs_selector(include_dict, "include")
             flatten_map.check_vs_selector(exclude_dict, "exclude")
 
@@ -2276,11 +2284,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: resolved FlattenMap, or None when nothing should flatten
         :rtype: Optional[FlattenMap]
         """
-        if flatten_fields is NO_FLATTEN:
-            return NO_FLATTEN
         if flatten_fields is None and not flatten_all:
             excludable = getattr(self, "__ormar_excludable__", None)
-            return excludable.flatten_map() if excludable is not None else None
+            if excludable is None or keep_related_var.get():
+                return None
+            return excludable.flatten_map()
         return resolve_flatten_map(
             model_cls=cast(type["Model"], type(self)),
             flatten_fields=flatten_fields,

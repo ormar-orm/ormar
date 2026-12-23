@@ -996,7 +996,7 @@ class QuerySet(Generic[T]):
         )
 
         select_to_add, prefetch_to_add = self._classify_flatten_paths(
-            excludable._flatten_paths
+            excludable.flatten_paths
         )
         new_select = sorted(set(self._select_related) | select_to_add)
         new_prefetch = sorted(set(self._prefetch_related) | prefetch_to_add)
@@ -1093,7 +1093,7 @@ class QuerySet(Generic[T]):
             model_cls=self.model_cls,  # type: ignore
             slot=slot,
         )
-        if excludable._flatten_paths:
+        if excludable.flatten_paths:
             excludable.validate_flatten_vs_excludable(
                 source_model=self.model_cls  # type: ignore
             )

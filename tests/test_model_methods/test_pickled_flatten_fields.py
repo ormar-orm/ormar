@@ -7,9 +7,11 @@ unpickling too.
 import pickle
 from typing import Any, Callable, ForwardRef, NamedTuple, Optional
 
+import pydantic
 import pytest
 
 import ormar
+from ormar.models.excludable import keep_related_var
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -86,6 +88,56 @@ class Visit(ormar.Model):
     )
 
 
+class Cover(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="flat_pickle_covers")
+
+    id: int = ormar.Integer(primary_key=True)
+    color: str = ormar.String(max_length=50)
+    book: Optional[Book] = ormar.OneToOne(Book, related_name="cover")
+
+
+class FixedDump(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="flat_pickle_fixed_dumps")
+
+    id: int = ormar.Integer(primary_key=True)
+    text: str = ormar.String(max_length=50)
+    author: Optional[Author] = ormar.ForeignKey(Author, related_name="fixed_dumps")
+
+    def model_dump(self) -> dict:  # type: ignore[override]
+        return super().model_dump()
+
+
+class MaskedDump(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="flat_pickle_masked_dumps")
+
+    id: int = ormar.Integer(primary_key=True)
+    text: str = ormar.String(max_length=50)
+    author: Optional[Author] = ormar.ForeignKey(Author, related_name="masked_dumps")
+
+    def model_dump(self, **kwargs: Any) -> dict:  # type: ignore[override]
+        return {**super().model_dump(**kwargs), "text": "***", "added": 7}
+
+
+class FlattenedDump(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="flat_pickle_keyed")
+
+    id: int = ormar.Integer(primary_key=True)
+    author: Optional[Author] = ormar.ForeignKey(Author, related_name="flat_dumps")
+    tags = ormar.ManyToMany(Tag, related_name="flat_dumps")
+
+    def model_dump(self, **kwargs: Any) -> dict:  # type: ignore[override]
+        return super().model_dump(flatten_fields=["author", "tags"], **kwargs)
+
+
+class FailingDump(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="flat_pickle_failing_dumps")
+
+    id: int = ormar.Integer(primary_key=True)
+
+    def model_dump(self, **kwargs: Any) -> dict:  # type: ignore[override]
+        raise ValueError("no dump")
+
+
 create_test_database = init_tests(base_ormar_config)
 
 
@@ -94,7 +146,7 @@ def pickled(model: Any) -> Any:
 
 
 async def seed() -> None:
-    for model in (Visit, Membership, Review, BookTag, Book, Tag, Author):
+    for model in (Visit, Membership, Review, Cover, BookTag, Book, Tag, Author):
         await model.objects.delete(each=True)
     # children first, a self foreign key is checked per row on mysql
     for category in await Category.objects.order_by("-id").all():
@@ -105,6 +157,7 @@ async def seed() -> None:
     await Book(id=11, title="anonymous").save()
     await book.tags.add(await Tag(id=20, label="new").save(), position=7)
     await Review(id=30, text="r", book=book, author=bob).save()
+    await Cover(id=60, color="red", book=book).save()
     top = await Category(id=40, name="top").save()
     await Category(id=41, name="sub", parent=top).save()
     membership = await Membership(author=ann, club=5, level="gold").save()
@@ -114,7 +167,7 @@ async def seed() -> None:
 async def table_rows() -> list:
     return [
         await model.objects.order_by(model.pk.asc()).values()
-        for model in (Author, Book, Review, BookTag, Category, Visit)
+        for model in (Author, Book, Review, Cover, BookTag, Category, Visit)
     ] + [await Membership.objects.values()]
 
 
@@ -153,6 +206,22 @@ FLATTENED = {
         dumped=lambda dump: dump["tags"] == [20],
         related_value=lambda book: [tag.label for tag in book.tags],
         expected=["new"],
+    ),
+    "one_to_one": Flattened(
+        root=Cover,
+        relation="book",
+        root_id=60,
+        dumped=lambda dump: dump["book"] == 10,
+        related_value=lambda cover: cover.book.title,
+        expected="B",
+    ),
+    "reverse_one_to_one": Flattened(
+        root=Book,
+        relation="cover",
+        root_id=10,
+        dumped=lambda dump: dump["cover"] == 60,
+        related_value=lambda book: book.cover.color,
+        expected="red",
     ),
     "nested_foreign_key": Flattened(
         root=Review,
@@ -347,3 +416,77 @@ async def test_flattened_pickle_of_ormar_0_31_is_loaded() -> None:
     book.__setstate__(state)
     assert (book.author.pk, book.author.name) == (1, None)
     assert pickled(book).model_dump()["author"] == {"id": 1}
+
+
+@pytest.mark.asyncio
+async def test_all_the_flattened_relations_of_a_query_are_pickled() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        relations = ["author", "tags", "cover", "reviews__author"]
+        query = Book.objects.select_related([*relations, "reviews"])
+        book = await query.flatten_fields(relations).get(id=10)
+        restored = pickled(book)
+        dump = restored.model_dump()
+        assert dump == book.model_dump()
+        assert (dump["author"], dump["tags"], dump["cover"]) == (1, [20], 60)
+        assert dump["reviews"][0]["author"] == 2
+        assert restored.author.name == "Ann"
+        assert restored.tags[0].label == "new"
+        assert restored.cover.color == "red"
+        assert restored.reviews[0].author.pk == 2
+
+
+def with_author(model: Any, flattened: bool) -> Any:
+    built = model(id=1, text="secret", author=Author(id=1, name="Ann"))
+    if flattened:
+        query = model.objects.flatten_fields("author")
+        object.__setattr__(built, "__ormar_excludable__", query._excludable)
+    return built
+
+
+@pytest.mark.parametrize("flattened", [False, True], ids=["plain", "flattened"])
+def test_overridden_dump_without_arguments_is_pickled(flattened: bool) -> None:
+    model = with_author(FixedDump, flattened=flattened)
+    restored = pickled(model)
+    assert restored.text == "secret"
+    assert restored.author.name == "Ann"
+    assert restored.model_dump() == model.model_dump()
+    assert (restored.model_dump()["author"] == 1) is flattened
+
+
+@pytest.mark.parametrize("flattened", [False, True], ids=["plain", "flattened"])
+def test_values_changed_by_an_overridden_dump_are_pickled(flattened: bool) -> None:
+    restored = pickled(with_author(MaskedDump, flattened=flattened))
+    assert restored.text == "***"
+    assert restored.added == 7
+    assert restored.author.name == "Ann"
+    assert (restored.model_dump()["author"] == 1) is flattened
+
+
+def test_relations_flattened_by_an_overridden_dump_are_pickled_as_keys() -> None:
+    model = FlattenedDump(
+        id=1, author=Author(id=1, name="Ann"), tags=[Tag(id=20, label="new")]
+    )
+    restored = pickled(model)
+    assert (restored.author.pk, restored.author.name) == (1, None)
+    assert [tag.pk for tag in restored.tags] == [20]
+    assert restored.model_dump() == model.model_dump()
+
+
+def test_dump_that_raises_in_pickle_leaves_later_dumps_flattened() -> None:
+    with pytest.raises(ValueError, match="no dump"):
+        pickle.dumps(FailingDump(id=1))
+    assert keep_related_var.get() is False
+    assert with_author(FixedDump, flattened=True).model_dump()["author"] == 1
+
+
+@pytest.mark.parametrize("flattened", [False, True], ids=["plain", "flattened"])
+def test_pickling_does_not_change_the_pickled_model(flattened: bool) -> None:
+    model = with_author(FixedDump, flattened=flattened)
+    held = dict(model.__dict__)
+    pickle.dumps(model)
+    assert model.__dict__.keys() == held.keys()
+    assert all(model.__dict__[name] is value for name, value in held.items())
+    model.author.name = "Eve"
+    dumped = pydantic.TypeAdapter(FixedDump).dump_python(model)
+    assert dumped["author"]["name"] == "Eve"

@@ -730,6 +730,7 @@ So do the related models nested in a pickled model.
 Nested models reloaded by `load_all(exclude="relation__field")` are rebuilt from a dump and forget them (a later fix).
 
 A model is pickled with the related models `model_dump()` gives.
+Relations flattened by the [`flatten_fields()`](../queries/select-columns.md#flatten_fields) of its query are pickled as models too, not as their keys.
 To break cycles, `model_dump()` leaves out a related model of a class already nested above it.
 Pickle keeps the key of such a foreign key, so `update()` does not erase it.
 It loads back as a key-only model, also when the original was loaded with all its columns:

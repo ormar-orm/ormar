@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
@@ -159,15 +160,13 @@ class FlattenMap:
         Return the flatten sub-map for the nested model reached via ``field``,
         or ``None`` when there is no sub-map. Callers must check
         ``is_field_flattened`` first — ``flatten_all`` instances short-circuit
-        there before reaching ``descend``. ``NO_FLATTEN`` descends into itself.
+        there before reaching ``descend``.
 
         :param field: relation name to descend into
         :type field: str
         :return: nested FlattenMap or None
         :rtype: Optional[FlattenMap]
         """
-        if self is NO_FLATTEN:
-            return self
         value = self._data.get(field) if self._data else None
         if isinstance(value, dict):
             return FlattenMap(data=value)
@@ -204,9 +203,10 @@ class FlattenMap:
         return f"FlattenMap(data={self._data!r}, flatten_all={self._flatten_all!r})"
 
 
-# flattens no relation at any depth, unlike None, which leaves it to the
-# flatten_fields() of the query each model was loaded by
-NO_FLATTEN = FlattenMap()
+# set while a model is pickled: model_dump() ignores the flatten_fields() of the
+# query a model was loaded by, so the pickle holds the related models. Not an
+# argument, as an overridden model_dump() may not take it
+keep_related_var: ContextVar[bool] = ContextVar("keep_related", default=False)
 
 
 def walk_flatten_vs_selector(
