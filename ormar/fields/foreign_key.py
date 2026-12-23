@@ -38,6 +38,7 @@ from ormar.fields.relation_kind import FOREIGN_KEY_KINDS, RelationKind
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel, OrmarConfig, T
+    from ormar.models.primary_key import CompositeKey
 
 
 class FkParams(NamedTuple):
@@ -1062,25 +1063,91 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :rtype: Model
         """
         if self.is_key_only_dict(value=value):
+            given = value
             value = self.with_relation_keys(value=value)
             # the through values ride on the related model to its link
             holds_through = (
                 self.is_multi and value.get(self.through.get_name()) is not None
             )
-            if to_register or holds_through:
-                model = cast(
-                    "Model",
-                    self.to._internal_construct(_pk_only=True, _excluded=None, **value),
-                )
-                if to_register:
-                    self.register_relation(model=model, child=child)
-                if holds_through:
-                    return model
-            return self.to_key_only(**value)
+            # the key-only model validates the values first, so a value of the
+            # wrong type is a ValidationError and not a mismatch of the key
+            key_only_model = None if holds_through else self.to_key_only(**value)
+            self.check_key_dict(value=given)
+            if not (to_register or holds_through):
+                return cast("Model", key_only_model)
+            model = cast(
+                "Model",
+                self.to._internal_construct(_pk_only=True, _excluded=None, **value),
+            )
+            if to_register:
+                self.register_relation(model=model, child=child)
+            return model if holds_through else cast("Model", key_only_model)
         model = self.to(**self.with_required_back_reference(value=value, parent=child))
         if to_register:
             self.register_relation(model=model, child=child)
         return model
+
+    def check_key_dict(self, value: dict) -> None:
+        """
+        Raises ``QueryDefinitionError`` when a dict with the related model's
+        composite key gives its columns conflicting values or too few values.
+        Two key fields that share a column must give it the same value, and a
+        key field stored in two columns needs a value for each of them.
+
+        Example::
+
+            # Shift.membership is a foreign key to Membership, whose key is
+            # (tenant_id, member, team). member is a foreign key to Member
+            # stored in two columns, tenant_id and member_login, so tenant_id
+            # is set both by the tenant_id field and by member.
+            field = Shift.ormar_config.model_fields["membership"]
+            field.check_key_dict(
+                value={"tenant_id": 1, "member": (1, "alice"), "team": 2}
+            )  # None: both give tenant_id the value 1
+            field.check_key_dict(
+                value={"tenant_id": 1, "member": (2, "alice"), "team": 2}
+            )
+            # QueryDefinitionError: tenant_id gets 1 from the field and 2 from
+            # member ("Membership primary key column tenant_id gets 1 and 2
+            # in {...}; give one value per column")
+            field.check_key_dict(
+                value={"tenant_id": 1, "member": (1,), "team": 2}
+            )  # QueryDefinitionError: no value for member_login
+            field.check_key_dict(
+                value={"tenant_id": 1, "member": "alice", "team": 2}
+            )  # QueryDefinitionError: one value for two columns
+
+        :param value: dict holding only the key of the related model
+        :type value: dict
+        :raises QueryDefinitionError: if two key fields give a shared column
+            different values, or a key field has fewer values than columns
+        """
+        if self._key_dict_shape_matters():
+            key = cast("CompositeKey", self.to.ormar_config.pk)
+            key.split_value(value={field: value[field] for field in key.fields})
+
+    def _key_dict_shape_matters(self) -> bool:
+        """
+        Tells if ``check_key_dict()`` has anything to check. That is true only
+        for a relation to the whole key of the related model, where the key
+        has several fields and at least one field is stored in several columns.
+
+        Example::
+
+            Shift.ormar_config.model_fields["membership"]._key_dict_shape_matters()
+            # True: member is stored in tenant_id and member_login
+            Widget.ormar_config.model_fields["settings"]._key_dict_shape_matters()
+            # False: the key of Settings is the one field profile
+
+        :return: True if ``check_key_dict()`` has a shape to check
+        :rtype: bool
+        """
+        key = self.to.ormar_config.pk
+        return (
+            len(key.fields) > 1
+            and not key.layout().simple
+            and self.target_field_set() == frozenset(key.fields)
+        )
 
     def with_relation_keys(self, value: dict) -> dict:
         """

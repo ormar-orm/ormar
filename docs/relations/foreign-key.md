@@ -695,6 +695,10 @@ shift.model_dump(flatten_fields={"membership"})["membership"]
   `membership=(1, (1, "alice"), "core")`.
 * A key value with too many or too few parts raises `QueryDefinitionError`, in
   `filter()` too.
+* A dict of the key fields given to the relation is checked the same way. A column
+  several key fields share must get one value from each of them:
+  `Shift(membership={"tenant_id": 1, "member": (2, "alice"), "team": "core"})` raises
+  `QueryDefinitionError`, at init, on assignment and in `model_validate()`.
 * Flattened output (`flatten_fields`, `get_pydantic(flatten_fields=...)`) and
   `values()` give the dict of the key fields, where a foreign key in the key is
   represented by its own flattened value (nested dicts above). `values_list()` gives
