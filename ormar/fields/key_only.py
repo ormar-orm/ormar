@@ -5,7 +5,8 @@ but the related model itself was not selected.
 """
 
 import string
-from functools import lru_cache
+from dataclasses import dataclass
+from functools import cached_property, lru_cache
 from random import choices
 from typing import TYPE_CHECKING, Any, cast
 
@@ -170,21 +171,79 @@ def key_dict_type(*, target: type["Model"], fields: tuple[str, ...]) -> Any:
     return cast(Any, TypedDict)(f"{target.__name__}Key", annotations)
 
 
-@lru_cache(maxsize=None)
-def type_adapter(python_type: Any) -> TypeAdapter:
+@dataclass(frozen=True)
+class KeyTypes:
     """
-    Give the pydantic ``TypeAdapter`` of a python type, built once per type
-    and cached, as building one is slow.
+    Python types of the columns of a key given for a relation, used to convert
+    the values a user gives: ``"1"`` becomes ``1`` for an integer column, a
+    string a ``UUID``, a date or an enum member.
 
     Example::
 
-        adapter = type_adapter(python_type=int)  # TypeAdapter(int)
-        adapter.validate_python("1")  # 1
-        type_adapter(python_type=int) is adapter  # True
+        # Order's key: tenant_id (integer), code (string)
+        types = KeyTypes("OrderKey", ("tenant_id", "code"), (int, str))
+        types.convert(key=("1", "a"))  # (1, "a")
+        types.convert(key=("x", "a"))
+        # pydantic ValidationError: tenant_id is not an integer
 
-    :param python_type: python type of values
-    :type python_type: Any
-    :return: pydantic adapter validating values of the type, built once
-    :rtype: TypeAdapter
+    :ivar name: name of the key in the errors
+    :ivar columns: columns of the related model, in key order
+    :ivar types: python type of each column
     """
-    return TypeAdapter(python_type)
+
+    name: str
+    columns: tuple[str, ...]
+    types: tuple[Any, ...]
+
+    @cached_property
+    def adapter(self) -> TypeAdapter:
+        """
+        Validates the values by column, so an error names the column. Built on
+        the first key that needs converting.
+
+        :return: pydantic adapter of a dict with the value of each column
+        :rtype: TypeAdapter
+        """
+        by_column = dict(zip(self.columns, self.types))
+        return TypeAdapter(cast(Any, TypedDict)(self.name, by_column))
+
+    def fit(self, key: tuple[Any, ...]) -> bool:
+        """
+        Tells if each value has exactly the type of its column, so there is
+        nothing to convert.
+
+        Example::
+
+            types = KeyTypes("OrderKey", ("tenant_id", "code"), (int, str))
+            types.fit(key=(1, "a"))  # True
+            types.fit(key=("1", "a"))  # False
+            types.fit(key=(1,))  # False
+
+        :param key: key value
+        :type key: tuple[Any, ...]
+        :return: whether the key has one value of the right type per column
+        :rtype: bool
+        """
+        return tuple(map(type, key)) == self.types
+
+    def convert(self, key: tuple[Any, ...]) -> tuple[Any, ...]:
+        """
+        Converts the values to the types of their columns. A key with a
+        missing part names no row and is returned as given.
+
+        Example::
+
+            types = KeyTypes("OrderKey", ("tenant_id", "code"), (int, str))
+            types.convert(key=("1", "a"))  # (1, "a")
+            types.convert(key=("1", None))  # ("1", None)
+
+        :param key: one value per column
+        :type key: tuple[Any, ...]
+        :raises ValidationError: if a value does not fit the type of its column
+        :return: the key with the values converted
+        :rtype: tuple[Any, ...]
+        """
+        if self.fit(key=key) or None in key:
+            return key
+        typed = self.adapter.validate_python(dict(zip(self.columns, key)))
+        return tuple(typed[column] for column in self.columns)

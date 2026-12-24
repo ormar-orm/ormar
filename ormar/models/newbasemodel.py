@@ -326,7 +326,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         """
         Adds back deferred relations (through fields and reverse relations whose
         children require this model) and registers related models after
-        initialization.
+        initialization. Keys in the values were converted when the arguments
+        were processed, or come from the database.
 
         :param new_kwargs: processed keyword arguments with field values
         :type new_kwargs: dict[str, Any]
@@ -336,7 +337,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         new_kwargs.update(deferred_relations)
         for field in self.extract_related_fields():
             field.expand_relationship(
-                value=new_kwargs.get(field.name), child=self, to_register=True
+                value=new_kwargs.get(field.name),
+                child=self,
+                to_register=True,
+                typed_key=True,
             )
 
     @classmethod

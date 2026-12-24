@@ -744,7 +744,8 @@ class RelationProxy(Generic[T], list[T]):
         key = child_key.lookup(kwargs=item)
         if key is None:
             return None
-        return child_key.value_from(data=self._owner_field().typed_key_dict(value=key))
+        typed = self._owner_field().typed_key_only(value=key)
+        return child_key.value_from(data=vars(typed))
 
     def _owner_field(self) -> "ForeignKeyField":
         """

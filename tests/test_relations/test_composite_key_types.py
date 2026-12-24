@@ -15,6 +15,7 @@ import pytest
 
 import ormar
 from ormar.exceptions import QueryDefinitionError, RelationshipInstanceError
+from ormar.fields import ForeignKeyField
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -118,6 +119,49 @@ class Profile(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="ckt_profiles")
 
     member: Member = ormar.ForeignKey(Member, primary_key=True, related_name="profiles")
+
+
+class Badge(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckt_badges")
+
+    membership: Membership = ormar.ForeignKey(
+        Membership, primary_key=True, related_name="badges"
+    )
+
+
+class Scan(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckt_scans")
+
+    id: int = ormar.Integer(primary_key=True)
+    target: Optional[Badge] = ormar.ForeignKey(Badge, related_name="scans")
+
+
+class Seat(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckt_seats")
+
+    member: Member = ormar.ForeignKey(Member, primary_key=True, related_name="seats")
+    number: int = ormar.Integer(primary_key=True)
+
+
+class Ticket(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckt_tickets")
+
+    seat: Seat = ormar.ForeignKey(Seat, primary_key=True, related_name="tickets")
+
+
+class TicketScan(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckt_ticket_scans")
+
+    id: int = ormar.Integer(primary_key=True)
+    target: Optional[Ticket] = ormar.ForeignKey(Ticket, related_name="scans")
+
+
+class Watch(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckt_watches")
+
+    id: int = ormar.Integer(primary_key=True)
+    shifts = ormar.ManyToMany(Shift, related_name="watches")
+    memberships = ormar.ManyToMany(Membership, related_name="watches")
 
 
 class Widget(ormar.Model):
@@ -242,6 +286,21 @@ KEYS = {
     "key_of_one_foreign_key_dict": (Widget, {"member": ("1", "alice")}, (1, "alice")),
     "key_of_one_foreign_key_tuple": (Widget, ("1", "alice"), (1, "alice")),
     "single_column_dict": (Item, {"id": "1"}, 1),
+    "nested_field_tuple": (
+        Scan,
+        {"membership": (1, (1, "alice"), 2)},
+        (1, "alice", 2),
+    ),
+    "nested_field_tuple_converted": (
+        Scan,
+        {"membership": ["1", ("1", "alice"), "2"]},
+        (1, "alice", 2),
+    ),
+    "nested_field_tuple_no_shared_column": (
+        TicketScan,
+        {"seat": (("1", "alice"), 7)},
+        (1, "alice", 7),
+    ),
 }
 
 
@@ -477,3 +536,119 @@ async def test_remove_of_a_dict_without_the_whole_key_is_refused() -> None:
 
             with pytest.raises(RelationshipInstanceError):
                 await hub.orders.remove({"tenant": 1})
+
+
+@pytest.mark.parametrize("team", [2, "2"])
+@pytest.mark.parametrize("path", PATHS)
+def test_model_given_in_a_key_dict_stays_that_model(path: str, team: Any) -> None:
+    member = Member(tenant_id=1, login="alice")
+
+    related = PATHS[path](Shift, {"tenant_id": 1, "member": member, "team": team})
+
+    assert repr(related.pk) == "(1, 'alice', 2)"
+    assert related.member == member
+    assert not related.member.__pk_only__
+
+
+def by_init(model: type[ormar.Model], children: list) -> None:
+    """Gives the children to a new parent."""
+    model(id=2, orders=children)
+
+
+def by_assignment(model: type[ormar.Model], children: list) -> None:
+    """Assigns the children to an existing parent."""
+    parent: Any = model(id=2)
+    parent.orders = children
+
+
+def by_update_from_dict(model: type[ormar.Model], children: list) -> None:
+    """Updates an existing parent with the children."""
+    model(id=2).update_from_dict({"orders": children})
+
+
+@pytest.mark.parametrize("give", [by_init, by_assignment, by_update_from_dict])
+@pytest.mark.parametrize("owner", [Hub, Board])
+@pytest.mark.parametrize(
+    "wrong, error",
+    [
+        pytest.param(("x", 1), pydantic.ValidationError, id="tuple"),
+        pytest.param({"tenant": "x", "number": 1}, pydantic.ValidationError, id="dict"),
+        pytest.param((1,), QueryDefinitionError, id="too_short"),
+        pytest.param("x", RelationshipInstanceError, id="single"),
+    ],
+)
+def test_refused_key_in_a_list_links_no_child(
+    give: Callable[[Any, list], None], owner: Any, wrong: Any, error: type[Exception]
+) -> None:
+    order = Order(tenant=1, number=2, hub=1)
+
+    with pytest.raises(error):
+        give(owner, [order, wrong])
+
+    assert order.hub is not None and order.hub.pk == 1
+    assert len(order.boards) == 0  # type: ignore[attr-defined]
+
+
+async def create_membership_rows() -> None:
+    """Saves a shift and a scan of the membership (1, "alice", 2)."""
+    await Member(tenant_id=1, login="alice").save()
+    await Team(id=2).save()
+    membership = await Membership(tenant_id=1, member=(1, "alice"), team=2).save()
+    await Badge(membership=membership).save()
+    shift = await Shift(id=1, target=(1, "alice", 2)).save()
+    await Scan(id=1, target=(1, "alice", 2)).save()
+    watch: Any = await Watch(id=1).save()
+    await watch.shifts.add(shift)
+    await watch.memberships.add(membership)
+
+
+LOADS: dict[str, Callable[[], Any]] = {
+    "all": lambda: Shift.objects.all(),
+    "get": lambda: Shift.objects.get(id=1),
+    "load": lambda: Shift(id=1).load(),
+    "fields": lambda: Shift.objects.fields(["id", "target"]).all(),
+    "nested_key": lambda: Scan.objects.all(),
+    "select_related": lambda: Scan.objects.select_related("target__membership").all(),
+    "prefetch_related": lambda: Scan.objects.prefetch_related(
+        "target__membership__member"
+    ).all(),
+    "reverse_select": lambda: Membership.objects.select_related("shifts").all(),
+    "reverse_prefetch": lambda: Membership.objects.prefetch_related("shifts").all(),
+    "many_to_many_select": lambda: Watch.objects.select_related(
+        ["shifts", "memberships"]
+    ).all(),
+    "many_to_many_prefetch": lambda: Watch.objects.prefetch_related(
+        ["shifts", "memberships__member"]
+    ).all(),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("load", LOADS)
+async def test_keys_from_the_database_are_not_converted(
+    load: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    converted = []
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await create_membership_rows()
+
+            def record(self: ForeignKeyField, value: Any) -> Any:
+                converted.append(value)
+                return value
+
+            monkeypatch.setattr(ForeignKeyField, "typed_key", record)
+            assert await LOADS[load]()
+            assert [shift async for shift in Shift.objects.iterate()]
+
+    # keys of one column go through too, they are returned as given
+    assert [key for key in converted if isinstance(key, tuple)] == []
+
+
+def test_key_read_from_the_database_keeps_a_value_of_another_type() -> None:
+    field: Any = Scan.ormar_config.model_fields["target"]
+
+    badge = field.construct_key_only_model(value=("x", "alice", 2))
+
+    assert badge.pk == ("x", "alice", 2)
+    assert badge.membership.member.pk == ("x", "alice")

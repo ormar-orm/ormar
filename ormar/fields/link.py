@@ -10,7 +10,7 @@ prefetch and relation proxies never derive the columns themselves.
 import operator
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, cast
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, cast
 
 from pydantic import BaseModel
 
@@ -240,72 +240,6 @@ def field_reader(name: str, field: "BaseField", column: str) -> ColumnReader:
         return value if single else tuple(value)[position]
 
     return read_relation
-
-
-def flat_field_from_columns(
-    model: type["Model"], field: str, values: dict[str, Any]
-) -> Any:
-    """
-    :param model: model the field belongs to
-    :type model: type[Model]
-    :param field: referenced field
-    :type field: str
-    :param values: values of the model's columns by column name
-    :type values: dict[str, Any]
-    :return: the field's value in flattened output: a relation's own
-        flattened value (see ``ForeignKeyField.flat_from_columns``), else the
-        value of its column
-    :rtype: Any
-    """
-    model_field = model.ormar_config.model_fields[field]
-    if not model_field.is_relation:
-        return values[model.get_column_alias(field_name=field)]
-    relation = cast("ForeignKeyField", model_field)
-    return relation.flat_from_columns(
-        values={
-            pair.target_column: values[pair.source_column]
-            for pair in relation.link.pairs
-        }
-    )
-
-
-def relation_keys(
-    model: type["Model"], fields: Iterable[str], values: dict[str, Any]
-) -> dict[str, Any]:
-    """
-    Reads the keys out of the related models of a model given as dicts.
-
-    Example::
-
-        # Shift: membership -> Membership, whose key is (tenant_id, login)
-        relation_keys(
-            model=Shift,
-            fields=("id", "membership"),
-            values={"id": 5, "membership": {"tenant_id": 1, "login": "alice"}},
-        )
-        # {"membership": (1, "alice")}
-
-    :param model: model the fields belong to
-    :type model: type[Model]
-    :param fields: names of the fields to read
-    :type fields: Iterable[str]
-    :param values: values of the model by field name
-    :type values: dict[str, Any]
-    :return: keys of the fields given as dicts by field name
-    :rtype: dict[str, Any]
-    """
-    model_fields = model.ormar_config.model_fields
-    return {
-        field: key_value(
-            parts=tuple(
-                cast("ForeignKeyField", model_fields[field])
-                .link.values_for(related=values[field])
-                .values()
-            )
-        )
-        for field in fields
-        if values[field].__class__ is dict
-    }
 
 
 @dataclass(frozen=True)
