@@ -4,7 +4,7 @@ import json as std_json
 import uuid
 from typing import Any, Callable, Optional
 
-import orjson as json
+import meteorjson as json
 import ormar_rust_utils
 import pydantic
 from pydantic_core import SchemaValidator, core_schema
@@ -31,9 +31,9 @@ encode_json = ormar_rust_utils.encode_json
 
 def serialize_json_column(value: Any) -> str:
     """
-    Serializes a value of a JSON column for the database with orjson.
+    Serializes a value of a JSON column for the database with meteorjson.
 
-    Values orjson cannot serialize (integers over 64 bits) fall back to the
+    Values meteorjson cannot serialize (integers over 64 bits) fall back to the
     standard library json module.
 
     :param value: value of the JSON column
@@ -49,9 +49,9 @@ def serialize_json_column(value: Any) -> str:
 
 def deserialize_json_column(value: str) -> Any:
     """
-    Deserializes JSON text of a database column with orjson.
+    Deserializes JSON text of a database column with meteorjson.
 
-    Text orjson rejects (``NaN``, lone surrogates) falls back to the standard
+    Text meteorjson rejects (``NaN``, lone surrogates) falls back to the standard
     library json module.
 
     :param value: JSON text read from the database

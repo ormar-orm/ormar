@@ -118,6 +118,12 @@
 
     `Post(tags=[1, 2])` (many to many), `Box(items=[1, 2])` (reverse foreign key), `PostTag(tag=1)` (through model), with `model_validate()`, `model_validate_json()`, dump and init, unpickling, `copy.deepcopy()` and FastAPI requests, ran the validators of the related model on the key-only models, so a validator that needs other fields raised `ValidationError`. A through model also refused a dict with only the key (`PostTag(tag={"id": 1})`). The keys are validated as keys now and the key-only models are built after validation. For the same reason `post.tags.add(tag)` and `post.tags.create(...)` on a many to many no longer raise `ValidationError` when the related model has a validator that needs fields other than the key.
 
+### 📦 Dependencies
+
+* **The JSON backend is now [meteorjson](https://github.com/trailofbits/meteorjson) instead of [orjson](https://github.com/ijl/orjson)**
+
+    JSON columns are serialized and deserialized with meteorjson, a maintained fork of orjson by Trail of Bits with the same API that fixes several vulnerabilities orjson has not. orjson's maintainer has not released a fix for `CVE-2026-120506` (a critical out-of-bounds write when serializing nested arrays, orjson 3.10.6–3.13.0), `CVE-2026-111186` (an out-of-bounds write in the serializer, 3.12.0–3.13.0), `CVE-2026-111182` (`loads()` can assign a value to the wrong key after a hash collision, 2.0.10–3.13.0) or `CVE-2026-111189` (`loads()` of a released memoryview, 3.5.0–3.13.0); every orjson release ormar allowed is affected by at least one of these. ormar will switch back to orjson once it ships a fixed release. ormar no longer installs orjson, so add it to your own dependencies if your code imports it.
+
 ## 0.31.0
 
 Highlights:
