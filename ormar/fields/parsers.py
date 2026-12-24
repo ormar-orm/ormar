@@ -26,7 +26,34 @@ def encode_decimal(value: decimal.Decimal, precision: Optional[int] = None) -> f
 
 encode_bytes = ormar_rust_utils.encode_bytes
 decode_bytes = ormar_rust_utils.decode_bytes
-encode_json = ormar_rust_utils.encode_json
+
+
+def encode_json(value: Any) -> str:
+    """
+    Serializes a value given to a JSON field to JSON text.
+
+    Dates and times are written in the ISO format. A string is taken as JSON
+    text, or kept as given when it is not one.
+
+    Example::
+
+        encode_json({"a": [1, 2]})  # '{"a":[1,2]}'
+        encode_json('{"a": 1}')  # '{"a":1}'
+        encode_json("abc")  # 'abc'
+        encode_json(datetime.date(2026, 12, 24))  # '2026-12-24'
+
+    :param value: value given to the JSON field
+    :type value: Any
+    :return: JSON text of the value
+    :rtype: str
+    """
+    if isinstance(value, (datetime.date, datetime.time)):
+        value = value.isoformat()
+    # ormar_rust_utils imports orjson for anything but a real string, so an object
+    # that only claims to be one through __class__ must not get there
+    if issubclass(type(value), str):
+        return ormar_rust_utils.encode_json(value)
+    return json.dumps(value).decode()
 
 
 def serialize_json_column(value: Any) -> str:
