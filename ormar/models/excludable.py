@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
@@ -202,6 +203,12 @@ class FlattenMap:
         return f"FlattenMap(data={self._data!r}, flatten_all={self._flatten_all!r})"
 
 
+# set while a model is pickled: model_dump() ignores the flatten_fields() of the
+# query a model was loaded by, so the pickle holds the related models. Not an
+# argument, as an overridden model_dump() may not take it
+keep_related_var: ContextVar[bool] = ContextVar("keep_related", default=False)
+
+
 def walk_flatten_vs_selector(
     flatten_map: dict,
     selector: Union[set, dict, None],
@@ -391,6 +398,39 @@ class ExcludableItems:
         :rtype: set[str]
         """
         return {"__".join(path_parts) for path_parts in self._included_relation_paths}
+
+    @classmethod
+    def from_flatten_paths(cls, flatten_paths: set[PathParts]) -> "ExcludableItems":
+        """
+        Builds items that only flatten the given relation paths, for an
+        unpickled model to be dumped flattened as the pickled one was. The
+        paths are not validated, as the query of the pickled model did it.
+
+        Example::
+
+            items = ExcludableItems.from_flatten_paths(flatten_paths={("author",)})
+            items.flatten_map()
+            # -> FlattenMap(data={"author": ...}, flatten_all=False)
+
+        :param flatten_paths: relation paths split into parts
+        :type flatten_paths: set[tuple[str, ...]]
+        :return: items flattening the paths
+        :rtype: ExcludableItems
+        """
+        items = cls()
+        items._flatten_paths = flatten_paths
+        return items
+
+    @property
+    def flatten_paths(self) -> set[PathParts]:
+        """
+        Returns the relation paths given to ``flatten_fields()``, split into
+        parts, e.g. ``{("book", "author")}`` for ``flatten_fields("book__author")``.
+
+        :return: relation paths rendered as primary keys
+        :rtype: set[tuple[str, ...]]
+        """
+        return self._flatten_paths
 
     def flatten_map(self) -> Optional[FlattenMap]:
         """

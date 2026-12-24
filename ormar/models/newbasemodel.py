@@ -37,9 +37,11 @@ from ormar.fields.foreign_key import ForeignKeyField
 from ormar.fields.key_only import is_placeholder
 from ormar.fields.parsers import decode_bytes, encode_json
 from ormar.models.excludable import (
+    ExcludableItems,
     FlattenMap,
     convert_all,
     filter_not_excluded_fields,
+    keep_related_var,
     normalize_to_dict,
     resolve_flatten_map,
     skip_ellipsis,
@@ -704,7 +706,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
     def __getstate__(self) -> dict[Any, Any]:
         state = super().__getstate__()
-        self_dict = self.model_dump()
+        # the related models are kept also when model_dump() flattens them
+        token = keep_related_var.set(True)
+        try:
+            self_dict = self.model_dump()
+        finally:
+            keep_related_var.reset(token)
         if self.__pk_only__:
             # a key-only model is pickled as it is dumped: with the relations
             # it dumps only, not its reverse relations or placeholders
@@ -714,13 +721,17 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 for name, value in state["__dict__"].items()
                 if name not in related_names or name in self_dict
             }
-        state["__dict__"].update(**self_dict)
+        # a new dict, as pydantic gives the live __dict__ of the model
+        state["__dict__"] = {**state["__dict__"], **self_dict}
         state["__ormar_persisted__"] = (self._orm_persisted, self._orm_persisted_key)
         state["__ormar_pk_only__"] = self.__pk_only__
         state["__ormar_unloaded__"] = self._unloaded_fields()
         nested = self._nested_load_states(dump=self_dict)
         if nested:
             state["__ormar_nested__"] = nested
+        excludable = self.__ormar_excludable__
+        if excludable is not None and excludable.flatten_paths:
+            state["__ormar_flatten__"] = excludable.flatten_paths
         return state
 
     def __setstate__(self, state: dict[Any, Any]) -> None:
@@ -739,8 +750,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         pk_only = state.pop("__ormar_pk_only__", False)
         unloaded = state.pop("__ormar_unloaded__", NO_FIELDS)
         nested = state.pop("__ormar_nested__", None)
+        flatten_paths = state.pop("__ormar_flatten__", None)
         super().__setstate__(state)
         self._initialize_internal_attributes()
+        if flatten_paths:
+            excludable = ExcludableItems.from_flatten_paths(flatten_paths=flatten_paths)
+            object.__setattr__(self, "__ormar_excludable__", excludable)
         object.__setattr__(self, "__pk_only__", pk_only)
         for name, value in relations.items():
             setattr(self, name, value)
@@ -818,6 +833,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             models = related if isinstance(related, list) else [related]
             # a dump holds one dict per related model, in the list's order
             dumps = value if isinstance(value, list) else [value]
+            if not isinstance(dumps[0], dict):
+                # keys, when an overridden model_dump() flattens the relation
+                continue
             relation_states = [
                 model._load_state(dump=model_dump)
                 for model, model_dump in zip(models, dumps)
@@ -849,15 +867,17 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         Example::
 
-            author = await Author.objects.select_related("books__reviews").get()
-            book = author.books[0]
-            # a review is dumped as {"id": 1, "text": "r"}, without its author
+            # Ann (id 1) wrote the book, Bob (id 2) wrote its reviews
+            ann = await Author.objects.select_related("books__reviews").get(id=1)
+            book = ann.books[0]
+            # a review is dumped as {"id": 5, "text": "r"}, without Bob
             states = {}
             book._add_left_out_keys(
                 states=states, field=reviews_field, models=book.reviews, dumps=dumps
             )
             states
-            # -> {("reviews", "author"): 1}, all the reviews have author 1
+            # -> {("reviews", "author"): 2}, Bob wrote all the reviews
+            # review.book is not added, the rebuild of book.reviews fills it
 
         :param states: load states of the related models, changed in place
         :type states: NestedLoadStates
@@ -953,9 +973,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         Example::
 
-            book._restore_left_out_keys(models=book.reviews, name="author", keys=[1])
+            book._restore_left_out_keys(models=book.reviews, name="author", keys=[2])
             book.reviews[0].author
-            # -> Author(id=1), key-only
+            # -> Author(id=2), key-only
 
         :param models: unpickled related models
         :type models: list
@@ -2266,7 +2286,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         """
         if flatten_fields is None and not flatten_all:
             excludable = getattr(self, "__ormar_excludable__", None)
-            return excludable.flatten_map() if excludable is not None else None
+            if excludable is None or keep_related_var.get():
+                return None
+            return excludable.flatten_map()
         return resolve_flatten_map(
             model_cls=cast(type["Model"], type(self)),
             flatten_fields=flatten_fields,
