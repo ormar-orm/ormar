@@ -9,7 +9,7 @@ from functools import lru_cache
 from random import choices
 from typing import TYPE_CHECKING, Any, cast
 
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, TypeAdapter, create_model
 from typing_extensions import TypedDict
 
 from ormar.fields.link import key_value
@@ -168,3 +168,23 @@ def key_dict_type(*, target: type["Model"], fields: tuple[str, ...]) -> Any:
         for field in fields
     }
     return cast(Any, TypedDict)(f"{target.__name__}Key", annotations)
+
+
+@lru_cache(maxsize=None)
+def type_adapter(python_type: Any) -> TypeAdapter:
+    """
+    Give the pydantic ``TypeAdapter`` of a python type, built once per type
+    and cached, as building one is slow.
+
+    Example::
+
+        adapter = type_adapter(python_type=int)  # TypeAdapter(int)
+        adapter.validate_python("1")  # 1
+        type_adapter(python_type=int) is adapter  # True
+
+    :param python_type: python type of values
+    :type python_type: Any
+    :return: pydantic adapter validating values of the type, built once
+    :rtype: TypeAdapter
+    """
+    return TypeAdapter(python_type)

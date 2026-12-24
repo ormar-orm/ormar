@@ -8,7 +8,6 @@ primary key field name, so the same code serves single-column keys and
 """
 
 import abc
-import functools
 import operator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, cast
@@ -18,9 +17,11 @@ import sqlalchemy
 from pydantic import BaseModel
 
 from ormar.exceptions import QueryDefinitionError
+from ormar.fields.key_only import type_adapter
 from ormar.fields.link import (
     NOT_SCALAR,
     ColumnReader,
+    column_python_type,
     column_value,
     field_reader,
     key_value,
@@ -30,59 +31,6 @@ from ormar.queryset.templates.slots import PK_SLOT
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.fields import ForeignKeyField
     from ormar.models import Model, NewBaseModel
-
-
-def column_python_type(model: type["Model"], column: str) -> Any:
-    """
-    The python type of the field storing a column of a model; a column a
-    foreign key stores takes the type of the column it references, followed
-    through as many foreign keys as needed. Used to compare values given for
-    one column by several key fields.
-
-    Example::
-
-        # Membership: tenant_id int, member -> Member(tenant_id int, login str)
-        # stored in tenant_id and member_login
-        column_python_type(model=Membership, column="tenant_id")  # int
-        column_python_type(model=Membership, column="member_login")  # str
-        column_python_type(model=Shift, column="membership_member_login")
-        # str, through Shift.membership and Membership.member
-
-    :param model: model the column belongs to
-    :type model: type[Model]
-    :param column: database column of the model
-    :type column: str
-    :return: python type of the column's values
-    :rtype: Any
-    """
-    model_fields = model.ormar_config.model_fields
-    names = model.get_field_names_of_column(column=column)
-    for name in names:
-        if not model_fields[name].is_relation:
-            return model_fields[name].__type__
-    link = cast("ForeignKeyField", model_fields[names[0]]).link
-    pair = next(pair for pair in link.pairs if pair.source_column == column)
-    return column_python_type(model=link.target, column=pair.target_column)
-
-
-@functools.lru_cache(maxsize=None)
-def type_adapter(python_type: Any) -> pydantic.TypeAdapter:
-    """
-    Give the pydantic ``TypeAdapter`` of a python type, built once per type
-    and cached, as building one is slow.
-
-    Example::
-
-        adapter = type_adapter(python_type=int)  # TypeAdapter(int)
-        adapter.validate_python("1")  # 1
-        type_adapter(python_type=int) is adapter  # True
-
-    :param python_type: python type of values
-    :type python_type: Any
-    :return: pydantic adapter validating values of the type, built once
-    :rtype: pydantic.TypeAdapter
-    """
-    return pydantic.TypeAdapter(python_type)
 
 
 @dataclass(frozen=True)

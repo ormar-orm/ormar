@@ -722,6 +722,30 @@ class RelationProxy(Generic[T], list[T]):
         listed = referent(value=list.__getitem__(self, position))
         return (model if listed is None else cast("T", listed)), True
 
+    def _key_of_dict(self, item: dict) -> Any:
+        """
+        Reads the key of a child given as a dict, converted to the types of the
+        key fields as for a child given to ``add()``.
+
+        Example::
+
+            # album.tracks lists Track models, whose key is id
+            album.tracks._key_of_dict(item={"id": "4", "title": "x"})  # 4
+            album.tracks._key_of_dict(item={"title": "x"})  # None
+
+        :param item: values of the child, other fields than the key are ignored
+        :type item: dict
+        :raises ValidationError: if a value does not fit the type of its field
+        :raises QueryDefinitionError: if the values don't match the key's columns
+        :return: key of the child, ``None`` when the dict lacks a part of it
+        :rtype: Any
+        """
+        child_key = self._to.ormar_config.pk
+        key = child_key.lookup(kwargs=item)
+        if key is None:
+            return None
+        return child_key.value_from(data=self._owner_field().typed_key_dict(value=key))
+
     def _owner_field(self) -> "ForeignKeyField":
         """
         Returns the field on the owner's side of the relation, the one this
@@ -1441,13 +1465,14 @@ class RelationProxy(Generic[T], list[T]):
             required foreign key set to None, before anything changes
         :raises RelationshipInstanceError: for a model of another class or a key
             of another type, before anything changes
+        :raises ValidationError: if a part of a composite key does not fit the type
+            of its field
         :raises QueryDefinitionError: for a composite key dict giving its columns
             conflicting values or too few values, before anything changes
         """
         if isinstance(item, dict):
             # only the key of the dict names the child to remove
-            self._owner_field().check_key_dict(value=item)
-            item = self._to.ormar_config.pk.value_from(data=item)
+            item = self._key_of_dict(item=item)
         item, by_key = self._related_model(item=item)
         self._verify_writable(item=item)
         removed_by_hand = item not in self
@@ -2081,6 +2106,8 @@ class RelationProxy(Generic[T], list[T]):
         :type item: Union[Model, dict[str, Any], Any]
         :raises RelationshipInstanceError: for a model of another class or a key
             of another type, before anything changes
+        :raises ValidationError: if a part of a composite key does not fit the type
+            of its field
         :raises QueryDefinitionError: for a composite key dict giving its columns
             conflicting values or too few values, before anything changes
         """
