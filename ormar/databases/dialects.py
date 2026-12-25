@@ -455,6 +455,24 @@ class DialectRules:
         """
         return "max" if descending else "min"
 
+    def comparable_column(self, *, column: Any) -> Any:
+        """
+        Return a selected column the database can compare for equality, for
+        ``DISTINCT`` and ``GROUP BY``. Most databases compare every column
+        type, so the base rules return the column unchanged.
+
+        Example::
+
+            column = Author.ormar_config.table.c.extra.label("extra")
+            rules.comparable_column(column=column) is column  # -> True
+
+        :param column: labelled column of a select
+        :type column: Any
+        :return: the column itself
+        :rtype: Any
+        """
+        return column
+
     def nulls_order(
         self, *, full_column: str, ordered: str, nulls_ordering: str
     ) -> str:
@@ -528,6 +546,35 @@ class PostgresRules(DialectRules):
         if field_type is bool:
             return "bool_or"
         return super().ordering_aggregate(field_type=field_type, descending=descending)
+
+    def comparable_column(self, *, column: Any) -> Any:
+        """
+        Return a column PostgreSQL can compare for equality. ``json`` values
+        have no equality operator, so a ``JSON`` column is compared as
+        ``jsonb`` under the same label; other columns are returned unchanged.
+
+        Example::
+
+            rules = PostgresRules(backend_name="postgresql")
+            rules.comparable_column(
+                column=Author.ormar_config.table.c.extra.label("extra")
+            )
+            # -> CAST(authors.extra AS JSONB) AS extra
+            name = Author.ormar_config.table.c.name.label("name")
+            rules.comparable_column(column=name) is name  # -> True
+
+        :param column: labelled column of a select
+        :type column: Any
+        :return: the column, cast to ``jsonb`` if it is ``json``
+        :rtype: Any
+        """
+        if not isinstance(column.type, sqlalchemy.JSON) or isinstance(
+            column.type, postgresql.JSONB
+        ):
+            return column
+        return sqlalchemy.cast(expression=column.element, type_=postgresql.JSONB).label(
+            name=column.key
+        )
 
 
 class MysqlRules(DialectRules):
