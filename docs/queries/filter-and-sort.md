@@ -72,8 +72,11 @@ A trailing operator name is always the operator, filter a field named like one
        * can be written as`album__name__ne='Malibu'`
        * rows with `NULL` in the column never match, include them with
          `ormar.or_(x__ne=v, x__isnull=True)`
-*  **iexact** - exact match sql `column = <VALUE>` (case insensitive)
+*  **iexact** - exact match ignoring case, sql `lower(column) = lower(<VALUE>)`
       * can be written as`album__name__iexact='malibu'`
+      * `%` and `_` match themselves, and an index on `lower(column)` can serve it
+      * on MySQL it follows the column's collation, e.g. `STRASSE` matches `straße`
+      * `None` reads `column IS NULL`
 *  **contains** - sql `column LIKE '%<VALUE>%'`
        * can be written as`album__name__contains='Mal'`
 *  **icontains** - sql `column LIKE '%<VALUE>%'` (case insensitive)
@@ -99,6 +102,24 @@ A trailing operator name is always the operator, filter a field named like one
 *  **iendswith** - sql `column LIKE '%<VALUE>'` (case insensitive)
        * can be written as`album__name__iendswith='IBU'` 
     
+A value is compared the way the field stores it. A model given for a relation is
+replaced by the key the relation stores, also in `in` lists and in `When()`
+conditions. An enum field takes a member, its name or its value:
+
+```python
+# sql: tracks.album IN (1, 2)
+await Track.objects.filter(album__in=[malibu, barclay]).all()
+
+class Genre(enum.IntEnum):
+    ROCK = 1
+    JAZZ = 2
+
+# all three bind Genre.ROCK, stored as the enum column stores it
+await Album.objects.filter(genre=Genre.ROCK).all()
+await Album.objects.filter(genre=1).all()
+await Album.objects.filter(genre__in=["ROCK", 2]).all()
+```
+
 Some samples:
 
 ```python
@@ -123,7 +144,7 @@ Product.objects.filter(
       * can be written as `Track.album.name != 'Malibu'`
       * rows with `NULL` in the column never match, include them with
         `ormar.or_(Track.album.name != 'Malibu', Track.album.name.isnull(True))`
-*  **iexact** - exact match sql `column = <VALUE>` (case insensitive)
+*  **iexact** - exact match ignoring case, sql `lower(column) = lower(<VALUE>)`
       * can be written as `Track.album.name.iexact('malibu')`
 *  **contains** - sql `column LIKE '%<VALUE>%'`
        * can be written as `Track.album.name % 'Mal')`

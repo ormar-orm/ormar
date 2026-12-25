@@ -497,10 +497,21 @@ def get_relationship_alias_model_and_str(
     replaced with the many to many relation they belong to if it was omitted, so
     that the relation string joins the through model.
 
+    Example::
+
+        # Book.author -> Author, Author.country -> Country
+        get_relationship_alias_model_and_str(
+            source_model=Book, related_parts=["author", "country"]
+        )
+        # -> (alias_for("author__country"), Country, "author__country", False)
+        get_relationship_alias_model_and_str(source_model=Book, related_parts=[])
+        # -> ("", Book, "", False)
+
     :param related_parts: list of related names extracted from string
     :type related_parts: Union[list, list[str]]
     :param source_model: model from which relation starts
     :type source_model: type[Model]
+    :raises QueryDefinitionError: if a part of the path is no relation
     :return: table prefix, target model, relation string and is through flag
     :rtype: tuple[str, type["Model"], str, bool]
     """
@@ -509,7 +520,13 @@ def get_relationship_alias_model_and_str(
     previous_models = [target_model]
     table_path_parts: list[str] = []
     for relation in related_parts[:]:
-        related_field = target_model.ormar_config.model_fields[relation]
+        related_field = target_model.ormar_config.model_fields.get(relation)
+        if related_field is None or not related_field.is_relation:
+            kind = "no field" if related_field is None else "a field, not a relation,"
+            raise QueryDefinitionError(
+                f"'{relation}' is {kind} of {target_model.get_name(lower=False)}, "
+                f"so the path '{'__'.join(related_parts)}' cannot go through it"
+            )
         if related_field.is_through:
             is_through = True
             implicit_relation = resolve_implicit_through_relation(

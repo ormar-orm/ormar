@@ -1,5 +1,9 @@
+import enum
+import functools
 import itertools
-from typing import TYPE_CHECKING, Any, Optional, cast
+import weakref
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, cast
 
 import sqlalchemy
 from sqlalchemy import TextClause
@@ -18,6 +22,7 @@ from ormar.queryset.actions.select_action import (
 from ormar.queryset.expressions import (
     Combined,
     Expression,
+    F,
     Func,
     Function,
     condition_params,
@@ -33,12 +38,13 @@ from ormar.queryset.expressions import (
 
 if TYPE_CHECKING:  # pragma: nocover
     from ormar import ForeignKeyField, Model
+    from ormar.fields import BaseField
     from ormar.queryset.templates import SlotBinder
 
 FILTER_OPERATORS = {
     "exact": "__eq__",
     "ne": "__ne__",
-    "iexact": "ilike",
+    "iexact": "__eq__",
     "contains": "like",
     "icontains": "ilike",
     "startswith": "like",
@@ -114,6 +120,165 @@ LIKE_OPERATORS = (
     "endswith",
     "iendswith",
 )
+# operators whose value is a list, each item converted like a single value
+LIST_OPERATORS = ("in",)
+# operators whose value is no value of the field: patterns and flags
+PATTERN_OPERATORS = (*LIKE_OPERATORS, "isnull")
+
+
+def filter_value_of(field: Optional["BaseField"], value: Any) -> Any:
+    """
+    Convert a value a filter compares a field with into the value the
+    field's column stores. It is the one conversion of every filter value
+    (each item of an ``in`` list too, also in ``When`` conditions), so a
+    model, a ``to_field`` key and an enum name all bind the stored value.
+
+    Example::
+
+        # Book.author -> Author, Author.country -> Country(to_field="iso"),
+        # Book.kind = ormar.Enum(enum_class=Kind), Kind.ONE = 1
+        fields = Book.ormar_config.model_fields
+        filter_value_of(field=fields["author"], value=Author(id=1, name="Ann"))  # -> 1
+        filter_value_of(
+            field=Author.ormar_config.model_fields["country"],
+            value=Country(id=5, iso="PL"),
+        )  # -> "PL"
+        filter_value_of(field=fields["kind"], value=1)  # -> Kind.ONE
+        filter_value_of(field=fields["kind"], value="ONE")  # -> Kind.ONE
+        filter_value_of(field=fields["kind"], value=3)  # -> 3 (no member)
+
+    See ``value_converter``.
+
+    :param field: filtered field, None when the path names no field
+    :type field: Optional[BaseField]
+    :param value: compared value
+    :type value: Any
+    :return: value to bind
+    :rtype: Any
+    """
+    return value_converter(field=field)(value)
+
+
+def value_converter(field: Optional["BaseField"]) -> Callable[[Any], Any]:
+    """
+    Pick the conversion of the values compared with a field, once per field:
+    a foreign key replaces an ormar model by the value it stores for it, an
+    enum field a member's stored form, name or value by the member (a raw
+    int was bound as an integer, which PostgreSQL does not compare with a
+    text enum), and any other field a model by its primary key.
+
+    Example::
+
+        fields = Book.ormar_config.model_fields
+        value_converter(field=fields["title"])  # -> model_key
+        value_converter(field=fields["author"])
+        # -> partial(related_key, relation=fields["author"])
+        value_converter(field=fields["kind"])(1)  # -> Kind.ONE
+
+    :param field: filtered field, None when the path names no field
+    :type field: Optional[BaseField]
+    :return: conversion of one value
+    :rtype: Callable[[Any], Any]
+    """
+    if (
+        field is not None
+        and field.is_relation
+        and not field.virtual
+        and not field.is_multi
+    ):
+        return functools.partial(related_key, relation=cast("ForeignKeyField", field))
+    column_type = getattr(field, "column_type", None)
+    enum_class = getattr(column_type, "enum_class", None)
+    if enum_class is None:
+        return model_key
+    return functools.partial(
+        enum_member,
+        enum_class=enum_class,
+        stored=getattr(column_type, "_object_lookup", {}),
+    )
+
+
+def model_key(value: Any) -> Any:
+    """
+    Replace an ormar model by its primary key and keep any other value. It
+    converts values compared with a field that is no foreign key and no enum.
+
+    Example::
+
+        model_key(value=Author(id=1, name="Ann"))  # -> 1
+        model_key(value="Ann")  # -> "Ann"
+
+    :param value: compared value
+    :type value: Any
+    :return: the primary key of an ormar model, other values as given
+    :rtype: Any
+    """
+    return value.pk if isinstance(value, ormar.Model) else value
+
+
+def related_key(value: Any, relation: "ForeignKeyField") -> Any:
+    """
+    Replace an ormar model by the value a foreign key stores for it (its
+    ``to_field`` column, the primary key by default) and keep any other
+    value. It converts values compared with a foreign key.
+
+    Example::
+
+        # Author.country = ormar.ForeignKey(Country, to_field="iso")
+        country = Author.ormar_config.model_fields["country"]
+        related_key(value=Country(id=5, iso="PL"), relation=country)  # -> "PL"
+        related_key(value="DE", relation=country)  # -> "DE"
+
+    :param value: compared value
+    :type value: Any
+    :param relation: filtered foreign key
+    :type relation: ForeignKeyField
+    :return: the value the foreign key stores for an ormar model, other
+        values as given
+    :rtype: Any
+    """
+    if isinstance(value, ormar.Model):
+        return relation.target_value_of(related=value)
+    return value
+
+
+def enum_member(
+    value: Any, enum_class: type[enum.Enum], stored: Mapping[Any, Any]
+) -> Any:
+    """
+    Turn a raw value of an enum field into the member, trying the form the
+    column stores first (with ``store_values=True`` a stored value may equal
+    another member's name), then the member name, then the member value. A
+    value no member has is returned as given, so the database reports it.
+
+    Example::
+
+        # class Kind(enum.Enum): ONE = 1; TWO = 2
+        enum_member(value="ONE", enum_class=Kind, stored={})  # -> Kind.ONE
+        enum_member(value=1, enum_class=Kind, stored={})  # -> Kind.ONE
+        enum_member(value=7, enum_class=Kind, stored={})  # -> 7
+
+    :param value: compared value
+    :type value: Any
+    :param enum_class: enum of the field
+    :type enum_class: type[enum.Enum]
+    :param stored: members by the string the column stores for them
+    :type stored: Mapping[Any, Any]
+    :return: the member, values no member has as given
+    :rtype: Any
+    """
+    if value is None or isinstance(value, enum_class):
+        return value
+    if isinstance(value, str):
+        member = stored.get(value)
+        if member is not None:
+            return member
+        if value in enum_class.__members__:
+            return enum_class[value]
+    try:
+        return enum_class(value)
+    except ValueError:
+        return value
 
 
 def has_like_wildcards(value: Any) -> bool:
@@ -197,11 +362,7 @@ def escape_like_clause(value: Any) -> Any:
     :return: SQL text expression matching the value in ``LIKE``
     :rtype: Any
     """
-    # Enum subclasses String, but native enums (PostgreSQL) have no replace()
-    if not isinstance(value.type, sqlalchemy.String) or isinstance(
-        value.type, sqlalchemy.Enum
-    ):
-        value = sqlalchemy.cast(expression=value, type_=sqlalchemy.String())
+    value = text_clause(value=value)
     for character in (EXPRESSION_ESCAPE, *ESCAPE_CHARACTERS):
         value = sqlalchemy.func.replace(
             value,
@@ -212,12 +373,50 @@ def escape_like_clause(value: Any) -> Any:
     return value
 
 
+def text_clause(value: Any) -> Any:
+    """
+    Cast an SQL expression to text unless it already is text, so ``LIKE``,
+    ``replace()`` and ``lower()`` can take it. Enums are cast too: a native
+    PostgreSQL enum has no ``replace()`` or ``lower()``.
+
+    Example::
+
+        columns = Book.ormar_config.table.columns
+        text_clause(value=columns.title)  # -> books.title
+        text_clause(value=columns.score)  # -> CAST(books.score AS VARCHAR)
+        text_clause(value=columns.kind)  # -> CAST(books.kind AS VARCHAR)
+
+    :param value: SQL expression
+    :type value: Any
+    :return: the expression, cast to text if it is not text or is an enum
+    :rtype: Any
+    """
+    # Enum subclasses String, but native enums (PostgreSQL) have no replace()
+    # or lower()
+    if not isinstance(value.type, sqlalchemy.String) or isinstance(
+        value.type, sqlalchemy.Enum
+    ):
+        return sqlalchemy.cast(expression=value, type_=sqlalchemy.String())
+    return value
+
+
 def like_value_clause(value: Any, operator: str) -> Any:
     """
-    Turn an SQL expression's value into the right side of a filter: for
-    ``iexact`` and the ``LIKE`` lookups escaped (see ``escape_like_clause``),
-    the lookups also wrapped in ``%`` (see ``like_pattern``); for the other
-    operators the value itself.
+    Turn an SQL expression's value into the right side of a filter: for the
+    ``LIKE`` lookups escaped (see ``escape_like_clause``) and wrapped in ``%``
+    (see ``like_pattern``), for ``iexact`` cast to text (see ``text_clause``);
+    for the other operators the value itself.
+
+    Example::
+
+        columns = Book.ormar_config.table.columns
+        like_value_clause(value=columns.title, operator="exact")
+        # -> books.title
+        like_value_clause(value=columns.score, operator="iexact")
+        # -> CAST(books.score AS VARCHAR)
+        like_value_clause(value=columns.title, operator="startswith")
+        # -> replace(replace(replace(books.title, '!', '!!'), '%', '!%'),
+        #            '_', '!_') || '%'
 
     :param value: SQL expression
     :type value: Any
@@ -226,11 +425,11 @@ def like_value_clause(value: Any, operator: str) -> Any:
     :return: right side of the condition
     :rtype: Any
     """
-    if operator != "iexact" and operator not in LIKE_OPERATORS:
+    if operator == "iexact":
+        return text_clause(value=value)
+    if operator not in LIKE_OPERATORS:
         return value
     value = escape_like_clause(value=value)
-    if operator == "iexact":
-        return value
     return like_pattern(value=value, operator=operator)
 
 
@@ -286,10 +485,35 @@ def comparison_clause(
     """
     if operator == "isnull":
         return left.is_(None) if value else left.isnot(None)
+    if operator == "iexact":
+        if value is None:
+            return left.is_(None)
+        return lower_clause(value=text_clause(value=left)) == lower_clause(
+            value=text_clause(value=value)
+        )
     clause = getattr(left, FILTER_OPERATORS[operator])(value)
     if escape is not None:
         clause.modifiers["escape"] = escape
     return clause
+
+
+def lower_clause(value: Any) -> Any:
+    """
+    Wrap a text expression in SQL ``lower()``. ``iexact`` lowers both sides,
+    ``lower(column) = lower(:value)``, so it can use an index on
+    ``lower(column)``.
+
+    Example::
+
+        lower_clause(value=Book.ormar_config.table.columns.title)
+        # -> lower(books.title)
+
+    :param value: SQL expression or bind parameter of text
+    :type value: Any
+    :return: SQL ``lower()`` of the value
+    :rtype: Any
+    """
+    return sqlalchemy.func.lower(value, type_=sqlalchemy.String())
 
 
 def split_filter_key(key: str) -> tuple[str, list[str]]:
@@ -347,6 +571,25 @@ class FilterAction(QueryAction):
         """
         super().__init__(query_str=filter_str, model_cls=model_cls)
         self.expression_columns: dict[str, SelectAction] = {}
+        self._bound_value: Any = None
+        self._bound_ready = False
+        if (
+            self.field_name
+            and self.filtered_field() is None
+            and self.field_name not in self.table.columns
+        ):
+            raise QueryDefinitionError(
+                f"'{self.field_name}' is no field of "
+                f"{self.target_model.get_name(lower=False)}, named by the filter "
+                f"'{filter_str}'"
+            )
+        if self.operator in LIST_OPERATORS and not isinstance(value, Expression):
+            if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+                raise QueryDefinitionError(
+                    f"{filter_str} takes a list of values, got {value!r}"
+                )
+            # read once: a generator would be empty on the next read
+            value = list(value)
         if isinstance(value, Expression):
             if self.operator not in EXPRESSION_VALUE_OPERATORS:
                 raise QueryDefinitionError(
@@ -406,27 +649,32 @@ class FilterAction(QueryAction):
 
     def _escape_characters_in_clause(self) -> None:
         """
-        Escapes the special characters ["%", "_"] if needed.
-        Adds `%` for `like` queries.
-
-        ``iexact`` is compiled to ``ilike`` too, so its value is escaped the
-        same way, but it is not wrapped in ``%``::
-
-            filter(name__iexact="a_c")  # matches "A_C", not "abc"
+        Prepare the value of a ``LIKE`` lookup when the action is created:
+        escape the wildcards ``%`` and ``_`` with a backslash and wrap the
+        text in ``%``. Other operators keep their value.
 
         An expression value is escaped and wrapped in ``%`` in SQL when the
         clause is built (see ``like_value_clause``), always with
         ``ESCAPE '!'``.
 
+        Example::
+
+            FilterAction(filter_str="title__icontains", value="50%_off", ...)
+            # filter_value -> "%50\\%\\_off%", has_escaped_character -> True
+            FilterAction(filter_str="title__startswith", value="ab", ...)
+            # filter_value -> "ab%", has_escaped_character -> False
+            FilterAction(filter_str="title", value="a%", ...)
+            # filter_value -> "a%" (no LIKE lookup, nothing changes)
+
         :raises QueryDefinitionError: if contains or icontains is used with
-        ormar model instance
+            ormar model instance
+        :return: None, sets ``filter_value`` and ``has_escaped_character``
+        :rtype: None
         """
         self.has_escaped_character = False
-        if self.operator != "iexact" and self.operator not in LIKE_OPERATORS:
+        if self.operator not in LIKE_OPERATORS:
             return
-        if self.operator in LIKE_OPERATORS and isinstance(
-            self.filter_value, ormar.Model
-        ):
+        if isinstance(self.filter_value, ormar.Model):
             raise QueryDefinitionError(
                 "You cannot use contains and icontains with instance of the Model"
             )
@@ -436,10 +684,9 @@ class FilterAction(QueryAction):
         self.has_escaped_character = has_like_wildcards(value=self.filter_value)
         if self.has_escaped_character:
             self.filter_value = escape_like(value=self.filter_value)
-        if self.operator in LIKE_OPERATORS:
-            self.filter_value = like_pattern(
-                value=self.filter_value, operator=self.operator
-            )
+        self.filter_value = like_pattern(
+            value=self.filter_value, operator=self.operator
+        )
 
     def escape_character(self) -> Optional[str]:
         """
@@ -456,28 +703,61 @@ class FilterAction(QueryAction):
 
     def bound_value(self) -> Any:
         """
-        Return the value bound to the query: an ormar Model is replaced by its
-        value it is referenced by (its primary key or the foreign key's
-        ``to_field``), so ``filter(author=author)`` binds ``author.pk``.
+        Return the value bound to the query, converted like a value written
+        to the filtered field (see ``filter_value_of``), each item of an
+        ``in`` list on its own. ``LIKE`` patterns, ``isnull`` flags and
+        expressions are returned as they are.
 
-        ``filter_value`` itself is left untouched, so the action can be read
-        again on every call to collect the value for a cached template.
+        Example::
+
+            # ann = Author(id=1), bob = Author(id=2), Kind.ONE = 1
+            Book.objects.filter(author=ann)  # binds 1
+            Book.objects.filter(author__in=[ann, bob])  # binds [1, 2]
+            Book.objects.filter(kind=1)  # binds Kind.ONE
+            Book.objects.filter(kind__in=[1, "TWO"])  # binds [Kind.ONE, Kind.TWO]
+            Book.objects.filter(title__contains="ab")  # binds "%ab%"
+
+        Computed once per action: the value is read by every call collecting
+        the values of a cached template, and a list is converted once.
 
         :return: value to bind
         :rtype: Any
         """
-        if isinstance(self.filter_value, ormar.Model):
-            field = self.target_model.ormar_config.model_fields.get(self.field_name)
-            if (
-                field is not None
-                and field.is_relation
-                and not field.virtual
-                and not field.is_multi
-            ):
-                relation_field = cast("ForeignKeyField", field)
-                return relation_field.target_value_of(related=self.filter_value)
-            return self.filter_value.pk
-        return self.filter_value
+        if self._bound_ready:
+            return self._bound_value
+        value = self.filter_value
+        if self.operator not in PATTERN_OPERATORS and not isinstance(value, Expression):
+            convert = value_converter(field=self.filtered_field())
+            if self.operator not in LIST_OPERATORS:
+                value = convert(value)
+            elif convert is model_key:
+                # the most common list, values of a plain field, is only
+                # scanned for models by the types of its items, in C
+                # (models in relation lists are weak proxies, ``ProxyType``)
+                if any(
+                    kind in weakref.ProxyTypes or issubclass(kind, ormar.Model)
+                    for kind in set(map(type, value))
+                ):
+                    value = [model_key(item) for item in value]
+            else:
+                value = [convert(item) for item in value]
+        self._bound_value, self._bound_ready = value, True
+        return value
+
+    def filtered_field(self) -> Optional["BaseField"]:
+        """
+        Return the field the filter compares, so ``bound_value`` converts the
+        value for it. None when the name is a table column with no field.
+
+        Example::
+
+            FilterAction(filter_str="author__name", value="Ann", model_cls=Book)
+            # .filtered_field() -> Author.ormar_config.model_fields["name"]
+
+        :return: the filtered field, whose column the value is compared with
+        :rtype: Optional[BaseField]
+        """
+        return self.target_model.ormar_config.model_fields.get(self.field_name)
 
     def binds_slot(self) -> bool:
         """
@@ -558,8 +838,17 @@ class FilterAction(QueryAction):
                 reference_type=self.aliased_column.type,
             )
             filter_value = like_value_clause(value=filter_value, operator=self.operator)
-        elif binder is not None and self.binds_slot():
-            filter_value = binder.bind(action=self, value=value)
+        elif self.binds_slot():
+            filter_value = (
+                binder.bind(action=self, value=value)
+                if binder is not None
+                else comparison_bind(
+                    key=None,
+                    value=value,
+                    operator=self.operator,
+                    compared_type=self.column.type,
+                )
+            )
         return comparison_clause(
             left=self.aliased_column,
             operator=self.operator,
@@ -626,6 +915,29 @@ class ExpressionFilterAction(FilterAction):
 
     def _determine_filter_target_table(self) -> None:
         """The action has no own relation path, its fields resolve their own."""
+
+    def filtered_field(self) -> Optional["BaseField"]:
+        """
+        Return the field a bare ``F("path")`` reads, so the value is converted
+        like in a filter on that field; other expressions compare the value as
+        given.
+
+        Example::
+
+            Book.objects.filter(F("kind") == 1)
+            # -> Book.ormar_config.model_fields["kind"], binds Kind.ONE
+            Book.objects.filter(F("author__name") == "Ann")
+            # -> Author.ormar_config.model_fields["name"]
+            Book.objects.filter(Func("lower", F("title")) == "ann")  # -> None
+
+        :return: the field a bare ``F("path")`` reads, None for other
+            expressions
+        :rtype: Optional[BaseField]
+        """
+        if not isinstance(self.lhs, F):
+            return None
+        column = self.lhs_columns[self.lhs._path]
+        return column.target_model.ormar_config.model_fields[column.field_name]
 
     def path_actions(self) -> list[QueryAction]:
         """
