@@ -26,7 +26,7 @@ CODE = uuid.UUID("12345678-1234-5678-1234-567812345678")
 DAY = datetime.date(2024, 1, 2)
 
 
-class Color(enum.Enum):
+class LineColor(enum.Enum):
     red = "r"
     blue = "b"
 
@@ -65,7 +65,7 @@ class Typed(ormar.Model):
     code: uuid.UUID = ormar.UUID(primary_key=True)
     text_code: uuid.UUID = ormar.UUID(primary_key=True, uuid_format="string")
     name: str = ormar.String(max_length=10, primary_key=True)
-    color: Color = ormar.Enum(enum_class=Color, primary_key=True)
+    color: LineColor = ormar.Enum(enum_class=LineColor, primary_key=True)
     day: datetime.date = ormar.Date(primary_key=True)
 
 
@@ -245,17 +245,17 @@ KEYS = {
             "color": "r",
             "day": "2024-01-02",
         },
-        (CODE, CODE, "a", Color.red, DAY),
+        (CODE, CODE, "a", LineColor.red, DAY),
     ),
     "types_tuple": (
         TypedLine,
         (str(CODE), CODE.hex, "a", "r", "2024-01-02"),
-        (CODE, CODE, "a", Color.red, DAY),
+        (CODE, CODE, "a", LineColor.red, DAY),
     ),
     "types_as_given": (
         TypedLine,
-        (CODE, CODE, "a", Color.red, DAY),
-        (CODE, CODE, "a", Color.red, DAY),
+        (CODE, CODE, "a", LineColor.red, DAY),
+        (CODE, CODE, "a", LineColor.red, DAY),
     ),
     "foreign_key_dict": (
         Shift,
@@ -348,7 +348,7 @@ WRONG_KEYS = {
     "dict": (Line, {"tenant": "x", "number": 2}),
     "tuple": (Line, ("x", 2)),
     "float": (Line, (1.5, 2)),
-    "int_for_string": (TypedLine, (CODE, CODE, 5, Color.red, DAY)),
+    "int_for_string": (TypedLine, (CODE, CODE, 5, LineColor.red, DAY)),
     "enum_name": (TypedLine, (CODE, CODE, "a", "red", DAY)),
     "foreign_key_dict": (
         Shift,
@@ -452,7 +452,7 @@ SAVED_KEYS = {
     "types": (
         TypedLine,
         (str(CODE), str(CODE), "a", "r", "2024-01-02"),
-        (CODE, CODE, "a", Color.red, DAY),
+        (CODE, CODE, "a", LineColor.red, DAY),
     ),
     "foreign_key": (Shift, ("1", "alice", "2"), (1, "alice", 2)),
 }
@@ -466,7 +466,7 @@ async def test_converted_key_is_saved(case: str) -> None:
         async with base_ormar_config.database.transaction(force_rollback=True):
             await Order(tenant=1, number=2).save()
             await Typed(
-                code=CODE, text_code=CODE, name="a", color=Color.red, day=DAY
+                code=CODE, text_code=CODE, name="a", color=LineColor.red, day=DAY
             ).save()
             await Member(tenant_id=1, login="alice").save()
             await Team(id=2).save()
