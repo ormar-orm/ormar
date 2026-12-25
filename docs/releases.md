@@ -1,5 +1,11 @@
 # Release notes
 
+## 0.34.0
+
+### 💬 Other
+
+* [Transactions](transactions.md) describe why tasks sharing a transaction cannot run statements while an `iterate()` streams through SQLAlchemy on `asyncpg` (`InterfaceError: another operation is in progress`): SQLAlchemy fetches the rows of a stream without the connection's lock, also its first row while the statement starts, so ormar cannot serialise them without a lock of its own on every statement. Streams go through SQLAlchemy with `native_execution=False`, and with native execution for statements ormar cannot run natively (raw `text()` without result columns, plain SQL strings, duplicate result labels).
+
 ## 0.32.0
 
 ### ✨ Breaking changes
