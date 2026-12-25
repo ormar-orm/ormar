@@ -2,6 +2,8 @@
 Gathers all exceptions thrown by ormar.
 """
 
+from sqlalchemy import exc
+
 
 class AsyncOrmException(Exception):
     """
@@ -97,6 +99,31 @@ class IterateInterruptedError(AsyncOrmException):
     """
 
     pass
+
+
+class TransactionInterruptedError(AsyncOrmException, exc.PendingRollbackError):
+    """
+    Raised by a statement or the commit of a transaction after one of its
+    statements was interrupted (cancelled, e.g. by a timeout the code caught)
+    or lost its connection: the connection was closed, so the transaction was
+    rolled back. A
+    ``sqlalchemy.exc.PendingRollbackError``, which SQLAlchemy raises there.
+    Leave the transaction block and run its work again in a new transaction.
+
+    Example::
+
+        try:
+            async with database.transaction():
+                await Album.objects.create(name="Lost")
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(slow_query(), timeout=1)
+                await Album.objects.count()  # raises TransactionInterruptedError
+        except TransactionInterruptedError:
+            ...  # "Lost" was rolled back, retry in a new transaction
+    """
+
+    # SQLAlchemy's error code links to its own explanation of the error
+    code = None
 
 
 class ModelListEmptyError(AsyncOrmException):

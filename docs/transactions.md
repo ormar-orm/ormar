@@ -340,6 +340,34 @@ async with database.transaction():
     with its own pool, not on `database.engine`.
     Attach engine event listeners to both, see [Database Connection](models/index.md#database-connection).
 
+## Interrupted statements
+
+A statement cancelled while it runs, e.g. by a timeout, closes the connection of its transaction.
+So does a statement that loses its connection.
+The database rolls the transaction back, so everything written in it is lost.
+When the code catches the cancellation and stays in the block, the next statement raises `TransactionInterruptedError`.
+So does the commit when the block exits, and a savepoint opened after it.
+
+```python
+from ormar.exceptions import TransactionInterruptedError
+
+async with database.transaction():
+    await Author.objects.create(name="Stephen King")
+    try:
+        await asyncio.wait_for(slow_report(), timeout=1)
+    except TimeoutError:
+        pass
+    await Author.objects.count()  # raises TransactionInterruptedError
+# Stephen King is not saved
+```
+
+Leave the block and run the work again in a new transaction.
+`TransactionInterruptedError` is a `sqlalchemy.exc.PendingRollbackError`, the error SQLAlchemy raises there.
+A block left with an error, the cancellation itself included, rolls back as before.
+
+Tasks sharing the transaction, e.g. with `asyncio.gather()`, see this error only for statements they start after the interruption.
+A task whose statement already waits for the connection when another task's statement is cancelled gets the driver's error instead, e.g. `InterfaceError`.
+
 ## Transaction Context Management
 
 Ormar manages transactions using context variables, which means:
