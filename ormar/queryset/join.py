@@ -34,6 +34,7 @@ class SqlJoin:
         related_models: Any = None,
         own_alias: str = "",
         already_sorted: Optional[dict] = None,
+        inner_joins: frozenset[str] = frozenset(),
     ) -> None:
         self.relation_name = relation_name
         self.related_models = related_models or []
@@ -56,6 +57,9 @@ class SqlJoin:
         self.next_alias = ""
 
         self.relation_str = relation_str
+        # relation paths joined with an inner join, the ones locked by
+        # ``select_for_update(of=...)``, see ``QuerySet.select_for_update``
+        self.inner_joins = inner_joins
 
     @property
     def next_model(self) -> type["Model"]:
@@ -198,6 +202,7 @@ class SqlJoin:
             relation_str="__".join([self.relation_str, related_name]),
             own_alias=self.next_alias,
             already_sorted=self.already_sorted,
+            inner_joins=self.inner_joins,
         )
         (
             self.used_aliases,
@@ -254,10 +259,11 @@ class SqlJoin:
             link=relation_field.link, previous_alias=self.own_alias
         )
         target_table = prefixed_table(alias=self.next_alias, table=self.to_table)
-        self.select_from = sqlalchemy.sql.outerjoin(
+        self.select_from = sqlalchemy.sql.join(
             self.select_from,  # type: ignore
             target_table,
             on_clause,
+            isouter=self.relation_str not in self.inner_joins,
         )
 
         self._get_order_bys()

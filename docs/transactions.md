@@ -265,6 +265,32 @@ Options (all default to `False`):
 * `read=True` - a shared lock (`FOR SHARE`).
 * `no_key=True` - PostgreSQL's weaker `FOR NO KEY UPDATE` / `FOR KEY SHARE`, which don't
   block inserts of rows referencing the locked ones. MySQL ignores it.
+* `of=[...]` - relations whose rows are locked too, see below.
+
+### Locking related rows
+
+`of` names relations reached through required foreign keys, required in the model and in the database (`nullable=False` without `sql_nullable=True`).
+Their rows are locked together with the rows of the queried model.
+Each named relation is locked, so name every step of a path you want locked.
+
+```python
+async with database.transaction():
+    track = await Track.objects.select_for_update(of=["album", "album__artist"]).get(id=1)
+# SELECT ... FROM tracks
+# JOIN albums AS t1_albums ON t1_albums.id = tracks.album
+# JOIN artists AS t2_artists ON t2_artists.id = t1_albums.artist
+# WHERE tracks.id = 1 FOR UPDATE OF tracks, t1_albums, t2_artists
+```
+
+`of=["album__artist"]` alone locks the artist and the track, not the album.
+The rows of the queried model are always locked, so `of` takes only relations and `"self"` raises `QueryDefinitionError`.
+
+The relations are loaded like with `select_related()`.
+They are joined with an inner join, as PostgreSQL cannot lock the nullable side of an outer join.
+A foreign key column that cannot be `NULL` always matches a row, so the inner join returns the same rows.
+Optional foreign keys, foreign keys with a nullable column, reverse and many to many relations raise `QueryDefinitionError`.
+
+With `skip_locked=True` a row is skipped also when one of its related rows named in `of` is locked by another transaction.
 
 Things to know:
 
@@ -272,7 +298,8 @@ Things to know:
   and the aggregates (lock with `get_or_none()` or `limit(1).values_list("id")` instead).
   Tests using `force_rollback` run inside a transaction, so the lock works there.
 * Only rows of the queried model are locked, not the joined `select_related` ones
-  (PostgreSQL refuses to lock the nullable side of outer joins). Rows loaded with
+  (PostgreSQL refuses to lock the nullable side of outer joins), unless named in
+  `of`. Rows loaded with
   `prefetch_related` are not locked, and a `Prefetch` queryset can't use it.
 * `update()` and `delete()` ignore it, as the `UPDATE` / `DELETE` itself locks the rows.
 * With `skip_locked`, `select_related` and `limit()` the limit is applied before the
