@@ -1218,6 +1218,50 @@ class QuerysetProxy(Generic[T]):
             relation=self.relation, type_=self.type_, to=self.to, qryset=queryset
         )
 
+    def sql(self) -> str:
+        """
+        Return the SQL of the select reading the related models, see
+        ``QuerySet.sql()``.
+
+        Actual call delegated to QuerySet.
+
+        Example::
+
+            ann = await Author.objects.get(name="Ann")  # id 1
+            ann.books.filter(year__gt=2005).sql()
+            # -> SELECT books.id AS id, ... FROM books
+            #    LEFT OUTER JOIN authors AS t1feedee6f3_authors
+            #    ON t1feedee6f3_authors.id=books.author
+            #    WHERE t1feedee6f3_authors.id = 1 AND books.year > 2005
+            #    ORDER BY books.id, t1feedee6f3_authors.id
+
+        :return: SQL of the select
+        :rtype: str
+        """
+        return self.queryset.sql()
+
+    async def explain(self) -> list[dict[str, Any]]:
+        """
+        Return the plan of the select reading the related models, see
+        ``QuerySet.explain()``.
+
+        Actual call delegated to QuerySet.
+
+        Example::
+
+            ann = await Author.objects.get(name="Ann")
+            await ann.books.explain()
+            # SQLite: [
+            #     {"id": 4, "parent": 0, "notused": 45, "detail":
+            #      "SEARCH t1feedee6f3_authors USING INTEGER PRIMARY KEY (rowid=?)"},
+            #     {"id": 7, "parent": 0, "notused": 216, "detail": "SCAN books"},
+            # ]
+
+        :return: rows of the plan
+        :rtype: list[dict[str, Any]]
+        """
+        return await self.queryset.explain()
+
     def order_by(
         self, columns: Union[list, str, "OrderAction", "RandomOrder", "Random"]
     ) -> "QuerysetProxy[T]":

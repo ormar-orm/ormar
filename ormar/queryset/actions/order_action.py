@@ -87,7 +87,16 @@ class OrderAction(QueryAction):
         Used in limit sub queries where you need to use aggregated functions
         in order to order by columns not included in group by. For postgres bool
         field it's using bool_or function as aggregates does not work with this type
-        of columns.
+        of columns. ``nulls_ordering`` is applied to the aggregate like to the
+        column (see ``_build_order_expression``).
+
+        Example::
+
+            # Author.objects.select_related("books")
+            #     .order_by(Author.city.desc(nulls_ordering=NullsOrdering.LAST))
+            #     .limit(2), in the limited sub query
+            city_order.get_min_or_max()  # -> max(authors.city) desc nulls last
+            books_id_order.get_min_or_max()  # -> min(t75e414b1b9_books.id)
 
         :return: min or max function to order
         :rtype: sqlalchemy.sql.elements.TextClause
@@ -98,10 +107,11 @@ class OrderAction(QueryAction):
             field_type=config.model_fields[self.field_name].__type__,
             descending=bool(self.direction),
         )
-        suffix = " desc" if self.direction else ""
         return text(
             ", ".join(
-                f"{function}({prefix}{self.table.name}.{alias}){suffix}"
+                self._build_order_expression(
+                    f"{function}({prefix}{self.table.name}.{alias})"
+                )
                 for alias in self.field_aliases
             )
         )
@@ -248,6 +258,131 @@ class RandomOrderAction(OrderAction):
         return order_text_clause(self._random_order())
 
 
+class RawOrderAction(OrderAction):
+    """
+    Orders the rows of the queried model by raw SQL, created for
+    ``order_by(sqlalchemy.text("length(name) DESC"))``. The text is written
+    into the query as it is, so it must not hold values from users. Like an
+    order on the model's own field it replaces the default primary key order.
+
+    Example::
+
+        await Author.objects.order_by(
+            sqlalchemy.text("length(city) DESC, name")
+        ).values_list("name", flatten=True)
+        # cities Krakow (Ann), None (Bob), Krakow (Cid)
+        # -> ["Ann", "Cid", "Bob"]
+    """
+
+    def __init__(self, clause: sqlalchemy.TextClause, model_cls: type["Model"]) -> None:
+        """
+        Keep the raw clause; it names no field, so the order has no relation
+        path and no field name. Bound parameters are rejected, as the order
+        is written into a cached statement without its values.
+
+        Example::
+
+            order = RawOrderAction(
+                clause=sqlalchemy.text("length(name) DESC"), model_cls=Author
+            )
+            order.query_str  # -> "length(name) DESC"
+            RawOrderAction(
+                clause=sqlalchemy.text("length(name) > :n").bindparams(n=3),
+                model_cls=Author,
+            )
+            # raises QueryDefinitionError
+
+        :param clause: raw ORDER BY expression
+        :type clause: sqlalchemy.TextClause
+        :param model_cls: queried model
+        :type model_cls: type[Model]
+        :raises QueryDefinitionError: if the text binds parameters
+        """
+        if clause._bindparams:
+            raise QueryDefinitionError(
+                "order_by() takes raw SQL without bound parameters, write the "
+                "values into the text or order by an expression"
+            )
+        self.clause = clause
+        super().__init__(order_str=clause.text, model_cls=model_cls)
+
+    def _split_value_into_parts(self, order_str: str) -> None:
+        """
+        Set no field and no relation path: raw SQL is not split on ``__``
+        like the order strings of fields, so it orders the queried model.
+
+        Example::
+
+            order = RawOrderAction(
+                clause=sqlalchemy.text("length(name) DESC"), model_cls=Author
+            )
+            (order.field_name, order.related_parts)  # -> ("", [])
+
+        :param order_str: the raw text, not split
+        :type order_str: str
+        """
+        self.field_name = ""
+        self.related_parts = []
+
+    def get_field_name_text(self) -> str:
+        """
+        Return the raw text, which keys the ordering of the limited sub query
+        of the main model.
+
+        Example::
+
+            RawOrderAction(
+                clause=sqlalchemy.text("length(name) DESC"), model_cls=Author
+            ).get_field_name_text()
+            # -> "length(name) DESC"
+
+        :return: the raw text
+        :rtype: str
+        """
+        return self.clause.text
+
+    def get_min_or_max(self) -> sqlalchemy.sql.expression.TextClause:
+        """
+        Refuse the aggregate of the limited sub query: raw SQL may hold its
+        own direction and several columns, so it cannot be wrapped in
+        ``min()`` or ``max()``.
+
+        Example::
+
+            await (
+                Author.objects.select_related("books")
+                .order_by(sqlalchemy.text("length(name)"))
+                .limit(2)
+                .all()
+            )
+            # raises QueryDefinitionError, order by an expression instead
+
+        :raises QueryDefinitionError: always, raw SQL cannot be aggregated
+            in the limited sub query of ``select_related()``
+        :return: nothing, it always raises
+        :rtype: sqlalchemy.sql.elements.TextClause
+        """
+        raise QueryDefinitionError(
+            "order_by() with raw SQL cannot order a limited query with "
+            "select_related(), order by an expression instead"
+        )
+
+    def get_text_clause(self) -> sqlalchemy.sql.expression.TextClause:
+        """
+        Return the raw ORDER BY expression as it was given.
+
+        Example::
+
+            clause = sqlalchemy.text("length(name) DESC")
+            RawOrderAction(clause=clause, model_cls=Author).get_text_clause()
+            # -> clause, compiled as: length(name) DESC
+
+        :return: the raw ORDER BY expression
+        :rtype: sqlalchemy.sql.elements.TextClause
+        """
+        return self.clause
+
+
 class AnnotationOrderAction(OrderAction):
     """
     Orders the rows of the queried model by an annotation, created for
@@ -258,18 +393,40 @@ class AnnotationOrderAction(OrderAction):
     """
 
     def __init__(
-        self, annotation: "Annotation", order_str: str, model_cls: type["Model"]
+        self,
+        annotation: "Annotation",
+        order_str: str,
+        model_cls: type["Model"],
+        nulls_ordering: Optional[str] = None,
     ) -> None:
         """
+        Order by an annotation; ``order_str`` is its name, ``-`` in front for
+        descending order.
+
+        Example::
+
+            AnnotationOrderAction(
+                annotation=book_count,  # Count("books") annotated on Author
+                order_str="-book_count",
+                model_cls=Author,
+                nulls_ordering="last",
+            ).direction
+            # -> "desc"
+
         :param annotation: ordered annotation
         :type annotation: Annotation
         :param order_str: its name, ``-`` prefixed for descending order
         :type order_str: str
         :param model_cls: queried model
         :type model_cls: type[Model]
+        :param nulls_ordering: optional nulls placement, ``"first"`` or
+            ``"last"``
+        :type nulls_ordering: Optional[str]
         """
         self.annotation = annotation
-        super().__init__(order_str=order_str, model_cls=model_cls)
+        super().__init__(
+            order_str=order_str, model_cls=model_cls, nulls_ordering=nulls_ordering
+        )
 
     def get_field_name_text(self) -> str:
         """
@@ -281,8 +438,21 @@ class AnnotationOrderAction(OrderAction):
 
     def get_min_or_max(self) -> Any:
         """
-        :return: the expression wrapped in the dialect's ordering aggregate,
-            as the limited sub query groups the rows by primary key
+        Return the annotated expression wrapped in the dialect's ordering
+        aggregate, as the limited sub query of ``select_related()`` groups
+        the rows by primary key. ``nulls_ordering`` puts a ``CASE`` key in
+        front, as not every database knows ``NULLS FIRST``.
+
+        Example::
+
+            # order_str="-book_count", nulls_ordering="last"
+            order.get_min_or_max()
+            # -> CASE WHEN (max(<book_count>) IS NULL) THEN 1 ELSE 0 END,
+            #    max(<book_count>) DESC
+            # order_str="book_count", no nulls_ordering
+            order.get_min_or_max()  # -> min(<book_count>)
+
+        :return: the ordering aggregate, after the ``NULL`` key if any
         :rtype: Any
         """
         clause = self.annotation.clause()
@@ -291,7 +461,15 @@ class AnnotationOrderAction(OrderAction):
             descending=bool(self.direction),
         )
         ordered = getattr(sqlalchemy.func, function)(clause)
-        return ordered.desc() if self.direction else ordered
+        directed = ordered.desc() if self.direction else ordered
+        if self.nulls_ordering is None:
+            return directed
+        nulls_key = sqlalchemy.case(
+            (ordered.is_(None), sqlalchemy.literal_column(text="1")),
+            else_=sqlalchemy.literal_column(text="0"),
+        )
+        placed = nulls_key.desc() if self.nulls_ordering == "first" else nulls_key
+        return sqlalchemy.sql.expression.ClauseList(placed, directed)
 
     def get_text_clause(self) -> sqlalchemy.sql.expression.TextClause:
         """
@@ -436,13 +614,31 @@ def expand_pk_orders(
     """
     Turn an ``order_by`` list into order actions, expanding ``pk`` orders (also
     after relations and from ``Model.pk.asc()`` / ``Model.rel.pk.desc()``) into
-    the primary key fields with :func:`order_actions_for` and names of
-    annotations into their orders (see :func:`named_orders`).
+    the primary key fields with :func:`order_actions_for`, names of
+    annotations into their orders (see :func:`named_orders`) and raw SQL into
+    a :class:`RawOrderAction`.
+
+    Example::
+
+        [
+            a.query_str
+            for a in expand_pk_orders(model_cls=Shelf, columns=["-pk", "room"])
+        ]
+        # -> ["-code", "-number", "room"]  (composite primary key)
+        [
+            type(a).__name__
+            for a in expand_pk_orders(
+                model_cls=Author, columns=["?", sqlalchemy.text("length(name)"), "name"]
+            )
+        ]
+        # -> ["RandomOrderAction", "RawOrderAction", "OrderAction"]
+        expand_pk_orders(model_cls=Author, columns=["nope"])
+        # raises QueryDefinitionError
 
     :param model_cls: ordered model
     :type model_cls: type[Model]
-    :param columns: order strings, ``OrderAction``, ``RandomOrder`` or
-        ``Random`` instances
+    :param columns: order strings, ``OrderAction``, ``RandomOrder``,
+        ``Random`` or ``sqlalchemy.TextClause`` instances
     :type columns: list[Any]
     :param annotations: annotations of the queryset, by name
     :type annotations: Optional[Mapping[str, Annotation]]
@@ -455,6 +651,8 @@ def expand_pk_orders(
     for column in columns:
         if isinstance(column, (RandomOrder, Random)):
             expanded.append(RandomOrderAction(model_cls=model_cls))
+        elif isinstance(column, sqlalchemy.TextClause):
+            expanded.append(RawOrderAction(clause=column, model_cls=model_cls))
         elif isinstance(column, str):
             expanded.extend(
                 named_orders(

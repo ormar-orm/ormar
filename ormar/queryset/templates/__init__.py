@@ -63,6 +63,7 @@ from ormar.queryset.templates.cache_keys import (
 )
 from ormar.queryset.templates.reads import (
     AggregateColumn,
+    Explain,
     aggregate_statement,
     count_statement,
     exists_statement,
@@ -95,6 +96,7 @@ from ormar.queryset.templates.writes import (
 
 __all__ = [
     "AggregateColumn",
+    "Explain",
     "LIMIT_SLOT",
     "OFFSET_SLOT",
     "PK_SLOT",

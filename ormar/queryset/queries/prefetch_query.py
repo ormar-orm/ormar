@@ -561,8 +561,8 @@ def validate_prefetch_queryset(
     ):
         raise QueryDefinitionError(
             "A Prefetch queryset cannot use limit, offset, paginate, "
-            "prefetch_related, select_for_update or annotate; prefetch nested "
-            "relations with their own paths."
+            "prefetch_related, select_for_update, annotate or order_by() on "
+            "expressions; prefetch nested relations with their own paths."
         )
 
 

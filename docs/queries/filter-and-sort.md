@@ -1108,9 +1108,46 @@ users = (
     (`"-active"`) that is not a field, column or annotation of the queried model
     raises `QueryDefinitionError`. Before, the query failed only when it ran.
 
+#### Ordering by expressions
+
+`order_by()` takes expressions: fields compared or computed with `F`, functions, `Case` and aggregates of related rows.
+`.desc()` on an expression orders descending.
+
+```python
+await Author.objects.order_by(ormar.Func("lower", ormar.F("name"))).all()
+# ORDER BY lower(authors.name)
+
+await Author.objects.order_by(ormar.Count("books").desc()).limit(10).all()
+# the 10 authors with the most books
+
+await Book.objects.order_by([(ormar.F("price") * ormar.F("qty")).desc(), "title"]).all()
+```
+
+The expression is computed like an [annotation](./aggregations.md#annotations) that is not returned: `values()` and `ormar.annotations_of()` leave it out.
+Fields of related models are joined like in `filter()`.
+
+#### Ordering by raw SQL
+
+`sqlalchemy.text()` is written into the `ORDER BY` clause as it is.
+
+```python
+import sqlalchemy
+
+await Author.objects.order_by(sqlalchemy.text("length(authors.name) DESC")).all()
+```
+
+!!!danger
+    Raw SQL is not escaped: never build it from values given by users.
+    Text with bound parameters (`text(...).bindparams(...)`) raises `QueryDefinitionError`.
+
+!!!warning
+    A raw order cannot order a query that limits the main models in a subquery: `select_related()` with `limit()`, `paginate()`, slicing, `first()`, `last()`, `get()` or `get_or_none()`.
+    Such queries raise `QueryDefinitionError`.
+    Order by an expression instead, e.g. `order_by(Func("length", F("name")).desc())`, which works everywhere.
+
 #### Controlling NULL placement with `nulls_ordering`
 
-Both `.asc()` and `.desc()` accept an optional `nulls_ordering` argument so you can
+Both `.asc()` and `.desc()`, of fields and of expressions, accept an optional `nulls_ordering` argument so you can
 decide whether `NULL` values come first or last in the result:
 
 ```python
