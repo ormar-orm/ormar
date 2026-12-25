@@ -292,10 +292,10 @@ SQLAlchemy pool's rollback of every returned connection.
     affected. Pass `pool_reset_on_return="rollback"` to roll back every returned
     connection again.
 
-JSON columns are serialized and deserialized with [orjson][orjson] by default
-(values orjson rejects, like integers over 64 bits or `NaN`, fall back to the
+JSON columns are serialized and deserialized with [meteorjson][meteorjson] by default
+(values meteorjson rejects, like integers over 64 bits or `NaN`, fall back to the
 standard library `json`). Pass your own functions, e.g. to keep integers over
-64 bits exact when reading (orjson reads them as floats):
+64 bits exact when reading (meteorjson reads them as floats):
 
 ```python
 import json
@@ -712,4 +712,4 @@ You can check if model is saved with `ModelInstance.saved` property
 [alembic]: https://alembic.sqlalchemy.org/en/latest/tutorial.html
 [save status]:  ../models/index/#model-save-status
 [Internals]:  ../models/internals.md
-[orjson]: https://github.com/ijl/orjson
+[meteorjson]: https://github.com/trailofbits/meteorjson
