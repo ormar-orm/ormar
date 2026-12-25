@@ -1,5 +1,23 @@
 # Release notes
 
+## 0.33.0
+
+### ✨ Breaking changes
+
+* **`values()` and `values_list()` return the fields in the order of `fields`**
+
+    `values_list(["session", "seconds"])` returned the columns in the order the model declares them, so `for session, seconds in rows` silently swapped the values; `values()` gave its keys in that order too. The values now come in the order of `fields`, as the docstring said, annotations named in `fields` included (they always came last). A dict of fields gives the order of its keys, a set keeps the model's order, and columns not named, like the through model columns of a many-to-many path, come after the named ones. Without `fields` the values follow the `fields()` calls of the queryset the same way, so `fields(["pages", "title"]).values_list()` gives `(pages, title)` too; with neither the order is unchanged. Code that unpacked the tuples in the model's order has to unpack them in the order of `fields`, or read `values()` by key. See [values_list](queries/raw-data.md#values_list).
+
+    ```python
+    await Entry.objects.values_list(["session", "seconds"])
+    # [(1, -200)], was [(-200, 1)]
+    ```
+
+### 🐛 Fixes
+
+* `pk` in `values()`, `values_list()` and `fields()`, alone or after a relation (`author__pk`), names the primary key; `values_list(["pk", "title"])` dropped it and returned only the titles.
+* `pk` works in `exclude_fields()` too, alone or after a relation: `exclude_fields("pk").values()` leaves the primary key out of the result; it was ignored. Models still load their primary key, as for any excluded key field.
+
 ## 0.32.0
 
 ### ✨ Breaking changes

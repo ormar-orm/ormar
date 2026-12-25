@@ -73,6 +73,130 @@ def build_flatten_map(paths: Iterable[PathParts]) -> dict:
     return result
 
 
+def requested_groups(fields: Any, prefix: str = "") -> list[tuple[str, ...]]:
+    """
+    Paths named in the fields of ``values()`` or ``fields()``, in the order
+    given. The names of a set share one group, as a set has no order.
+
+    Example::
+
+        requested_groups(fields=["title", {"author": ["name", "age"]}])
+        # [("title",), ("author__name",), ("author__age",)]
+        requested_groups(fields=["title", {"author": {"name", "age"}}])
+        # [("title",), ("author__name", "author__age")], set order is arbitrary
+        requested_groups(fields="title")
+        # [("title",)]
+
+    :param fields: field name, list, set or dict of fields
+    :type fields: Any
+    :param prefix: relation path of the nested fields, ending in ``__``
+    :type prefix: str
+    :return: groups of dunder paths, in the order of ``fields``
+    :rtype: list[tuple[str, ...]]
+    """
+    if isinstance(fields, str):
+        return [(f"{prefix}{fields}",)]
+    if isinstance(fields, (set, frozenset)):
+        return [tuple(f"{prefix}{name}" for name in fields)]
+    if not isinstance(fields, dict):
+        return [
+            group
+            for name in fields
+            for group in requested_groups(fields=name, prefix=prefix)
+        ]
+    groups: list[tuple[str, ...]] = []
+    for name, nested in fields.items():
+        if isinstance(nested, (dict, set, frozenset, list, tuple)):
+            groups.extend(requested_groups(fields=nested, prefix=f"{prefix}{name}__"))
+        else:
+            groups.append((f"{prefix}{name}",))
+    return groups
+
+
+def pk_field_names(model_cls: type["Model"], path: str) -> list[str]:
+    """
+    Replace a trailing ``pk`` of one dunder path with the primary key fields
+    of the model the path leads to; ``translate_pk_paths`` calls it for each
+    name. Used so ``values(fields=["author__pk"])`` reads the real key columns.
+
+    Example::
+
+        # Book.author -> Author (key id), Book.shelf -> Shelf (key room, number)
+        pk_field_names(model_cls=Book, path="pk")  # ["id"]
+        pk_field_names(model_cls=Book, path="author__pk")  # ["author__id"]
+        pk_field_names(model_cls=Book, path="shelf__pk")
+        # ["shelf__room", "shelf__number"]
+        pk_field_names(model_cls=Book, path="title")  # ["title"]
+
+    :param model_cls: model the path starts from
+    :type model_cls: type[Model]
+    :param path: dunder path, ``pk`` alone or ending a relation path
+    :type path: str
+    :return: the path with ``pk`` replaced by the primary key fields of its
+        model (``author__pk`` -> ``["author__id"]``), the path itself when
+        it does not end in ``pk`` or does not follow relations
+    :rtype: list[str]
+    """
+    *relations, last = path.split("__")
+    if last != "pk":
+        return [path]
+    target = model_cls
+    for relation in relations:
+        field = target.ormar_config.model_fields.get(relation)
+        if field is None or not field.is_relation:
+            return [path]
+        target = field.to
+    prefix = "".join(f"{relation}__" for relation in relations)
+    return [f"{prefix}{name}" for name in target.ormar_config.pk.fields]
+
+
+def translate_pk_paths(fields: Any, model_cls: type["Model"]) -> Any:
+    """
+    Replace ``pk`` in the fields of ``fields()`` / ``values()``, alone,
+    ending a relation path or as a key of a dict, with the primary key
+    fields of its model.
+
+    Example::
+
+        translate_pk_paths(fields=["pk", "author__pk"], model_cls=Book)
+        # ["id", "author__id"]
+        translate_pk_paths(fields="shelf__pk", model_cls=Book)
+        # ["shelf__room", "shelf__number"], Shelf has a composite key
+        translate_pk_paths(fields={"pk": ..., "author": {"pk": ...}}, model_cls=Book)
+        # {"id": ..., "author": {"id": ...}}
+
+    :param fields: field name, list, tuple, set or dict of fields
+    :type fields: Any
+    :param model_cls: model the paths start from
+    :type model_cls: type[Model]
+    :return: the fields in the same form, a name replaced by a list when the
+        primary key has several fields
+    :rtype: Any
+    """
+    if isinstance(fields, str):
+        names = pk_field_names(model_cls=model_cls, path=fields)
+        return names[0] if len(names) == 1 else names
+    if isinstance(fields, dict):
+        translated: dict = {}
+        for name, nested in fields.items():
+            field = model_cls.ormar_config.model_fields.get(name)
+            if field is not None and field.is_relation and nested is not ...:
+                nested = translate_pk_paths(fields=nested, model_cls=field.to)
+            for translated_name in pk_field_names(model_cls=model_cls, path=name):
+                translated[translated_name] = nested
+        return translated
+    names = [
+        translated_name
+        for name in fields
+        for translated_name in (
+            pk_field_names(model_cls=model_cls, path=name)
+            if isinstance(name, str)
+            else [name]
+        )
+    ]
+    return set(names) if isinstance(fields, (set, frozenset)) else type(fields)(names)
+
+
 def extract_access_chains(value: Any) -> Any:
     """
     Unwrap ``FieldAccessor`` inputs (or lists that contain them) into their
