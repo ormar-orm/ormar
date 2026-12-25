@@ -3208,14 +3208,14 @@ files = [
 
 [[package]]
 name = "types-pymysql"
-version = "1.2.4.20261204"
+version = "1.2.4.20261216"
 description = "Typing stubs for PyMySQL"
 optional = false
 python-versions = ">=3.10"
 groups = ["dev"]
 files = [
-    {file = "types_pymysql-1.2.4.20261204-py3-none-any.whl", hash = "sha256:b991a45794c98aa48d125895758c7f5d6c068b71237a239857b4c52e199487c6"},
-    {file = "types_pymysql-1.2.4.20261204.tar.gz", hash = "sha256:922ea05e4ba25e4ef6023933085642e209294c17626d3addc80bcd42c11e172e"},
+    {file = "types_pymysql-1.2.4.20261216-py3-none-any.whl", hash = "sha256:aa3c671e866b13a2c1e63137c67309ca236b373ac89d8518ef27b82cbf7d89a3"},
+    {file = "types_pymysql-1.2.4.20261216.tar.gz", hash = "sha256:4c339b31125357fe7cdaf4b7952329fc7a246c3b9474bf16e44d128a4f96ec4a"},
 ]
 
 [[package]]
