@@ -81,6 +81,14 @@ class DatabaseConnection:
         """
         self._force_rollback = options.pop("force_rollback", False)
         self._url = url
+        # an isolation level among the engine's execution options would be set
+        # on every connection after the AUTOCOMMIT of standalone queries, so it
+        # is the engine's isolation level (where it applies to the same
+        # connections, and below the AUTOCOMMIT view)
+        execution_options = dict(options.get("execution_options") or {})
+        if "isolation_level" in execution_options:
+            options["isolation_level"] = execution_options.pop("isolation_level")
+            options["execution_options"] = execution_options
         # Set reasonable pool defaults if not provided; overflow connections are
         # closed on checkin, so pool_size should cover the usual concurrency
         if "pool_size" not in options:
@@ -164,7 +172,9 @@ class DatabaseConnection:
             )
 
             self.native_backend = build_native_backend(
-                dialect=self._engine.dialect, enabled=self._native_execution
+                dialect=self._engine.dialect,
+                enabled=self._native_execution,
+                autocommit=self._engine_in_autocommit,
             )
 
             # Set up SQLite foreign keys pragma if using SQLite
@@ -587,6 +597,24 @@ class DatabaseConnection:
             # commits at the driver level with no extra BEGIN/COMMIT
             # round-trip.
             assert self._autocommit_engine is not None
+            native = self.native_backend
+            # engine_connect listeners (e.g. SET search_path per tenant) run
+            # only on an SQLAlchemy connection, so they keep getting one
+            if (
+                native is not None
+                and native.pooled_queries
+                and not self.engine.sync_engine.dispatch.engine_connect
+            ):
+                executor = await QueryExecutor.checkout(
+                    engine=self._autocommit_engine,
+                    native=native,
+                    unbuffered_streams=self.rules.unbuffered_streams,
+                )
+                try:
+                    yield executor
+                finally:
+                    await executor.release()
+                return
             async with self._autocommit_engine.connect() as conn:
                 yield QueryExecutor(
                     connection=conn,
@@ -691,14 +719,39 @@ class DatabaseConnection:
         await self.disconnect()
 
 
-def build_native_backend(dialect: Dialect, enabled: bool) -> Optional[NativeBackend]:
+def build_native_backend(
+    dialect: Dialect, enabled: bool, autocommit: bool
+) -> Optional[NativeBackend]:
     """
     Build the native backend for the dialect's driver.
+
+    Queries outside of a transaction check pool connections out on their own
+    when their native statements commit on their own: on asyncpg always,
+    with other drivers when the pool runs in AUTOCOMMIT (the default of
+    SQLite and MySQL, not with an isolation level of the user's).
+
+    Example::
+
+        build_native_backend(dialect=engine.dialect, enabled=False, autocommit=True)
+        # None
+        # aiosqlite
+        build_native_backend(
+            dialect=engine.dialect, enabled=True, autocommit=True
+        ).pooled_queries  # True
+        build_native_backend(
+            dialect=engine.dialect, enabled=True, autocommit=False
+        ).pooled_queries  # False
+        # asyncpg commits on its own outside a transaction
+        build_native_backend(
+            dialect=pg_engine.dialect, enabled=True, autocommit=False
+        ).pooled_queries  # True
 
     :param dialect: dialect of the connected database
     :type dialect: Dialect
     :param enabled: whether native execution is enabled
     :type enabled: bool
+    :param autocommit: the engine's connections run in AUTOCOMMIT
+    :type autocommit: bool
     :return: native backend, or None when disabled or the driver has no adapter
     :rtype: Optional[NativeBackend]
     """
@@ -706,5 +759,8 @@ def build_native_backend(dialect: Dialect, enabled: bool) -> Optional[NativeBack
     if adapter is None:
         return None
     return NativeBackend(
-        dialect=dialect, adapter=adapter, compiler=NativeCompiler(dialect=dialect)
+        dialect=dialect,
+        adapter=adapter,
+        compiler=NativeCompiler(dialect=dialect),
+        pooled_queries=autocommit or adapter.autocommits_outside_transaction,
     )

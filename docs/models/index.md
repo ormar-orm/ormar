@@ -316,7 +316,18 @@ transactions, and Alembic is unaffected. Results and raised exceptions
 Other drivers (`aiopg`, `aiomysql`) always use SQLAlchemy's execution layer.
 
 Because natively executed statements bypass SQLAlchemy's engine, engine events such as
-`before_cursor_execute` and SQL logging with `echo=True` do not see them. To go back
+`before_cursor_execute` and SQL logging with `echo=True` do not see them. Queries outside
+of a transaction also take their connection straight from the pool, without an SQLAlchemy
+`Connection`. Pool events (`connect`, `checkout`, `checkin`, `reset`) still fire for them.
+When the engine has `engine_connect` listeners (e.g. a `SET search_path` per tenant), on
+the engine or on the `Engine` class, queries open the `Connection` again so the listeners
+run, also for listeners added after `connect()`. Other engine-level execution options
+that SQLAlchemy applies per connection, such as `logging_token` or `postgresql_readonly`,
+add an `engine_connect` listener of their own, so such engines keep opening the
+`Connection` too. A statement ormar runs through
+SQLAlchemy (e.g. a raw `text()` query of the query executor) opens the `Connection` as
+before. On MySQL and SQLite this applies when the engine runs in AUTOCOMMIT, the default;
+with an `isolation_level` of your own every query gets a `Connection` as before. To go back
 to SQLAlchemy's execution layer, e.g. while debugging, pass `native_execution=False`:
 
 ```python
