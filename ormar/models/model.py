@@ -445,7 +445,9 @@ class Model(ModelRow):
                     f"key, or the database stored different values (rounded "
                     f"floats or datetimes)"
                 )
-        self.update_from_dict(self.translate_row_to_fields(row=dict(row)))
+        values = self.translate_row_to_fields(row=dict(row))
+        self.build_multi_column_keys(values=values)
+        self.update_from_dict(values)
         self.set_save_status(True)
         self._reset_change_tracking()
         await self._emit_signal("post_save", instance=self)
@@ -882,6 +884,7 @@ class Model(ModelRow):
                     "Instance was deleted from database and cannot be refreshed"
                 )
             kwargs = self.translate_row_to_fields(row=dict(row))
+            self.build_multi_column_keys(values=kwargs)
         self.update_from_dict(kwargs)
         self.set_save_status(True)
         self._reset_change_tracking()

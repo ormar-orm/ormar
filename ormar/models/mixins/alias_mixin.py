@@ -222,6 +222,29 @@ class AliasMixin:
         return values
 
     @classmethod
+    def build_multi_column_keys(cls, values: dict) -> None:
+        """
+        Replaces the keys of foreign keys stored in several columns, read from
+        a database row, by key-only related models. A key set as a raw value
+        would be converted like a key given by a user.
+
+        Example::
+
+            # Line.order -> Order, whose key is tenant_id (integer), code (string)
+            values = {"id": 1, "order": (1, "a")}
+            Line.build_multi_column_keys(values=values)
+            values["order"]  # key-only Order with the key (1, "a")
+
+        :param values: field values of a row by field name, changed in place
+        :type values: dict
+        """
+        for name, _ in cls._multi_column_fields:
+            key = values.get(name)
+            if key is not None:
+                field = cast("ForeignKeyField", cls.ormar_config.model_fields[name])
+                values[name] = field.construct_key_only_model(value=key)
+
+    @classmethod
     def get_field_names_of_column(cls, column: str) -> tuple[str, ...]:
         """
         :param column: column name in the database

@@ -662,25 +662,35 @@ async def test_saving_with_a_mismatched_key_dict_writes_nothing() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "key",
+    "key, error",
     [
         pytest.param(
-            {"tenant_id": 1, "member": (2, "alice"), "team": 2}, id="mismatched"
+            {"tenant_id": 1, "member": (2, "alice"), "team": 2},
+            QueryDefinitionError,
+            id="mismatched",
         ),
-        pytest.param({"tenant_id": 1, "member": (1,), "team": 2}, id="too_short"),
-        pytest.param({"tenant_id": 1, "member": "alice", "team": 2}, id="single"),
+        pytest.param(
+            {"tenant_id": 1, "member": (1,), "team": 2},
+            QueryDefinitionError,
+            id="too_short",
+        ),
+        pytest.param(
+            {"tenant_id": 1, "member": "alice", "team": 2},
+            pydantic.ValidationError,
+            id="single",
+        ),
     ],
 )
 @pytest.mark.parametrize("method", ["add", "remove"])
 async def test_add_and_remove_with_a_wrong_key_dict_raise_and_write_nothing(
-    key: Any, method: str
+    key: Any, error: type[Exception], method: str
 ) -> None:
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             await create_rows()
             team = await Team.objects.select_related("memberships").get(id=2)
 
-            with pytest.raises(QueryDefinitionError, match="give one value per column"):
+            with pytest.raises(error, match="give one value per column|member"):
                 await getattr(team.memberships, method)(key)
             assert len(team.memberships) == 1
             assert await Membership.objects.count() == 1

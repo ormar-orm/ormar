@@ -20,6 +20,7 @@ import ormar  # noqa I101
 from ormar.exceptions import ModelDefinitionError, RelationshipInstanceError
 from ormar.fields.base import BaseField
 from ormar.fields.key_only import (
+    KeyTypes,
     key_dict_type,
     key_only_instance,
     key_only_model_type,
@@ -27,6 +28,7 @@ from ormar.fields.key_only import (
 from ormar.fields.link import (
     ColumnPair,
     RelationLink,
+    column_python_type,
     column_value,
     key_from_json,
     key_parts,
@@ -971,8 +973,18 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         Takes a list of Models and registers them on parent.
         Registration is mutual, so children have also reference to parent.
+        All the models are built before the first one is registered, so a
+        refused one leaves the relation as it was.
 
         Used in reverse FK relations.
+
+        Example::
+
+            field = Album.ormar_config.model_fields["tracks"]
+            field._extract_model_from_sequence(
+                value=[track, {"id": "x"}], child=album, to_register=True
+            )
+            # pydantic ValidationError, track.album is not changed
 
         :param value: list of Model
         :type value: list
@@ -983,13 +995,19 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :return: list (if needed) registered Models
         :rtype: list["Model"]
         """
-        return [
-            self.expand_relationship(  # type: ignore
-                value=key_from_json(value=val),
-                child=child,
-                to_register=to_register,
+        models = [
+            val
+            if val.__class__ is self.to
+            else self.expand_relationship(
+                value=key_from_json(value=val), child=child, to_register=False
             )
             for val in value
+        ]
+        return [
+            self.expand_relationship(  # type: ignore
+                value=model, child=child, to_register=to_register, typed_key=True
+            )
+            for model in models
         ]
 
     def _keep_own_relation_list(
@@ -1067,17 +1085,15 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         holds_through = False
         key_only_model = None
         if key_only:
-            given = value
-            value = self.with_relation_keys(value=value)
+            key_only_model = self.typed_key_only(value=value)
+            value = {**value, **vars(key_only_model)}
             # the through values ride on the related model to its link
             holds_through = (
                 self.is_multi and value.get(self.through.get_name()) is not None
             )
-            # the key-only model validates the values first, so a value of the
-            # wrong type is a ValidationError and not a mismatch of the key
-            key_only_model = None if holds_through else self.to_key_only(**value)
-            self.check_key_dict(value=given)
-            if not (to_register or holds_through):
+            if holds_through:
+                key_only_model = None
+            elif not to_register:
                 return cast("Model", key_only_model)
         model = self.model_of_dict(value=value, parent=child, key_only=key_only)
         if to_register:
@@ -1123,7 +1139,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         if self._key_dict_shape_matters():
             key = cast("CompositeKey", self.to.ormar_config.pk)
-            key.split_value(value={field: value.get(field) for field in key.fields})
+            key.check_field_values(
+                value={field: value.get(field) for field in key.fields}
+            )
 
     def _key_dict_shape_matters(self) -> bool:
         """
@@ -1148,11 +1166,132 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             and self.target_field_set() == frozenset(key.fields)
         )
 
+    def typed_key_only(self, value: dict) -> BaseModel:
+        """
+        Checks the key of a dict holding only the key of the related model and
+        converts its values to the types of the key fields. A model given as a
+        part of the key stays that model.
+
+        Example::
+
+            # Shift.membership -> Membership, whose key is tenant_id, member
+            # (a foreign key to Member, whose key is tenant_id, login) and team
+            field = Shift.ormar_config.model_fields["membership"]
+            field.typed_key_only(
+                value={"tenant_id": "1", "member": ("1", "alice"), "team": "2"}
+            )
+            # -> PkOnlyMembership(tenant_id=1, member=(1, "alice"), team=2)
+
+            field.typed_key_only(
+                value={"tenant_id": "x", "member": (1, "alice"), "team": 2}
+            )
+            # pydantic ValidationError: tenant_id is not an integer
+
+            field.typed_key_only(
+                value={"tenant_id": 1, "member": (3, "alice"), "team": 2}
+            )
+            # QueryDefinitionError: tenant_id gets 1 and 3 (see check_key_dict)
+
+        :param value: dict holding only the key (see ``is_key_only_dict``)
+        :type value: dict
+        :raises ValidationError: if a value does not fit the type of its field
+        :raises QueryDefinitionError: if the values don't match the key's columns
+        :return: key-only pydantic model of the relation with the converted key
+        :rtype: BaseModel
+        """
+        if self.to.ormar_config.pk.layout().simple:
+            # one column per field: no part is a key of several columns
+            keys = self.with_relation_keys(value=value)
+            return cast(BaseModel, self.to_key_only(**keys))
+        value = self.with_column_keys(value=value)
+        keys = self.with_relation_keys(value=value)
+        # validated first, so a value of the wrong type is a ValidationError
+        # and not a mismatch of the key
+        key_only = self.to_key_only(**keys)
+        self.check_key_dict(value=value)
+        model_fields = self.to.ormar_config.model_fields
+        for name, part in vars(key_only).items():
+            if isinstance(part, tuple):
+                relation = cast("ForeignKeyField", model_fields[name])
+                setattr(key_only, name, relation.typed_key(value=part))
+        return cast(BaseModel, key_only)
+
+    def typed_key(self, value: Any) -> Any:
+        """
+        Converts the values of a key of several columns given by a user to the
+        types of the columns. A key given with one item per key field (see
+        ``CompositeKey.is_field_tuple``) becomes one with a value per column.
+        Keys of one column are returned as given: they have to have the type of
+        the field already (see ``checked_key``). Keys read from the database
+        don't go through here.
+
+        Example::
+
+            # Shift.membership -> Membership, whose key is tenant_id, member
+            # (a foreign key to Member, whose key is tenant_id, login) and team
+            field = Shift.ormar_config.model_fields["membership"]
+            field.typed_key(value=("1", "alice", "2"))  # (1, "alice", 2)
+            field.typed_key(value=("1", ("1", "alice"), "2"))  # (1, "alice", 2)
+            field.typed_key(value=("x", "alice", 2))
+            # pydantic ValidationError: tenant_id is not an integer
+
+            # Track.album -> Album, whose key is id
+            Track.ormar_config.model_fields["album"].typed_key(value="1")  # "1"
+
+        :param value: key of the related model
+        :type value: Any
+        :raises RelationshipInstanceError: for a tuple given for a key of one column
+        :raises QueryDefinitionError: if the key has a wrong number of values
+        :raises ValidationError: if a value does not fit the type of its column
+        :return: the key with the values converted
+        :rtype: Any
+        """
+        if not isinstance(value, tuple):
+            return value
+        types = self.key_types()
+        if types.fit(key=value):
+            return value
+        value = self.checked_key(value=value)
+        names = to_field_names(to_field=self.to_field)
+        return types.convert(
+            key=self.to.ormar_config.pk.flat_parts(value=value)
+            if names is None
+            else key_parts(value=value, size=len(names))
+        )
+
+    def key_types(self) -> KeyTypes:
+        """
+        Gives the types of the columns a key of the related model fills, built
+        once per target, like ``target_field_set``.
+
+        Example::
+
+            # Line.order -> Order, whose key is tenant_id (integer), code (string)
+            Line.ormar_config.model_fields["order"].key_types()
+            # KeyTypes("OrderKey", ("tenant_id", "code"), (int, str))
+
+        :return: columns of the key and their python types
+        :rtype: KeyTypes
+        """
+        cached = self.__dict__.get("key_types_cache")
+        if cached is not None and cached[0] is self.to:
+            return cached[1]
+        columns = self.flat_columns()
+        types = KeyTypes(
+            name=f"{self.to.__name__}Key",
+            columns=columns,
+            types=tuple(
+                column_python_type(model=self.to, column=column) for column in columns
+            ),
+        )
+        self.__dict__["key_types_cache"] = (self.to, types)
+        return types
+
     def model_of_dict(self, value: dict, parent: "Model", key_only: bool) -> "Model":
         """
         Makes the related model from a dict. With ``key_only=True`` (the dict
-        holds only the key) it gives a model with just that key, without
-        validating it. Otherwise it gives a full model validated from the
+        holds only the key, already converted by ``typed_key_only``) it gives a
+        model with just that key. Otherwise it gives a full model validated from the
         dict. When the related model requires the relation back to ``parent``
         (for example because it is part of its key), ``parent`` is filled in
         if the dict does not give it.
@@ -1177,13 +1316,6 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
                 key_only=False,
             )
             # -> full Membership with team=team, now listed in team.memberships
-
-            field.model_of_dict(
-                value={"tenant_id": "x", "member": (1, "alice"), "team": 2},
-                parent=team,
-                key_only=True,
-            )
-            # -> Membership with tenant_id "x": the key is not validated
 
         :param value: values of the related model
         :type value: dict
@@ -1237,6 +1369,42 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             if value[field].__class__ is dict
         }
         return {**value, **relation_keys} if relation_keys else value
+
+    def with_column_keys(self, value: dict) -> dict:
+        """
+        Replaces the parts of a key-only dict that are keys given with one item
+        per field (see ``CompositeKey.is_field_tuple``) by keys with one item
+        per column. The passed dictionary is not modified.
+
+        Example::
+
+            # Scan.badge -> Badge, whose key is membership -> Membership, whose
+            # key is tenant_id, member (two columns) and team
+            field = Scan.ormar_config.model_fields["badge"]
+            field.with_column_keys(value={"membership": (1, (1, "alice"), 2)})
+            # {"membership": (1, "alice", 2)}
+            field.with_column_keys(value={"membership": (1, "alice", 2)})
+            # the same dict, nothing to replace
+
+        :param value: dict holding only the key of the related model
+        :type value: dict
+        :return: the dictionary, or its copy with the replaced keys
+        :rtype: dict
+        """
+        model_fields = self.to.ormar_config.model_fields
+        by_column = {}
+        for name in self.target_field_set():
+            part = value[name]
+            field = model_fields[name]
+            if not (isinstance(part, (tuple, list)) and field.is_relation):
+                continue
+            link = cast("ForeignKeyField", field).link
+            key = link.target.ormar_config.pk
+            if link.targets_key and cast("CompositeKey", key).is_field_tuple(
+                value=part
+            ):
+                by_column[name] = key.flat_parts(value=part)
+        return {**value, **by_column} if by_column else value
 
     def with_required_back_reference(self, value: dict, parent: "Model") -> dict:
         """
@@ -1382,7 +1550,11 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         )
 
     def _construct_model_from_pk(
-        self, value: Any, child: "Model", to_register: bool
+        self,
+        value: Any,
+        child: "Model",
+        to_register: bool,
+        typed_key: bool = False,
     ) -> "Model":
         """
         Takes a pk value, creates a dummy instance and registers it for parent.
@@ -1396,10 +1568,14 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :type child: Model
         :param to_register: flag if the relation should be set in RelationshipManager
         :type to_register: bool
+        :param typed_key: whether the key was converted before or comes from the
+            database, so it is taken as it is (see ``typed_key``)
+        :type typed_key: bool
         :return: (if needed) registered Model
         :rtype: Model
         """
-        model = self.construct_key_only_model(value=value)
+        key = value if typed_key else self.typed_key(value=value)
+        model = self.construct_key_only_model(value=key)
         if to_register:
             self.register_relation(model=model, child=child)
         return model
@@ -1431,6 +1607,8 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :type parent: Model
         :raises RelationshipInstanceError: for a model of another class or a key
             of another type
+        :raises ValidationError: if a value of a key of several columns, or of a
+            key dict, does not fit its type
         :raises QueryDefinitionError: for a composite key dict giving its columns
             conflicting values or too few values (see ``check_key_dict``)
         :return: the related model
@@ -1446,15 +1624,15 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         if isinstance(value, dict):
             key_only = self.is_key_only_dict(value=value)
             if key_only:
-                self.check_key_dict(value=value)
-                value = self.with_relation_keys(value=value)
+                value = {**value, **vars(self.typed_key_only(value=value))}
             return self.model_of_dict(value=value, parent=parent, key_only=key_only)
-        return self.construct_key_only_model(value=value)
+        return self.construct_key_only_model(value=self.typed_key(value=value))
 
     def construct_key_only_model(self, value: Any) -> "Model":
         """
         Takes a key value and creates an instance of the related model with
-        only the key populated, without registering it on any side.
+        only the key populated, without registering it on any side. The values
+        of a key of several columns are taken as they are (see ``typed_key``).
 
         :param value: value of a related pk / fk column
         :type value: Any
@@ -1518,8 +1696,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
     ) -> Any:
         """
         The value pydantic validates for one related model (see
-        ``value_to_validate``): the checked key for a key, the expanded value
-        otherwise.
+        ``value_to_validate``): the checked key for a key, converted unless
+        ``child`` is a key-only model being built from a key, and the expanded
+        value otherwise.
 
         :param value: a related model as passed: a key, a dict, a model or
             a relation list
@@ -1539,7 +1718,10 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             or value_class.__name__ == "RelationProxy"
         ):
             return self.expand_relationship(value=value, child=child, to_register=False)
-        return self.checked_key(value=key_from_json(value=value))
+        key = key_from_json(value=value)
+        if not child.__pk_only__:
+            key = self.typed_key(value=key)
+        return self.checked_key(value=key)
 
     def target_value_of(self, related: Any) -> Any:
         """
@@ -1789,6 +1971,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         value: Any,
         child: Union["Model", "NewBaseModel"],
         to_register: bool = True,
+        typed_key: bool = False,
     ) -> Optional[Union["Model", list["Model"]]]:
         """
         For relations the child model is first constructed (if needed),
@@ -1804,6 +1987,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :type child: Union["Model", "NewBaseModel"]
         :param to_register: flag if the relation should be set in RelationshipManager
         :type to_register: bool
+        :param typed_key: whether a key given as the value was converted before or
+            comes from the database, so it is taken as it is (see ``typed_key``)
+        :type typed_key: bool
         :return: returns a Model or a list of Models
         :rtype: Optional[Union["Model", list["Model"]]]
         """
@@ -1819,9 +2005,15 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             return value
         if self.kind.holds_columns:
             value = key_from_json(value=value)
-        return self._constructor_dispatch.get(
-            value.__class__.__name__, self._construct_model_from_pk
-        )(value, child, to_register)
+        constructor = self._constructor_dispatch.get(value.__class__.__name__)
+        if constructor is not None:
+            return constructor(value, child, to_register)
+        return self._construct_model_from_pk(
+            value=value,
+            child=cast("Model", child),
+            to_register=to_register,
+            typed_key=typed_key,
+        )
 
     def get_relation_name(self) -> str:  # pragma: no cover
         """
