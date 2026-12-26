@@ -931,9 +931,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: None
         :rtype: None
         """
-        unloaded, nested, persisted, persisted_key = (
-            state if len(state) == 4 else (*state, True, None)
-        )
+        full_state: tuple[Any, ...] = state if len(state) == 4 else (*state, True, None)
+        unloaded, nested, persisted, persisted_key = full_state
         if unloaded:
             object.__setattr__(self, "__ormar_unloaded__", unloaded)
             # restoring a foreign key the model was loaded without is no assignment
