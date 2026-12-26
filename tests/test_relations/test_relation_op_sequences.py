@@ -46,6 +46,7 @@ from typing import Any, Awaitable, Callable, Iterator, NamedTuple, Optional, cas
 import pytest
 
 import ormar
+from ormar.fields import ForeignKeyField
 from ormar.fields.relation_kind import FORWARD_ONE_TO_ONE
 from ormar.relations.hand_edits import HandEdits
 from ormar.relations.utils import referent
@@ -672,7 +673,10 @@ def parent_key(parent: ormar.Model, field_name: str, model_name: str) -> dict:
     :return: the fields of the parent the foreign key references
     :rtype: dict
     """
-    field = MODELS_BY_NAME[model_name].ormar_config.model_fields[field_name]
+    field = cast(
+        ForeignKeyField,
+        MODELS_BY_NAME[model_name].ormar_config.model_fields[field_name],
+    )
     return {name: getattr(parent, name) for name in field.target_fields()}
 
 
@@ -708,9 +712,11 @@ async def init_child_by_key(
     values = tuple(key.values())
     value = key if as_dict else values[0] if len(values) == 1 else values
     build = model_cls.model_construct if constructed else model_cls
-    world.hold(
-        models=[build(**{"id": world.fresh_pk(model_cls=model_cls), field_name: value})]
-    )
+    child_values: dict[str, Any] = {
+        "id": world.fresh_pk(model_cls=model_cls),
+        field_name: value,
+    }
+    world.hold(models=[build(**child_values)])
     return []
 
 
@@ -788,9 +794,11 @@ async def create_child(
     :rtype: list[ormar.Model]
     """
     model_cls = MODELS_BY_NAME[model_name]
-    child = await model_cls.objects.create(
-        **{"id": world.fresh_pk(model_cls=model_cls), field_name: parent}
-    )
+    child_values: dict[str, Any] = {
+        "id": world.fresh_pk(model_cls=model_cls),
+        field_name: parent,
+    }
+    child = await model_cls.objects.create(**child_values)
     world.hold(models=[child])
     return [child]
 
