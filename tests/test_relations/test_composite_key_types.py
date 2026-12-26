@@ -8,6 +8,7 @@ import datetime
 import enum
 import json
 import uuid
+import weakref
 from typing import Any, Callable, Optional
 
 import pydantic
@@ -201,6 +202,43 @@ class Item(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     target: Optional[Box] = ormar.ForeignKey(Box, related_name="items")
+
+
+class Binder(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckt_binders")
+
+    id: int = ormar.Integer(primary_key=True)
+
+
+class Page(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckt_pages")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=20)
+    binder: Binder = ormar.ForeignKey(Binder, nullable=False, related_name="pages")
+
+
+class Note(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckt_notes")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=20)
+    binder: Optional[Binder] = ormar.ForeignKey(Binder, related_name="notes")
+
+
+class LabelLink(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckt_label_links")
+
+    id: int = ormar.Integer(primary_key=True)
+    sort: Optional[int] = ormar.Integer(nullable=True)
+
+
+class Label(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ckt_labels")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=20)
+    binders = ormar.ManyToMany(Binder, through=LabelLink, related_name="labels")
 
 
 def by_setattr(model: type[ormar.Model], key: Any) -> Any:
@@ -587,6 +625,94 @@ def test_refused_key_in_a_list_links_no_child(
 
     assert order.hub is not None and order.hub.pk == 1
     assert len(order.boards) == 0  # type: ignore[attr-defined]
+
+
+def full_page(parent: Any) -> dict:
+    """A page that gets its required binder from the list it is given in."""
+    return {"id": 2, "name": "full"}
+
+
+def full_page_of(parent: Any) -> dict:
+    """A page that names its binder."""
+    return {"id": 2, "name": "full", "binder": parent}
+
+
+def full_page_of_proxy(parent: Any) -> dict:
+    """A page that names its binder by a weak proxy, as a loaded page holds it."""
+    return {"id": 2, "name": "full", "binder": weakref.proxy(parent)}
+
+
+def linked_label_of(parent: Any) -> dict:
+    """The key of a label with the values of its link, that lists its binder."""
+    return {"id": 2, "binders": [parent], "labellink": {"sort": 2}}
+
+
+def full_label_of(parent: Any) -> dict:
+    """A label that lists its binder."""
+    return {"id": 2, "name": "full", "binders": [parent]}
+
+
+@pytest.mark.parametrize("give", ["assignment", "update_from_dict"])
+@pytest.mark.parametrize(
+    "relation, first, full",
+    [
+        pytest.param("pages", 1, full_page, id="required"),
+        pytest.param("pages", {"id": 1}, full_page_of, id="required_given"),
+        pytest.param("notes", 1, full_page_of, id="nullable_given"),
+        pytest.param("pages", 1, full_page_of_proxy, id="required_proxy"),
+        pytest.param("notes", 1, full_page_of_proxy, id="nullable_proxy"),
+        pytest.param("labels", 1, full_label_of, id="many_to_many_given"),
+        pytest.param("labels", 1, linked_label_of, id="many_to_many_through"),
+    ],
+)
+def test_children_keep_the_order_of_the_list(
+    give: str, relation: str, first: Any, full: Callable[[Any], dict]
+) -> None:
+    binder = Binder(id=1)
+    children = [first, full(binder), 3]
+
+    if give == "assignment":
+        setattr(binder, relation, children)
+    else:
+        binder.update_from_dict({relation: children})
+
+    assert [child.pk for child in getattr(binder, relation)] == [1, 2, 3]
+
+
+def test_children_given_at_init_keep_the_order_of_the_list() -> None:
+    binder: Any = Binder(id=1, pages=[1, {"id": 2, "name": "full"}, 3])
+
+    assert [page.pk for page in binder.pages] == [1, 2, 3]
+
+
+def test_first_of_the_same_children_in_a_list_is_kept() -> None:
+    page = Page(id=1, name="first", binder=9)
+    binder: Any = Binder(id=1)
+
+    binder.pages = [page, {"id": 1, "name": "second"}]
+
+    assert [child.name for child in binder.pages] == ["first"]
+
+
+@pytest.mark.parametrize(
+    "refused, error, linked",
+    [
+        pytest.param("x", RelationshipInstanceError, [], id="key"),
+        pytest.param({"id": "x"}, pydantic.ValidationError, [], id="key_dict"),
+        pytest.param(
+            {"id": 3, "name": "x" * 21}, pydantic.ValidationError, [1, 2], id="full"
+        ),
+    ],
+)
+def test_children_linked_before_a_refused_one(
+    refused: Any, error: type[Exception], linked: list
+) -> None:
+    binder: Any = Binder(id=1)
+
+    with pytest.raises(error):
+        binder.pages = [1, {"id": 2, "name": "full"}, refused]
+
+    assert [page.pk for page in binder.pages] == linked
 
 
 async def create_membership_rows() -> None:

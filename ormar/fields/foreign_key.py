@@ -37,6 +37,7 @@ from ormar.fields.link import (
 )
 from ormar.fields.referential_actions import ReferentialAction
 from ormar.fields.relation_kind import FOREIGN_KEY_KINDS, RelationKind
+from ormar.relations.utils import is_proxy, referent
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel, OrmarConfig, T
@@ -973,8 +974,10 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         Takes a list of Models and registers them on parent.
         Registration is mutual, so children have also reference to parent.
-        All the models are built before the first one is registered, so a
-        refused one leaves the relation as it was.
+        The keys are checked and the models built before the first one is
+        registered, so a refused key leaves the relation as it was. Only dicts
+        that link themselves to the parent when built (see
+        ``links_when_built``) wait for their turn, to keep the order of the list.
 
         Used in reverse FK relations.
 
@@ -998,6 +1001,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         models = [
             val
             if val.__class__ is self.to
+            or self.links_when_built(value=val, parent=child)
             else self.expand_relationship(
                 value=key_from_json(value=val), child=child, to_register=False
             )
@@ -1009,6 +1013,69 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             )
             for model in models
         ]
+
+    def links_when_built(self, value: Any, parent: "Model") -> bool:
+        """
+        Tells if building the related model from a value already puts it in the
+        relation list of ``parent``. That is true for a dict of a full model, or
+        of a key with through model values, that names the parent, and for a
+        dict of a full model that gets it as its required back-reference.
+
+        Example::
+
+            # Page.binder is a required foreign key to Binder
+            field = Binder.ormar_config.model_fields["pages"]
+            field.links_when_built(value={"id": 2, "name": "a"}, parent=binder)
+            # True: Page(id=2, name="a", binder=binder) is built
+            field.links_when_built(value={"id": 2}, parent=binder)
+            # False: only the key, gives a key-only Page
+            field.links_when_built(
+                value={"id": 2, "name": "a", "binder": 7}, parent=binder
+            )  # False: links the page to another Binder
+
+        :param value: one item of the list given for the relation
+        :type value: Any
+        :param parent: model holding the relation
+        :type parent: Model
+        :return: whether the built model links itself to the parent
+        :rtype: bool
+        """
+        if value.__class__ is not dict:
+            return False
+        given = value.get(self.get_related_name())
+        if given is None:
+            names_parent = self.required_back_reference is not None
+        else:
+            owners = given if given.__class__ is list else (given,)
+            names_parent = any(
+                owner is parent or (is_proxy(owner) and referent(value=owner) is parent)
+                for owner in owners
+            )
+        return names_parent and (
+            self.holds_through_values(value=value)
+            or not self.is_key_only_dict(value=value)
+        )
+
+    def holds_through_values(self, value: dict) -> bool:
+        """
+        Tells if a dict of a related model of a many to many relation holds the
+        values of the through model, so it builds a model that keeps them for
+        its link also when the rest of the dict is only the key.
+
+        Example::
+
+            # tags = ormar.ManyToMany(Tag, through=PostTag), PostTag has sort
+            field = Post.ormar_config.model_fields["tags"]
+            field.holds_through_values(value={"id": 1, "posttag": {"sort": 2}})
+            # True
+            field.holds_through_values(value={"id": 1})  # False
+
+        :param value: dictionary of a related Model
+        :type value: dict
+        :return: whether the dict holds through model values
+        :rtype: bool
+        """
+        return self.is_multi and value.get(self.through.get_name()) is not None
 
     def _keep_own_relation_list(
         self, value: list, child: "Model", to_register: bool
@@ -1088,9 +1155,7 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             key_only_model = self.typed_key_only(value=value)
             value = {**value, **vars(key_only_model)}
             # the through values ride on the related model to its link
-            holds_through = (
-                self.is_multi and value.get(self.through.get_name()) is not None
-            )
+            holds_through = self.holds_through_values(value=value)
             if holds_through:
                 key_only_model = None
             elif not to_register:
