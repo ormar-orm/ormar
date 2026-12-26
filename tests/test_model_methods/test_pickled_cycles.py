@@ -156,6 +156,14 @@ def pickled(model: Any) -> Any:
     return pickle.loads(pickle.dumps(model))
 
 
+COPY_WAYS: dict[str, Callable[[Any], Any]] = {
+    "copy": copy.copy,
+    "deepcopy": copy.deepcopy,
+    "model_copy": lambda model: model.model_copy(),
+    "pickle": pickled,
+}
+
+
 async def seed() -> None:
     for model in CHILDREN_FIRST:
         await model.objects.delete(each=True)
@@ -389,11 +397,7 @@ async def test_key_only_model_is_built_once_on_the_first_read(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "copy_model",
-    [copy.copy, copy.deepcopy, lambda model: model.model_copy(), pickled],
-    ids=["copy", "deepcopy", "model_copy", "pickle"],
-)
+@pytest.mark.parametrize("copy_model", COPY_WAYS.values(), ids=COPY_WAYS)
 async def test_copy_of_an_unread_model_keeps_the_key(copy_model: Callable) -> None:
     async with base_ormar_config.database:
         await seed()
