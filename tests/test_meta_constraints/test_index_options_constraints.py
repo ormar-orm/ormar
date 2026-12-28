@@ -52,11 +52,24 @@ def make_event_model(*constraints: Any, backend: str) -> type[ormar.Model]:
     return Event
 
 
-def make_inheriting_models(constraint: Any, backend: str) -> list[type[ormar.Model]]:
+inherited_from = pytest.mark.parametrize(
+    "abstract", [True, False], ids=["abstract", "concrete"]
+)
+
+
+def make_inheriting_models(
+    constraint: Any, backend: str, abstract: bool
+) -> list[type[ormar.Model]]:
+    """
+    Build two children of one parent and return every model that has a table, so
+    a concrete parent is checked to keep its own constraint too.
+    """
     config = make_config(backend=backend)
 
     class Parent(ormar.Model):
-        ormar_config = config.copy(abstract=True, constraints=[constraint])
+        ormar_config = config.copy(
+            tablename="parent", abstract=abstract, constraints=[constraint]
+        )
 
         id: int = ormar.Integer(primary_key=True)
         created: int = ormar.Integer()
@@ -68,7 +81,7 @@ def make_inheriting_models(constraint: Any, backend: str) -> list[type[ormar.Mod
     class Second(Parent):
         ormar_config = config.copy(tablename="second")
 
-    return [First, Second]
+    return [First, Second] if abstract else [Parent, First, Second]
 
 
 def index_ddl(model: type[ormar.Model], backend: str) -> str:
@@ -301,8 +314,13 @@ def test_dialect_nulls_not_distinct_applies_only_to_its_dialect() -> None:
     ],
     ids=["method", "method-and-operator-class", "nulls-not-distinct"],
 )
-def test_inherited_index_keeps_its_options(constraint: Any, expected: str) -> None:
-    for model in make_inheriting_models(constraint=constraint(), backend="postgresql"):
+@inherited_from
+def test_inherited_index_keeps_its_options(
+    constraint: Any, expected: str, abstract: bool
+) -> None:
+    for model in make_inheriting_models(
+        constraint=constraint(), backend="postgresql", abstract=abstract
+    ):
         table = model.ormar_config.tablename
         assert index_ddl(model=model, backend="postgresql") == expected.format(
             table=table
@@ -317,15 +335,23 @@ def test_inherited_index_keeps_its_options(constraint: Any, expected: str) -> No
     ],
     ids=["option", "dialect-keyword"],
 )
-def test_inherited_unique_columns_keep_nulls_not_distinct(constraint: Any) -> None:
-    for model in make_inheriting_models(constraint=constraint(), backend="postgresql"):
+@inherited_from
+def test_inherited_unique_columns_keep_nulls_not_distinct(
+    constraint: Any, abstract: bool
+) -> None:
+    for model in make_inheriting_models(
+        constraint=constraint(), backend="postgresql", abstract=abstract
+    ):
         table = model.ormar_config.tablename
         assert unique_ddl(model=model, backend="postgresql") == (
             f"CONSTRAINT uc_{table}_email UNIQUE NULLS NOT DISTINCT (email)"
         )
 
 
-def test_inherited_unique_columns_keep_info_comment_and_deferrable() -> None:
+@inherited_from
+def test_inherited_unique_columns_keep_info_comment_and_deferrable(
+    abstract: bool,
+) -> None:
     models = make_inheriting_models(
         constraint=ormar.UniqueColumns(
             "email",
@@ -335,6 +361,7 @@ def test_inherited_unique_columns_keep_info_comment_and_deferrable() -> None:
             initially="DEFERRED",
         ),
         backend="postgresql",
+        abstract=abstract,
     )
     for model in models:
         (unique,) = [
@@ -350,9 +377,11 @@ def test_inherited_unique_columns_keep_info_comment_and_deferrable() -> None:
         )
 
 
-def test_inherited_nulls_not_distinct_is_rejected_on_mysql() -> None:
+@inherited_from
+def test_inherited_nulls_not_distinct_is_rejected_on_mysql(abstract: bool) -> None:
     with pytest.raises(ModelDefinitionError, match="mysql has no NULLS NOT DISTINCT"):
         make_inheriting_models(
             constraint=ormar.UniqueColumns("email", nulls_not_distinct=True),
             backend="mysql",
+            abstract=abstract,
         )
