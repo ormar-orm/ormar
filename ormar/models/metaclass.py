@@ -392,7 +392,10 @@ def copy_and_replace_m2m_through_model(  # noqa: CFQ002
         abstract=through_class.ormar_config.abstract,
         queryset_class=through_class.ormar_config.queryset_class,
         extra=through_class.ormar_config.extra,
-        constraints=through_class.ormar_config.constraints,
+        constraints=[
+            get_constraint_copy(constraint=constraint)
+            for constraint in through_class.ormar_config.constraints
+        ],
         order_by=through_class.ormar_config.orders_by,
         view=through_class.ormar_config.view,
         partial_updates=through_class.ormar_config.partial_updates,
