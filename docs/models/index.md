@@ -569,8 +569,8 @@ The condition for one dialect only can still be set with `postgresql_where` or `
     The generated name does not include the condition, so a full and a partial index on the same columns also need an explicit `name`.
 
 !!!note
-    A model inheriting from an abstract model gets its indexes with their `unique`, `where` and dialect arguments.
-    Their names are generated again for the new table.
+    A model inheriting from another model, abstract or not, gets its indexes with their `unique`, `where` and dialect arguments.
+    Their names, also explicit ones, are generated again for the new table.
 
 #### CheckColumns
 

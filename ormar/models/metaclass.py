@@ -213,13 +213,14 @@ def constraint_column_names(columns: Sequence[Any]) -> list[str]:
 
 def index_copy(index: sqlalchemy.Index) -> IndexColumns:
     """
-    Copy an index for a model inheriting it, with its uniqueness, condition,
-    ``info`` and dialect keywords; its name is generated again for the new
-    table.
+    Copy an index for a model inheriting it from an abstract or a concrete
+    parent, with its uniqueness, condition, ``info`` and dialect keywords. Its
+    name is generated again for the new table, and columns bound to the table
+    of a concrete parent are copied by name.
 
     Example::
 
-        # abstract BaseCode has constraints=[
+        # BaseCode has its own table "base_codes" and constraints=[
         #     IndexColumns("code_hash", unique=True, where="used_at IS NULL")
         # ]
         class Code(BaseCode):
@@ -242,7 +243,10 @@ def index_copy(index: sqlalchemy.Index) -> IndexColumns:
         if where is None or key not in PARTIAL_INDEX_KWARGS
     }
     return IndexColumns(
-        *index.expressions,
+        *(
+            expression.name if isinstance(expression, sqlalchemy.Column) else expression
+            for expression in index.expressions
+        ),
         unique=index.unique,
         where=where,
         info=dict(index.info),

@@ -30,6 +30,10 @@ class PairingCode(ormar.Model):
     child: int = ormar.Integer(default=0)
 
 
+class GiftCode(PairingCode):
+    ormar_config = base_ormar_config.copy(tablename="partial_gift_codes")
+
+
 class Voucher(ormar.Model):
     ormar_config = base_ormar_config.copy(
         tablename="partial_vouchers",
@@ -49,14 +53,17 @@ create_test_database = init_tests(base_ormar_config)
 
 
 @pytest.mark.asyncio
-async def test_partial_unique_index_skips_rows_outside_its_condition() -> None:
+@pytest.mark.parametrize("model", [PairingCode, GiftCode], ids=["own", "inherited"])
+async def test_partial_unique_index_skips_rows_outside_its_condition(
+    model: type[PairingCode],
+) -> None:
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
-            await PairingCode.objects.create(code_hash="a", used_at=1)
-            await PairingCode.objects.create(code_hash="a", used_at=2)
-            await PairingCode.objects.create(code_hash="a")
+            await model.objects.create(code_hash="a", used_at=1)
+            await model.objects.create(code_hash="a", used_at=2)
+            await model.objects.create(code_hash="a")
             with pytest.raises(sqlalchemy.exc.IntegrityError):
-                await PairingCode.objects.create(code_hash="a")
+                await model.objects.create(code_hash="a")
 
 
 @pytest.mark.asyncio

@@ -146,11 +146,24 @@ def test_case_insensitive_unknown_column_is_rejected() -> None:
         ormar.IndexColumns("code_hash", unique=True, case_insensitive=["name"])
 
 
-def make_inheriting_models(constraint: Any, backend: str) -> list[type[ormar.Model]]:
+inherited_from = pytest.mark.parametrize(
+    "abstract", [True, False], ids=["abstract", "concrete"]
+)
+
+
+def make_inheriting_models(
+    constraint: Any, backend: str, abstract: bool
+) -> list[type[ormar.Model]]:
+    """
+    Build two children of one parent and return every model that has a table, so
+    a concrete parent is checked to keep its own index too.
+    """
     config = make_config(backend=backend)
 
     class Parent(ormar.Model):
-        ormar_config = config.copy(abstract=True, constraints=[constraint])
+        ormar_config = config.copy(
+            tablename="parent", abstract=abstract, constraints=[constraint]
+        )
 
         id: int = ormar.Integer(primary_key=True)
         code_hash: str = ormar.String(max_length=50)
@@ -162,7 +175,7 @@ def make_inheriting_models(constraint: Any, backend: str) -> list[type[ormar.Mod
     class Second(Parent):
         ormar_config = config.copy(tablename="second")
 
-    return [First, Second]
+    return [First, Second] if abstract else [Parent, First, Second]
 
 
 @pytest.mark.parametrize(
@@ -195,23 +208,54 @@ def make_inheriting_models(constraint: Any, backend: str) -> list[type[ormar.Mod
             "CREATE UNIQUE INDEX ix_{table}_lower_code_hash "
             "ON {table} (lower(code_hash))",
         ),
+        (
+            lambda: ormar.IndexColumns("code_hash", "used_at"),
+            "mysql",
+            "CREATE INDEX ix_{table}_code_hash_used_at ON {table} (code_hash, used_at)",
+        ),
     ],
-    ids=["unique", "dialect-where", "where", "case-insensitive"],
+    ids=["unique", "dialect-where", "where", "case-insensitive", "two-columns"],
 )
+@inherited_from
 def test_inherited_index_keeps_its_definition(
-    constraint: Any, backend: str, expected: str
+    constraint: Any, backend: str, expected: str, abstract: bool
 ) -> None:
-    for model in make_inheriting_models(constraint=constraint(), backend=backend):
+    for model in make_inheriting_models(
+        constraint=constraint(), backend=backend, abstract=abstract
+    ):
         table = model.ormar_config.tablename
         assert index_ddl(model=model, backend=backend) == expected.format(table=table)
 
 
-def test_inherited_index_keeps_info_and_raw_sql() -> None:
+@pytest.mark.parametrize(
+    "abstract, expected",
+    [
+        (True, ["ix_first_code_hash", "ix_second_code_hash"]),
+        (False, ["ix_explicit", "ix_first_code_hash", "ix_second_code_hash"]),
+    ],
+    ids=["abstract", "concrete"],
+)
+def test_explicit_index_name_is_not_inherited(
+    abstract: bool, expected: list[str]
+) -> None:
+    models = make_inheriting_models(
+        constraint=ormar.IndexColumns("code_hash", name="ix_explicit"),
+        backend="postgresql",
+        abstract=abstract,
+    )
+    assert [
+        index.name for model in models for index in model.ormar_config.table.indexes
+    ] == expected
+
+
+@inherited_from
+def test_inherited_index_keeps_info_and_raw_sql(abstract: bool) -> None:
     models = make_inheriting_models(
         constraint=ormar.IndexColumns(
             sqlalchemy.text("lower(code_hash)"), info={"owner": "codes"}
         ),
         backend="postgresql",
+        abstract=abstract,
     )
     for model in models:
         (index,) = model.ormar_config.table.indexes
@@ -221,13 +265,69 @@ def test_inherited_index_keeps_info_and_raw_sql() -> None:
         )
 
 
-def test_inherited_unique_partial_index_is_rejected_on_mysql() -> None:
+@inherited_from
+def test_inherited_unique_partial_index_is_rejected_on_mysql(abstract: bool) -> None:
     with pytest.raises(ModelDefinitionError, match="mysql has no partial indexes"):
         make_inheriting_models(
             constraint=ormar.IndexColumns(
                 "code_hash", unique=True, where="used_at IS NULL"
             ),
             backend="mysql",
+            abstract=abstract,
+        )
+
+
+@pytest.mark.parametrize(
+    "constraint, expected",
+    [
+        (
+            lambda: ormar.IndexColumns("db_code", unique=True),
+            "CREATE UNIQUE INDEX ix_{table}_db_code ON {table} (db_code)",
+        ),
+        (
+            lambda: ormar.IndexColumns("db_code", unique=True, where="used_at IS NULL"),
+            "CREATE UNIQUE INDEX ix_{table}_db_code ON {table} (db_code) "
+            "WHERE used_at IS NULL",
+        ),
+        (
+            lambda: ormar.IndexColumns(
+                "used_at", "db_code", unique=True, case_insensitive=["db_code"]
+            ),
+            "CREATE UNIQUE INDEX ix_{table}_used_at_lower_db_code "
+            "ON {table} (used_at, lower(db_code))",
+        ),
+        (
+            lambda: ormar.IndexColumns("db_code", postgresql_using="hash"),
+            "CREATE INDEX ix_{table}_db_code ON {table} USING hash (db_code)",
+        ),
+    ],
+    ids=["unique", "where", "case-insensitive", "dialect-keyword"],
+)
+@inherited_from
+def test_index_inherited_over_two_levels(
+    constraint: Any, expected: str, abstract: bool
+) -> None:
+    config = make_config()
+
+    class Top(ormar.Model):
+        ormar_config = config.copy(
+            tablename="top", abstract=abstract, constraints=[constraint()]
+        )
+
+        id: int = ormar.Integer(primary_key=True)
+        code_hash: str = ormar.String(max_length=50, name="db_code")
+        used_at: Optional[int] = ormar.Integer(nullable=True)
+
+    class Middle(Top):
+        ormar_config = config.copy(tablename="middle")
+
+    class Child(Middle):
+        ormar_config = config.copy(tablename="child")
+
+    for model in [Middle, Child] if abstract else [Top, Middle, Child]:
+        table = model.ormar_config.tablename
+        assert index_ddl(model=model, backend="postgresql") == expected.format(
+            table=table
         )
 
 

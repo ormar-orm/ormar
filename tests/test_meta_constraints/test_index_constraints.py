@@ -1,4 +1,5 @@
 import pytest
+import sqlalchemy
 
 import ormar.fields.constraints
 from tests.lifespan import init_tests
@@ -21,6 +22,20 @@ class Product(ormar.Model):
     company: str = ormar.String(max_length=200)
     location: str = ormar.String(max_length=200)
     company_type: str = ormar.String(max_length=200)
+
+
+class Badge(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        tablename="badges",
+        constraints=[ormar.fields.constraints.IndexColumns("code", unique=True)],
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+    code: str = ormar.String(max_length=100)
+
+
+class StaffBadge(Badge):
+    ormar_config = base_ormar_config.copy(tablename="staff_badges")
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -56,3 +71,13 @@ async def test_index_is_not_unique():
             await Product.objects.create(
                 name="Mars", company="Mars", location="D", company_type="Y"
             )
+
+
+@pytest.mark.asyncio
+async def test_unique_index_inherited_from_concrete_model_is_unique():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await Badge.objects.create(code="a")
+            await StaffBadge.objects.create(code="a")
+            with pytest.raises(sqlalchemy.exc.IntegrityError):
+                await StaffBadge.objects.create(code="a")
