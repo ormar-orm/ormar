@@ -72,6 +72,15 @@ class FullTraining(ormar.Model):
     seats_taken: int = ormar.Integer(default=0)
 
 
+class Course(ormar.Model):
+    ormar_config = partial_config.copy(tablename="partial_courses")
+
+    id: int = ormar.Integer(primary_key=True)
+    name: str = ormar.String(max_length=100)
+    seats: int = ormar.Integer(default=0, nullable=False)
+    options: dict = ormar.JSON(default=dict, nullable=False)
+
+
 @pre_update(Booking)
 async def mark_paid(sender: Any, instance: Booking, **kwargs: Any) -> None:
     if instance.status == "confirmed":
@@ -96,7 +105,15 @@ def written_columns(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
 
 async def clean_tables() -> None:
-    for model in (Training, Instructor, Booking, Seat, LegacyTraining, FullTraining):
+    for model in (
+        Training,
+        Instructor,
+        Booking,
+        Seat,
+        LegacyTraining,
+        FullTraining,
+        Course,
+    ):
         await model.objects.delete(each=True)
 
 
@@ -330,6 +347,35 @@ async def test_tracking_is_cleared_after_save_update_and_load(written_columns):
         await Training.objects.bulk_update([training], columns=["note"])
         await training.update(seats_taken=3)
         assert written_columns[-1] == ["seats_taken"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "seats, options, excluded, expected",
+    [
+        pytest.param(7, None, ["seats"], ["name", "seats"], id="assigned"),
+        pytest.param(None, {"a": 1}, ["options"], ["name", "options"], id="mutated"),
+        pytest.param(None, None, ["seats", "options"], ["name"], id="unchanged"),
+        pytest.param(7, None, ["options"], ["name"], id="reloaded"),
+    ],
+)
+async def test_change_kept_by_load_all_is_written(
+    written_columns, seats, options, excluded, expected
+):
+    async with base_ormar_config.database:
+        await clean_tables()
+        course = await Course(name="Pistol", seats=3).save()
+        if seats is not None:
+            course.seats = seats
+        if options is not None:
+            course.options.update(options)
+        await course.load_all(exclude=excluded)
+        course.name = "Rifle"
+        await course.update()
+        assert written_columns[-1] == expected
+        stored = await Course.objects.get()
+        assert (stored.seats, stored.options) == (course.seats, course.options)
+        assert course._changed_fields() == set()
 
 
 @pytest.mark.asyncio

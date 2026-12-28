@@ -983,30 +983,18 @@ class Model(ModelRow):
                 and field_name not in instance.model_fields_set
             )
         kept_own_fields = skipped_fields - related_names
+        # changes of the kept fields are not written yet, update() still has to
+        kept_changes = kept_own_fields and kept_own_fields & self._changed_fields()
         was_saved = self.saved
         self.update_from_dict(instance.model_dump(exclude=skipped_fields))
-        # related models are moved over as loaded, a dump would validate their
-        # excluded fields again; only their side is unlinked from the copy
-        for related_name in related_names:
-            related = getattr(instance, related_name)
-            models = list(related) if isinstance(related, list) else [related]
-            back_name = self.ormar_config.model_fields[related_name].get_related_name()
-            statuses = [(model, model.saved) for model in models if model is not None]
-            for model, _ in statuses:
-                model._orm.remove(name=back_name, child=instance)
-            setattr(
-                self, related_name, models if isinstance(related, list) else related
-            )
-            # the rows hold this model's key already: moving the loaded models
-            # over from the copy changes no foreign key, so they keep their status
-            for model, saved in statuses:
-                model.set_save_status(saved)
+        self._take_related_models(loaded=instance)
         # loaded: the lists assigned from the database are no edits by hand
         self._orm.forget_hand_edits()
         # as loaded, unless an excluded field kept a value of its own: then the
         # model keeps the status it had
         self.set_save_status(was_saved or not kept_own_fields)
         self._reset_change_tracking()
+        self.__setattr_fields__.update(kept_changes)
         if instance.__ormar_unloaded__:
             object.__setattr__(
                 self,
@@ -1016,3 +1004,38 @@ class Model(ModelRow):
                 ),
             )
         return self
+
+    def _take_related_models(self, loaded: "Model") -> None:
+        """
+        Moves the related models of a freshly loaded copy of this model over to
+        it, as the query loaded them: a dump would validate their excluded
+        fields again. Only the related side is unlinked from the copy, which is
+        dropped afterwards. Used by ``load_all()``.
+
+        Example::
+
+            loaded = await Album.objects.select_related("tracks").get(id=album.id)
+            album._take_related_models(loaded=loaded)
+            album.tracks[0].album is album
+            # -> True
+
+            album.tracks[0].saved
+            # -> True
+
+        :param loaded: copy of this model with its related models
+        :type loaded: Model
+        :return: None
+        :rtype: None
+        """
+        for name in self.extract_related_names():
+            related = getattr(loaded, name)
+            models = list(related) if isinstance(related, list) else [related]
+            back_name = self.ormar_config.model_fields[name].get_related_name()
+            statuses = [(model, model.saved) for model in models if model is not None]
+            for model, _ in statuses:
+                model._orm.remove(name=back_name, child=loaded)
+            setattr(self, name, models if isinstance(related, list) else related)
+            # the rows hold this model's key already: moving the loaded models
+            # over from the copy changes no foreign key, so they keep their status
+            for model, saved in statuses:
+                model.set_save_status(saved)

@@ -585,6 +585,7 @@ Method performs one database query so it's more efficient than nested calls to `
 
 After `load_all()` the model and its related models are marked as saved, as after `load()`, so `save_related()` right after it writes nothing.
 An excluded own field with `nullable=False` keeps its current value instead, and then the model keeps its save status.
+A value you assigned to such a field is still written by the next `update()`.
 
 !!!tip
     To read more about `exclude` read [exclude_fields][exclude_fields]
