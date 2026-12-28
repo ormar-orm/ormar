@@ -131,7 +131,7 @@ jobs:
       run: bash scripts/test.sh
 
     - name: Upload coverage
-      uses: codecov/codecov-action@v7.1.1
+      uses: codecov/codecov-action@v7.2.0
       with:
         name: codecov-umbrella
         token: ${{ secrets.CODCOV_TOKEN }}
