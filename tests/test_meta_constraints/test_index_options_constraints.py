@@ -377,11 +377,35 @@ def test_inherited_unique_columns_keep_info_comment_and_deferrable(
         )
 
 
-@inherited_from
-def test_inherited_nulls_not_distinct_is_rejected_on_mysql(abstract: bool) -> None:
-    with pytest.raises(ModelDefinitionError, match="mysql has no NULLS NOT DISTINCT"):
+@pytest.mark.parametrize("backend", ["sqlite", "mysql"])
+@pytest.mark.parametrize(
+    "constraint, message",
+    [
+        (
+            lambda: ormar.UniqueColumns("email", nulls_not_distinct=True),
+            "has no NULLS NOT DISTINCT: the unique key of {table}",
+        ),
+        (
+            lambda: ormar.IndexColumns("email", unique=True, nulls_not_distinct=True),
+            "has no NULLS NOT DISTINCT: the unique key of {table}",
+        ),
+        (
+            lambda: ormar.IndexColumns("created", method="brin"),
+            "has no brin indexes: the index of {table}",
+        ),
+    ],
+    ids=["unique-nulls", "index-nulls", "index-method"],
+)
+@pytest.mark.parametrize(
+    "abstract, table",
+    [(True, "first"), (False, "parent")],
+    ids=["abstract", "concrete"],
+)
+def test_inherited_option_is_rejected_without_backend_support(
+    abstract: bool, table: str, constraint: Any, message: str, backend: str
+) -> None:
+    expected = f"{backend} {message.format(table=table)}"
+    with pytest.raises(ModelDefinitionError, match=expected):
         make_inheriting_models(
-            constraint=ormar.UniqueColumns("email", nulls_not_distinct=True),
-            backend="mysql",
-            abstract=abstract,
+            constraint=constraint(), backend=backend, abstract=abstract
         )

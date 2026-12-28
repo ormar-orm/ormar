@@ -5,6 +5,11 @@
 ### ✨ Breaking changes
 
 * An `IndexColumns(..., unique=True)` inherited from a parent model (abstract or not) is unique again. The copy dropped `unique` and every dialect argument (`postgresql_where` too), so the child table got a plain index. `create_all()` or a migration of such a table now fails if it already holds duplicates; remove them first. An inherited `IndexColumns(..., unique=True, postgresql_where=...)` on SQLite or MySQL, which ignore `postgresql_where`, now becomes unique over all rows, so inserts it accepted before can raise `IntegrityError`; use `where=` for a portable condition (MySQL rejects a unique `where=` index at definition).
+* A `UniqueColumns` inherited from a parent model (abstract or not) keeps its dialect arguments, `info`, `comment`, `deferrable` and `initially`; the copy dropped them, so the child table got a plain unique key. An option that was ignored before now takes effect in the child table:
+    * `deferrable` and `initially`: SQLite and MySQL have no deferrable unique keys, so `CREATE TABLE` fails there. On PostgreSQL an upsert with this key as its `conflict_target` fails.
+    * `postgresql_nulls_not_distinct`: the key allows one `NULL` only, and creating it on a table that holds more fails.
+    * `sqlite_on_conflict`: SQLite resolves a duplicate as the option says, e.g. `"IGNORE"` skips the row instead of raising `IntegrityError`.
+* `mysql_prefix`, `mysql_length`, `mysql_using` and `mysql_with_parser` of an `IndexColumns` reach the index on MySQL, and their `mariadb_*` forms on MariaDB; SQLAlchemy ignored them because `IndexColumns` is a subclass of `Index`. An index with `unique=True` and `mysql_length=5` is now unique on the first 5 characters only, so values that differ later raise `IntegrityError`; remove `mysql_length` to keep the whole value unique.
 
 ### 🆕 Features
 
@@ -25,8 +30,6 @@
 ### 🐛 Fixes
 
 * `create()` and `bulk_create()` with `on_conflict="update"` and a `conflict_target` that is a partial unique index failed with "no unique or exclusion constraint matching the ON CONFLICT specification" (PostgreSQL) or "ON CONFLICT clause does not match" (SQLite). The index condition is now added to `ON CONFLICT`, for `where` and for `postgresql_where` / `sqlite_where`. A full unique key on the target columns (primary key, `UniqueColumns`, a unique field or a unique index without `where`) wins over a partial index, so no condition is added; several partial unique indexes on the target columns raise `QueryDefinitionError`.
-* `mysql_prefix`, `mysql_length`, `mysql_using` and `mysql_with_parser` of an `IndexColumns` reach the index on MySQL, and their `mariadb_*` forms on MariaDB; SQLAlchemy ignored them because `IndexColumns` is a subclass of `Index`.
-* A `UniqueColumns` inherited from a parent model (abstract or not) keeps its dialect arguments (`postgresql_nulls_not_distinct` too), `info`, `comment`, `deferrable` and `initially`.
 * A case-insensitive `IndexColumns` declared on a parent model (abstract or not), and any expression index (`func.lower(column(...))`, `text(...)`), can be inherited; it raised `ModelDefinitionError` ("column names that are not in the model fields").
 * A many to many field of an abstract model can use a `through` model with `IndexColumns`: the link table of each child gets its own index. Defining the child raised `ArgumentError`.
 * Two `IndexColumns` on the same columns, e.g. a full and a partial one, can be inherited, also with explicit names: the second generated name gets a number (`ix_codes_code_2`). Both had the same name, so creating the table failed.

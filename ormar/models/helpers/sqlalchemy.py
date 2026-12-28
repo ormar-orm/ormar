@@ -706,6 +706,32 @@ def is_unique_partial_index(index: IndexColumns) -> bool:
     return index.where is not None and bool(index.unique)
 
 
+def has_nulls_not_distinct(constraint: Any) -> bool:
+    """
+    Tell whether a constraint is a unique key with ``nulls_not_distinct=True``.
+    Used by ``validate_index_options``.
+
+    Example::
+
+        has_nulls_not_distinct(
+            constraint=UniqueColumns("email", nulls_not_distinct=True)
+        )
+        # -> True
+
+        has_nulls_not_distinct(constraint=CheckColumns("a > 1"))
+        # -> False
+
+    :param constraint: constraint of a model
+    :type constraint: Any
+    :return: the constraint treats NULLs as equal
+    :rtype: bool
+    """
+    return (
+        isinstance(constraint, (IndexColumns, UniqueColumns))
+        and constraint.nulls_not_distinct
+    )
+
+
 def validate_index_options(config: "OrmarConfig") -> None:
     """
     Rejects index options the backend cannot build: an index method it does
@@ -756,10 +782,8 @@ def validate_index_options(config: "OrmarConfig") -> None:
                     f"the unique index of {config.tablename} with where="
                     f"{constraint.where!r} would be unique over all rows"
                 )
-        if (
-            isinstance(constraint, (IndexColumns, UniqueColumns))
-            and constraint.nulls_not_distinct
-            and not rules.nulls_not_distinct
+        if not rules.nulls_not_distinct and has_nulls_not_distinct(
+            constraint=constraint
         ):
             raise ormar.ModelDefinitionError(
                 f"{rules.backend_name} has no NULLS NOT DISTINCT: the unique key "
