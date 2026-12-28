@@ -738,8 +738,7 @@ for related models loaded with `select_related()` or `prefetch_related()`.
 was loaded without.
 
 Copies and pickled models remember the columns they were loaded without.
-So do the related models nested in a pickled model.
-Nested models reloaded by `load_all(exclude="relation__field")` are rebuilt from a dump and forget them (a later fix).
+So do the related models nested in a pickled model and the ones reloaded by `load_all(exclude="relation__field")`.
 
 A model is pickled with the related models `model_dump()` gives.
 Relations flattened by the [`flatten_fields()`](../queries/select-columns.md#flatten_fields) of its query are pickled as models too, not as their keys.

@@ -1012,7 +1012,7 @@ class Model(ModelRow):
                 self,
                 "__ormar_unloaded__",
                 self.__ormar_unloaded__.union(
-                    instance.__ormar_unloaded__.difference(skipped_fields - related_names)
+                    instance.__ormar_unloaded__.difference(kept_own_fields)
                 ),
             )
         return self
