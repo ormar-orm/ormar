@@ -15,7 +15,7 @@ from sqlalchemy.schema import CreateIndex
 from sqlalchemy.sql import ClauseElement
 
 import ormar
-from ormar.databases.dialects import PostgresRules, SqliteRules
+from ormar.databases.dialects import LiteralCondition, PostgresRules, SqliteRules
 from ormar.exceptions import ModelDefinitionError, QueryDefinitionError
 from ormar.queryset.templates import value_binds
 
@@ -75,6 +75,22 @@ def test_where_builds_partial_index(where: Any, backend: str) -> None:
         "CREATE UNIQUE INDEX ix_codes_code_hash ON codes (code_hash) "
         "WHERE used_at IS NULL"
     )
+
+
+def test_escaped_colon_in_where_is_not_a_bind_parameter() -> None:
+    model = make_code_model(ormar.IndexColumns("code_hash", where=r"title = '\:live'"))
+    assert index_ddl(model=model, backend="postgresql").endswith(
+        "WHERE title = ':live'"
+    )
+
+
+@pytest.mark.parametrize("backend", ["postgresql", "sqlite"])
+def test_dialect_where_takes_a_string(backend: str) -> None:
+    dialect_where: dict[str, Any] = {f"{backend}_where": "used_at IS NULL"}
+    model = make_code_model(
+        ormar.IndexColumns("code_hash", **dialect_where), backend=backend
+    )
+    assert index_ddl(model=model, backend=backend).endswith("WHERE used_at IS NULL")
 
 
 def test_where_combines_with_case_insensitive() -> None:
@@ -394,6 +410,42 @@ def test_conflict_on_partial_unique_index_repeats_its_condition(
     )
 
 
+@pytest.mark.parametrize("backend", ["postgresql", "sqlite"])
+@pytest.mark.parametrize(
+    "where, expected",
+    [
+        (sqlalchemy.column("title") == "live", "title = 'live'"),
+        (sqlalchemy.column("title").in_(["a", "b"]), "title IN ('a', 'b')"),
+        (sqlalchemy.column("used_at") > 5, "used_at > 5"),
+        (
+            sqlalchemy.text("title = :title").bindparams(title="live"),
+            "title = 'live'",
+        ),
+    ],
+    ids=["equals", "in", "greater", "text-bind"],
+)
+def test_conflict_condition_has_its_values_in_the_sql(
+    where: Any, expected: str, backend: str
+) -> None:
+    model = make_code_model(
+        ormar.IndexColumns("code_hash", unique=True, where=where), backend=backend
+    )
+    assert index_ddl(model=model, backend=backend).endswith(f"WHERE {expected}")
+    sql = conflict_sql(model=model, backend=backend, target=("code_hash",))
+    assert f"ON CONFLICT (code_hash) WHERE {expected} DO UPDATE" in sql
+
+
+def test_literal_condition_values_are_part_of_the_cache_key() -> None:
+    column: sqlalchemy.ColumnClause[str] = sqlalchemy.column("title")
+    live, same, dead = (
+        LiteralCondition(condition=column == value)._generate_cache_key()
+        for value in ("live", "live", "dead")
+    )
+    assert live is not None and same is not None and dead is not None
+    assert live.key == same.key
+    assert live.key != dead.key
+
+
 @pytest.mark.parametrize(
     "constraint, target",
     [
@@ -415,8 +467,25 @@ def test_conflict_on_partial_unique_index_repeats_its_condition(
             ),
             ("code_hash",),
         ),
+        (
+            ormar.IndexColumns(
+                "code_hash",
+                "title",
+                unique=True,
+                case_insensitive=["title"],
+                where="used_at IS NULL",
+            ),
+            ("code_hash",),
+        ),
     ],
-    ids=["other-target", "not-unique", "full-index", "functional", "more-columns"],
+    ids=[
+        "other-target",
+        "not-unique",
+        "full-index",
+        "functional",
+        "more-columns",
+        "column-and-expression",
+    ],
 )
 def test_conflict_target_without_partial_index_has_no_condition(
     constraint: Any, target: tuple

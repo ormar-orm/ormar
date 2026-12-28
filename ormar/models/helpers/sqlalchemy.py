@@ -677,6 +677,29 @@ def index_name_fragment(expression: Any) -> str:
     return re.sub(r"[^0-9a-zA-Z]+", "_", str(expression)).strip("_")
 
 
+def is_unique_partial_index(index: IndexColumns) -> bool:
+    """
+    Tell whether an index is a unique ``IndexColumns(where=)``. Used by
+    ``validate_partial_indexes``.
+
+    Example::
+
+        is_unique_partial_index(
+            index=IndexColumns("code", unique=True, where="used_at IS NULL")
+        )
+        # -> True
+
+        is_unique_partial_index(index=IndexColumns("code", unique=True))
+        # -> False
+
+    :param index: index of a model
+    :type index: IndexColumns
+    :return: the index is unique and partial
+    :rtype: bool
+    """
+    return index.where is not None and bool(index.unique)
+
+
 def validate_partial_indexes(config: "OrmarConfig") -> None:
     """
     Rejects a unique ``IndexColumns(where=)`` on a backend without partial
@@ -708,10 +731,8 @@ def validate_partial_indexes(config: "OrmarConfig") -> None:
     if rules.partial_indexes:
         return
     for constraint in config.constraints:
-        if (
-            isinstance(constraint, IndexColumns)
-            and constraint.where is not None
-            and constraint.unique
+        if isinstance(constraint, IndexColumns) and is_unique_partial_index(
+            index=constraint
         ):
             raise ormar.ModelDefinitionError(
                 f"{rules.backend_name} has no partial indexes: "

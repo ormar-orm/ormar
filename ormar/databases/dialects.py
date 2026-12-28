@@ -22,6 +22,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Type,
     Union,
@@ -30,10 +31,12 @@ from typing import (
 import sqlalchemy
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import Executable, operators
-from sqlalchemy.sql.elements import BinaryExpression, BindParameter
+from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.elements import BinaryExpression, BindParameter, ColumnElement
 from sqlalchemy.sql.sqltypes import TupleType
-from sqlalchemy.sql.visitors import replacement_traverse
+from sqlalchemy.sql.visitors import InternalTraversal, iterate, replacement_traverse
 
 from ormar.exceptions import QueryDefinitionError
 
@@ -299,6 +302,83 @@ def update_assignment(
     return sqlalchemy.text(f"SET {assignments}").bindparams(*binds)
 
 
+class LiteralCondition(ColumnElement[bool]):
+    """
+    Condition rendered with its values in the SQL instead of bind parameters,
+    as ``CREATE INDEX`` renders it. ``conflict_index_where`` wraps the
+    condition of a partial index in it: PostgreSQL stops matching the index
+    once it plans the prepared upsert without the values.
+
+    Example::
+
+        condition = LiteralCondition(condition=column("status") == "live")
+        str(condition.compile(dialect=postgresql.dialect()))
+        # -> "status = 'live'"
+    """
+
+    inherit_cache = True
+    _traverse_internals = [
+        ("condition", InternalTraversal.dp_clauseelement),
+        ("values", InternalTraversal.dp_plain_obj),
+    ]
+
+    def __init__(self, *, condition: Any) -> None:
+        """
+        Keep the condition and its values, which are part of the SQL and so
+        of the statement cache key.
+
+        :param condition: condition of a partial index
+        :type condition: Any
+        :return: None
+        :rtype: None
+        """
+        self.condition = condition
+        self.values = tuple(
+            repr(element.value)
+            for element in iterate(condition)
+            if isinstance(element, BindParameter)
+        )
+
+
+@compiles(LiteralCondition)
+def compile_literal_condition(
+    element: LiteralCondition, compiler: SQLCompiler, **kwargs: Any
+) -> str:
+    """Render the condition with its values in the SQL."""
+    return compiler.process(obj=element.condition, **{**kwargs, "literal_binds": True})
+
+
+def is_unique_on(*, index: sqlalchemy.Index, columns: Sequence[str]) -> bool:
+    """
+    Tell whether the index is unique on exactly the given columns, in any
+    order. An index with an SQL expression, e.g. ``lower(title)``, never is.
+    Used by ``conflict_index_where`` to find the index of an upsert target.
+
+    Example::
+
+        # IndexColumns("child", "title", unique=True)
+        is_unique_on(index=index, columns=("title", "child"))
+        # -> True
+
+        is_unique_on(index=index, columns=("child",))
+        # -> False
+
+    :param index: index of the written table
+    :type index: sqlalchemy.Index
+    :param columns: column names
+    :type columns: Sequence[str]
+    :return: the index is a unique key of the columns
+    :rtype: bool
+    """
+    names = [
+        expression.name
+        for expression in index.expressions
+        if isinstance(expression, sqlalchemy.Column)
+    ]
+    only_columns = len(names) == len(index.expressions)
+    return index.unique and only_columns and sorted(names) == sorted(columns)
+
+
 class DialectRules:
     """
     Rules of a backend ormar has no specific rules for, and the base of the
@@ -448,7 +528,7 @@ class DialectRules:
             # ]
             table = Code.ormar_config.table
             rules.conflict_index_where(table=table, target=("code_hash",))
-            # text("used_at IS NULL"), so the upsert reads
+            # LiteralCondition of "used_at IS NULL", so the upsert reads
             # ON CONFLICT (code_hash) WHERE used_at IS NULL DO UPDATE ...
             rules.conflict_index_where(table=table, target=("id",))
             # None, the primary key
@@ -474,16 +554,7 @@ class DialectRules:
             return None
         conditions = []
         for index in table.indexes:
-            names = [
-                expression.name
-                for expression in index.expressions
-                if isinstance(expression, sqlalchemy.Column)
-            ]
-            if (
-                not index.unique
-                or len(names) != len(index.expressions)
-                or sorted(names) != wanted
-            ):
+            if not is_unique_on(index=index, columns=target):
                 continue
             where = index.dialect_options[self.backend_name]["where"]
             if where is None:
@@ -497,7 +568,9 @@ class DialectRules:
         if not conditions:
             return None
         where = conditions[0][1]
-        return sqlalchemy.text(where) if isinstance(where, str) else where
+        return LiteralCondition(
+            condition=sqlalchemy.text(where) if isinstance(where, str) else where
+        )
 
     def is_duplicate_key(self, *, error: IntegrityError) -> bool:
         """

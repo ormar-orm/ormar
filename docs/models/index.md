@@ -551,6 +551,17 @@ class PairingCode(ormar.Model):
 
 Two unused codes cannot share a hash, while used codes may repeat it.
 
+In raw SQL a `:` followed by a word is read as a bind parameter, which has no value here and becomes `NULL`.
+Write it as `\:`, or pass a SQLAlchemy expression instead. The PostgreSQL cast `::` needs no escape.
+
+```python
+ormar.IndexColumns("code_hash", where=r"kind = '\:live'")
+# CREATE INDEX ix_pairing_codes_code_hash ON pairing_codes (code_hash)
+# WHERE kind = ':live'
+ormar.IndexColumns("code_hash", where=sqlalchemy.column("kind") == ":live")
+# the same index
+```
+
 `where` works on PostgreSQL and SQLite.
 MySQL has no partial indexes, so a unique index with `where` raises `ModelDefinitionError` when the model is defined there.
 A non-unique index with `where` becomes a plain index on all rows on MySQL.

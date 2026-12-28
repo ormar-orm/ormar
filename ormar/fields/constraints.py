@@ -74,7 +74,8 @@ class IndexColumns(Index):
             ``True`` for every named column, or the names of the columns
         :type case_insensitive: Union[bool, Sequence[str]]
         :param where: condition of a partial index, raw SQL with database
-            column names or a SQLAlchemy expression
+            column names (a ``:`` before a word is written ``\\:``) or a
+            SQLAlchemy expression
         :type where: Union[str, ColumnElement[bool], None]
         :param kw: additional keyword arguments passed to sqlalchemy.Index
         :type kw: Any
@@ -92,6 +93,9 @@ class IndexColumns(Index):
                 )
             condition = text(where) if isinstance(where, str) else where
             kw.update(dict.fromkeys(PARTIAL_INDEX_KWARGS, condition))
+        if isinstance(kw.get("sqlite_where"), str):
+            # sqlalchemy converts a string postgresql_where only
+            kw["sqlite_where"] = text(kw["sqlite_where"])
         if not name:
             name = "TEMPORARY_NAME"
         super().__init__(name, *args, **kw)
