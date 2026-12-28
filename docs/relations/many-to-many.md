@@ -348,6 +348,7 @@ await document.tags.add(tag)
 await Tag.objects.prefetch_related("documents").get(name="red")
 await Project.objects.filter(documents__pk=(1, 7)).all()
 Project(documents=[[1, 7]])  # keys as JSON lists, tuples, dicts or models
+Project(documents=[("1", "7")]).documents[0].pk  # (1, 7), converted
 ```
 
 A link table you declare yourself can reference such a model with a foreign key to

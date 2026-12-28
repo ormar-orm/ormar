@@ -168,6 +168,39 @@ def column_reader(model: type["Model"], column: str) -> ColumnReader:
     return read_first_set
 
 
+def column_python_type(model: type["Model"], column: str) -> Any:
+    """
+    The python type of the field storing a column of a model; a column a
+    foreign key stores takes the type of the column it references, followed
+    through as many foreign keys as needed. Used to compare values given for
+    one column by several key fields.
+
+    Example::
+
+        # Membership: tenant_id int, member -> Member(tenant_id int, login str)
+        # stored in tenant_id and member_login
+        column_python_type(model=Membership, column="tenant_id")  # int
+        column_python_type(model=Membership, column="member_login")  # str
+        column_python_type(model=Shift, column="membership_member_login")
+        # str, through Shift.membership and Membership.member
+
+    :param model: model the column belongs to
+    :type model: type[Model]
+    :param column: database column of the model
+    :type column: str
+    :return: python type of the column's values
+    :rtype: Any
+    """
+    model_fields = model.ormar_config.model_fields
+    names = model.get_field_names_of_column(column=column)
+    for name in names:
+        if not model_fields[name].is_relation:
+            return model_fields[name].__type__
+    link = cast("ForeignKeyField", model_fields[names[0]]).link
+    pair = next(pair for pair in link.pairs if pair.source_column == column)
+    return column_python_type(model=link.target, column=pair.target_column)
+
+
 def field_reader(name: str, field: "BaseField", column: str) -> ColumnReader:
     """
     :param name: name of the field storing the column

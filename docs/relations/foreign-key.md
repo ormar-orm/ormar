@@ -573,6 +573,12 @@ line.model_dump(flatten_fields={"order"})["order"]  # {"tenant_id": 1, "number":
   `None` and matches `order__isnull=True`.
 * `unique=True` (and `OneToOne`) adds a unique constraint over all the columns,
   `index=True` one index over them.
+* The values of a key you give are converted to the types of the referenced fields:
+  after `line.order = ("1", "7")` or
+  `line.order = {"tenant_id": "1", "number": "7"}` the key `line.order.pk` is `(1, 7)`.
+  A value that can't be converted, e.g. `("x", 7)`, raises pydantic `ValidationError`
+  and the relation stays as it was, also when it is one key of a list. Filter values
+  and keys read from the database are not converted.
 * A key can also be given as a list (`[1, 7]`, as JSON has no tuples). In
   `get_pydantic(flatten_fields=...)` the relation is a typed dict of the referenced
   fields, validated per field.

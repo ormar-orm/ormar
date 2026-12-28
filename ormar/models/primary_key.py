@@ -21,6 +21,7 @@ from ormar.exceptions import QueryDefinitionError
 from ormar.fields.link import (
     NOT_SCALAR,
     ColumnReader,
+    column_python_type,
     column_value,
     field_reader,
     key_value,
@@ -30,39 +31,6 @@ from ormar.queryset.templates.slots import PK_SLOT
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.fields import ForeignKeyField
     from ormar.models import Model, NewBaseModel
-
-
-def column_python_type(model: type["Model"], column: str) -> Any:
-    """
-    The python type of the field storing a column of a model; a column a
-    foreign key stores takes the type of the column it references, followed
-    through as many foreign keys as needed. Used to compare values given for
-    one column by several key fields.
-
-    Example::
-
-        # Membership: tenant_id int, member -> Member(tenant_id int, login str)
-        # stored in tenant_id and member_login
-        column_python_type(model=Membership, column="tenant_id")  # int
-        column_python_type(model=Membership, column="member_login")  # str
-        column_python_type(model=Shift, column="membership_member_login")
-        # str, through Shift.membership and Membership.member
-
-    :param model: model the column belongs to
-    :type model: type[Model]
-    :param column: database column of the model
-    :type column: str
-    :return: python type of the column's values
-    :rtype: Any
-    """
-    model_fields = model.ormar_config.model_fields
-    names = model.get_field_names_of_column(column=column)
-    for name in names:
-        if not model_fields[name].is_relation:
-            return model_fields[name].__type__
-    link = cast("ForeignKeyField", model_fields[names[0]]).link
-    pair = next(pair for pair in link.pairs if pair.source_column == column)
-    return column_python_type(model=link.target, column=pair.target_column)
 
 
 @functools.lru_cache(maxsize=None)
@@ -779,25 +747,7 @@ class CompositeKey(PrimaryKey):
         if isinstance(value, self.owner):
             return self.column_parts(data=value)
         if isinstance(value, dict) and set(value) == set(self.fields):
-            model_fields = self.owner.ormar_config.model_fields
-            for field, part in value.items():
-                if not self.fits_columns(
-                    part=part, size=len(model_fields[field].column_aliases())
-                ):
-                    raise self.mismatch_error(value=value)
-            for column, readers in self.layout().shared_column_readers:
-                given = [
-                    self.column_python_value(column=column, value=part)
-                    for part in (read(value) for read in readers)
-                    if part is not None
-                ]
-                differing = [part for part in given[1:] if part != given[0]]
-                if differing:
-                    raise QueryDefinitionError(
-                        f"{self.owner.__name__} primary key column {column} gets "
-                        f"{given[0]!r} and {differing[0]!r} in {value!r}; give one "
-                        "value per column"
-                    )
+            self.check_field_values(value=value)
             return self.column_parts(data=value)
         layout = self.layout()
         if isinstance(value, (tuple, list)) and len(value) == len(layout.column_fields):
@@ -809,6 +759,49 @@ class CompositeKey(PrimaryKey):
                 for field, part in zip(layout.column_fields, value)
             )
         raise self.mismatch_error(value=value)
+
+    def check_field_values(self, value: dict[str, Any]) -> None:
+        """
+        Checks that a dict with a value for each key field gives every key
+        column one value: a foreign key stored in several columns a value for
+        each of them, and fields that share a column the same value.
+
+        Example::
+
+            # Membership key (tenant_id, member -> Member, team), member is
+            # stored in tenant_id and member_login
+            key = Membership.ormar_config.pk
+            key.check_field_values(
+                value={"tenant_id": 1, "member": (1, "alice"), "team": 2}
+            )  # None
+            key.check_field_values(
+                value={"tenant_id": 1, "member": (3, "alice"), "team": 2}
+            )  # QueryDefinitionError, tenant_id column gets 1 and 3
+
+        :param value: value of each key field
+        :type value: dict[str, Any]
+        :raises QueryDefinitionError: if a field has a wrong number of values or a
+            shared column gets different ones
+        """
+        model_fields = self.owner.ormar_config.model_fields
+        for field, part in value.items():
+            if not self.fits_columns(
+                part=part, size=len(model_fields[field].column_aliases())
+            ):
+                raise self.mismatch_error(value=value)
+        for column, readers in self.layout().shared_column_readers:
+            given = [
+                self.column_python_value(column=column, value=part)
+                for part in (read(value) for read in readers)
+                if part is not None
+            ]
+            differing = [part for part in given[1:] if part != given[0]]
+            if differing:
+                raise QueryDefinitionError(
+                    f"{self.owner.__name__} primary key column {column} gets "
+                    f"{given[0]!r} and {differing[0]!r} in {value!r}; give one "
+                    "value per column"
+                )
 
     @staticmethod
     def fits_columns(part: Any, size: int) -> bool:

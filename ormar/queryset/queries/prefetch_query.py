@@ -456,6 +456,7 @@ class LoadNode(Node):
             hashable_item = self._hash_item(item)
             instance = parsed_rows.get(hashable_item)
             if instance is None:
+                self.relation_field.to.build_multi_column_keys(values=item)
                 instance = self.relation_field.to._construct_with_excluded(
                     fields_to_exclude, **item
                 )

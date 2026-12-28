@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.33.0
+
+### ✨ Breaking changes
+
+* The values of a composite key given for a relation as a tuple or a list, and of a key dict given to `add()` or `remove()`, are checked against the types of the key fields, as those of a key dict at init are, also in `model_construct()`. A value that can't be converted, e.g. `Line(order=("x", 7))`, `(1.5, 7)` or a number for a string field, raises pydantic `ValidationError`; it was kept as given and mostly failed when saved. Two kinds of values that used to be saved are refused too: the name of an enum member instead of its value, and a `datetime` with a time for a `Date` field, which was cut to the date.
+
+### 🐛 Fixes
+
+* The values of a composite key given for a relation are converted to the types of the key fields: after `line.order = {"tenant_id": "1", "number": "7"}`, `Line(order=("1", "7"))`, `update_from_dict()`, `model_construct()`, in relation lists and in `add()` and `remove()`, `line.order.pk` is `(1, 7)`. Only a dict given at init was converted. The key stayed `("1", "7")`, so the related model did not equal the one loaded from the database, saving it failed on PostgreSQL, and `Shift(membership=("1", "alice", "2"))` with a foreign key in the key raised `RelationshipInstanceError`. A dict holding only a key of one column, e.g. `track.album = {"id": "1"}` or `album.tracks.remove({"id": "1"})`, is converted as at init too. Keys read from the database are taken as they are.
+* A key or a key dict refused in a list, e.g. `album.tracks = [track, {"id": "x"}]`, leaves the relation as it was, at init, on assignment and in `update_from_dict()`. The children listed before it were linked already, so a later `track.update()` wrote the new album. Only when a full dict that names the parent, or needs it (a required foreign key), is itself refused do the children listed before it stay linked.
+
 ## 0.32.0
 
 ### ✨ Breaking changes

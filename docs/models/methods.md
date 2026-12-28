@@ -22,6 +22,8 @@ To read more check [pydantic][pydantic] documentation
 `model_construct` is a raw equivalent of `__init__` method used for construction of new instances.
 
 The difference is that `model_construct` skips validations, so it should be used when you know that data is correct and can be trusted.
+
+Only the keys given for relations are checked, as the related models are built from them: `Line.model_construct(id=1, order=("1", 7))` converts the composite key to `(1, 7)`, and `order=("x", 7)` raises `ValidationError`.
 The benefit of using construct is the speed of execution due to skipped validation.
 
 !!!note 
