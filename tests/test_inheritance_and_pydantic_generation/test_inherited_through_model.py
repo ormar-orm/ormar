@@ -1,17 +1,16 @@
 """
-A through model with fields and constraints of its own, used by a many to many
-field of an abstract model: each child gets a link table with the same fields,
-and the names of its constraints do not clash with the other link tables.
+A through model with fields of its own, used by a many to many field of an
+abstract model: each child gets a link table with the same fields.
 """
 
 import datetime
+import warnings
 from enum import Enum
 from typing import Any, Optional
 
 import pydantic
 import pytest
 import pytest_asyncio
-import sqlalchemy
 
 import ormar
 from tests.lifespan import init_tests
@@ -34,9 +33,7 @@ class Label(ormar.Model):
 
 class LabelLink(ormar.Model):
     ormar_config = base_ormar_config.copy(
-        tablename="through_links",
-        constraints=[ormar.UniqueColumns("db_note", "position")],
-        not_null_defaults=True,
+        tablename="through_links", not_null_defaults=True
     )
 
     id: int = ormar.Integer(primary_key=True)
@@ -171,29 +168,27 @@ def test_link_table_of_a_child_has_the_columns_of_the_through_model(
     assert own_columns.items() <= columns.items()
 
 
-def unique_names(url: str, name: Optional[str] = None) -> list[str]:
-    """
-    Name of the unique key in the link tables of three children, the last one
-    inherits the many to many field over another abstract model.
-    """
-    config = ormar.OrmarConfig(
-        database=ormar.DatabaseConnection(url),
-        metadata=sqlalchemy.MetaData(),
-        not_null_defaults=True,
-    )
+@pytest.mark.parametrize("not_null_defaults", [None, False, True])
+def test_link_of_a_child_keeps_the_nullability(
+    not_null_defaults: Optional[bool],
+) -> None:
+    config = create_config()
 
     class Tag(ormar.Model):
         ormar_config = config.copy(tablename="tags")
 
         id: int = ormar.Integer(primary_key=True)
 
-    class Link(ormar.Model):
-        ormar_config = config.copy(
-            tablename="links", constraints=[ormar.UniqueColumns("note", name=name)]
-        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
 
-        id: int = ormar.Integer(primary_key=True)
-        note: str = ormar.String(max_length=20)
+        class Link(ormar.Model):
+            ormar_config = config.copy(
+                tablename="links", not_null_defaults=not_null_defaults
+            )
+
+            id: int = ormar.Integer(primary_key=True)
+            position: int = ormar.Integer(default=1)
 
     class Tagged(ormar.Model):
         ormar_config = config.copy(abstract=True)
@@ -201,45 +196,19 @@ def unique_names(url: str, name: Optional[str] = None) -> list[str]:
         id: int = ormar.Integer(primary_key=True)
         tags = ormar.ManyToMany(Tag, through=Link, related_name="tagged")
 
-    class Post(Tagged):
-        ormar_config = config.copy(tablename="posts")
+    # only the through model itself warns about its defaults
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
 
-    class Book(Tagged):
-        ormar_config = config.copy(tablename="books")
+        class Post(Tagged):
+            ormar_config = config.copy(tablename="posts")
 
-    class Shared(Tagged):
-        ormar_config = config.copy(abstract=True, tablename="shared")
-
-    class Song(Shared):
-        ormar_config = config.copy(tablename="songs")
-
-    return [
-        str(constraint.name)
-        for table in ("links_posts", "links_books", "links_shared_songs")
-        for constraint in config.metadata.tables[table].constraints
-        if isinstance(constraint, sqlalchemy.UniqueConstraint)
-    ]
-
-
-POSTGRES = "postgresql+asyncpg://user:password@localhost/db"
-MYSQL = "mysql+asyncmy://user:password@localhost/db"
-SQLITE = "sqlite+aiosqlite:///names.db"
-
-
-@pytest.mark.parametrize(
-    "url, expected",
-    [
-        (POSTGRES, ["uc_links_note", "uc_links_books_note", "uc_links_shared_note"]),
-        (MYSQL, ["uc_links_note"] * 3),
-        (SQLITE, ["uc_links_note"] * 3),
-    ],
-    ids=["postgresql", "mysql", "sqlite"],
-)
-def test_only_a_repeated_unique_name_changes_on_postgresql(
-    url: str, expected: list[str]
-) -> None:
-    assert unique_names(url=url) == expected
-
-
-def test_explicit_unique_name_is_kept_for_every_child() -> None:
-    assert unique_names(url=POSTGRES, name="uc_mine") == ["uc_mine"] * 3
+    link = Post.ormar_config.model_fields["tags"].through
+    assert (
+        link.model_fields["position"].annotation
+        == Link.model_fields["position"].annotation
+    )
+    assert (
+        link.ormar_config.table.columns["position"].nullable
+        == Link.ormar_config.table.columns["position"].nullable
+    )

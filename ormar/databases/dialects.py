@@ -428,8 +428,6 @@ class DialectRules:
     nulls_not_distinct: ClassVar[bool] = False
     #: index methods of ``IndexColumns(method=)`` the backend builds
     index_methods: ClassVar[frozenset[str]] = frozenset()
-    #: two tables of a schema can't have unique keys of the same name
-    schema_wide_unique_names: ClassVar[bool] = False
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -659,7 +657,6 @@ class PostgresRules(DialectRules):
 
     nulls_not_distinct = True
     index_methods = frozenset({"gin", "gist", "brin"})
-    schema_wide_unique_names = True
 
     def make_insert(self, *, table: sqlalchemy.Table) -> postgresql.Insert:
         """
