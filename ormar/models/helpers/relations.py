@@ -93,13 +93,13 @@ def reverse_field_annotation(kind: RelationKind, annotation: Any) -> Any:
 
 def reset_relation_caches(model: type["Model"]) -> None:
     """
-    Drop the lazily cached relation metadata of a model that gains a reverse
-    relation, so models already used before a related model was defined see
-    the new relation (and check trusted row construction and the fields saved
-    rows are prepared with again). The cached relation paths of every model
-    connected to it are rebuilt on next use too.
+    Drop the lazily cached relation metadata of a model that gains a relation
+    (a reverse one, or a foreign key of a through model), so models already used
+    before that relation was defined see it (and check trusted row construction
+    and the fields saved rows are prepared with again). The cached relation
+    paths of every model connected to it are rebuilt on next use too.
 
-    :param model: model receiving a reverse relation
+    :param model: model receiving a relation
     :type model: type[Model]
     """
     model._related_names = None
@@ -259,6 +259,9 @@ def register_reverse_model_fields(model_field: "ForeignKeyField") -> None:
         model_field = cast("ManyToManyField", model_field)
         register_through_shortcut_fields(model_field=model_field)
         adjust_through_many_to_many_model(model_field=model_field)
+        # the through model may have been used before it got its foreign keys
+        reset_relation_caches(model=model_field.through)
+        model_field.through.reset_column_caches()
     else:
         related_model_fields[related_name] = ForeignKey(  # type: ignore
             model_field.owner,

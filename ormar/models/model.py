@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 import ormar.queryset  # noqa I100
 from ormar.exceptions import ModelPersistenceError, NoMatch, QueryDefinitionError
 from ormar.models import NewBaseModel  # noqa I100
-from ormar.models.model_row import ModelRow
+from ormar.models.model_row import ModelRow, build_shared_row_plan
 from ormar.queryset.actions.select_action import resolve_expression
 from ormar.queryset.expressions import Expression, fields_read
 from ormar.queryset.templates import (
@@ -17,6 +17,7 @@ from ormar.queryset.templates import (
     insert_template,
     update_values_params,
 )
+from ormar.queryset.templates.cache import TEMPLATE_CACHES
 from ormar.queryset.utils import subtract_dict, translate_list_to_dict
 from ormar.queryset.write_statements import (
     DeleteWrite,
@@ -24,6 +25,7 @@ from ormar.queryset.write_statements import (
     UpdateWrite,
     row_template,
 )
+from ormar.relations.aliases import prefixed_table
 
 T = TypeVar("T", bound="Model")
 
@@ -44,6 +46,35 @@ class Model(ModelRow):
             if not v.skip_field
         }
         return f"{self.__class__.__name__}({str(_repr)})"
+
+    @classmethod
+    def reset_column_caches(cls) -> None:
+        """
+        Drop the cached column mappings of the model (see ``AliasMixin``), and
+        the statements and row plans of all models: those of a related model
+        select the columns of this one too. Called when a model gets new
+        columns, which only happens while models are defined.
+
+        Example::
+
+            await Role.objects.all()
+            # caches SELECT id, fee FROM roles
+
+
+            class Movie(ormar.Model):  # gives Role its foreign keys
+                actors = ormar.ManyToMany(Actor, through=Role)
+
+
+            await Role.objects.all()
+            # SELECT id, fee, actor, movie FROM roles
+
+        :return: None
+        :rtype: None
+        """
+        super().reset_column_caches()
+        TEMPLATE_CACHES.clear()
+        build_shared_row_plan.cache_clear()
+        prefixed_table.cache_clear()
 
     async def _execute_query(
         self,
