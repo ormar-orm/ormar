@@ -22,6 +22,9 @@ The checks:
   which reads as None and makes ``update()`` write NULL; reading any relation
   never raises ``ReferenceError``
 - an exempt one-sided link (see ``check_relations``) still exists
+- the key a parent shares with the children that refer to it weakly is its
+  current key, as they read it once the parent is freed
+- the cached hash of an instance matches its current primary key
 
 ``strong_links_both_ways`` finds two instances holding each other strongly
 through the two sides of one link, which only the cyclic garbage collector
@@ -103,6 +106,11 @@ class RelationReport:
         went out of scope and the child reads its key as None
     :param vanished_exemptions: exempt one-sided links that no longer exist,
         e.g. a ``pop()`` that also cleared the foreign key of the child
+    :param stale_parent_keys: keys a parent shares with its children that are
+        not its current key, by the parent and the foreign key of the children,
+        mapped to ``(shared, current)``
+    :param stale_hashes: instances whose cached hash is not the one of their
+        current primary key
     """
 
     one_sided_edges: set[Edge] = field(default_factory=set)
@@ -112,6 +120,8 @@ class RelationReport:
     unsynced_slots: set[Slot] = field(default_factory=set)
     lost_keys: set[Slot] = field(default_factory=set)
     vanished_exemptions: set[Edge] = field(default_factory=set)
+    stale_parent_keys: dict[Slot, tuple[Any, Any]] = field(default_factory=dict)
+    stale_hashes: set[RowKey] = field(default_factory=set)
 
 
 def row_key(model: ormar.Model) -> RowKey:
@@ -503,6 +513,37 @@ def lost_keys(model: ormar.Model, dead: set[str]) -> set[Slot]:
     }
 
 
+def stale_parent_keys(model: ormar.Model) -> dict[Slot, tuple[Any, Any]]:
+    """
+    :param model: model instance
+    :type model: ormar.Model
+    :return: keys the instance shares with its children that are not its
+        current key, mapped to ``(shared, current)``
+    :rtype: dict[Slot, tuple[Any, Any]]
+    """
+    keys = {
+        Slot(owner=row_key(model=model), field_name=foreign_key.name): (
+            parent_key.value,
+            foreign_key.parent_key(parent=model),
+        )
+        for foreign_key, parent_key in (model._orm._parent_keys or {}).items()
+    }
+    return {slot: values for slot, values in keys.items() if values[0] != values[1]}
+
+
+def has_stale_hash(model: ormar.Model) -> bool:
+    """
+    :param model: model instance
+    :type model: ormar.Model
+    :return: whether the instance has a primary key and a cached hash that is
+        not the one of that key
+    :rtype: bool
+    """
+    cached = model.__cached_hash__
+    pk = model.pk
+    return cached is not None and pk is not None and cached != hash((pk, type(model)))
+
+
 def read_relation_lists(model: ormar.Model) -> None:
     """
     Read every relation list of the instance through its attribute, as a user
@@ -561,6 +602,14 @@ def check_relations(
             for slot in lost_keys(model=model, dead=dead_keys.get(id(model), set()))
         },
         vanished_exemptions=set(exempt_edges - edges),
+        stale_parent_keys={
+            slot: values
+            for model in checked
+            for slot, values in stale_parent_keys(model=model).items()
+        },
+        stale_hashes={
+            row_key(model=model) for model in checked if has_stale_hash(model=model)
+        },
     )
 
 

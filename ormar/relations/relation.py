@@ -307,24 +307,32 @@ class Relation(Generic[T]):
         """
         return self._type == RelationType.MULTIPLE
 
-    def models_listing_owner(self) -> Iterator["Model"]:
+    def live_models(self) -> Iterator["Model"]:
         """
-        Yields the models of a many to many relation that list the owner back:
-        the live models of the list and the live ones removed from it by hand
-        (they list the owner until ``save_related()``). Called for a many to
-        many relation whose list is built, when the owner's key changes.
+        Yields the live models this relation links to the owner: the held
+        model, or the models of the list and those removed from it by hand,
+        which stay linked until ``save_related()``. Reads the relation as it
+        is stored, so no list is built and no freed parent is restored.
 
         Example::
 
             post = Post(id=1, title="t", tags=[{"id": 1}, {"id": 2}])
-            list(post._orm._relations["tags"].models_listing_owner())
-            # [Tag(id=1), Tag(id=2)]
+            list(post._orm._relations["tags"].live_models())
+            # -> [Tag(id=1), Tag(id=2)]
 
-        :return: the live models of the list and the live models removed from
-            it by hand, as those list the owner back until ``save_related()``
+            tag = post.tags.pop(0)
+            list(post._orm._relations["tags"].live_models())
+            # -> [Tag(id=2), Tag(id=1)]
+
+        :return: the live linked models
         :rtype: Iterator[Model]
         """
-        entries: Iterator[Any] = list.__iter__(cast(RelationProxy, self.related_models))
+        related: Any = self.related_models
+        entries: Iterator[Any] = (
+            list.__iter__(related)
+            if isinstance(related, RelationProxy)
+            else iter((related,))
+        )
         if self.hand_edits is not None:
             entries = itertools.chain(
                 entries,
@@ -985,6 +993,37 @@ class Relation(Generic[T]):
         if key is None and is_key_unread(field=field, parent=parent):
             return UNREAD_KEY
         return key
+
+    def holds_parent(
+        self, field: "ForeignKeyField", parent: "Model", parent_key: Any
+    ) -> bool:
+        """
+        Tells if a foreign key relation holds ``parent`` or another instance of
+        its row. A parent that was freed is compared by its remembered key,
+        without building it again.
+
+        Example::
+
+            # a track of Album(id=5)
+            relation.holds_parent(field=field, parent=Album(id=5), parent_key=5)
+            # -> True
+
+            relation.holds_parent(field=field, parent=Album(id=6), parent_key=6)
+            # -> False
+
+        :param field: the owner's field of this relation
+        :type field: ForeignKeyField
+        :param parent: parent to look for
+        :type parent: Model
+        :param parent_key: key of ``parent`` (see ``ForeignKeyField.parent_key``),
+            None for a parent without one, found only as the very instance
+        :type parent_key: Any
+        :return: whether the relation holds the row of ``parent``
+        :rtype: bool
+        """
+        if is_same_model(stored=self.related_models, model=parent):
+            return True
+        return parent_key is not None and self.stored_key(field=field) == parent_key
 
     def refer_to_key(self, key: ParentKey) -> None:
         """
