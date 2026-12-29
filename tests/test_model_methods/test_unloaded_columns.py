@@ -488,6 +488,27 @@ async def test_load_all_excluding_own_field_leaves_it_unloaded() -> None:
         assert await book_row() == {**FULL_ROW, "title": "X"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields, unloaded",
+    [
+        pytest.param(["id", "title", "rank"], NO_FIELDS, id="kept-value"),
+        pytest.param(["id", "title"], {"rank"}, id="never-loaded"),
+    ],
+)
+async def test_load_all_excluding_not_null_field_keeps_its_load_state(
+    fields: list[str], unloaded: set[str]
+) -> None:
+    async with base_ormar_config.database:
+        await seed()
+        book = await Book.objects.fields(fields).get(id=1)
+        await book.load_all(exclude=["rank", "author"])
+        assert book._unloaded_fields() == {"author"} | unloaded
+        book.title = "X"
+        await book.update()
+        assert await book_row() == {**FULL_ROW, "title": "X"}
+
+
 COPIES: dict[str, Callable[[Book], Book]] = {
     "pickle": lambda book: pickle.loads(pickle.dumps(book)),
     "copy": copy.copy,
@@ -681,6 +702,38 @@ async def test_pickled_nested_model_keeps_unloaded_columns(case: str) -> None:
         row = await stored_row(nested)
         await nested.update()
         assert await stored_row(nested) == row
+
+
+RELOADED_RELATED: dict[str, tuple] = {
+    "foreign_key": (Book, "author__bio", lambda book: book.author, {"bio"}),
+    "reverse": (
+        Author,
+        ["books__year", "books__rank"],
+        lambda author: author.books[0],
+        {"year", "rank"},
+    ),
+    "many_to_many": (Post, "tags__color", lambda post: post.tags[0], {"color"}),
+    "through": (
+        Post,
+        "tags__posttag__weight",
+        lambda post: post.tags[0].posttag,
+        {"weight", "post", "tag"},
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", RELOADED_RELATED)
+async def test_load_all_leaves_excluded_columns_of_related_unloaded(case: str) -> None:
+    model, exclude, related_of, unloaded = RELOADED_RELATED[case]
+    async with base_ormar_config.database:
+        await seed_nested()
+        loaded = await model.objects.get(id=1)
+        related = related_of(await loaded.load_all(exclude=exclude))
+        assert related._unloaded_fields() == unloaded
+        row = await stored_row(related)
+        await related.update()
+        assert await stored_row(related) == row
 
 
 @pytest.mark.asyncio

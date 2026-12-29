@@ -574,7 +574,18 @@ await chapter.load_all(follow=True, max_depth=2)  # book and its author
 Method accepts also optional exclude parameter that works exactly the same as exclude_fields method in `QuerySet`.
 That way you can remove fields from related models being refreshed or skip whole related models.
 
+The related models are attached as the query loaded them, so an excluded field of a related model reads `None`, as with `exclude_fields()`, also when it is not nullable.
+
+```python
+await author.load_all(exclude="books__pages")
+author.books[0].pages  # None
+```
+
 Method performs one database query so it's more efficient than nested calls to `load()` and `all()` on related models.
+
+After `load_all()` the model and its related models are marked as saved, as after `load()`, so `save_related()` right after it writes nothing.
+An excluded own field with `nullable=False` keeps its current value instead, and then the model keeps its save status.
+A value you assigned to such a field is still written by the next `update()`.
 
 !!!tip
     To read more about `exclude` read [exclude_fields][exclude_fields]
@@ -728,8 +739,7 @@ for related models loaded with `select_related()` or `prefetch_related()`.
 was loaded without.
 
 Copies and pickled models remember the columns they were loaded without.
-So do the related models nested in a pickled model.
-Nested models reloaded by `load_all(exclude="relation__field")` are rebuilt from a dump and forget them (a later fix).
+So do the related models nested in a pickled model and the ones reloaded by `load_all(exclude="relation__field")`.
 
 A model is pickled with the related models `model_dump()` gives.
 Relations flattened by the [`flatten_fields()`](../queries/select-columns.md#flatten_fields) of its query are pickled as models too, not as their keys.
