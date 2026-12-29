@@ -46,6 +46,45 @@ class Vet(ormar.Model):
         return value.strip()
 
 
+class Loan(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="json_loans")
+    id: int = ormar.Integer(primary_key=True)
+    lender: Optional[Owner] = ormar.ForeignKey(Owner, related_name="lent")
+    borrower: Optional[Owner] = ormar.ForeignKey(Owner, related_name="borrowed")
+
+
+class Secret(ormar.Model):
+    model_config = pydantic.ConfigDict(revalidate_instances="always")
+    ormar_config = base_ormar_config.copy(tablename="json_secrets")
+    id: int = ormar.Integer(primary_key=True)
+    data: Optional[dict] = ormar.JSON(
+        nullable=True,
+        encrypt_secret="secret" * 6,
+        encrypt_backend=ormar.EncryptBackends.FERNET,
+    )
+
+
+class Vault(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="json_vaults")
+    id: int = ormar.Integer(primary_key=True)
+    first: Optional[Secret] = ormar.ForeignKey(Secret, related_name="firsts")
+    second: Optional[Secret] = ormar.ForeignKey(Secret, related_name="seconds")
+
+
+class ClubOwner(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="json_clubs_owners")
+    id: int = ormar.Integer(primary_key=True)
+    notes: Optional[dict] = ormar.JSON(nullable=True)
+
+
+class Club(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="json_clubs")
+    id: int = ormar.Integer(primary_key=True)
+    members = ormar.ManyToMany(Owner, through=ClubOwner, related_name="clubs")
+    founder: Optional[Owner] = ormar.ForeignKey(Owner, related_name="founded")
+    chair: Optional[Owner] = ormar.ForeignKey(Owner, related_name="chaired")
+
+
 create_test_database = init_tests(base_ormar_config)
 
 
@@ -91,3 +130,86 @@ def test_related_instance_keeps_json_decoded_when_validation_fails():
         Pet(id="not an id", owner=owner)
 
     assert owner.data == {"b": 2}
+
+
+JSON_VALUES = [{"b": 2}, [1, 2], [], None, "text", '{"b": 2}', 1, 1.5, True]
+
+
+@pytest.mark.parametrize("value", JSON_VALUES, ids=repr)
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda owner: Loan(id=1, lender=owner, borrower=owner),
+        lambda owner: Loan.model_validate(
+            {"id": 1, "lender": owner, "borrower": owner}
+        ),
+        lambda owner: Loan._construct_with_excluded(
+            excluded=frozenset({"id"}), id=1, lender=owner, borrower=owner
+        ),
+        lambda owner: Club(id=1, founder=owner, chair=owner, members=[owner, owner]),
+        lambda owner: Club(
+            id=1, members=[Owner(id=2, lent=[Loan(id=1, lender=owner, borrower=owner)])]
+        ),
+    ],
+    ids=["init", "model_validate", "excluded", "many_to_many", "nested"],
+)
+def test_instance_shared_by_relations_keeps_json_decoded(build, value):
+    owner = Owner.model_construct(id=1, data=value)
+
+    build(owner)
+
+    assert owner.data == value
+    assert type(owner.data) is type(value)
+
+
+def test_shared_instance_keeps_json_decoded_when_validation_fails():
+    owner = Owner(id=1, data={"b": 2})
+
+    with pytest.raises(pydantic.ValidationError):
+        Loan(id="not an id", lender=owner, borrower=owner)
+
+    assert owner.data == {"b": 2}
+
+
+def test_shared_instance_revalidated_by_pydantic_keeps_json_decoded():
+    secret = Secret(id=1, data={"b": 2})
+
+    vault = Vault(id=1, first=secret, second=secret)
+
+    assert secret.data == {"b": 2}
+    assert vault.first.data == vault.second.data == {"b": 2}
+
+
+def test_shared_through_model_keeps_json_decoded():
+    link = ClubOwner(id=1, notes={"c": 3})
+    owner = Owner(id=1, data={"b": 2}, clubowner=link)
+
+    Club(id=1, founder=owner, chair=owner, members=[owner])
+
+    assert link.notes == {"c": 3}
+    assert owner.data == {"b": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parent, related, relations",
+    [
+        (Loan, Owner, ("lender", "borrower")),
+        (Vault, Secret, ("first", "second")),
+    ],
+    ids=["plain", "encrypted"],
+)
+async def test_writing_a_shared_instance_keeps_the_stored_json(
+    parent, related, relations
+):
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await related.objects.create(id=1, data={"b": 2})
+            shared = await related.objects.get(id=1)
+
+            await parent.objects.create(id=1, **dict.fromkeys(relations, shared))
+            await shared.update()
+
+            assert (await related.objects.get(id=1)).data == {"b": 2}
+            loaded = await parent.objects.select_related(list(relations)).get()
+            assert [getattr(loaded, name).data for name in relations] == [{"b": 2}] * 2
