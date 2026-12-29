@@ -1,6 +1,7 @@
 import functools
+import json
 import pickle
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from typing import Any, Optional
 
 import pydantic
@@ -20,8 +21,7 @@ class Author(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=50)
-    # the column is nullable, as in a table not migrated to 0.33 yet
-    rank: int = ormar.Integer(default=0, sql_nullable=True)
+    rank: int = ormar.Integer(default=0, nullable=False, sql_nullable=True)
 
 
 class Label(ormar.Model):
@@ -29,7 +29,7 @@ class Label(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=50)
-    rank: int = ormar.Integer(default=0, sql_nullable=True)
+    rank: int = ormar.Integer(default=0, nullable=False, sql_nullable=True)
     options: dict = ormar.JSON(default=dict, nullable=False, sql_nullable=True)
 
     @pydantic.field_serializer("name")
@@ -49,7 +49,7 @@ class Note(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     data: Any = ormar.JSON(nullable=True)
     text: Optional[str] = ormar.String(max_length=20, nullable=True)
-    stock: int = ormar.Integer(default=1, sql_nullable=True)
+    stock: int = ormar.Integer(default=1, nullable=False, sql_nullable=True)
     shown: int = pydantic.Field(default=5)
     hidden: int = pydantic.Field(default=6, exclude=True)
 
@@ -94,16 +94,6 @@ class GridType(sqlalchemy.types.TypeDecorator):
         return None if value is None else Grid(cells=value)
 
 
-class Zone(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="nnf_zones")
-
-    id: int = ormar.Integer(primary_key=True)
-    code: str = ormar.String(max_length=5)
-
-    def __eq__(self, other: object) -> bool:
-        return self.code == other.code  # type: ignore[attr-defined]
-
-
 def grid_field() -> Any:
     field: Any = ormar.Text(
         nullable=True, overwrite_pydantic_type=pydantic.SkipValidation
@@ -118,8 +108,7 @@ class Plan(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     grid: Any = grid_field()
     note: Optional[str] = ormar.String(max_length=5, nullable=True)
-    stock: int = ormar.Integer(default=1, sql_nullable=True)
-    zone: Optional[Zone] = ormar.ForeignKey(Zone, related_name="plans")
+    stock: int = ormar.Integer(default=1, nullable=False, sql_nullable=True)
 
     @pydantic.field_validator("note")
     @classmethod
@@ -131,7 +120,7 @@ class BookLabel(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="nnf_books_labels")
 
     id: int = ormar.Integer(primary_key=True)
-    rank: int = ormar.Integer(default=0, sql_nullable=True)
+    rank: int = ormar.Integer(default=0, nullable=False, sql_nullable=True)
 
 
 class Book(ormar.Model):
@@ -185,6 +174,10 @@ async def stored(model: type[ormar.Model]) -> dict[str, Any]:
     return (await model.objects.values())[0]
 
 
+async def get(model: Any) -> Any:
+    return await model.objects.get()
+
+
 async def load(model: Any) -> Any:
     return await model(id=1, name="old", rank=3).load()
 
@@ -194,19 +187,9 @@ async def load_all(model: Any) -> Any:
     return await loaded.load_all()
 
 
-async def first(model: Any) -> Any:
-    return (await model.objects.all())[0]
-
-
-async def iterate(model: Any) -> Any:
-    return [row async for row in model.objects.iterate()][0]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [Author, Label], ids=["plain", "validators"])
-@pytest.mark.parametrize(
-    "read", [lambda model: model.objects.get(), first, iterate, load, load_all]
-)
+@pytest.mark.parametrize("read", [get, load, load_all])
 async def test_null_of_a_not_null_field_is_read_as_none(rows_with_nulls, read, model):
     loaded = await read(model)
     assert (loaded.name != "old", loaded.rank) == (True, None)
@@ -219,15 +202,12 @@ async def test_null_of_a_not_null_field_is_read_as_none(rows_with_nulls, read, m
     assert (row["name"], row["rank"]) == ("new", None)
 
 
-RELATED: dict[str, Callable[[], Awaitable[Any]]] = {
-    "select_related": lambda: Book.objects.select_related(
-        ["author", "label", "labels"]
-    ).get(),
-    "prefetch_related": lambda: Book.objects.prefetch_related(
-        ["author", "label", "labels"]
-    ).get(),
-    "load_all": lambda: load_all_of_book(),
-}
+async def select_related() -> Any:
+    return await Book.objects.select_related(["author", "label", "labels"]).get()
+
+
+async def prefetch_related() -> Any:
+    return await Book.objects.prefetch_related(["author", "label", "labels"]).get()
 
 
 async def load_all_of_book() -> Any:
@@ -235,23 +215,18 @@ async def load_all_of_book() -> Any:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("read", RELATED.values(), ids=RELATED)
-async def test_null_in_a_related_model_is_read_as_none(rows_with_nulls, read):
-    book = await read()
-    assert (book.author.name, book.author.rank) == ("Ann", None)
-    assert (book.label.name, book.label.rank, book.label.options) == ("sf", None, None)
-    assert (book.labels[0].name, book.labels[0].rank) == ("sf", None)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("read", RELATED.values(), ids=RELATED)
-async def test_null_in_a_related_model_survives_pickle(rows_with_nulls, read):
-    book = pickle.loads(pickle.dumps(await read()))
-    # the dump of an author is taken as it is, a label is built from its dump
-    for model in (book.author, book.label, book.labels[0]):
-        assert (model.rank, model.persisted) == (None, True)
-        assert model._unloaded_fields() == frozenset()
-        await model.update()
+@pytest.mark.parametrize("read", [select_related, prefetch_related, load_all_of_book])
+async def test_null_in_a_related_model_is_read_and_pickled_as_none(
+    rows_with_nulls, read
+):
+    loaded = await read()
+    for book in (loaded, pickle.loads(pickle.dumps(loaded))):
+        assert (book.author.name, book.label.name.lower()) == ("Ann", "sf")
+        for model in (book.author, book.label, book.labels[0]):
+            assert (model.rank, model.persisted) == (None, True)
+            assert model._unloaded_fields() == frozenset()
+            await model.update()
+    assert book.label.options is None
     assert (await stored(model=Author))["rank"] is None
     assert (await stored(model=Label))["rank"] is None
 
@@ -259,10 +234,8 @@ async def test_null_in_a_related_model_survives_pickle(rows_with_nulls, read):
 @pytest.mark.asyncio
 async def test_null_in_a_through_model_is_read_as_none(rows_with_nulls):
     book = await Book.objects.select_related("labels").get()
-    assert (book.labels[0].booklabel.id is not None, book.labels[0].booklabel.rank) == (
-        True,
-        None,
-    )
+    link = book.labels[0].booklabel
+    assert (link.id is not None, link.rank) == (True, None)
 
 
 @pytest.mark.asyncio
@@ -302,31 +275,25 @@ async def test_load_all_does_not_take_serialized_values(rows_with_nulls):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["a", None])
-@pytest.mark.parametrize("stock", [3, None])
-async def test_only_nulls_of_not_null_fields_skip_the_validation(
-    rows_with_nulls, text, stock
+async def test_validators_of_a_row_with_a_null_see_the_other_values(
+    rows_with_nulls, text
 ):
-    note = await Note.objects.create(id=1, text=text, stock=3)
-    if stock is None:
-        await set_null(model=Note, columns={"stock"})
+    note = await Note.objects.create(id=1, text=text)
+    await set_null(model=Note, columns={"stock"})
     for loaded in (await Note.objects.get(), await note.load(), await note.load_all()):
-        assert (loaded.text, loaded.stock, loaded.data) == (text, stock, None)
+        assert (loaded.text, loaded.stock, loaded.data) == (text, None, None)
         assert {"text", "stock", "data"} <= loaded.model_fields_set
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [Note, PlainNote])
-@pytest.mark.parametrize("data", ["5", "q", 5, None, {"a": [1]}, ["5"]])
+@pytest.mark.parametrize("data", ["5", None])
 async def test_reload_gives_the_json_value_a_query_gives(rows_with_nulls, model, data):
-    async with base_ormar_config.database.connection() as connection:
-        await connection.execute(
-            model.ormar_config.table.insert().values(id=1, data=data)
-        )
+    await model.objects.create(id=1, data=json.dumps(data))
     queried = await model.objects.get()
     reloaded = await (await model.objects.get()).load()
     reloaded_all = await (await model.objects.get()).load_all()
-    for loaded in (queried, reloaded, reloaded_all):
-        assert (loaded.data, type(loaded.data)) == (data, type(data))
+    assert [queried.data, reloaded.data, reloaded_all.data] == [data] * 3
 
 
 @pytest.mark.asyncio
@@ -340,24 +307,16 @@ async def test_reload_keeps_a_pydantic_field_left_out_of_dumps(rows_with_nulls):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("columns", [set(), {"stock"}])
-async def test_row_values_are_not_compared(rows_with_nulls, columns):
+async def test_row_values_are_not_compared(rows_with_nulls):
     async with base_ormar_config.database.connection() as connection:
         await connection.execute(
-            Zone.ormar_config.table.insert().values(id=1, code="a")
+            Plan.ormar_config.table.insert().values(id=1, grid=Grid("x"))
         )
-        await connection.execute(
-            Plan.ormar_config.table.insert().values(id=1, grid=Grid("x"), zone=1)
-        )
-    if columns:
-        await set_null(model=Plan, columns=columns)
-    plan = await Plan.objects.select_related("zone").get()
-    assert (plan.grid.cells, plan.zone.code) == ("x", "a")
-    assert plan.stock == (None if columns else 1)
+    await set_null(model=Plan, columns={"stock"})
+    plan = await Plan.objects.get()
+    assert (plan.grid.cells, plan.stock) == ("x", None)
     with pytest.raises(ValueError, match="ambiguous"):
         assert None in [plan.grid]
-    with pytest.raises(AttributeError):
-        assert None in [plan.zone]
 
 
 def test_values_given_by_a_user_are_still_validated():

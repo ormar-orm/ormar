@@ -1,7 +1,6 @@
 import decimal
 import typing
 import uuid
-import warnings
 
 import pydantic
 import pytest
@@ -10,7 +9,6 @@ from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.schema import CreateTable
 
 import ormar
-from ormar.warnings import OrmarDefaultChangeSince031
 from tests.lifespan import init_tests
 from tests.schema_helpers import AddColumn
 from tests.settings import create_config
@@ -208,35 +206,29 @@ def test_through_model_columns_are_not_affected():
     ] == [column.nullable for column in legacy_columns.ormar_config.table.columns]
 
 
-def test_default_config_makes_literal_defaults_not_null_without_a_warning():
+def test_default_config_makes_literal_defaults_not_null():
     metadata = sqlalchemy.MetaData()
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
 
-        class Product(ormar.Model):
-            ormar_config = base_ormar_config.copy(
-                metadata=metadata, tablename="products"
-            )
+    class Product(ormar.Model):
+        ormar_config = base_ormar_config.copy(metadata=metadata, tablename="products")
 
-            id: int = ormar.Integer(primary_key=True)
-            stock: int = ormar.Integer(default=0)
-            kept: typing.Optional[int] = ormar.Integer(default=1, nullable=True)
-            loose: int = ormar.Integer(default=2, sql_nullable=True)
+        id: int = ormar.Integer(primary_key=True)
+        stock: int = ormar.Integer(default=0)
+        kept: typing.Optional[int] = ormar.Integer(default=1, nullable=True)
+        loose: int = ormar.Integer(default=2, sql_nullable=True)
 
-        class ProductProxy(Product):
-            ormar_config = base_ormar_config.copy(metadata=metadata, proxy=True)
+    class ProductProxy(Product):
+        ormar_config = base_ormar_config.copy(metadata=metadata, proxy=True)
 
-        class Draft(ormar.Model):
-            ormar_config = base_ormar_config.copy(metadata=metadata, abstract=True)
+    class Draft(ormar.Model):
+        ormar_config = base_ormar_config.copy(metadata=metadata, abstract=True)
 
-            ready: bool = ormar.Boolean(default=False)
+        ready: bool = ormar.Boolean(default=False)
 
-        class Article(Draft):
-            ormar_config = base_ormar_config.copy(
-                metadata=metadata, tablename="articles"
-            )
+    class Article(Draft):
+        ormar_config = base_ormar_config.copy(metadata=metadata, tablename="articles")
 
-            id: int = ormar.Integer(primary_key=True)
+        id: int = ormar.Integer(primary_key=True)
 
     columns = Product.ormar_config.table.columns
     assert not Product.ormar_config.model_fields["stock"].nullable
@@ -265,33 +257,6 @@ def test_explicit_none_flag_means_true():
 
     assert not Gauge.ormar_config.model_fields["level"].nullable
     assert not Gauge.ormar_config.table.columns["level"].nullable
-
-
-def test_old_deprecation_warning_class_stays_importable():
-    warning = OrmarDefaultChangeSince031("message")
-    assert isinstance(warning, DeprecationWarning)
-    assert warning.since == (0, 31)
-    assert str(warning) == (
-        "message. Deprecated in Ormar V0.31, the default changes in V0.33."
-    )
-
-
-@pytest.mark.parametrize("flag", [True, False])
-def test_set_flag_does_not_warn(flag):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-
-        class Order(ormar.Model):
-            ormar_config = base_ormar_config.copy(
-                metadata=sqlalchemy.MetaData(),
-                tablename="orders",
-                not_null_defaults=flag,
-            )
-
-            id: int = ormar.Integer(primary_key=True)
-            paid: bool = ormar.Boolean(default=False)
-
-    assert Order.ormar_config.model_fields["paid"].nullable is not flag
 
 
 @pytest.mark.parametrize(

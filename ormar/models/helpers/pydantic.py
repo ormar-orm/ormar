@@ -584,8 +584,7 @@ def apply_not_null_defaults(attrs: dict, model_fields: dict) -> dict:
 
     Changed fields are copies, so fields shared with parent classes stay
     untouched, and they are put in the class namespace so that pydantic builds
-    them with the new annotation. Called by the metaclass while the
-    model class is built.
+    them with the new annotation.
 
     Example::
 

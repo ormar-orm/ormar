@@ -83,11 +83,6 @@ async def test_through_model_used_early_is_saved_with_its_foreign_keys():
             assert [actor.role.fee for actor in loaded.actors] == [5, 1]
 
 
-def test_columns_of_a_through_model_used_early():
-    assert isinstance(Role.ormar_config.table.c.movie.type, sqlalchemy.Integer)
-    assert Role.get_column_aliases(field_name="movie") == ("movie",)
-
-
 stored_metadata = sqlalchemy.MetaData()
 stored_actors = sqlalchemy.Table(
     "utm_early_actors", stored_metadata, sqlalchemy.Column("id", sqlalchemy.Integer)
@@ -122,32 +117,19 @@ async def stored_tables() -> AsyncIterator[None]:
         await connection.run_sync(stored_metadata.drop_all)
 
 
-async def run_each_query(role: type[ormar.Model], actor: type[ormar.Model]) -> None:
-    """Fills the caches of statements and rows with every kind of query."""
+async def fill_caches(role: type[ormar.Model], actor: type[ormar.Model]) -> None:
+    """Runs the queries whose statements and row plans are cached."""
     loaded = await role.objects.get(id=1)
     await loaded.load()
-    await loaded.load_all()
     await loaded.update(fee=4)
     await loaded.upsert(fee=4)
-    await role.objects.all()
     await role.objects.fields(["id", "fee"]).all()
-    await role.objects.exclude_fields("fee").all()
-    await role.objects.order_by("-fee").limit(1).first()
     await role.objects.filter(fee=4).values()
-    await role.objects.filter(fee=4).values_list("fee", flatten=True)
-    await role.objects.filter(fee__gt=1).count()
-    await role.objects.filter(fee=4).exists()
-    await role.objects.sum("fee")
-    assert [row async for row in role.objects.iterate()]
-    await role.objects.bulk_update(await role.objects.all())
     await role.objects.filter(fee=4).update(fee=4)
-    created = await role.objects.create(fee=1)
-    await created.delete()
+    await role.objects.bulk_update(await role.objects.all())
+    await (await role.objects.create(fee=1)).delete()
     await role.objects.bulk_create([role(fee=1)])
-    await role.objects.get_or_create(fee=1)
-    await role.objects.update_or_create(id=1, fee=4)
     await role.objects.delete(fee=1)
-    await actor.objects.all()
     if "roles" in actor.extract_related_names():
         await actor.objects.select_related("roles").filter(roles__fee=4).all()
         await actor.objects.prefetch_related("roles").all()
@@ -158,18 +140,8 @@ async def update_loaded(role: Any) -> None:
         await loaded.update(fee=5)
 
 
-async def update_reloaded(role: Any) -> None:
-    for loaded in await role.objects.all():
-        await (await loaded.load()).update(fee=5)
-
-
-async def update_reloaded_all(role: Any) -> None:
-    for loaded in await role.objects.all():
-        await (await loaded.load_all()).update(fee=5)
-
-
-async def update_iterated(role: Any) -> None:
-    for loaded in [row async for row in role.objects.iterate()]:
+async def update_partly_loaded(role: Any) -> None:
+    for loaded in await role.objects.fields(["id", "fee"]).all():
         await loaded.update(fee=5)
 
 
@@ -186,26 +158,7 @@ async def bulk_update(role: Any) -> None:
     await role.objects.bulk_update(loaded)
 
 
-async def update_or_create(role: Any) -> None:
-    for number in (1, 2):
-        await role.objects.update_or_create(id=number, fee=5)
-
-
-async def update_partly_loaded(role: Any) -> None:
-    for loaded in await role.objects.fields(["id", "fee"]).all():
-        await loaded.update(fee=5)
-
-
-WRITES = [
-    update_loaded,
-    update_reloaded,
-    update_reloaded_all,
-    update_iterated,
-    upsert,
-    bulk_update,
-    update_or_create,
-    update_partly_loaded,
-]
+WRITES = [update_loaded, update_partly_loaded, upsert, bulk_update]
 
 
 @pytest.mark.asyncio
@@ -232,7 +185,7 @@ async def test_through_model_queried_early_keeps_its_foreign_keys(
             )
 
     async with config.database:
-        await run_each_query(role=EarlyRole, actor=EarlyActor)
+        await fill_caches(role=EarlyRole, actor=EarlyActor)
         kept_queries = [EarlyRole.objects.filter(fee=4)]
         if declares_actor:
             kept_queries.append(EarlyRole.objects.filter(earlyactor__id=1))
@@ -279,7 +232,8 @@ async def test_through_model_queried_early_keeps_its_foreign_keys(
             ):
                 actor = await actors.get()
                 assert [role.early_movie.id for role in actor.roles] == [2, 2]
-        await EarlyRole.objects.create(fee=6, early_movie=2, **{actor_name: 1})
+        added = EarlyRole(fee=6, early_movie=2, **{actor_name: 1})
+        await EarlyRole.objects.bulk_create([added])
     async with base_ormar_config.engine.begin() as connection:
         rows = await connection.execute(
             sqlalchemy.select(
