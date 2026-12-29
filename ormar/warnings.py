@@ -34,21 +34,10 @@ class OrmarDeprecationWarning(DeprecationWarning):
         )
 
     def __str__(self) -> str:  # pragma: no cover
-        message = (
+        return (
             f"{self.message}. Deprecated in Ormar V{self.since[0]}.{self.since[1]}"
             f" to be removed in V{self.expected_removal[0]}.{self.expected_removal[1]}."
         )
-        if self.since == (0, 20):
-            message += " See Ormar V0.20 Migration Guide at https://collerek.github.io/ormar/migration/"
-        return message
-
-
-class OrmarDeprecatedSince020(OrmarDeprecationWarning):
-    """A specific `OrmarDeprecationWarning` subclass defining
-    functionality deprecated since Ormar 0.20."""
-
-    def __init__(self, message: str, *args: object) -> None:  # pragma: no cover
-        super().__init__(message, *args, since=(0, 20), expected_removal=(0, 30))
 
 
 class OrmarDefaultChangeSince031(OrmarDeprecationWarning):

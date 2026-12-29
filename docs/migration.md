@@ -428,7 +428,14 @@ class EmployeeV20(ormar.Model):
 
 ## Deprecated methods
 
-All methods listed below are deprecated and will be removed in version 0.30 of `ormar`.
+The `ormar` versions of `dict()`, `json()` and `construct()` are removed in version 0.33.
+Calls to them now reach the deprecated methods of `pydantic`, which are removed in pydantic V3.
+
+* Calls with the parameters of `pydantic` give the same result as `model_dump()`, `model_dump_json()` and `model_construct()`, with the deprecation warning of `pydantic`.
+* Parameters that only `ormar` has, e.g. `exclude_primary_keys`, `exclude_through_models`, `exclude_list` or `relation_map`, raise `TypeError`.
+* Arguments of `json.dumps()` given to `json()`, e.g. `indent=2`, raise `TypeError` too. They were ignored before.
+
+`copy()` raises `UnsupportedMethodError`, see [below](#copy-becomes-the-model_copy).
 
 ### `dict()` becomes the `model_dump()`
 
@@ -527,3 +534,36 @@ album = Album.model_construct(**params)
 ```
 
 To read more about construct please refer to `pydantic` documentation.
+
+### `copy()` becomes the `model_copy()`
+
+The `copy()` of `pydantic` returned a model without its relations and save state, which failed on first use.
+It now raises `ormar.exceptions.UnsupportedMethodError`.
+
+```python
+# ormar < 0.20
+new_album = album.copy(update={"name": "Animals"})
+
+# ormar >= 0.20
+new_album = album.model_copy(update={"name": "Animals"})
+```
+
+`copy(include=...)` and `copy(exclude=...)` of a plain `pydantic` model that holds an `ormar` model raise too, as `pydantic` calls `copy()` on the `ormar` model.
+Use `model_copy()` on the outer model, or `model_dump()` when you need only some of the fields.
+
+```python
+class Shelf(pydantic.BaseModel):
+    album: Album
+    position: int = 0
+
+shelf = Shelf(album=album)
+
+shelf.copy(exclude={"position"})
+# -> raises UnsupportedMethodError
+
+shelf.model_copy()
+# -> Shelf(album=Album(...), position=0)
+
+shelf.model_dump(exclude={"position"})
+# -> {"album": {"id": None, "name": "Dark Side of the Moon", "favorite": False}}
+```

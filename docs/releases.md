@@ -1,5 +1,12 @@
 # Release notes
 
+## 0.33.0
+
+### ✨ Breaking changes
+
+* The `ormar` versions of `dict()`, `json()` and `construct()`, deprecated since 0.20, and `ormar.warnings.OrmarDeprecatedSince020` are removed. Calls reach the deprecated methods of pydantic, which give the same results as `model_dump()`, `model_dump_json()` and `model_construct()`, with pydantic's warning. Parameters that only ormar has, e.g. `album.dict(exclude_primary_keys=True)`, raise `TypeError`, and so does `album.json(indent=2)`, where `indent` was ignored. See the [migration guide](migration.md#deprecated-methods). ([#2181](https://github.com/ormar-orm/ormar/pull/2181))
+* The deprecated `copy()` of a model raises `UnsupportedMethodError`; it returned a model that failed on first use. Use `model_copy()`. `copy(include=...)` and `copy(exclude=...)` of a plain pydantic model that holds an ormar model raise too, as pydantic calls `copy()` on it: use `model_copy()` on the outer model, or `model_dump(include=..., exclude=...)` for a part of its fields. ([#2181](https://github.com/ormar-orm/ormar/pull/2181))
+
 ## 0.32.1
 
 ### ✨ Breaking changes

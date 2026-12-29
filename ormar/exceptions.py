@@ -105,3 +105,17 @@ class ModelListEmptyError(AsyncOrmException):
     """
 
     pass
+
+
+class UnsupportedMethodError(AsyncOrmException):
+    """
+    Raised by a method inherited from pydantic that does not work on ormar
+    models, e.g. the deprecated ``copy()``.
+
+    Example::
+
+        album.copy()
+        # -> raises UnsupportedMethodError, use album.model_copy()
+    """
+
+    pass
