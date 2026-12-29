@@ -36,11 +36,7 @@ from ormar.exceptions import (
 )
 from ormar.fields.foreign_key import ForeignKeyField
 from ormar.fields.key_only import is_placeholder
-from ormar.fields.parsers import (
-    decode_bytes,
-    deserialize_json_column,
-    encode_json,
-)
+from ormar.fields.parsers import decode_bytes, encode_json
 from ormar.models.excludable import (
     ExcludableItems,
     FlattenMap,
@@ -447,29 +443,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         )
 
     @classmethod
-    def _has_own_serializer(cls, name: str) -> bool:
-        """
-        Tells if a ``field_serializer`` of the class gives the dumped value of a
-        field. A string in the dump of such a JSON field is taken as JSON text,
-        without one it is the value itself.
-
-        Example::
-
-            # @field_serializer("options") returning json.dumps(value)
-            Album._has_own_serializer(name="options")
-            # -> True
-
-        :param name: name of the field
-        :type name: str
-        :return: whether the field has a serializer
-        :rtype: bool
-        """
-        return any(
-            name in serializer.info.fields or "*" in serializer.info.fields
-            for serializer in cls.__pydantic_decorators__.field_serializers.values()
-        )
-
-    @classmethod
     def dumps_raw_values(cls) -> bool:
         """
         Return whether ``model_dump()`` holds the field values unchanged and an
@@ -665,15 +638,16 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: constructed model instance
         :rtype: Self
         """
-        taken = {}
+        taken: dict[str, Any] = {}
         not_null_fields = cls._not_null_row_fields
-        if not_null_fields:
-            for name, value in kwargs.items():
-                if value is None and name in not_null_fields:
-                    taken = cls._take_unexpected_nulls(values=kwargs)
-                    break
-        if cls._loaded_json_fields:
-            for name in cls._loaded_json_fields & kwargs.keys():
+        for name, value in kwargs.items():
+            # stored before the field became not null
+            if value is None and name in not_null_fields:
+                taken[name] = value
+        for name in taken:
+            del kwargs[name]
+        for name in cls._loaded_json_fields:
+            if name in kwargs:
                 taken[name] = kwargs[name]
                 kwargs[name] = None
         instance = cls(**kwargs)
@@ -687,36 +661,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         if cls._json_fields and cls.ormar_config.partial_updates:
             instance._snapshot_json_fields()
         return instance
-
-    @classmethod
-    def _take_unexpected_nulls(cls, values: dict[str, Any]) -> dict[str, Any]:
-        """
-        Takes the ``NULL`` values of not nullable fields out of the values of a
-        row, so they are set as they are instead of failing validation. Such
-        rows were written before the field became ``NOT NULL``, or its column
-        is still nullable. Only fields with a default are looked at, a
-        required one can't be left out of the validation.
-
-        Example::
-
-            # rank: int = ormar.Integer(default=0)
-            values = {"id": 1, "rank": None}
-            Album._take_unexpected_nulls(values=values)
-            # -> {"rank": None}
-
-            values
-            # -> {"id": 1}
-
-        :param values: field values of a row, changed in place
-        :type values: dict[str, Any]
-        :return: the values taken out
-        :rtype: dict[str, Any]
-        """
-        nulls = {}
-        for name in cls._not_null_row_fields:
-            if values.get(name, name) is None:
-                nulls[name] = values.pop(name)
-        return nulls
 
     def _set_loaded_values(self, values: dict[str, Any]) -> None:
         """
@@ -923,6 +867,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 for name, value in state["__dict__"].items()
                 if name not in related_names or name in self_dict
             }
+        self._keep_json_values(models=[self], dumps=[self_dict])
         # a new dict, as pydantic gives the live __dict__ of the model
         state["__dict__"] = {**state["__dict__"], **self_dict}
         state["__ormar_persisted__"] = (self._orm_persisted, self._orm_persisted_key)
@@ -968,6 +913,32 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         self._restore_pickled(
             state=(unloaded, nested, persisted, persisted_key), left_out=None
         )
+
+    @staticmethod
+    def _keep_json_values(models: list, dumps: list) -> None:
+        """
+        Puts the values of JSON fields into dumps made for ``pickle`` in place
+        of what a serializer made of them: text would be stored as text by the
+        next ``update()``. They are copied, as two dumps may hold one model.
+
+        Example::
+
+            # options has a field_serializer returning json.dumps(value)
+            dumps = [{"id": 1, "options": '{"a": 1}'}]
+            Album._keep_json_values(models=[album], dumps=dumps)
+            dumps
+            # -> [{"id": 1, "options": {"a": 1}}]
+
+        :param models: models of one class
+        :type models: list
+        :param dumps: the dict of each model in the dump, changed in place
+        :type dumps: list
+        """
+        for name in models[0]._loaded_json_fields:
+            for model, dump in zip(models, dumps):
+                value = model.__dict__.get(name)
+                if name in dump and dump[name] != value:
+                    dump[name] = copy.deepcopy(value)
 
     def _load_state(self, dump: builtins.dict[str, Any]) -> Optional[PickledLoadState]:
         """
@@ -1046,6 +1017,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             if not isinstance(dumps[0], dict):
                 # keys, when an overridden model_dump() flattens the relation
                 continue
+            if field.to._loaded_json_fields and not field.to.dumps_raw_values():
+                self._keep_json_values(models=models, dumps=dumps)
             relation_states = [
                 model._load_state(dump=model_dump)
                 for model, model_dump in zip(models, dumps)
@@ -1186,8 +1159,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         """
         Tells if ``__init__()`` would refuse or change a value of a pickled dump
         that a query takes as it is: a ``NULL`` in a not nullable field, or a
-        string of a JSON field, which it reads as JSON text. The text a
-        serializer made of a JSON field is decoded, in place.
+        string of a JSON field, which it reads as JSON text.
 
         Example::
 
@@ -1203,16 +1175,13 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: whether the model has to be built as a query builds it
         :rtype: bool
         """
-        refused = False
         for name in cls._loaded_json_fields:
             if isinstance(values.get(name), str):
-                refused = True
-                if cls._has_own_serializer(name=name):
-                    values[name] = deserialize_json_column(value=values[name])
+                return True
         for name in cls._not_null_row_fields:
             if values.get(name, name) is None:
-                refused = True
-        return refused
+                return True
+        return False
 
     @classmethod
     def _construct_validated_from_pickled(

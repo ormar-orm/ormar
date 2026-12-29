@@ -926,10 +926,12 @@ class Model(ModelRow):
             own_names = kwargs.keys() - self.extract_related_names()
             loaded = {name: kwargs.pop(name) for name in own_names}
         else:
-            loaded = self._take_unexpected_nulls(values=kwargs)
-            if self._loaded_json_fields:
-                # decoded by the column type, as in ``_construct_with_excluded``
-                for name in self._loaded_json_fields & kwargs.keys():
+            # taken as they are, as in ``_construct_with_excluded``
+            loaded = {}
+            for name in self._loaded_json_fields:
+                loaded[name] = kwargs.pop(name)
+            for name in self._not_null_row_fields:
+                if kwargs.get(name, name) is None:
                     loaded[name] = kwargs.pop(name)
         if loaded:
             self._set_loaded_values(values=loaded)
