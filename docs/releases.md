@@ -4,11 +4,11 @@
 
 ### ✨ Breaking changes
 
-* A child whose parent was freed after the parent's key changed is written with the parent's new key, so the write fails with an `IntegrityError` when no row has that key. This concerns parents whose primary key holds a foreign key, when that key changed through the related model (`other_user.ledgers = [ledger]` or `user.id = 2`). Before, `entry.update()` silently wrote the old key or `NULL`. A child whose parent is still alive already behaved this way. Save the parent under its new key first. ([#PRNUM](https://github.com/ormar-orm/ormar/pull/PRNUM))
+* A child whose parent was freed after the parent's key changed is written with the parent's new key, so the write fails with an `IntegrityError` when no row has that key. This concerns parents whose primary key holds a foreign key, when that key changed through the related model (`other_user.ledgers = [ledger]` or `user.id = 2`). Before, `entry.update()` silently wrote the old key or `NULL`. A child whose parent is still alive already behaved this way. Save the parent under its new key first. ([#2176](https://github.com/ormar-orm/ormar/pull/2176))
 
 ### 🐛 Fixes
 
-* **A child no longer loses its foreign key when its parent's primary key holds a foreign key** ([#PRNUM](https://github.com/ormar-orm/ormar/pull/PRNUM))
+* **A child no longer loses its foreign key when its parent's primary key holds a foreign key** ([#2176](https://github.com/ormar-orm/ormar/pull/2176))
 
     ```python
     # the primary key of Ledger is (user, year), user is a foreign key
@@ -21,14 +21,14 @@
 
     Once the parent was freed, `entry.ledger` could read `None`, and `update()`, `upsert()`, `bulk_update()`, `bulk_create()` and `save_related()` then wrote `NULL` to the foreign key. It depended on Python's string hashing, so it could change with every start of the process. Versions 0.31.0 and 0.32.0 are affected, for parents that were loaded with `select_related()` or built together with their children. If you use such models, check their children for foreign keys that are unexpectedly `NULL`.
 
-* A child also keeps the current key of such a parent after the parent moved to another related model (`other_user.ledgers = [ledger]`) or the key of the related model changed (`user.id = 2`). It kept the old key. ([#PRNUM](https://github.com/ormar-orm/ormar/pull/PRNUM))
-* A model moved to another related model from that model's list, `other_user.ledgers = [ledger]`, writes its row on the next `update()` or `save_related()` when the foreign key is part of its primary key. The write looked for the new key and changed no row. ([#PRNUM](https://github.com/ormar-orm/ormar/pull/PRNUM))
-* A model whose primary key holds a foreign key can be used after the related model is freed: with `ledger = user.ledgers[0]; del user`, reading `ledger.pk`, comparing or copying the ledger, `update()`, `upsert()`, `delete()` and `load()` raised `ReferenceError`. ([#PRNUM](https://github.com/ormar-orm/ormar/pull/PRNUM))
-* A model whose primary key holds a foreign key is found in lists and sets by an equal model (`Ledger(user=1, year=7) in user.ledgers`) also when it was built with `model_construct()` or moved from the list of another related model. ([#PRNUM](https://github.com/ormar-orm/ormar/pull/PRNUM))
+* A child also keeps the current key of such a parent after the parent moved to another related model (`other_user.ledgers = [ledger]`) or the key of the related model changed (`user.id = 2`). It kept the old key. ([#2176](https://github.com/ormar-orm/ormar/pull/2176))
+* A model moved to another related model from that model's list, `other_user.ledgers = [ledger]`, writes its row on the next `update()` or `save_related()` when the foreign key is part of its primary key. The write looked for the new key and changed no row. ([#2176](https://github.com/ormar-orm/ormar/pull/2176))
+* A model whose primary key holds a foreign key can be used after the related model is freed: with `ledger = user.ledgers[0]; del user`, reading `ledger.pk`, comparing or copying the ledger, `update()`, `upsert()`, `delete()` and `load()` raised `ReferenceError`. ([#2176](https://github.com/ormar-orm/ormar/pull/2176))
+* A model whose primary key holds a foreign key is found in lists and sets by an equal model (`Ledger(user=1, year=7) in user.ledgers`) also when it was built with `model_construct()` or moved from the list of another related model. ([#2176](https://github.com/ormar-orm/ormar/pull/2176))
 
 ### ⚡ Performance
 
-* Assigning a list of children to a reverse relation (`album.tracks = tracks`) and reading `pk` of a model whose primary key holds a foreign key take about half the time. ([#PRNUM](https://github.com/ormar-orm/ormar/pull/PRNUM))
+* Assigning a list of children to a reverse relation (`album.tracks = tracks`) and reading `pk` of a model whose primary key holds a foreign key take about half the time. ([#2176](https://github.com/ormar-orm/ormar/pull/2176))
 
 ## 0.32.0
 
