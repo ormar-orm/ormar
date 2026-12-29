@@ -68,6 +68,15 @@ Each process creates a database of its own next to the one in `DATABASE_URL`, e.
 Wrap the name of a schema your tests create in `worker_name()` from `tests/worker_database.py`, as a MySQL schema is a database all the processes share.
 Without `-n` pytest runs in one process on the given database.
 
+### Lowest supported versions
+
+The CI runs the tests on Python 3.11 with the lowest supported `pydantic` and `SQLAlchemy`, and on the newer Python versions with the locked ones.
+To run them locally with the lowest versions, install those first:
+
+```bash
+pip install $(python scripts/lowest_requirements.py)
+```
+
 ### Changing relations
 
 Relation changes run the relation invariant op sequences with every operation enabled.

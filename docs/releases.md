@@ -17,6 +17,8 @@
 * A key-only related model with a field set on it, e.g. `book.author.name = "Ann"` for a book loaded without its author, was unpickled as a full model with defaults in the other fields, and `save_related(save_all=True)` wrote them over the row. It stays key-only. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 * A related model with a string in a `JSON` column can be unpickled. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 * Saving any model without a required related model names what is missing: `You cannot save review model without by set!` instead of `You cannot save author model without id set!`. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
+* On pydantic 2.11 and 2.12 a related model given by its key works when its class has a private attribute, e.g. `Track(album=5).album` with `_cache: dict = PrivateAttr(default_factory=dict)` in `Album`. It raised `AttributeError: 'ModelPrivateAttr' object has no attribute 'default_factory_takes_validated_data'`. ([#2183](https://github.com/ormar-orm/ormar/pull/2183))
+* A model built with `model_construct()` can be pickled when its class has a `model_post_init()` and no private attributes. `pickle.dumps()` raised `AttributeError: __pydantic_private__`. ([#2183](https://github.com/ormar-orm/ormar/pull/2183))
 
 ### ⚡ Performance
 

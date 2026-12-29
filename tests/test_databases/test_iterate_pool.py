@@ -78,7 +78,8 @@ async def run_loops(
     Start the loops and let each enter its body or start to wait for a
     connection, then run one query in every body. The loops that entered keep
     their connections until all their queries ended, so no query gets a
-    connection another loop gave back.
+    connection another loop gave back. Fails at once when the loops took
+    connections of the main pool although there is a pool for them.
     """
     database = model.ormar_config.database
     settled = asyncio.Semaphore(0)
@@ -104,19 +105,24 @@ async def run_loops(
                 await all_queried.wait()
             return
 
-    on_pool_wait(
-        engine=database.iterate_engine or database.engine, callback=settled.release
-    )
-    tasks = [asyncio.create_task(loop()) for _ in range(loops)]
-    for _ in range(loops):
-        await settled.acquire()
-    at_once = entered
-    go.set()
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    names = [
-        type(result).__name__ if isinstance(result, BaseException) else "ok"
-        for result in results
-    ]
+    async def outcome() -> str:
+        try:
+            await loop()
+        except Exception as error:
+            return type(error).__name__
+        return "ok"
+
+    for engine in filter(None, (database.engine, database.iterate_engine)):
+        on_pool_wait(engine=engine, callback=settled.release)
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(outcome()) for _ in range(loops)]
+        for _ in range(loops):
+            await settled.acquire()
+        on_main_pool = database.engine.pool.checkedout()  # type: ignore[attr-defined]
+        assert database.iterate_engine is None or on_main_pool == 0
+        at_once = entered
+        go.set()
+    names = [task.result() for task in tasks]
     return at_once, {name: names.count(name) for name in sorted(set(names))}
 
 
