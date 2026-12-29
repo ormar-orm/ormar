@@ -7,8 +7,15 @@ import pytest
 
 from tests import cross_check
 from tests.allocation_counters import frozen_heap
-from tests.settings import RUN_DATABASE_URL, convert_to_sync_url
+from tests.settings import DATABASE_URL, RUN_DATABASE_URL, convert_to_sync_url
 from tests.worker_database import worker_database
+
+# MySQL has no partial indexes, the module's models cannot be defined there
+collect_ignore = (
+    ["test_meta_constraints/test_partial_index_db.py"]
+    if DATABASE_URL.startswith("mysql")
+    else []
+)
 
 # Every template and trusted construction is also built the old way and compared.
 cross_check.install()

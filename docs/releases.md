@@ -11,6 +11,16 @@
 * The `ormar` versions of `dict()`, `json()` and `construct()`, deprecated since 0.20, and `ormar.warnings.OrmarDeprecatedSince020` are removed. Calls reach the deprecated methods of pydantic, which give the same results as `model_dump()`, `model_dump_json()` and `model_construct()`, with pydantic's warning. Parameters that only ormar has, e.g. `album.dict(exclude_primary_keys=True)`, raise `TypeError`, and so does `album.json(indent=2)`, where `indent` was ignored. See the [migration guide](migration.md#deprecated-methods). ([#2181](https://github.com/ormar-orm/ormar/pull/2181))
 * `copy()`, deprecated in pydantic, raises `TypeError`, use `model_copy()`. It left out the relations and the save state, so the copy failed when it was changed or saved, and with relations also in `model_dump()`. The same goes for `copy(include=...)` and `copy(exclude=...)` of a plain pydantic model that holds an ormar model. ([#2181](https://github.com/ormar-orm/ormar/pull/2181))
 
+* An `IndexColumns(..., unique=True)` inherited from a parent model (abstract or not) is unique again. The copy dropped `unique` and every dialect argument (`postgresql_where` too), so the child table got a plain index. `create_all()` or a migration of such a table now fails if it already holds duplicates; remove them first. An inherited `IndexColumns(..., unique=True, postgresql_where=...)` on SQLite or MySQL, which ignore `postgresql_where`, now becomes unique over all rows, so inserts it accepted before can raise `IntegrityError`; use `where=` for a portable condition (MySQL rejects a unique `where=` index at definition).
+
+### 🆕 Features
+
+* **Partial indexes with `IndexColumns(where=)`**
+
+    `ormar.IndexColumns("code_hash", unique=True, where="used_at IS NULL")` builds a partial index on PostgreSQL and SQLite from one condition, raw SQL or a SQLAlchemy expression. Before, the condition had to be passed per dialect (`postgresql_where`), and without `sqlite_where` SQLite silently got a unique index over all rows. MySQL has no partial indexes: a unique index with `where` raises `ModelDefinitionError` there, a non-unique one becomes a plain index. See [partial index](models/index.md#partial-index).
+
+* `IndexColumns(..., case_insensitive=["title"])` lowers only the listed columns, e.g. `ON books (child, lower(title))`; `True` still lowers all of them.
+
 ### 🐛 Fixes
 
 * `pickle.loads()` of a model with a related model loaded without a not nullable column, e.g. `Book.objects.select_related("author").exclude_fields("author__rank")`, raised `ValidationError`. The column now stays unloaded, so `update()` skips it. Pickles made by 0.32 load too. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
@@ -22,6 +32,11 @@
 * Saving any model without a required related model names what is missing: `You cannot save review model without by set!` instead of `You cannot save author model without id set!`. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 * On pydantic 2.11 and 2.12 a related model given by its key works when its class has a private attribute, e.g. `Track(album=5).album` with `_cache: dict = PrivateAttr(default_factory=dict)` in `Album`. It raised `AttributeError: 'ModelPrivateAttr' object has no attribute 'default_factory_takes_validated_data'`. ([#2183](https://github.com/ormar-orm/ormar/pull/2183))
 * A model built with `model_construct()` can be pickled when its class has a `model_post_init()` and no private attributes. `pickle.dumps()` raised `AttributeError: __pydantic_private__`. ([#2183](https://github.com/ormar-orm/ormar/pull/2183))
+* `create()` and `bulk_create()` with `on_conflict="update"` and a `conflict_target` that is a partial unique index failed with "no unique or exclusion constraint matching the ON CONFLICT specification" (PostgreSQL) or "ON CONFLICT clause does not match" (SQLite). The index condition is now added to `ON CONFLICT`, for `where` and for `postgresql_where` / `sqlite_where`. A full unique key on the target columns (primary key, `UniqueColumns`, a unique field or a unique index without `where`) wins over a partial index, so no condition is added; several partial unique indexes on the target columns raise `QueryDefinitionError`.
+* A case-insensitive `IndexColumns` declared on a parent model (abstract or not), and any expression index (`func.lower(column(...))`, `text(...)`), can be inherited; it raised `ModelDefinitionError` ("column names that are not in the model fields").
+* A many to many field of an abstract model can use a `through` model with `IndexColumns`: the link table of each child gets its own index. Defining the child raised `ArgumentError`.
+* Two `IndexColumns` on the same columns, e.g. a full and a partial one, can be inherited, also with explicit names: the second generated name gets a number (`ix_codes_code_2`). Both had the same name, so creating the table failed.
+* `sqlite_where` of an `IndexColumns` takes a string, as `postgresql_where` does; creating the table raised `AttributeError`.
 
 ### ⚡ Performance
 

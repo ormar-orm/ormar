@@ -22,6 +22,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Type,
     Union,
@@ -30,10 +31,12 @@ from typing import (
 import sqlalchemy
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import Executable, operators
-from sqlalchemy.sql.elements import BinaryExpression, BindParameter
+from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.elements import BinaryExpression, BindParameter, ColumnElement
 from sqlalchemy.sql.sqltypes import TupleType
-from sqlalchemy.sql.visitors import replacement_traverse
+from sqlalchemy.sql.visitors import InternalTraversal, iterate, replacement_traverse
 
 from ormar.exceptions import QueryDefinitionError
 
@@ -299,6 +302,83 @@ def update_assignment(
     return sqlalchemy.text(f"SET {assignments}").bindparams(*binds)
 
 
+class LiteralCondition(ColumnElement[bool]):
+    """
+    Condition rendered with its values in the SQL instead of bind parameters,
+    as ``CREATE INDEX`` renders it. ``conflict_index_where`` wraps the
+    condition of a partial index in it: PostgreSQL stops matching the index
+    once it plans the prepared upsert without the values.
+
+    Example::
+
+        condition = LiteralCondition(condition=column("status") == "live")
+        str(condition.compile(dialect=postgresql.dialect()))
+        # -> "status = 'live'"
+    """
+
+    inherit_cache = True
+    _traverse_internals = [
+        ("condition", InternalTraversal.dp_clauseelement),
+        ("values", InternalTraversal.dp_plain_obj),
+    ]
+
+    def __init__(self, *, condition: Any) -> None:
+        """
+        Keep the condition and its values, which are part of the SQL and so
+        of the statement cache key.
+
+        :param condition: condition of a partial index
+        :type condition: Any
+        :return: None
+        :rtype: None
+        """
+        self.condition = condition
+        self.values = tuple(
+            repr(element.value)
+            for element in iterate(condition)
+            if isinstance(element, BindParameter)
+        )
+
+
+@compiles(LiteralCondition)
+def compile_literal_condition(
+    element: LiteralCondition, compiler: SQLCompiler, **kwargs: Any
+) -> str:
+    """Render the condition with its values in the SQL."""
+    return compiler.process(obj=element.condition, **{**kwargs, "literal_binds": True})
+
+
+def is_unique_on(*, index: sqlalchemy.Index, columns: Sequence[str]) -> bool:
+    """
+    Tell whether the index is unique on exactly the given columns, in any
+    order. An index with an SQL expression, e.g. ``lower(title)``, never is.
+    Used by ``conflict_index_where`` to find the index of an upsert target.
+
+    Example::
+
+        # IndexColumns("child", "title", unique=True)
+        is_unique_on(index=index, columns=("title", "child"))
+        # -> True
+
+        is_unique_on(index=index, columns=("child",))
+        # -> False
+
+    :param index: index of the written table
+    :type index: sqlalchemy.Index
+    :param columns: column names
+    :type columns: Sequence[str]
+    :return: the index is a unique key of the columns
+    :rtype: bool
+    """
+    names = [
+        expression.name
+        for expression in index.expressions
+        if isinstance(expression, sqlalchemy.Column)
+    ]
+    only_columns = len(names) == len(index.expressions)
+    return index.unique and only_columns and sorted(names) == sorted(columns)
+
+
 class DialectRules:
     """
     Rules of a backend ormar has no specific rules for, and the base of the
@@ -342,6 +422,8 @@ class DialectRules:
     #: an open read blocks writes of other connections, so ``iterate()``
     #: outside a transaction reads all rows before it yields the first one
     buffered_iterate: ClassVar[bool] = False
+    #: indexes take a ``WHERE`` condition (``IndexColumns(where=)``)
+    partial_indexes: ClassVar[bool] = True
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -413,6 +495,7 @@ class DialectRules:
         if on_conflict == "update":
             statement = statement.on_conflict_do_update(
                 index_elements=target,
+                index_where=self.conflict_index_where(table=table, target=target),
                 set_=conflict_updates(
                     table=table,
                     inserted=statement.excluded,
@@ -427,6 +510,67 @@ class DialectRules:
         if not returning:
             return statement
         return statement.returning(*(table.c[name] for name in returning))
+
+    def conflict_index_where(
+        self, *, table: sqlalchemy.Table, target: Tuple[str, ...]
+    ) -> Optional[Any]:
+        """
+        Return the condition ``ON CONFLICT`` has to repeat to use the partial
+        unique index on exactly the ``target`` columns, as PostgreSQL and
+        SQLite pick the index by it. A full unique key (primary key, unique
+        constraint or unique index) on the same columns is used without a
+        condition.
+
+        Example::
+
+            # constraints=[
+            #     IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+            # ]
+            table = Code.ormar_config.table
+            rules.conflict_index_where(table=table, target=("code_hash",))
+            # LiteralCondition of "used_at IS NULL", so the upsert reads
+            # ON CONFLICT (code_hash) WHERE used_at IS NULL DO UPDATE ...
+            rules.conflict_index_where(table=table, target=("id",))
+            # None, the primary key
+
+        :raises QueryDefinitionError: if several partial unique indexes have
+            the ``target`` columns
+        :param table: written table
+        :type table: sqlalchemy.Table
+        :param target: conflicting column names
+        :type target: Tuple[str, ...]
+        :return: index condition, None for a full unique key or no index
+        :rtype: Optional[Any]
+        """
+        wanted = sorted(target)
+        if any(
+            sorted(constraint.columns.keys()) == wanted
+            for constraint in table.constraints
+            if isinstance(
+                constraint,
+                (sqlalchemy.UniqueConstraint, sqlalchemy.PrimaryKeyConstraint),
+            )
+        ):
+            return None
+        conditions = []
+        for index in table.indexes:
+            if not is_unique_on(index=index, columns=target):
+                continue
+            where = index.dialect_options[self.backend_name]["where"]
+            if where is None:
+                return None
+            conditions.append((index.name, where))
+        if len(conditions) > 1:
+            raise QueryDefinitionError(
+                f"conflict_target {list(target)} matches several partial unique "
+                f"indexes: {sorted(str(name) for name, _ in conditions)}"
+            )
+        if not conditions:
+            return None
+        where = conditions[0][1]
+        return LiteralCondition(
+            condition=sqlalchemy.text(where) if isinstance(where, str) else where
+        )
 
     def is_duplicate_key(self, *, error: IntegrityError) -> bool:
         """
@@ -545,6 +689,7 @@ class MysqlRules(DialectRules):
     random_order = "rand()"
     subquery_reads_written_table = False
     unbuffered_streams = True
+    partial_indexes = False
 
     def conflict_insert(
         self,

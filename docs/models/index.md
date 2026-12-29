@@ -516,6 +516,75 @@ class Person(ormar.Model):
     `ormar.IndexColumns(sqlalchemy.func.upper(sqlalchemy.column("name")), unique=True)`.
     On MySQL this requires version 8.0.13 or newer.
 
+To lower only some of the columns, pass their names to `case_insensitive`.
+The other columns are compared as they are.
+
+```python
+ormar.IndexColumns("child", "title", unique=True, case_insensitive=["title"])
+# CREATE UNIQUE INDEX ix_books_child_lower_title ON books (child, lower(title))
+```
+
+##### Partial index
+
+Pass `where` to index only the rows that match a condition.
+The condition is raw SQL with database column names, as in `CheckColumns`, or a SQLAlchemy expression.
+A unique partial index keeps values unique among the matching rows only.
+
+```python
+import ormar
+
+class PairingCode(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        tablename="pairing_codes",
+        constraints=[
+            ormar.IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+        ],
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+    code_hash: str = ormar.String(max_length=64)
+    used_at: Optional[datetime] = ormar.DateTime(nullable=True)
+
+# CREATE UNIQUE INDEX ix_pairing_codes_code_hash ON pairing_codes (code_hash)
+# WHERE used_at IS NULL
+```
+
+Two unused codes cannot share a hash, while used codes may repeat it.
+
+In raw SQL a `:` followed by a word is read as a bind parameter, which has no value here and becomes `NULL`.
+Write it as `\:`, or pass a SQLAlchemy expression instead. The PostgreSQL cast `::` needs no escape.
+In an expression give the column its type when the value is an enum or a `UUID`, so the value is written as the column stores it.
+
+```python
+ormar.IndexColumns("code_hash", where=r"kind = '\:live'")
+# CREATE INDEX ix_pairing_codes_code_hash ON pairing_codes (code_hash)
+# WHERE kind = ':live'
+ormar.IndexColumns("code_hash", where=sqlalchemy.column("kind") == ":live")
+# the same index
+```
+
+`where` works on PostgreSQL and SQLite.
+MySQL has no partial indexes, so a unique index with `where` raises `ModelDefinitionError` when the model is defined there.
+A non-unique index with `where` becomes a plain index on all rows on MySQL.
+
+A partial unique index can be the `conflict_target` of an [upsert](../queries/create.md#update-conflicting-rows).
+Ormar adds its condition to `ON CONFLICT`, which the database requires to use the index.
+
+`IndexColumns` passes other keyword arguments to `sqlalchemy.Index`.
+The condition for one dialect only can still be set with `postgresql_where` or `sqlite_where`.
+`where` sets both, so it cannot be combined with them.
+
+!!!note
+    Alembic autogenerate writes the condition when it creates the index.
+    It does not notice a condition added to or changed on an existing index.
+    Give the index an explicit `name` and rename it when you change the condition, or drop and create it in the migration by hand.
+    The generated name does not include the condition: a second index on the same columns gets a number, e.g. `ix_pairing_codes_code_hash_2`.
+    The numbers follow the order in `constraints`, so add a new index after the existing one or give it an explicit `name`; otherwise it takes the name of the existing index and Alembic misses it.
+
+!!!note
+    A model inheriting from another model, abstract or not, gets its indexes with their `unique`, `where` and dialect arguments.
+    Their names, also explicit ones, are generated again for the new table.
+
 #### CheckColumns
 
 You can set this parameter by providing `ormar_config` object `constraints` argument.

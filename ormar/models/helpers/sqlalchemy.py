@@ -1,11 +1,14 @@
+import itertools
 import logging
 import re
-from typing import TYPE_CHECKING, Any, ForwardRef, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, ForwardRef, Optional, TypeGuard, Union, cast
 
 import sqlalchemy
+from sqlalchemy.sql.schema import DEFAULT_NAMING_CONVENTION
 
 import ormar  # noqa: I100, I202
 from ormar.databases.dialects import rules_for
+from ormar.fields.constraints import IndexColumns
 from ormar.fields.link import qualified_fk_reference
 from ormar.models.descriptors import PkDescriptor, RelationDescriptor
 from ormar.models.helpers.pydantic import set_relation_pydantic_field
@@ -549,6 +552,7 @@ def populate_config_sqlalchemy_table_if_required(config: "OrmarConfig") -> None:
     if config.table is None and check_for_null_type_columns_from_forward_refs(
         config=config
     ):
+        validate_partial_indexes(config=config)
         set_constraint_names(config=config)
         if not config.view:
             register_enum_types(config=config)
@@ -675,9 +679,134 @@ def index_name_fragment(expression: Any) -> str:
     return re.sub(r"[^0-9a-zA-Z]+", "_", str(expression)).strip("_")
 
 
+def is_unique_partial_index(constraint: Any) -> TypeGuard[IndexColumns]:
+    """
+    Tell whether a constraint is a unique ``IndexColumns(where=)``. Used by
+    ``validate_partial_indexes``.
+
+    Example::
+
+        is_unique_partial_index(
+            constraint=IndexColumns("code", unique=True, where="used_at IS NULL")
+        )
+        # -> True
+
+        is_unique_partial_index(constraint=IndexColumns("code", unique=True))
+        # -> False
+
+    :param constraint: constraint of a model
+    :type constraint: Any
+    :return: the constraint is a unique partial index
+    :rtype: TypeGuard[IndexColumns]
+    """
+    return (
+        isinstance(constraint, IndexColumns)
+        and constraint.where is not None
+        and bool(constraint.unique)
+    )
+
+
+def validate_partial_indexes(config: "OrmarConfig") -> None:
+    """
+    Rejects a unique ``IndexColumns(where=)`` on a backend without partial
+    indexes (MySQL), where it would become a unique index over all rows.
+    A plain partial index becomes a full index there, with the same results.
+    Called while the model's table is built.
+
+    Example::
+
+        # database on MySQL
+        config = base_ormar_config.copy(
+            tablename="codes",
+            constraints=[
+                IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+            ],
+        )
+        validate_partial_indexes(config=config)
+        # ModelDefinitionError: mysql has no partial indexes: the unique index
+        # of codes with where='used_at IS NULL' would be unique over all rows
+        # IndexColumns("code_hash", where="used_at IS NULL") passes: None
+
+    :raises ModelDefinitionError: for a unique partial index on such backend
+    :param config: OrmarConfig of the Model without sqlalchemy table constructed
+    :type config: Model class OrmarConfig
+    :return: None
+    :rtype: None
+    """
+    rules = config.database.rules
+    if rules.partial_indexes:
+        return
+    for constraint in config.constraints:
+        if is_unique_partial_index(constraint=constraint):
+            raise ormar.ModelDefinitionError(
+                f"{rules.backend_name} has no partial indexes: "
+                f"the unique index of {config.tablename} with where="
+                f"{constraint.where!r} would be unique over all rows"
+            )
+
+
+def taken_index_names(config: "OrmarConfig") -> set[str]:
+    """
+    Return the names a generated index name can clash with: those of the
+    constraints of the model and of the indexes sqlalchemy names itself for
+    fields with ``index=True``. Used by ``set_constraint_names``.
+
+    Example::
+
+        # table codes, constraints=[IndexColumns("title", name="ix_title")],
+        # code: str = ormar.String(max_length=50, index=True)
+        taken_index_names(config=Code.ormar_config)
+        # -> {"ix_title", "ix_codes_code"}
+
+    :param config: OrmarConfig of the Model without sqlalchemy table constructed
+    :type config: Model class OrmarConfig
+    :return: names in use
+    :rtype: set[str]
+    """
+    taken = {str(constraint.name) for constraint in config.constraints}
+    # with a schema or an own naming convention sqlalchemy names them differently
+    has_schema = bool(config.schema or config.metadata.schema)
+    if (
+        not has_schema
+        and config.metadata.naming_convention == DEFAULT_NAMING_CONVENTION
+    ):
+        taken.update(
+            f"ix_{config.tablename}_{column.name}"
+            for column in config.columns
+            if column.index
+        )
+    return taken
+
+
+def free_index_name(*, name: str, taken: set[str]) -> str:
+    """
+    Return the generated name of an index, with a number added when it is in
+    use. Used by ``set_constraint_names`` for a full and a partial index on the
+    same columns.
+
+    Example::
+
+        free_index_name(name="ix_codes_code", taken=set())
+        # -> "ix_codes_code"
+
+        free_index_name(name="ix_codes_code", taken={"ix_codes_code"})
+        # -> "ix_codes_code_2"
+
+    :param name: generated name
+    :type name: str
+    :param taken: names in use
+    :type taken: set[str]
+    :return: name not in use
+    :rtype: str
+    """
+    numbered = (f"{name}_{number}" for number in itertools.count(start=2))
+    return next(free for free in itertools.chain([name], numbered) if free not in taken)
+
+
 def set_constraint_names(config: "OrmarConfig") -> None:
     """
     Populates the names on IndexColumns and UniqueColumns and CheckColumns constraints.
+    A second index on the same columns gets a number, e.g. ``ix_codes_code_2``.
 
     :param config: OrmarConfig of the Model without sqlalchemy table constructed
     :type config: Model class OrmarConfig
@@ -696,7 +825,11 @@ def set_constraint_names(config: "OrmarConfig") -> None:
                 index_name_fragment(expression) for expression in constraint.expressions
             )
             constraint.name = sqlalchemy.quoted_name(
-                f"ix_{config.tablename}_{'_'.join(fragments)}", quote=None
+                free_index_name(
+                    name=f"ix_{config.tablename}_{'_'.join(fragments)}",
+                    taken=taken_index_names(config=config),
+                ),
+                quote=None,
             )
         elif isinstance(constraint, sqlalchemy.CheckConstraint) and not constraint.name:
             sql_condition: str = str(constraint.sqltext).replace(" ", "_")
