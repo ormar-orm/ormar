@@ -435,7 +435,7 @@ Calls to them now reach the deprecated methods of `pydantic`, which are removed 
 * Parameters that only `ormar` has, e.g. `exclude_primary_keys`, `exclude_through_models`, `exclude_list` or `relation_map`, raise `TypeError`.
 * Arguments of `json.dumps()` given to `json()`, e.g. `indent=2`, raise `TypeError` too. They were ignored before.
 
-`copy()` raises `UnsupportedMethodError`, see [below](#copy-becomes-the-model_copy).
+`copy()` calls `model_copy()`, see [below](#copy-becomes-the-model_copy).
 
 ### `dict()` becomes the `model_dump()`
 
@@ -537,8 +537,8 @@ To read more about construct please refer to `pydantic` documentation.
 
 ### `copy()` becomes the `model_copy()`
 
-The `copy()` of `pydantic` returned a model without its relations and save state, which failed on first use.
-It now raises `ormar.exceptions.UnsupportedMethodError`.
+`copy()` is deprecated in `pydantic` too. Since version 0.33 it calls `model_copy()`, with the deprecation warning of `pydantic`.
+Before, the copy of a model with relations failed on first use, and the copy of a model without relations could be read and dumped, but not changed or pickled.
 
 ```python
 # ormar < 0.20
@@ -548,8 +548,21 @@ new_album = album.copy(update={"name": "Animals"})
 new_album = album.model_copy(update={"name": "Animals"})
 ```
 
-`copy(include=...)` and `copy(exclude=...)` of a plain `pydantic` model that holds an `ormar` model raise too, as `pydantic` calls `copy()` on the `ormar` model.
-Use `model_copy()` on the outer model, or `model_dump()` when you need only some of the fields.
+The values in `update` are validated, so an unknown field or a value of a wrong type raises `ValidationError`.
+
+`copy(include=...)` and `copy(exclude=...)` raise `TypeError`.
+Use `model_dump()` when you need only some of the fields.
+
+```python
+album.copy(exclude={"favorite"})
+# -> raises TypeError
+
+album.model_dump(exclude={"favorite"})
+# -> {"id": None, "name": "Dark Side of the Moon"}
+```
+
+The `copy()` of a plain `pydantic` model that holds an `ormar` model follows the same rule.
+It works unless `include` or `exclude` names fields of the `ormar` model.
 
 ```python
 class Shelf(pydantic.BaseModel):
@@ -558,12 +571,9 @@ class Shelf(pydantic.BaseModel):
 
 shelf = Shelf(album=album)
 
-shelf.copy(exclude={"position"})
-# -> raises UnsupportedMethodError
+shelf.copy(exclude={"position"}).album.name
+# -> "Dark Side of the Moon"
 
-shelf.model_copy()
-# -> Shelf(album=Album(...), position=0)
-
-shelf.model_dump(exclude={"position"})
-# -> {"album": {"id": None, "name": "Dark Side of the Moon", "favorite": False}}
+shelf.copy(exclude={"album": {"name"}})
+# -> raises TypeError
 ```

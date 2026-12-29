@@ -9,11 +9,12 @@ outside a transaction, streams here too.
 
 import asyncio
 import contextlib
-from typing import Any, Dict, List, Tuple, Type
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
 import pytest
 import sqlalchemy
 from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 import ormar
 from ormar import DatabaseConnection
@@ -57,38 +58,71 @@ def tunes_on(database: DatabaseConnection) -> Type[ormar.Model]:
     return PooledTune
 
 
+def on_pool_wait(engine: AsyncEngine, callback: Callable[[], None]) -> None:
+    """Call back whenever a task starts to wait for a connection of a full pool."""
+    queue: Any = engine.pool._pool  # type: ignore[attr-defined]
+    get = queue.get
+
+    def announcing_get(block: bool = True, timeout: Optional[float] = None) -> Any:
+        if block:
+            callback()
+        return get(block, timeout)
+
+    queue.get = announcing_get
+
+
 async def run_loops(
     model: Type[ormar.Model], loops: int, nested: bool
 ) -> Tuple[int, Dict[str, int]]:
     """
-    Start the loops, let as many enter their body at once as can (a loop
-    waiting for a connection does not), then run one query in every body.
+    Start the loops and let each enter its body or start to wait for a
+    connection, then run one query in every body. The loops that entered keep
+    their connections until all their queries ended, so no query gets a
+    connection another loop gave back. Fails at once when the loops took
+    connections of the main pool although there is a pool for them.
     """
-    entered = asyncio.Semaphore(0)
+    database = model.ormar_config.database
+    settled = asyncio.Semaphore(0)
     go = asyncio.Event()
+    all_queried = asyncio.Event()
+    entered = queried = at_once = 0
 
     async def loop() -> None:
+        nonlocal entered, queried
         async for _ in model.objects.iterate():
-            entered.release()
+            entered += 1
+            settled.release()
             await go.wait()
-            if nested:
-                assert len([tune async for tune in model.objects.iterate()]) == ROWS
-            else:
-                assert await model.objects.count() == ROWS
+            try:
+                if nested:
+                    assert len([tune async for tune in model.objects.iterate()]) == ROWS
+                else:
+                    assert await model.objects.count() == ROWS
+            finally:
+                queried += 1
+                if queried == at_once:
+                    all_queried.set()
+                await all_queried.wait()
             return
 
-    tasks = [asyncio.create_task(loop()) for _ in range(loops)]
-    at_once = 0
-    with contextlib.suppress(TimeoutError):
+    async def outcome() -> str:
+        try:
+            await loop()
+        except Exception as error:
+            return type(error).__name__
+        return "ok"
+
+    for engine in filter(None, (database.engine, database.iterate_engine)):
+        on_pool_wait(engine=engine, callback=settled.release)
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(outcome()) for _ in range(loops)]
         for _ in range(loops):
-            await asyncio.wait_for(entered.acquire(), 0.5)
-            at_once += 1
-    go.set()
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    names = [
-        type(result).__name__ if isinstance(result, BaseException) else "ok"
-        for result in results
-    ]
+            await settled.acquire()
+        on_main_pool = database.engine.pool.checkedout()  # type: ignore[attr-defined]
+        assert database.iterate_engine is None or on_main_pool == 0
+        at_once = entered
+        go.set()
+    names = [task.result() for task in tasks]
     return at_once, {name: names.count(name) for name in sorted(set(names))}
 
 
@@ -120,7 +154,11 @@ async def test_iterate_pool(
 ) -> None:
     (pool_size, iterate_pool_size, loops, nested), expected = CASES[name]
     options: Dict[str, Any] = dict(
-        pool_size=pool_size, max_overflow=0, pool_timeout=2, min_connections=0
+        pool_size=pool_size,
+        max_overflow=0,
+        # short only where the wait cannot end otherwise
+        pool_timeout=0.2 if "TimeoutError" in expected[1] else 30,
+        min_connections=0,
     )
     if iterate_pool_size is not None:
         options["iterate_pool_size"] = iterate_pool_size
@@ -136,7 +174,8 @@ async def test_iterate_pool(
             else contextlib.nullcontext()
         )
         with context:
-            result = await run_loops(model=model, loops=loops, nested=nested)
+            async with asyncio.timeout(60):  # a hang fails instead of blocking
+                result = await run_loops(model=model, loops=loops, nested=nested)
     assert result == expected
 
 
@@ -149,7 +188,9 @@ async def test_iterate_pool(
 async def test_iterate_runs_on_the_iterate_engine(
     listened: str, sees_iterate: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    database = DatabaseConnection(ASYNC_DATABASE_URL, native_execution=False)
+    database = DatabaseConnection(
+        ASYNC_DATABASE_URL, native_execution=False, min_connections=0
+    )
     monkeypatch.setattr(database.rules, "buffered_iterate", False)
     model = tunes_on(database=database)
     statements: List[str] = []

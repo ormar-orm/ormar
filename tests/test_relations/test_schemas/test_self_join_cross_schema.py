@@ -7,6 +7,7 @@ import pytest
 import ormar
 from tests.lifespan import init_tests
 from tests.settings import create_config
+from tests.worker_database import worker_name
 
 from .dialect import requires_schemas
 
@@ -16,7 +17,9 @@ base_ormar_config = create_config()
 
 
 class OrgNode(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="org_nodes", schema="org_tree")
+    ormar_config = base_ormar_config.copy(
+        tablename="org_nodes", schema=worker_name(name="org_tree")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)

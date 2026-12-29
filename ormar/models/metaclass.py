@@ -97,7 +97,7 @@ def add_property_fields(new_model: type["Model"], attrs: dict) -> None:  # noqa:
     Checks class namespace for properties or functions with computed_field.
     If attribute have decorator_info it was decorated with @computed_field.
 
-    Functions like this are exposed in dict() (therefore also fastapi result).
+    Functions like this are exposed in model_dump() (therefore also fastapi result).
     Names of property fields are cached for quicker access / extraction.
 
     :param new_model: newly constructed model
@@ -660,7 +660,7 @@ class ModelMetaclass(pydantic._internal._model_construction.ModelMetaclass):
 
         Extracts settings and fields from parent classes.
         Fetches methods decorated with @computed_field decorator
-        to expose them later in dict().
+        to expose them later in model_dump().
 
         Construct parent pydantic Metaclass/ Model.
 

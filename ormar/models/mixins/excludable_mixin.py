@@ -20,7 +20,8 @@ if TYPE_CHECKING:  # pragma no cover
 
 class ExcludableMixin(RelationMixin):
     """
-    Used to include/exclude given set of fields on models during load and dict() calls.
+    Used to include/exclude given set of fields on models during load and
+    model_dump() calls.
     """
 
     if TYPE_CHECKING:  # pragma: no cover
@@ -173,7 +174,7 @@ class ExcludableMixin(RelationMixin):
     @classmethod
     def _update_excluded_with_related(cls, exclude: Union[set, dict, None]) -> set:
         """
-        Used during generation of the dict().
+        Used during generation of the model_dump().
         To avoid cyclical references and max recurrence limit nested models have to
         exclude related models that are not mandatory.
 
