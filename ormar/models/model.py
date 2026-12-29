@@ -1032,7 +1032,7 @@ class Model(ModelRow):
             )
         kept_own_fields = skipped_fields - related_names
         # changes of the kept fields are not written yet, update() still has to
-        kept_changes = kept_own_fields and kept_own_fields & self._changed_fields()
+        kept_changes = kept_own_fields & self._changed_fields()
         was_saved = self.saved
         columns = self.ormar_config.model_fields
         self._set_loaded_values(
