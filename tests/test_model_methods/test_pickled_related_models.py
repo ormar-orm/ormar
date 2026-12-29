@@ -20,6 +20,7 @@ from pydantic import (
     computed_field,
     field_serializer,
     field_validator,
+    model_validator,
 )
 
 import ormar
@@ -178,6 +179,19 @@ class PostInit(ormar.Model):
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
         self._next_rank = self.rank + 1
+
+
+class SetByValidator(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="relpickle_set_by_validator")
+
+    id: int = ormar.Integer(primary_key=True)
+    book: Optional[Book] = ormar.ForeignKey(Book, related_name="set_by_validator")
+    _label: str = PrivateAttr(default="")
+
+    @model_validator(mode="after")
+    def set_label(self) -> "SetByValidator":
+        self._label = f"number {self.id}"
+        return self
 
 
 class Shown(ormar.Model):
@@ -572,6 +586,18 @@ async def test_private_attributes_are_set() -> None:
         assert restored.post_inits[0]._next_rank == 7
 
 
+def test_value_given_to_model_construct_is_not_converted() -> None:
+    author = Author(id=1, name="Ann")
+    author.books = [Book.model_construct(id=1, pages="7")]
+    assert pickled(author).books[0].pages == "7"
+
+
+def test_private_attribute_set_by_a_validator_is_kept() -> None:
+    book = Book(id=1, set_by_validator=[SetByValidator(id=4)])
+    restored = pickled(book)
+    assert restored.set_by_validator[0]._label == "number 4"
+
+
 @pytest.mark.asyncio
 async def test_bytes_shown_as_base64_are_kept() -> None:
     async with base_ormar_config.database:
@@ -645,7 +671,7 @@ async def test_left_out_required_to_field_key(excluded: list[str]) -> None:
         if excluded:
             assert (sale.country, sale._unloaded_fields()) == (None, {"country"})
             # as the loaded model: a required foreign key without its value
-            with pytest.raises(ModelPersistenceError, match="without iso"):
+            with pytest.raises(ModelPersistenceError, match="sale model without cou"):
                 await sale.update()
         else:
             assert sale.country.iso == "PL"
@@ -842,6 +868,7 @@ class WithDump(ormar.Model):
         (WithType, False),
         (WithDump, False),
         (Computed, False),
+        (SetByValidator, False),
         (PydanticModelField, False),
         (InheritedField, False),
     ],

@@ -451,7 +451,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         The model must have none of: a custom ``__init__`` or ``model_dump()``,
         serializers of its own fields, computed or extra fields, fields that are
-        not ormar fields, of a custom pydantic type or shown as base64 strings.
+        not ormar fields, of a custom pydantic type or shown as base64 strings,
+        private attributes together with validators, which may set them.
         Computed once per class.
 
         Example::
@@ -480,6 +481,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             and cls.model_config.get("extra") != "allow"
             and not decorators.model_serializers
             and not cls.model_computed_fields
+            # a validator may set the private attributes
+            and not (cls.__private_attributes__ and cls._has_validators())
             # fields declared for pydantic only, e.g. a nested pydantic model
             and cls.model_fields.keys() <= cls.ormar_config.model_fields.keys()
             # ormar adds serializers of the relations itself
@@ -838,23 +841,21 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         return state
 
     def __setstate__(self, state: dict[Any, Any]) -> None:
-        relations = {
-            k: v
-            for k, v in state["__dict__"].items()
-            if k in self.extract_related_names()
-        }
-        basic_state = {
-            k: v
-            for k, v in state["__dict__"].items()
-            if k not in self.extract_related_names()
-        }
-        state["__dict__"] = basic_state
+        related_names = self.extract_related_names()
+        values, relations = {}, {}
+        for name, value in state["__dict__"].items():
+            if name in related_names:
+                relations[name] = as_pickled_relation(value=value) if value else value
+            else:
+                values[name] = value
+        state["__dict__"] = values
         persisted, persisted_key = state.pop("__ormar_persisted__", (False, None))
         pk_only = state.pop("__ormar_pk_only__", False)
         unloaded = state.pop("__ormar_unloaded__", NO_FIELDS)
         nested = state.pop("__ormar_nested__", None)
         flatten_paths = state.pop("__ormar_flatten__", None)
-        self._wrap_related_dumps(values=relations, nested=nested)
+        if nested:
+            add_pickled_states(relations=relations, nested=nested)
         super().__setstate__(state)
         self._initialize_internal_attributes()
         if flatten_paths:
@@ -2909,9 +2910,14 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             if None in values.values() and (
                 related is not None or not relation_field.nullable
             ):
+                model, names = (
+                    (self, (field,))
+                    if related is None
+                    else (relation_field.to, relation_field.target_fields())
+                )
                 raise ModelPersistenceError(
-                    f"You cannot save {relation_field.to.get_name()} "
-                    f"model without {', '.join(relation_field.target_fields())} set!"
+                    f"You cannot save {model.get_name()} "
+                    f"model without {', '.join(names)} set!"
                 )
             relation_values[field] = values
         self.merge_relation_values(target=self_fields, relation_values=relation_values)

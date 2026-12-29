@@ -758,10 +758,14 @@ It is `None` after unpickling and counts as not loaded: `update()` skips its col
 
 If a list holds the same row twice (e.g. appended twice), unpickling keeps the first of the two models.
 
+If two models hold the same related model, e.g. two books one author, each gets its own copy of it after unpickling.
+A foreign key left out to break a cycle is `None` when its related model was not saved yet and has no key.
+
 Related models are restored with the values they were pickled with, like the model itself.
+The values are not converted or refused, so a value given to `model_construct()` stays as it is.
 Their validators do not run again, `model_post_init()` does.
 A related model is still built and validated when its dump may differ from its values.
-That is a model with a custom `__init__()`, `model_dump()`, field serializer, computed field or `extra="allow"`, or with a field that is not an ormar field, is shown as a base64 string or has its own pydantic type (`overwrite_pydantic_type`).
+That is a model with a custom `__init__()`, `model_dump()`, field serializer, computed field or `extra="allow"`, or with a field that is not an ormar field, is shown as a base64 string or has its own pydantic type (`overwrite_pydantic_type`), or with both validators and private attributes.
 Its validators get the loaded columns only.
 
 ## upsert()
