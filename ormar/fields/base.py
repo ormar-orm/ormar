@@ -1,6 +1,6 @@
 import decimal
 import math
-from typing import TYPE_CHECKING, Any, Literal, Optional, Union, overload
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union, get_origin, overload
 
 import sqlalchemy
 from pydantic.fields import FieldInfo, _Unset
@@ -323,6 +323,32 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         :rtype: tuple[str, ...]
         """
         return (self.get_alias(),)
+
+    def dumps_raw_value(self) -> bool:
+        """
+        Tells if ``model_dump()`` gives the value of the field as the model holds
+        it. A ``Literal`` pydantic type changes no value. Used by
+        ``Model.dumps_raw_values()``.
+
+        Example::
+
+            # name: str = ormar.String(max_length=100)
+            Album.ormar_config.model_fields["name"].dumps_raw_value()
+            # -> True
+
+            # cover: bytes = ormar.LargeBinary(represent_as_base64_str=True, ...)
+            Album.ormar_config.model_fields["cover"].dumps_raw_value()
+            # -> False
+
+        :return: whether the dumped value is the value of the field
+        :rtype: bool
+        """
+        if self.is_relation:
+            return True
+        if self.represent_as_base64_str:
+            return False
+        pydantic_type = self.__pydantic_type__
+        return pydantic_type is self.__type__ or get_origin(pydantic_type) is Literal
 
     def construct_table_constraints(self) -> list:
         """

@@ -4,6 +4,13 @@
 
 ### ✨ Breaking changes
 
+* **Validators of related models no longer run on `pickle.loads()`** ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
+
+    A pickled model itself was always restored as it was pickled, without validation, but its related models were built and validated again. A validator that changes its value, e.g. one that hashes or adds a suffix, changed it once more on every load, and one that refuses `None` failed on a column that was not loaded. Now related models, saved or not, are restored as they were pickled too. `model_post_init()` still runs for them. Their values are not converted or refused either: `Book.model_construct(id=1, year="7")` keeps the string. A required foreign key to a parent not saved yet that `model_dump()` left out to break a cycle reads `None`, as a nullable one does; it raised `ValidationError`. Models with a custom `__init__()`, `model_dump()`, field serializer, computed field or `extra="allow"`, or with a field that is not an ormar field, is shown as a base64 string or has its own pydantic type, or with both validators and private attributes, are still built and validated, as their dump may differ from what they hold.
+
+* The `ormar` versions of `dict()`, `json()` and `construct()`, deprecated since 0.20, and `ormar.warnings.OrmarDeprecatedSince020` are removed. Calls reach the deprecated methods of pydantic, which give the same results as `model_dump()`, `model_dump_json()` and `model_construct()`, with pydantic's warning. Parameters that only ormar has, e.g. `album.dict(exclude_primary_keys=True)`, raise `TypeError`, and so does `album.json(indent=2)`, where `indent` was ignored. See the [migration guide](migration.md#deprecated-methods). ([#2181](https://github.com/ormar-orm/ormar/pull/2181))
+* `copy()`, deprecated in pydantic, raises `TypeError`, use `model_copy()`. It left out the relations and the save state, so the copy failed when it was changed or saved, and with relations also in `model_dump()`. The same goes for `copy(include=...)` and `copy(exclude=...)` of a plain pydantic model that holds an ormar model. ([#2181](https://github.com/ormar-orm/ormar/pull/2181))
+
 * An `IndexColumns(..., unique=True)` inherited from a parent model (abstract or not) is unique again. The copy dropped `unique` and every dialect argument (`postgresql_where` too), so the child table got a plain index. `create_all()` or a migration of such a table now fails if it already holds duplicates; remove them first. An inherited `IndexColumns(..., unique=True, postgresql_where=...)` on SQLite or MySQL, which ignore `postgresql_where`, now becomes unique over all rows, so inserts it accepted before can raise `IntegrityError`; use `where=` for a portable condition (MySQL rejects a unique `where=` index at definition).
 * A `UniqueColumns` inherited from a parent model (abstract or not) keeps its dialect arguments, `info`, `comment`, `deferrable` and `initially`; the copy dropped them, so the child table got a plain unique key. An option that was ignored before now takes effect in the child table:
     * `deferrable` and `initially`: SQLite and MySQL have no deferrable unique keys, so `CREATE TABLE` fails there. On PostgreSQL an upsert with this key as its `conflict_target` fails.
@@ -29,11 +36,24 @@
 
 ### 🐛 Fixes
 
+* `pickle.loads()` of a model with a related model loaded without a not nullable column, e.g. `Book.objects.select_related("author").exclude_fields("author__rank")`, raised `ValidationError`. The column now stays unloaded, so `update()` skips it. Pickles made by 0.32 load too. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
+* `pickle.loads()` raised `ValidationError: Field required` when `model_dump()` left out a required foreign key to break a cycle, e.g. for `Author.objects.select_related("books__reviews")` with a required `Review.author`. The foreign key now reads as a key-only model, as a nullable one does. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
+* A related model with no fields besides its primary key and foreign keys became key-only after unpickling, so `save_related()` skipped it and its changes were lost. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
+* When a list held the same row twice, the unpickled model forgot its left out foreign keys and which columns were not loaded, and `update()` wrote `NULL` to them. It now keeps those of the first of the two. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
+* A key-only related model with a field set on it, e.g. `book.author.name = "Ann"` for a book loaded without its author, was unpickled as a full model with defaults in the other fields, and `save_related(save_all=True)` wrote them over the row. It stays key-only. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
+* A related model with a string in a `JSON` column can be unpickled. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
+* Saving any model without a required related model names what is missing: `You cannot save review model without by set!` instead of `You cannot save author model without id set!`. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
+* On pydantic 2.11 and 2.12 a related model given by its key works when its class has a private attribute, e.g. `Track(album=5).album` with `_cache: dict = PrivateAttr(default_factory=dict)` in `Album`. It raised `AttributeError: 'ModelPrivateAttr' object has no attribute 'default_factory_takes_validated_data'`. ([#2183](https://github.com/ormar-orm/ormar/pull/2183))
+* A model built with `model_construct()` can be pickled when its class has a `model_post_init()` and no private attributes. `pickle.dumps()` raised `AttributeError: __pydantic_private__`. ([#2183](https://github.com/ormar-orm/ormar/pull/2183))
 * `create()` and `bulk_create()` with `on_conflict="update"` and a `conflict_target` that is a partial unique index failed with "no unique or exclusion constraint matching the ON CONFLICT specification" (PostgreSQL) or "ON CONFLICT clause does not match" (SQLite). The index condition is now added to `ON CONFLICT`, for `where` and for `postgresql_where` / `sqlite_where`. A full unique key on the target columns (primary key, `UniqueColumns`, a unique field or a unique index without `where`) wins over a partial index, so no condition is added; several partial unique indexes on the target columns raise `QueryDefinitionError`.
 * A case-insensitive `IndexColumns` declared on a parent model (abstract or not), and any expression index (`func.lower(column(...))`, `text(...)`), can be inherited; it raised `ModelDefinitionError` ("column names that are not in the model fields").
 * A many to many field of an abstract model can use a `through` model with `IndexColumns`: the link table of each child gets its own index. Defining the child raised `ArgumentError`.
 * Two `IndexColumns` on the same columns, e.g. a full and a partial one, can be inherited, also with explicit names: the second generated name gets a number (`ix_codes_code_2`). Both had the same name, so creating the table failed.
 * `sqlite_where` of an `IndexColumns` takes a string, as `postgresql_where` does; creating the table raised `AttributeError`.
+
+### ⚡ Performance
+
+* `pickle.loads()` of a model with related models is faster, by 20-40% for lists of related models (an author with 200 books, 1000 reviews below them). ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 
 ## 0.32.1
 
