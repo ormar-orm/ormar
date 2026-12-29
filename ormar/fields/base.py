@@ -62,8 +62,9 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         self.is_through: bool = kwargs.pop("is_through", False)  # ThroughFields
         # annotation written on the model class, resolved when it could be
         self.declared_annotation: Any = None
-        # values of a Literal annotation, limited by a CHECK constraint
-        self.literal_values: tuple = ()
+        # the only values the column takes, limited by a CHECK constraint: of a
+        # Literal annotation, or of an int enum stored by value
+        self.checked_values: tuple = kwargs.pop("checked_values", ())
         # reverse relations: name of the not nullable foreign key on the related
         # model that leads back here, set when the reverse field is registered
         self.required_back_reference: Optional[str] = kwargs.pop(
@@ -356,12 +357,40 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         pydantic_type = self.__pydantic_type__
         return pydantic_type is self.__type__ or get_origin(pydantic_type) is Literal
 
+    def takes_row_values(self) -> bool:
+        """
+        Tells if the values the column type gives for a database row are set
+        on the model as they are. A ``Literal`` annotation changes no value, so
+        such a field takes them too, also a value outside of the ``Literal``.
+        Used by ``trusted_row_construction()``.
+
+        Example::
+
+            # status: Literal["draft", "published"] = ormar.String(max_length=10)
+            Album.ormar_config.model_fields["status"].takes_row_values()
+            # -> True
+
+            # secret: str = ormar.String(max_length=100, encrypt_secret="x", ...)
+            Album.ormar_config.model_fields["secret"].takes_row_values()
+            # -> False
+
+        :return: whether rows need no validation of the field
+        :rtype: bool
+        """
+        if self.is_relation:
+            return True
+        if self.encrypt_secret or self.represent_as_base64_str:
+            return False
+        keeps_values = bool(self.checked_values) and not self.pydantic_type_explicit
+        return keeps_values or self.__pydantic_type__ is self.__type__
+
     def construct_table_constraints(self, table_name: str) -> list:
         """
         Builds the table-level constraints a field adds to its table. For a
-        plain field that is the CHECK limiting a ``Literal`` annotated column
-        to its values; subclasses add their own (unsigned integers, foreign
-        keys of several columns). Called when the model's table is built.
+        plain field that is the CHECK limiting a ``Literal`` annotated column,
+        or an int enum stored by value, to its values; subclasses add their
+        own (unsigned integers, foreign keys of several columns). Called when
+        the model's table is built.
 
         Example::
 
@@ -378,16 +407,16 @@ class BaseField(FieldInfo):  # type: ignore[misc]
             constraints include as MySQL needs their names unique per schema
         :type table_name: str
         :return: table-level constraints of the field: the CHECK limiting a
-            ``Literal`` annotated column to its values (not for encrypted
-            columns, which store ciphertext), none otherwise
+            column to its ``checked_values`` (not for encrypted columns, which
+            store ciphertext), none otherwise
         :rtype: list
         """
-        if not self.literal_values or self.encrypt_secret:
+        if not self.checked_values or self.encrypt_secret:
             return []
         column: sqlalchemy.ColumnClause = sqlalchemy.column(self.get_alias())
         return [
             sqlalchemy.CheckConstraint(
-                column.in_(self.literal_values),
+                column.in_(self.checked_values),
                 name=conv(f"ck_{table_name}_{self.get_alias()}_in"),
             )
         ]

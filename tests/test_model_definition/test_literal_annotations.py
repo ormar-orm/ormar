@@ -1,4 +1,5 @@
 import enum
+import pickle
 from typing import Any, Literal, Optional
 
 import pydantic
@@ -10,6 +11,7 @@ from sqlalchemy.schema import CreateTable
 
 import ormar
 from ormar.exceptions import ModelDefinitionError
+from tests import cross_check
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -28,6 +30,31 @@ class Account(ormar.Model, AccessMixin):
     level: Optional[Literal[1, 2, 3]] = ormar.SmallInteger(nullable=True)
     note: Literal["short", "long"] = ormar.Text(default="short", nullable=False)
     tier: Literal[1, 2] = ormar.Integer(default=1, unsigned=True)
+
+
+class Mode(str, enum.Enum):
+    FAST = "fast"
+    SLOW = "slow"
+
+
+class Priority(enum.IntEnum):
+    LOW = 1
+    HIGH = 2
+
+
+class Team(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="literal_teams")
+
+    id: int = ormar.Integer(primary_key=True)
+
+
+class Job(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="literal_jobs")
+
+    id: int = ormar.Integer(primary_key=True)
+    mode: Literal["other", Mode.FAST] = ormar.String(max_length=5)
+    priority: Literal[Priority.LOW, Priority.HIGH] = ormar.Integer(default=1)
+    owner: Optional[Team] = ormar.ForeignKey(Team, related_name="jobs")
 
 
 class Owner(ormar.Model):
@@ -54,11 +81,11 @@ def define_model(annotation: Any, field: Any) -> type[ormar.Model]:
 
 def check_texts(model: type[ormar.Model]) -> list[str]:
     """CHECK constraints of the model table, as SQL."""
-    return [
+    return sorted(
         str(constraint.sqltext.compile(compile_kwargs={"literal_binds": True}))
         for constraint in model.ormar_config.table.constraints
         if isinstance(constraint, sqlalchemy.CheckConstraint)
-    ]
+    )
 
 
 @pytest.mark.parametrize(
@@ -288,3 +315,158 @@ def test_relation_with_a_literal_annotation_is_left_alone():
         field=ormar.ForeignKey(Owner, related_name="literal_probes"),
     )
     assert check_texts(model=model) == []
+
+
+def test_enum_members_count_as_their_plain_values():
+    assert Job.model_fields["mode"].annotation == Literal["other", "fast"]
+    assert Job.model_fields["priority"].annotation == Literal[1, 2]
+    assert check_texts(model=Job) == ["mode IN ('other', 'fast')", "priority IN (1, 2)"]
+    job = Job(mode=Mode.FAST, priority=Priority.HIGH)
+    assert (type(job.mode), type(job.priority)) == (str, int)
+    with pytest.raises(pydantic.ValidationError):
+        Job(mode=Mode.SLOW)
+
+
+@pytest.mark.asyncio
+async def test_enum_members_round_trip():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await Job.objects.create(mode=Mode.FAST, priority=Priority.HIGH)
+            await Job.objects.bulk_create([Job(mode="other")])
+            jobs = await Job.objects.filter(priority__in=[1, Priority.HIGH]).all()
+            assert [(job.mode, job.priority) for job in jobs] == [
+                ("fast", 2),
+                ("other", 1),
+            ]
+            assert await Job.objects.filter(mode=Mode.FAST).count() == 1
+            await Job.objects.filter(mode="fast").update(priority=Priority.LOW)
+            assert await Job.objects.filter(priority=1).count() == 2
+
+
+@pytest.mark.parametrize(
+    "field, message",
+    [
+        (ormar.String(max_length=5, default="c"), "default of field value"),
+        (ormar.String(max_length=5, server_default="c"), "default of field value"),
+        (ormar.String(max_length=5, default="a"), None),
+        (ormar.String(max_length=5, server_default="b"), None),
+        (ormar.String(max_length=5, default=lambda: "a", nullable=False), None),
+        (ormar.String(max_length=5, server_default=sqlalchemy.text("'a'")), None),
+    ],
+)
+def test_default_has_to_be_one_of_the_values(field, message):
+    if message is None:
+        assert define_model(annotation=Literal["a", "b"], field=field)
+        return
+    with pytest.raises(ModelDefinitionError, match=message):
+        define_model(annotation=Literal["a", "b"], field=field)
+
+
+@pytest.mark.parametrize("server_default, fits", [("1", True), ("3", False)])
+def test_server_default_of_an_integer_field(server_default, fits):
+    field = ormar.Integer(server_default=server_default)
+    if fits:
+        assert define_model(annotation=Literal[1, 2], field=field)
+        return
+    with pytest.raises(ModelDefinitionError, match="default of field value"):
+        define_model(annotation=Literal[1, 2], field=field)
+
+
+def test_none_among_the_values_means_optional():
+    model = define_model(
+        annotation=Literal["a", None],
+        field=ormar.String(max_length=5, nullable=True),
+    )
+    assert model.model_fields["value"].annotation == Optional[Literal["a"]]
+    assert check_texts(model=model) == ["value IN ('a')"]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        ormar.String(
+            max_length=5,
+            default=lambda: "x",
+            overwrite_pydantic_type=pydantic.StrictStr,
+        ),
+        ormar.String(
+            max_length=5, server_default="x", overwrite_pydantic_type=pydantic.StrictStr
+        ),
+    ],
+    ids=["default-function", "server-default"],
+)
+def test_overwritten_pydantic_type_is_optional_when_implicitly_nullable(field):
+    assert define_model(annotation=Optional[str], field=field)(value=None).value is None
+
+
+def test_rows_of_literal_fields_need_no_validation():
+    assert Account.trusted_row_construction()
+    assert Job.trusted_row_construction()
+    overwritten = define_model(
+        annotation=int,
+        field=ormar.Enum(
+            enum_class=Priority,
+            store_values=True,
+            overwrite_pydantic_type=Literal[Priority.LOW],
+        ),
+    )
+    assert not overwritten.trusted_row_construction()
+
+
+READS: dict[str, Any] = {
+    "get": lambda: Job.objects.get(),
+    "load": lambda: Job(id=1, mode="other").load(),
+    "select_related": lambda: Team.objects.select_related("jobs").get(),
+    "prefetch_related": lambda: Team.objects.prefetch_related("jobs").get(),
+    "load_all": lambda: load_all_of_team(),
+    "pickle": lambda: pickled_team(),
+    "load_all_of_the_job": lambda: load_all_of_job(),
+}
+
+
+async def load_all_of_team() -> Team:
+    return await (await Team.objects.get()).load_all()
+
+
+async def pickled_team() -> Team:
+    return pickle.loads(pickle.dumps(await load_all_of_team()))
+
+
+async def load_all_of_job() -> Job:
+    return await Job(id=1, mode="other").load_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
+async def test_rows_outside_the_literal_are_read_as_they_are(read, monkeypatch):
+    # the check builds each row with validation too, which refuses such a value
+    monkeypatch.setattr(cross_check, "ENABLED", False)
+    # the CHECK keeps such rows out of the table, as it was before the upgrade
+    metadata = sqlalchemy.MetaData()
+    table = Job.ormar_config.table.to_metadata(metadata)
+    Team.ormar_config.table.to_metadata(metadata)
+    for constraint in list(table.constraints):
+        if isinstance(constraint, sqlalchemy.CheckConstraint):
+            table.constraints.discard(constraint)
+    async with base_ormar_config.engine.begin() as connection:
+        await connection.run_sync(metadata.drop_all, tables=[table])
+        await connection.run_sync(metadata.create_all, tables=[table])
+        await connection.execute(Team.ormar_config.table.insert().values(id=1))
+        await connection.execute(
+            table.insert().values(id=1, mode="gone", priority=9, owner=1)
+        )
+    try:
+        async with base_ormar_config.database:
+            loaded = await read()
+            job = loaded if isinstance(loaded, Job) else loaded.jobs[0]
+            assert (job.mode, job.priority) == ("gone", 9)
+            await job.update(priority=2)
+            assert await Job.objects.values_list(["mode", "priority"]) == [("gone", 2)]
+    finally:
+        async with base_ormar_config.engine.begin() as connection:
+            await connection.run_sync(metadata.drop_all, tables=[table])
+            await connection.execute(Team.ormar_config.table.delete())
+            await connection.run_sync(
+                base_ormar_config.metadata.create_all,
+                tables=[Job.ormar_config.table],
+            )

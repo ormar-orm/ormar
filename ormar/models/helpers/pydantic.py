@@ -4,7 +4,7 @@ import types
 import typing
 import warnings
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ForwardRef, Optional, Union
+from typing import TYPE_CHECKING, Any, ForwardRef, Optional, Union, cast
 
 import pydantic
 import sqlalchemy
@@ -92,9 +92,117 @@ def resolve_annotation(annotation: Any, namespace: dict) -> Any:
         return None
 
 
-LITERAL_VALUE_TYPES = {str: (str,), int: (int,)}
+LITERAL_VALUE_TYPES = {str: str, int: int}
 """Python types of the fields that take a ``Literal`` annotation, with the
-types its values may have."""
+type its values have to be of."""
+
+
+def takes_literal(field: BaseField) -> bool:
+    """
+    Tells if a ``Literal`` annotation of the field is kept: the field is a
+    string or integer one, stored in a string or integer column, and has no
+    explicit ``overwrite_pydantic_type``.
+
+    Example::
+
+        fields = Album.ormar_config.model_fields
+        takes_literal(field=fields["status"])  # ormar.String(max_length=10)
+        # -> True
+
+        takes_literal(field=fields["price"])  # ormar.Float()
+        # -> False
+
+    :param field: ormar field
+    :type field: BaseField
+    :return: whether the field takes a ``Literal`` annotation
+    :rtype: bool
+    """
+    return (
+        field.__type__ in LITERAL_VALUE_TYPES
+        and not field.is_relation
+        and not field.pydantic_type_explicit
+        and isinstance(field.column_type, (sqlalchemy.String, sqlalchemy.Integer))
+    )
+
+
+def fits_field(field: BaseField, value: Any) -> bool:
+    """
+    Tells if a value of a ``Literal`` annotation can be stored by the field.
+
+    Example::
+
+        status = Album.ormar_config.model_fields["status"]  # max_length=10
+        fits_field(field=status, value="draft")
+        # -> True
+
+        fits_field(field=status, value="much-too-long-value")
+        # -> False
+
+        fits_field(field=status, value=1)
+        # -> False
+
+    :param field: string or integer field
+    :type field: BaseField
+    :param value: value of its ``Literal`` annotation
+    :type value: Any
+    :return: whether the value has the type and the length of the field
+    :rtype: bool
+    """
+    value_type = LITERAL_VALUE_TYPES[field.__type__]
+    if type(value) is bool or not isinstance(value, value_type):
+        return False
+    max_length = getattr(field, "max_length", None)
+    return max_length is None or len(cast(str, value)) <= max_length
+
+
+def plain_value(value: Any) -> Any:
+    """
+    Gives the string or integer a member of a ``str`` or ``int`` enum is stored
+    as, so the model, its rows and the CHECK all hold the same plain values.
+
+    Example::
+
+        plain_value(value=Priority.HIGH)  # class Priority(enum.IntEnum): HIGH = 2
+        # -> 2
+
+        plain_value(value="draft")
+        # -> "draft"
+
+    :param value: string or integer value of a ``Literal`` annotation
+    :type value: Any
+    :return: the value as a plain ``str`` or ``int``
+    :rtype: Any
+    """
+    return str.__str__(value) if isinstance(value, str) else int(value)
+
+
+def default_outside(field: BaseField, values: tuple) -> bool:
+    """
+    Tells if the default written in the field is none of the given values.
+    Functions and SQL expressions are not known in advance, so they pass.
+
+    Example::
+
+        # status: Literal["draft", "done"] = ormar.String(max_length=9, default="new")
+        default_outside(field=field, values=("draft", "done"))
+        # -> True
+
+        # default="draft", or no default
+        default_outside(field=field, values=("draft", "done"))
+        # -> False
+
+    :param field: string or integer field
+    :type field: BaseField
+    :param values: values the field takes
+    :type values: tuple
+    :return: whether the default, or the ``server_default``, is another value
+    :rtype: bool
+    """
+    default = field.ormar_default
+    if default is not None and not callable(default):
+        return default not in values
+    server_default = field.server_default
+    return isinstance(server_default, str) and server_default not in map(str, values)
 
 
 def apply_literal_annotation(field: BaseField) -> None:
@@ -103,6 +211,7 @@ def apply_literal_annotation(field: BaseField) -> None:
     field as its pydantic type, and stores its values for the column CHECK
     constraint. An explicit ``overwrite_pydantic_type`` wins and gets no CHECK.
     On other field types the annotation is ignored, as any other annotation.
+    Enum members among the values count as the strings or integers they are.
 
     Example::
 
@@ -115,44 +224,39 @@ def apply_literal_annotation(field: BaseField) -> None:
 
 
         fields = Album.ormar_config.model_fields
-        fields["status"].literal_values  # ("draft", "published")
-        fields["stars"].literal_values  # (1, 2, 3)
+        fields["status"].checked_values  # ("draft", "published")
+        fields["stars"].checked_values  # (1, 2, 3)
         Album(status="archived")  # ValidationError
         # Literal["draft", "much-too-long-value"] on String(max_length=10)
-        # raises ModelDefinitionError
+        # raises ModelDefinitionError, as does default="new"
 
     :param field: ormar field with its declared annotation resolved
     :type field: BaseField
     :raises ModelDefinitionError: if a value does not fit the field type or is
-        longer than its ``max_length``
+        longer than its ``max_length``, or the default is none of the values
     :return: None
     :rtype: None
     """
     literal, _ = split_annotation(annotation=field.declared_annotation)
-    value_types = LITERAL_VALUE_TYPES.get(field.__type__)
-    if (
-        typing.get_origin(literal) is not typing.Literal
-        or value_types is None
-        or field.is_relation
-        or field.pydantic_type_explicit
-        or not isinstance(field.column_type, (sqlalchemy.String, sqlalchemy.Integer))
+    if typing.get_origin(literal) is not typing.Literal or not takes_literal(
+        field=field
     ):
         return
-    values = typing.get_args(literal)
-    max_length = getattr(field, "max_length", None)
-    if any(
-        type(value) is bool
-        or not isinstance(value, value_types)
-        or (max_length is not None and len(value) > max_length)
-        for value in values
-    ):
+    given = typing.get_args(literal)
+    if not all(fits_field(field=field, value=value) for value in given):
         raise ModelDefinitionError(
-            f"Literal annotation of field {field.name} has values {values!r} that "
+            f"Literal annotation of field {field.name} has values {given!r} that "
             f"do not fit the field: a string field takes str values up to its "
             f"max_length, an integer field takes int values."
         )
-    field.literal_values = values
-    field.__pydantic_type__ = literal
+    values = tuple(dict.fromkeys(plain_value(value=value) for value in given))
+    if default_outside(field=field, values=values):
+        raise ModelDefinitionError(
+            f"The default of field {field.name} is not one of the values of its "
+            f"Literal annotation: {values!r}."
+        )
+    field.checked_values = values
+    field.__pydantic_type__ = typing.Literal[values]  # type: ignore[assignment]
 
 
 def split_annotation(annotation: Any) -> tuple[Any, Optional[bool]]:

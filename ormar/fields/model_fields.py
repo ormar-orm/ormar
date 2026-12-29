@@ -8,7 +8,6 @@ from typing import Any, Optional
 import pydantic
 import sqlalchemy
 from sqlalchemy.dialects import mysql
-from sqlalchemy.sql.base import SchemaEventTarget
 from sqlalchemy.sql.naming import conv
 
 import ormar  # noqa I101
@@ -827,11 +826,11 @@ _SQLALCHEMY_ENUM_KWARGS = frozenset(
 )
 
 
-class IntegerEnum(sqlalchemy.types.TypeDecorator, SchemaEventTarget):
+class IntegerEnum(sqlalchemy.types.TypeDecorator):
     """
     Integer column of an ``int`` enum: stores the member's value and loads it
-    back as the member, with a CHECK constraint limiting the column to the
-    enum's values::
+    back as the member. The CHECK limiting the column to the enum's values is
+    a constraint of the table (see ``BaseField.construct_table_constraints``)::
 
         country INTEGER CHECK (country IN (1, 2))
     """
@@ -839,26 +838,22 @@ class IntegerEnum(sqlalchemy.types.TypeDecorator, SchemaEventTarget):
     impl = sqlalchemy.Integer
     cache_ok = True
 
-    def __init__(self, enum_class: type[E]) -> None:
+    def __init__(self, enum_class: Optional[type[E]] = None) -> None:
+        """
+        :param enum_class: enum of the column; left out in Alembic migrations,
+            which render the type without it and only need the integer column
+        :type enum_class: Optional[type[E]]
+        """
         super().__init__()
         self.enum_class = enum_class
-
-    def _set_parent(self, parent: Any, **kwargs: Any) -> None:
-        sqlalchemy.event.listen(parent, "after_parent_attach", self._add_check)
-
-    def _add_check(self, column: sqlalchemy.Column, table: sqlalchemy.Table) -> None:
-        values = [int(member) for member in self.enum_class]
-        table.append_constraint(
-            sqlalchemy.CheckConstraint(
-                column.in_(values), name=conv(f"ck_{table.name}_{column.name}_in")
-            )
-        )
 
     def process_bind_param(self, value: Any, dialect: Any) -> Optional[int]:
         return None if value is None else int(value)
 
     def process_result_value(self, value: Any, dialect: Any) -> Any:
-        return None if value is None else self.enum_class(value)
+        if value is None or self.enum_class is None:
+            return value
+        return self.enum_class(value)
 
 
 class Enum(ModelFieldFactory):
@@ -885,6 +880,9 @@ class Enum(ModelFieldFactory):
                 if k not in ["cls", "__class__", "kwargs"]
             },
         }
+        if store_values and isinstance(enum_class, EnumMeta):
+            if issubclass(enum_class, int):
+                kwargs["checked_values"] = tuple(int(member) for member in enum_class)
         return super().__new__(cls, **kwargs)
 
     @classmethod

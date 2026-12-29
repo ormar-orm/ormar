@@ -49,8 +49,13 @@ Account(mode="guest")  # ValidationError
   `CHECK`. Alembic autogenerate does not detect `CHECK` changes: add
   `op.drop_constraint(...)` and `op.create_check_constraint(...)` to the migration yourself.
 * Values that do not fit the field (`Literal[1]` on a `String`, `Literal[True]` on an `Integer`, a
-  value longer than `max_length`) raise `ModelDefinitionError`. A `Literal` on other field types is
+  value longer than `max_length`), and a default that is none of the values, raise
+  `ModelDefinitionError`. A `Literal` on other field types is
   ignored, as any other annotation.
+* Members of a `str` or `int` enum count as the plain values they are: `Literal[Priority.HIGH]` is
+  `Literal[2]`. Use `ormar.Enum` to get members back.
+* Rows of the database are read as they are, also with a value outside of the `Literal` that was
+  stored before the `CHECK` existed. A model with validators refuses such a row.
 * An explicit `overwrite_pydantic_type` wins over the annotation and adds no `CHECK`; an encrypted
   field validates the values but gets no `CHECK`.
 * The `CHECK` is named `ck_<table>_<column>_in`. The name is final: a `ck` naming convention does
