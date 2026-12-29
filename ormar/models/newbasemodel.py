@@ -3,7 +3,6 @@ import builtins
 import contextlib
 import copy
 import sys
-import warnings
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -25,6 +24,7 @@ from typing import (
 
 import pydantic
 import typing_extensions
+from pydantic._internal._model_construction import init_private_attributes
 from pydantic_core import CoreSchema, PydanticUndefined, to_jsonable_python
 
 import ormar  # noqa I100
@@ -69,6 +69,10 @@ from ormar.models.metaclass import ModelMetaclass
 from ormar.models.modelproxy import ModelTableProxy
 from ormar.models.utils import Extra
 from ormar.queryset.field_accessor import FieldAccessor
+from ormar.relations.pickled_relation import (
+    add_pickled_states,
+    as_pickled_relation,
+)
 from ormar.relations.relation import (
     DROPPED_PARENT,
     UNREAD_KEY,
@@ -78,7 +82,6 @@ from ormar.relations.relation import (
 from ormar.relations.relation_manager import RelationsManager
 from ormar.relations.relation_proxy import RelationProxy
 from ormar.relations.utils import is_dead_proxy
-from ormar.warnings import OrmarDeprecatedSince020
 
 # shared empty set of unloaded fields of models read with all their columns
 NO_FIELDS: frozenset[str] = frozenset()
@@ -139,6 +142,29 @@ NestedLoadStates = builtins.dict[
     Union[str, tuple[str, str]],
     Union[PickledLoadState, list[Optional[PickledLoadState]], Hashable, list[Hashable]],
 ]
+
+
+def full_state(state: Optional[PickledLoadState]) -> tuple[Any, ...]:
+    """
+    Spells out the short load states of a full model, so they differ from those
+    of a key-only model, which are None or start with None.
+
+    Example::
+
+        full_state(state=True)
+        # -> (frozenset(), None)
+
+        full_state(state=None)
+        # -> (frozenset(), None, False, None)
+
+    :param state: load state of a full model
+    :type state: Optional[PickledLoadState]
+    :return: the same state as a tuple
+    :rtype: tuple[Any, ...]
+    """
+    if state is None:
+        return (NO_FIELDS, None, False, None)
+    return (NO_FIELDS, None) if state is True else state
 
 
 class DumpOptions(TypedDict):
@@ -213,6 +239,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         _row_through_names: tuple[str, ...]
         _row_field_order: tuple[str, ...]
         _trusted_rows: Optional[bool]
+        _raw_dump: Optional[bool]
         ormar_config: OrmarConfig
 
     # noinspection PyMissingConstructor
@@ -299,9 +326,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             object.__setattr__(instance, "__dict__", new_kwargs)
             object.__setattr__(instance, "__pydantic_fields_set__", fields_set)
             object.__setattr__(instance, "__pydantic_extra__", None)
-            object.__setattr__(
-                instance, "__pydantic_private__", instance._private_defaults()
-            )
+            object.__setattr__(instance, "__pydantic_private__", None)
+            if cls.__private_attributes__:
+                # model_post_init() would also run the hook of the user, on a
+                # model without its other fields
+                init_private_attributes(instance, None)
 
         instance._register_related_models(new_kwargs, deferred_relations)
         return instance
@@ -369,7 +398,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         cached = cls.__dict__.get("_trusted_rows")
         if cached is not None:
             return cast(bool, cached)
-        decorators = cls.__pydantic_decorators__
         model_fields = cls.ormar_config.model_fields
         through_names = cls.extract_through_names()
         trusted = (
@@ -381,12 +409,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 and not field.represent_as_base64_str
                 for field in model_fields.values()
             )
-            and not (
-                decorators.validators
-                or decorators.field_validators
-                or decorators.root_validators
-                or decorators.model_validators
-            )
+            and not cls._has_validators()
             and not cls.__private_attributes__
             and cls.__pydantic_post_init__ is None
             and cls.model_config.get("extra") != "allow"
@@ -406,6 +429,77 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         return trusted
 
     @classmethod
+    def _has_validators(cls) -> bool:
+        """
+        :return: whether the class has validators of any kind
+        :rtype: bool
+        """
+        decorators = cls.__pydantic_decorators__
+        return bool(
+            decorators.validators
+            or decorators.field_validators
+            or decorators.root_validators
+            or decorators.model_validators
+        )
+
+    @classmethod
+    def dumps_raw_values(cls) -> bool:
+        """
+        Return whether ``model_dump()`` holds the field values unchanged and an
+        instance consists of nothing but them. ``pickle.loads()`` then takes the
+        dump of a related model as it is, like the values of the pickled model
+        itself: they were validated when the pickled models were built.
+
+        The model must have none of: a custom ``__init__`` or ``model_dump()``,
+        serializers of its own fields, computed or extra fields, fields that are
+        not ormar fields, of a custom pydantic type or shown as base64 strings,
+        private attributes together with validators, which may set them.
+        Computed once per class.
+
+        Example::
+
+            class Author(ormar.Model):
+                ormar_config = base_ormar_config.copy(tablename="authors")
+
+                id: int = ormar.Integer(primary_key=True)
+                name: str = ormar.String(max_length=100)
+
+
+            Author.dumps_raw_values()
+            # -> True
+
+        :return: True when a dump can be taken as the field values
+        :rtype: bool
+        """
+        cached = cls.__dict__.get("_raw_dump")
+        if cached is not None:
+            return cast(bool, cached)
+        decorators = cls.__pydantic_decorators__
+        related_names = cls.extract_related_names()
+        raw = (
+            cls.__init__ is NewBaseModel.__init__
+            and cls.model_dump is NewBaseModel.model_dump
+            and cls.model_config.get("extra") != "allow"
+            and not decorators.model_serializers
+            and not cls.model_computed_fields
+            # a validator may set the private attributes
+            and not (cls.__private_attributes__ and cls._has_validators())
+            # fields declared for pydantic only, e.g. a nested pydantic model
+            and cls.model_fields.keys() <= cls.ormar_config.model_fields.keys()
+            # ormar adds serializers of the relations itself
+            and all(
+                related_names.issuperset(serializer.info.fields)
+                for serializer in decorators.field_serializers.values()
+            )
+            and all(
+                field.dumps_raw_value()
+                for field in cls.ormar_config.model_fields.values()
+            )
+        )
+        type.__setattr__(cls, "_raw_dump", raw)
+        return raw
+
+    @classmethod
     def flat_row_model(cls) -> bool:
         """
         Return whether the model has ``trusted_row_construction()``, no
@@ -419,13 +513,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: True for trusted models without relations
         :rtype: bool
         """
-        decorators = cls.__pydantic_decorators__
         return (
             cls.trusted_row_construction()
             and not cls._row_relation_names
-            and not decorators.field_serializers
-            and not decorators.model_serializers
-            and cls.model_dump is NewBaseModel.model_dump
+            and cls.dumps_raw_values()
         )
 
     @classmethod
@@ -751,22 +842,21 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         return state
 
     def __setstate__(self, state: dict[Any, Any]) -> None:
-        relations = {
-            k: v
-            for k, v in state["__dict__"].items()
-            if k in self.extract_related_names()
-        }
-        basic_state = {
-            k: v
-            for k, v in state["__dict__"].items()
-            if k not in self.extract_related_names()
-        }
-        state["__dict__"] = basic_state
+        related_names = self.extract_related_names()
+        values, relations = {}, {}
+        for name, value in state["__dict__"].items():
+            if name in related_names:
+                relations[name] = as_pickled_relation(value=value) if value else value
+            else:
+                values[name] = value
+        state["__dict__"] = values
         persisted, persisted_key = state.pop("__ormar_persisted__", (False, None))
         pk_only = state.pop("__ormar_pk_only__", False)
         unloaded = state.pop("__ormar_unloaded__", NO_FIELDS)
         nested = state.pop("__ormar_nested__", None)
         flatten_paths = state.pop("__ormar_flatten__", None)
+        if nested:
+            add_pickled_states(relations=relations, nested=nested)
         super().__setstate__(state)
         self._initialize_internal_attributes()
         if flatten_paths:
@@ -777,10 +867,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             setattr(self, name, value)
         # restored as loaded: the lists assigned back are no edits by hand
         self._orm.forget_hand_edits()
-        # restored after the relation loop: it rebuilds the related models
-        # from the dump, and assigning a relation marks its foreign key as set
-        self._restore_load_state(
-            state=(unloaded, nested, persisted, persisted_key), dump=relations
+        # restored after the relation loop: assigning a relation marks its foreign
+        # key as set, but restoring one the model was loaded without does not
+        self.__setattr_fields__.difference_update(unloaded)
+        self._restore_pickled(
+            state=(unloaded, nested, persisted, persisted_key), left_out=None
         )
 
     def _load_state(self, dump: builtins.dict[str, Any]) -> Optional[PickledLoadState]:
@@ -806,9 +897,17 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: load state of the model and the related models in its dump
         :rtype: Optional[PickledLoadState]
         """
-        unloaded = self._unloaded_fields()
+        unloaded = self.__ormar_unloaded__
+        if unloaded and self.__setattr_fields__:
+            unloaded = self._unloaded_fields()
         nested = self._nested_load_states(dump=dump) or None
         persisted = self._orm_persisted
+        if self.__pk_only__:
+            holds_more = len(dump) > len(self.ormar_config.pk.fields)
+            if nested or persisted or holds_more:
+                # None tells it from a full model, also when a field was set on it
+                return (None, nested, persisted, self._orm_persisted_key)
+            return None
         if persisted and self._orm_persisted_key is None:
             return (unloaded, nested) if unloaded or nested else True
         if not (unloaded or nested or persisted):
@@ -856,6 +955,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 model._load_state(dump=model_dump)
                 for model, model_dump in zip(models, dumps)
             ]
+            if field.plain_field_name() is None and not field.is_through:
+                # told apart from key-only models, whose dumps look the same
+                relation_states = [
+                    full_state(state=state) if not model.__pk_only__ else state
+                    for model, state in zip(models, relation_states)
+                ]
             first = relation_states[0]
             if first is not None and relation_states.count(first) == len(models):
                 # one state equal for all the models, e.g. of one query
@@ -920,100 +1025,303 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             elif keys[0] is not None:
                 states[(field.name, name)] = keys[0]
 
-    def _restore_load_state(
-        self, state: tuple[Any, ...], dump: builtins.dict[str, Any]
+    @classmethod
+    def _wrap_related_dumps(
+        cls, values: builtins.dict[str, Any], nested: Optional[NestedLoadStates]
     ) -> None:
         """
-        Restores how an unpickled model was loaded, and the related models
-        rebuilt from its dump. The states of a relation are restored by
-        position only when the rebuilt relation has one model per dumped dict;
-        otherwise the relation is left as rebuilt.
+        Turns the dumps of related models into ``PickledRelation``, with their
+        load states (see ``add_pickled_states``), so the relation fields restore
+        the models instead of validating the dumps like dicts given by a user.
 
         Example::
 
-            restored = pickle.loads(pickle.dumps(book))
-            # __setstate__ calls restored._restore_load_state(state=..., dump=...)
-            restored.author._unloaded_fields()  # frozenset({"bio"})
-            restored.author.persisted  # True
+            values = {"id": 1, "reviews": [{"id": 5, "text": "r"}]}  # of a book
+            Book._wrap_related_dumps(values=values, nested={"reviews": True})
+            values["reviews"], values["reviews"].states
+            # -> (PickledRelation([{"id": 5, "text": "r"}]), True)
 
-        :param state: pickled load state of the model, a tuple
-        :type state: tuple[Any, ...]
-        :param dump: the model's dict in the pickled dump, its relations at least
-        :type dump: dict[str, Any]
-        :return: None
-        :rtype: None
+        :param values: dump of a model, its relations are changed in place
+        :type values: dict[str, Any]
+        :param nested: load states of the related models by relation name
+        :type nested: Optional[NestedLoadStates]
         """
-        full_state: tuple[Any, ...] = state if len(state) == 4 else (*state, True, None)
-        unloaded, nested, persisted, persisted_key = full_state
-        if unloaded:
-            object.__setattr__(self, "__ormar_unloaded__", unloaded)
-            # restoring a foreign key the model was loaded without is no assignment
-            self.__setattr_fields__.difference_update(unloaded)
-        self._restore_persisted_state(persisted=persisted, persisted_key=persisted_key)
-        for relation_name, relation_states in (nested or {}).items():
-            name, foreign_key = (
-                relation_name
-                if isinstance(relation_name, tuple)
-                else (relation_name, None)
+        for name, value in values.items():
+            value_class = value.__class__
+            if (
+                value_class is dict or value_class is list
+            ) and name in cls.extract_related_field_map():
+                values[name] = as_pickled_relation(value=value)
+        if nested:
+            add_pickled_states(relations=values, nested=nested)
+
+    @classmethod
+    def _refused_unloaded(cls, state: Optional[PickledLoadState]) -> frozenset[str]:
+        """
+        Gives the unloaded fields an unpickled related model has to be built
+        without, as a query builds it: validation or code of the class may
+        refuse the None they hold. Models restored without either (see
+        ``dumps_raw_values``) and nullable fields take the None.
+
+        Example::
+
+            # rank is not nullable, Author has a custom __init__
+            Author._refused_unloaded(state=(frozenset({"rank"}), None))
+            # -> frozenset({"rank"})
+
+        :param state: pickled load state of the model
+        :type state: Optional[PickledLoadState]
+        :return: names of the unloaded fields or an empty set
+        :rtype: frozenset[str]
+        """
+        unloaded = state[0] if isinstance(state, tuple) else None
+        if not unloaded:
+            return NO_FIELDS
+        if cls.dumps_raw_values() and cls.__pydantic_post_init__ is None:
+            return NO_FIELDS
+        model_fields = cls.ormar_config.model_fields
+        if cls._has_validators() or any(
+            not model_fields[name].nullable for name in unloaded
+        ):
+            return unloaded
+        return NO_FIELDS
+
+    @classmethod
+    def _construct_validated_from_pickled(
+        cls,
+        values: builtins.dict[str, Any],
+        state: Optional[PickledLoadState],
+        left_out: Optional[builtins.dict[str, ParentKey]],
+        refused: frozenset[str],
+    ) -> typing_extensions.Self:
+        """
+        Rebuilds a related model of an unpickled model through ``__init__()``,
+        when its dump can't be taken as it is (see ``dumps_raw_values``).
+
+        Example::
+
+            state = (frozenset({"rank"}), None)
+            author = Author._construct_validated_from_pickled(
+                values={"id": 1, "name": "Ann", "rank": None},
+                state=state,
+                left_out=None,
+                refused=Author._refused_unloaded(state=state),
             )
-            related = getattr(self, name)
-            models = related if isinstance(related, list) else [related]
-            value = dump[name]
-            dumps = value if isinstance(value, list) else [value]
-            # the rebuild keeps the dump's order and only merges equal or
-            # same-key dicts, which leaves fewer models than dumped dicts
-            if len(models) != len(dumps):
-                continue
-            if not isinstance(relation_states, list):
-                relation_states = [relation_states] * len(models)
-            if foreign_key is not None:
-                self._restore_left_out_keys(
-                    models=models, name=foreign_key, keys=relation_states
-                )
-                continue
-            for model, model_state, model_dump in zip(models, relation_states, dumps):
-                if model_state is True:
-                    # the most common state, restored without a call per model
-                    object.__setattr__(model, "_orm_persisted", True)
-                elif model_state is not None:
-                    model._restore_load_state(state=model_state, dump=model_dump)
+            author.rank, author._unloaded_fields(), author.persisted
+            # -> (None, frozenset({"rank"}), True)
 
-    @staticmethod
-    def _restore_left_out_keys(models: list, name: str, keys: list) -> None:
+        :param values: dump of the model, with the parent when it is required
+        :type values: dict[str, Any]
+        :param state: pickled load state of the model
+        :type state: Optional[PickledLoadState]
+        :param left_out: foreign keys the dump left out to break cycles
+        :type left_out: Optional[dict[str, ParentKey]]
+        :param refused: unloaded fields to build the model without (see
+            ``_refused_unloaded``)
+        :type refused: frozenset[str]
+        :return: the rebuilt model
+        :rtype: Self
         """
-        Gives unpickled related models the keys of a foreign key their dumps
-        left out (see ``_add_left_out_keys``). The related models of these keys
-        are built on the first read (see ``Relation.refer_to_key``). A foreign
-        key whose value was not loaded is marked as unloaded, so writes skip it.
+        nested = state[1] if state.__class__ is tuple else None  # type: ignore
+        cls._wrap_related_dumps(values=values, nested=nested)
+        if left_out:
+            model_fields = cls.ormar_config.model_fields
+            values = {
+                **values,
+                **{
+                    name: key.value
+                    for name, key in left_out.items()
+                    if key.value is not UNREAD_KEY and not model_fields[name].nullable
+                },
+            }
+        if refused:
+            loaded = {
+                name: value for name, value in values.items() if name not in refused
+            }
+            instance = cls._construct_with_excluded(refused, **loaded)
+        else:
+            instance = cls(**values)
+        if state is True and not left_out:
+            # the most common state, restored without a call
+            object.__setattr__(instance, "_orm_persisted", True)
+        else:
+            instance._restore_pickled(state=state, left_out=left_out)
+        return instance
+
+    @classmethod
+    def _construct_key_only_from_pickled(
+        cls,
+        values: builtins.dict[str, Any],
+        state: Optional[PickledLoadState],
+        left_out: Optional[builtins.dict[str, ParentKey]],
+    ) -> typing_extensions.Self:
+        """
+        Rebuilds a key-only related model of an unpickled model. It stays
+        key-only with the fields set on it since, so ``save_related()`` does not
+        write defaults over the other columns of its row.
 
         Example::
 
-            book._restore_left_out_keys(models=book.reviews, name="author", keys=[2])
-            book.reviews[0].author
-            # -> Author(id=2), key-only
+            author = Author._construct_key_only_from_pickled(
+                values={"id": 1, "name": "Ann"},
+                state=(None, None, False, None),
+                left_out=None,
+            )
+            author.__pk_only__, author.name, author.__setattr_fields__
+            # -> (True, "Ann", {"name"})
 
-        :param models: unpickled related models
-        :type models: list
-        :param name: name of their foreign key
-        :type name: str
-        :param keys: key per model, None for a model without one
-        :type keys: list
+        :param values: dump of the model
+        :type values: dict[str, Any]
+        :param state: pickled load state of the model
+        :type state: Optional[PickledLoadState]
+        :param left_out: foreign keys the dump left out to break cycles
+        :type left_out: Optional[dict[str, ParentKey]]
+        :return: the rebuilt key-only model
+        :rtype: Self
         """
-        field = models[0].ormar_config.model_fields[name]
-        parent_keys: builtins.dict[Any, ParentKey] = {}
-        for model, key in zip(models, keys):
-            if key is None:
-                continue
-            if key is UNREAD_KEY:
-                unloaded = model.__ormar_unloaded__ | {name}
-                object.__setattr__(model, "__ormar_unloaded__", unloaded)
-                continue
-            parent_key = parent_keys.get(key)
-            if parent_key is None:
-                parent_key = parent_keys[key] = ParentKey(field=field, value=key)
-            model._orm._get(name).refer_to_key(key=parent_key)
-            model.__dict__[name] = DROPPED_PARENT
-            model.__pydantic_fields_set__.add(name)
+        if state is None or state is True:
+            # nothing but its key
+            instance = cls._internal_construct(_pk_only=True, **values)
+            instance._restore_pickled(state=state, left_out=left_out)
+            return cast(typing_extensions.Self, instance)
+        cls._wrap_related_dumps(values=values, nested=state[1])
+        held_names = {*cls.ormar_config.pk.fields, *cls.extract_related_field_map()}
+        held = {name: value for name, value in values.items() if name in held_names}
+        instance = cls._internal_construct(_pk_only=True, **held)
+        for name in values.keys() & cls.model_fields.keys() - held_names:
+            if cls.dumps_raw_values():
+                instance.__dict__[name] = values[name]
+                instance.__pydantic_fields_set__.add(name)
+            else:
+                setattr(instance, name, values[name])
+        instance.__setattr_fields__.update(
+            values.keys() & cls.model_fields.keys() - set(cls.ormar_config.pk.fields)
+        )
+        instance._restore_pickled(state=state, left_out=left_out)
+        return cast(typing_extensions.Self, instance)
+
+    @classmethod
+    def _construct_from_raw_dump(
+        cls,
+        values: builtins.dict[str, Any],
+        state: Optional[PickledLoadState],
+        left_out: Optional[builtins.dict[str, ParentKey]],
+    ) -> Optional[typing_extensions.Self]:
+        """
+        Builds a model from a dump holding its field values unchanged (see
+        ``dumps_raw_values``), as ``_construct_from_row`` does from a row.
+
+        Example::
+
+            Author._construct_from_raw_dump(
+                values={"id": 1, "name": "Ann"}, state=True, left_out=None
+            )
+            # -> Author(id=1, name="Ann"), persisted
+
+            Author._construct_from_raw_dump(
+                values={"id": 1, "nick": "A"}, state=True, left_out=None
+            )
+            # -> None
+
+        :param values: dump of the model, with the parent when it is required
+        :type values: dict[str, Any]
+        :param state: pickled load state of the model
+        :type state: Optional[PickledLoadState]
+        :param left_out: foreign keys the dump left out to break cycles
+        :type left_out: Optional[dict[str, ParentKey]]
+        :return: the rebuilt model, None when the dump has other fields than
+            the model, e.g. pickled before the class was changed
+        :rtype: Optional[Self]
+        """
+        relation_fields = cls.extract_related_field_map()
+        data: builtins.dict[str, Any] = dict.fromkeys(cls.model_fields)
+        missing = len(data) - len(cls.extract_related_names())
+        related = {}
+        for name, value in values.items():
+            if name in relation_fields:
+                if value is not None:
+                    related[name] = as_pickled_relation(value=value)
+            elif name in data:
+                data[name] = value
+                missing -= 1
+            else:
+                return None
+        if missing:
+            return None
+        if isinstance(state, tuple) and state[1]:
+            add_pickled_states(relations=related, nested=state[1])
+        instance = cls.__new__(cls)
+        instance._initialize_internal_attributes()
+        for name, value in related.items():
+            field = relation_fields[name]
+            if not field.kind.many:
+                related[name] = value = field.expand_relationship(
+                    value=value, child=instance, to_register=False, typed_key=True
+                )
+            if not field.is_through:
+                data[name] = value
+        fields_set = set(values)
+        object.__setattr__(instance, "__dict__", data)
+        object.__setattr__(instance, "__pydantic_extra__", None)
+        object.__setattr__(instance, "__pydantic_private__", None)
+        object.__setattr__(instance, "__pydantic_fields_set__", fields_set)
+        if cls.__pydantic_post_init__ is not None:
+            # sets the private attributes too
+            instance.model_post_init(None)
+        instance._restore_pickled(state=state, left_out=left_out)
+        if instance.__ormar_unloaded__:
+            fields_set -= instance.__ormar_unloaded__
+        for name, value in related.items():
+            if value != []:
+                relation_fields[name].expand_relationship(
+                    value=value, child=instance, to_register=True
+                )
+        return instance
+
+    def _restore_pickled(
+        self,
+        state: Optional[PickledLoadState],
+        left_out: Optional[builtins.dict[str, ParentKey]],
+    ) -> None:
+        """
+        Restores how an unpickled model was loaded and the foreign keys its dump
+        left out. The related models of these keys are built on the first read
+        (see ``Relation.refer_to_key``). A foreign key whose value was not
+        loaded is marked as unloaded, so writes skip it.
+
+        Example::
+
+            field = Review.ormar_config.model_fields["author"]
+            review._restore_pickled(
+                state=True, left_out={"author": ParentKey(field=field, value=2)}
+            )
+            review.persisted, review.author
+            # -> (True, Author(id=2)), the author is key-only
+
+        :param state: pickled load state of the model
+        :type state: Optional[PickledLoadState]
+        :param left_out: foreign keys the dump left out to break cycles
+        :type left_out: Optional[dict[str, ParentKey]]
+        """
+        if state is True:
+            object.__setattr__(self, "_orm_persisted", True)
+        elif state is not None:
+            if state[0]:
+                object.__setattr__(self, "__ormar_unloaded__", state[0])
+            persisted, persisted_key = state[2:] or (True, None)
+            self._restore_persisted_state(
+                persisted=persisted, persisted_key=persisted_key
+            )
+        if not left_out:
+            return
+        for name, key in left_out.items():
+            if key.value is UNREAD_KEY:
+                unloaded = self.__ormar_unloaded__ | {name}
+                object.__setattr__(self, "__ormar_unloaded__", unloaded)
+            elif self.__dict__.get(name) is None:
+                cast(Relation, self._orm._get(name)).refer_to_key(key=key)
+                self.__dict__[name] = DROPPED_PARENT
+                self.__pydantic_fields_set__.add(name)
 
     def _restore_persisted_state(self, persisted: bool, persisted_key: Any) -> None:
         """
@@ -1102,6 +1410,22 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 setattr(copied, name, value)
             copied.__pydantic_fields_set__.update(update)
         return copied
+
+    def copy(self, **kwargs: Any) -> typing_extensions.NoReturn:  # type: ignore
+        """
+        Not supported. The deprecated method of pydantic it replaces leaves out the
+        relations and the save state, so its copy could not be changed or saved.
+
+        Example::
+
+            album.copy()
+            # -> raises TypeError, use album.model_copy()
+
+        :param kwargs: parameters of the method of pydantic
+        :type kwargs: Any
+        :raises TypeError: always
+        """
+        raise TypeError("copy() is not supported by ormar models, use model_copy()")
 
     def _fill_copy(
         self, copied: "NewBaseModel", copy_value: Callable[[Any], Any]
@@ -2083,41 +2407,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             or (dump_options["exclude_unset"] and field not in self.model_fields_set)
         )
 
-    @typing_extensions.deprecated(
-        "The `dict` method is deprecated; use `model_dump` instead.",
-        category=OrmarDeprecatedSince020,
-    )
-    def dict(  # type: ignore # noqa A003
-        self,
-        *,
-        include: Union[set, builtins.dict, None] = None,
-        exclude: Union[set, builtins.dict, None] = None,
-        by_alias: bool = False,
-        exclude_unset: bool = False,
-        exclude_defaults: bool = False,
-        exclude_none: bool = False,
-        exclude_primary_keys: bool = False,
-        exclude_through_models: bool = False,
-        exclude_list: bool = False,
-        relation_map: Optional[builtins.dict] = None,
-    ) -> "DictStrAny":  # noqa: A003 # pragma: no cover
-        warnings.warn(
-            "The `dict` method is deprecated; use `model_dump` instead.",
-            DeprecationWarning,
-        )
-        return self.model_dump(
-            include=include,
-            exclude=exclude,
-            by_alias=by_alias,
-            exclude_unset=exclude_unset,
-            exclude_defaults=exclude_defaults,
-            exclude_none=exclude_none,
-            exclude_primary_keys=exclude_primary_keys,
-            exclude_through_models=exclude_through_models,
-            exclude_list=exclude_list,
-            relation_map=relation_map,
-        )
-
     def model_dump(  # type: ignore # noqa A003, CFQ002
         self,
         *,
@@ -2311,39 +2600,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             flatten_all=flatten_all,
         )
 
-    @typing_extensions.deprecated(
-        "The `json` method is deprecated; use `model_dump_json` instead.",
-        category=OrmarDeprecatedSince020,
-    )
-    def json(  # type: ignore # noqa A003
-        self,
-        *,
-        include: Union[set, builtins.dict, None] = None,
-        exclude: Union[set, builtins.dict, None] = None,
-        by_alias: bool = False,
-        exclude_unset: bool = False,
-        exclude_defaults: bool = False,
-        exclude_none: bool = False,
-        exclude_primary_keys: bool = False,
-        exclude_through_models: bool = False,
-        **dumps_kwargs: Any,
-    ) -> str:  # pragma: no cover
-        warnings.warn(
-            "The `json` method is deprecated; use `model_dump_json` instead.",
-            DeprecationWarning,
-        )
-        return self.model_dump_json(
-            include=include,
-            exclude=exclude,
-            by_alias=by_alias,
-            exclude_unset=exclude_unset,
-            exclude_defaults=exclude_defaults,
-            exclude_none=exclude_none,
-            exclude_primary_keys=exclude_primary_keys,
-            exclude_through_models=exclude_through_models,
-            **dumps_kwargs,
-        )
-
     def model_dump_json(  # type: ignore # noqa A003
         self,
         *,
@@ -2363,7 +2619,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
     ) -> str:
         """
         Generate a JSON representation of the model, `include` and `exclude`
-        arguments as per `dict()`.
+        arguments as per `model_dump()`.
 
         `encoder` is an optional function to supply as `default` to json.dumps(),
         other arguments as per `json.dumps()`.
@@ -2381,20 +2637,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             flatten_all=flatten_all,
         )
         return self.__pydantic_serializer__.to_json(data, warnings=False).decode()
-
-    @classmethod
-    @typing_extensions.deprecated(
-        "The `construct` method is deprecated; use `model_construct` instead.",
-        category=OrmarDeprecatedSince020,
-    )
-    def construct(
-        cls: type["T"], _fields_set: Union[set[str], None] = None, **values: Any
-    ) -> "T":  # pragma: no cover
-        warnings.warn(
-            "The `construct` method is deprecated; use `model_construct` instead.",
-            DeprecationWarning,
-        )
-        return cls.model_construct(_fields_set=_fields_set, **values)
 
     @classmethod
     def model_construct(
@@ -2454,45 +2696,13 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         if not cls.__pydantic_root_model__:
             object.__setattr__(model, "__pydantic_extra__", _extra)
+            object.__setattr__(model, "__pydantic_private__", None)
 
-        if cls.__pydantic_post_init__:  # pragma: no cover
+        if cls.__pydantic_post_init__:
+            # sets the private attributes too, when the class has any
             model.model_post_init(None)
-        elif not cls.__pydantic_root_model__:
-            # Note: if there are any private attributes,
-            # cls.__pydantic_post_init__ would exist
-            # Since it doesn't, that means that `__pydantic_private__`
-            # should be set to None
-            object.__setattr__(model, "__pydantic_private__", model._private_defaults())
 
         return model
-
-    def _private_defaults(self) -> Optional[builtins.dict[str, Any]]:
-        """
-        Values of the private attributes of a model built without
-        ``model_post_init``, set as pydantic sets them: the defaults of the
-        private attributes that have one (a default factory is called, with the
-        fields and the private attributes collected so far when it takes them),
-        None when the class declares none.
-
-        :return: private attribute values, None without private attributes
-        :rtype: Optional[dict[str, Any]]
-        """
-        attributes = self.__private_attributes__
-        if not attributes:
-            return None
-        collected: builtins.dict[str, Any] = {}
-        for name, attribute in attributes.items():
-            validated_data = (
-                {**self.__dict__, **collected}
-                if attribute.default_factory_takes_validated_data
-                else None
-            )
-            default = attribute.get_default(
-                call_default_factory=True, validated_data=validated_data
-            )
-            if default is not PydanticUndefined:
-                collected[name] = default
-        return collected
 
     @classmethod
     def _construct_relations(cls: type["T"], model: "T", values: builtins.dict) -> None:
@@ -2603,9 +2813,14 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             if None in values.values() and (
                 related is not None or not relation_field.nullable
             ):
+                model, names = (
+                    (self, (field,))
+                    if related is None
+                    else (relation_field.to, relation_field.target_fields())
+                )
                 raise ModelPersistenceError(
-                    f"You cannot save {relation_field.to.get_name()} "
-                    f"model without {', '.join(relation_field.target_fields())} set!"
+                    f"You cannot save {model.get_name()} "
+                    f"model without {', '.join(names)} set!"
                 )
             relation_values[field] = values
         self.merge_relation_values(target=self_fields, relation_values=relation_values)
