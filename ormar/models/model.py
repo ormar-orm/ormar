@@ -927,9 +927,10 @@ class Model(ModelRow):
             loaded = {name: kwargs.pop(name) for name in own_names}
         else:
             loaded = self._take_unexpected_nulls(values=kwargs)
-            # decoded by the column type, as in ``_construct_with_excluded``
-            for name in self._loaded_json_fields & kwargs.keys():
-                loaded[name] = kwargs.pop(name)
+            if self._loaded_json_fields:
+                # decoded by the column type, as in ``_construct_with_excluded``
+                for name in self._loaded_json_fields & kwargs.keys():
+                    loaded[name] = kwargs.pop(name)
         if loaded:
             self._set_loaded_values(values=loaded)
         self.update_from_dict(kwargs)

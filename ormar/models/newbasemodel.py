@@ -696,10 +696,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: the values taken out
         :rtype: dict[str, Any]
         """
-        nulls = [
-            name for name in cls._not_null_row_fields if values.get(name, name) is None
-        ]
-        return {name: values.pop(name) for name in nulls}
+        nulls = {}
+        for name in cls._not_null_row_fields:
+            if values.get(name, name) is None:
+                nulls[name] = values.pop(name)
+        return nulls
 
     def _set_loaded_values(self, values: dict[str, Any]) -> None:
         """
@@ -1213,12 +1214,18 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 },
             }
         if refused:
-            loaded = {
+            values = {
                 name: value for name, value in values.items() if name not in refused
             }
-            instance = cls._construct_with_excluded(refused, **loaded)
-        else:
-            instance = cls(**values)
+        cls.trusted_row_construction()  # fills ``_not_null_row_fields``
+        nulls = cls._take_unexpected_nulls(values=values)
+        instance = (
+            cls._construct_with_excluded(refused, **values)
+            if refused
+            else cls(**values)
+        )
+        if nulls:
+            instance._set_loaded_values(values=nulls)
         if state is True and not left_out:
             # the most common state, restored without a call
             object.__setattr__(instance, "_orm_persisted", True)

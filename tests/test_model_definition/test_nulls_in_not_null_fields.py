@@ -1,4 +1,5 @@
 import functools
+import pickle
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Optional
 
@@ -240,6 +241,19 @@ async def test_null_in_a_related_model_is_read_as_none(rows_with_nulls, read):
     assert (book.author.name, book.author.rank) == ("Ann", None)
     assert (book.label.name, book.label.rank, book.label.options) == ("sf", None, None)
     assert (book.labels[0].name, book.labels[0].rank) == ("sf", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", RELATED.values(), ids=RELATED)
+async def test_null_in_a_related_model_survives_pickle(rows_with_nulls, read):
+    book = pickle.loads(pickle.dumps(await read()))
+    # the dump of an author is taken as it is, a label is built from its dump
+    for model in (book.author, book.label, book.labels[0]):
+        assert (model.rank, model.persisted) == (None, True)
+        assert model._unloaded_fields() == frozenset()
+        await model.update()
+    assert (await stored(model=Author))["rank"] is None
+    assert (await stored(model=Label))["rank"] is None
 
 
 @pytest.mark.asyncio
