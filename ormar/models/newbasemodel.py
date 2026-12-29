@@ -352,11 +352,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         """
         new_kwargs.update(deferred_relations)
         for field in self.extract_related_fields():
-            value = new_kwargs.get(field.name)
-            if value is not None:
-                field.expand_relationship(
-                    value=value, child=self, to_register=True, typed_key=True
-                )
+            field.expand_relationship(
+                value=new_kwargs.get(field.name),
+                child=self,
+                to_register=True,
+                typed_key=True,
+            )
 
     @classmethod
     def trusted_row_construction(cls) -> bool:
