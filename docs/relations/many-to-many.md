@@ -161,6 +161,7 @@ As a safety net, `save_related()` saves such edits, without relation signals.
 A category removed from `post.categories` loses its through model row, and `category.posts` no longer lists the post.
 A category put into the list gets a through model row, also when it is saved already.
 The row gets the [through fields][through-fields] the category carries, e.g. `category.postcategory = {"sort_order": 1}`.
+A through field the category was loaded without (`exclude_fields("postcategory__sort_order")`) gets its default in a new row, and `save_related(save_all=True)` leaves it as it is in a stored one.
 
 ```python
 del post.categories[0]
