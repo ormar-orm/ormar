@@ -235,6 +235,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         _relation_field_names: Optional[frozenset[str]]
         _deferred_relation_names: Optional[frozenset[str]]
         _required_row_fields: frozenset[str]
+        _not_null_row_fields: frozenset[str]
         _row_relation_names: tuple[str, ...]
         _row_through_names: tuple[str, ...]
         _row_field_order: tuple[str, ...]
@@ -351,12 +352,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         """
         new_kwargs.update(deferred_relations)
         for field in self.extract_related_fields():
-            field.expand_relationship(
-                value=new_kwargs.get(field.name),
-                child=self,
-                to_register=True,
-                typed_key=True,
-            )
+            value = new_kwargs.get(field.name)
+            if value is not None:
+                field.expand_relationship(
+                    value=value, child=self, to_register=True, typed_key=True
+                )
 
     @classmethod
     def trusted_row_construction(cls) -> bool:
@@ -638,13 +638,22 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: constructed model instance
         :rtype: Self
         """
-        loaded_json = {
-            name: kwargs[name] for name in cls._loaded_json_fields if name in kwargs
-        }
-        for name in loaded_json:
-            kwargs[name] = None
+        taken: dict[str, Any] = {}
+        not_null_fields = cls._not_null_row_fields
+        for name, value in kwargs.items():
+            # a NULL the column allows and the field does not
+            if value is None and name in not_null_fields:
+                taken[name] = value
+        for name in taken:
+            del kwargs[name]
+        for name in cls._loaded_json_fields:
+            if name in kwargs:
+                taken[name] = kwargs[name]
+                kwargs[name] = None
         instance = cls(**kwargs)
-        instance.__dict__.update(loaded_json)
+        if taken:
+            instance.__dict__.update(taken)
+            instance.__pydantic_fields_set__.update(taken)
         if excluded:
             for field_to_nullify in excluded:
                 instance.__dict__[field_to_nullify] = None
@@ -652,6 +661,36 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         if cls._json_fields and cls.ormar_config.partial_updates:
             instance._snapshot_json_fields()
         return instance
+
+    def _set_loaded_values(self, values: dict[str, Any]) -> None:
+        """
+        Sets own field values read from the database as they are, without
+        validating them again, as rows loaded by a query are set. A key, or
+        another field that foreign keys reference, is assigned when it differs,
+        so the models that refer to this one learn it.
+
+        Example::
+
+            album._set_loaded_values(values={"id": 1, "name": "Rock", "rank": None})
+            album.rank
+            # -> None, also when rank is not nullable
+
+        :param values: values of own fields, no relations
+        :type values: dict[str, Any]
+        :return: None
+        :rtype: None
+        """
+        current = self.__dict__
+        referenced = type(self)._referenced_fields or self.extract_referenced_fields()
+        for name in referenced & values.keys():
+            if values[name] != current.get(name):
+                setattr(self, name, values[name])
+        # read again, assigning a value replaces it
+        self.__dict__.update(values)
+        self.__pydantic_fields_set__.update(values)
+        if self.__ormar_unloaded__:
+            unloaded = self.__ormar_unloaded__.difference(values)
+            object.__setattr__(self, "__ormar_unloaded__", unloaded)
 
     def __setattr__(self, name: str, value: Any) -> None:  # noqa CCR001
         """
@@ -1087,6 +1126,31 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         return NO_FIELDS
 
     @classmethod
+    def _holds_refused_values(cls, values: builtins.dict[str, Any]) -> bool:
+        """
+        Tells if ``__init__()`` would refuse or change a value of a pickled dump
+        that a query takes as it is: a ``NULL`` in a not nullable field.
+
+        Example::
+
+            # rank: int = ormar.Integer(default=0, nullable=False)
+            Album._holds_refused_values(values={"id": 1, "rank": None})
+            # -> True
+
+            Album._holds_refused_values(values={"id": 1, "rank": 5})
+            # -> False
+
+        :param values: dump of the model
+        :type values: dict[str, Any]
+        :return: whether the model has to be built as a query builds it
+        :rtype: bool
+        """
+        for name in cls._not_null_row_fields:
+            if values.get(name, name) is None:
+                return True
+        return False
+
+    @classmethod
     def _construct_validated_from_pickled(
         cls,
         values: builtins.dict[str, Any],
@@ -1135,10 +1199,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 },
             }
         if refused:
-            loaded = {
+            values = {
                 name: value for name, value in values.items() if name not in refused
             }
-            instance = cls._construct_with_excluded(refused, **loaded)
+        if refused or cls._holds_refused_values(values=values):
+            instance = cls._construct_with_excluded(refused, **values)
         else:
             instance = cls(**values)
         if state is True and not left_out:
