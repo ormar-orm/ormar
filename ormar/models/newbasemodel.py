@@ -3,7 +3,6 @@ import builtins
 import contextlib
 import copy
 import sys
-import warnings
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -83,7 +82,6 @@ from ormar.relations.relation import (
 from ormar.relations.relation_manager import RelationsManager
 from ormar.relations.relation_proxy import RelationProxy
 from ormar.relations.utils import is_dead_proxy
-from ormar.warnings import OrmarDeprecatedSince020
 
 # shared empty set of unloaded fields of models read with all their columns
 NO_FIELDS: frozenset[str] = frozenset()
@@ -1413,6 +1411,22 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             copied.__pydantic_fields_set__.update(update)
         return copied
 
+    def copy(self, **kwargs: Any) -> typing_extensions.NoReturn:  # type: ignore
+        """
+        Not supported. The deprecated method of pydantic it replaces leaves out the
+        relations and the save state, so its copy could not be changed or saved.
+
+        Example::
+
+            album.copy()
+            # -> raises TypeError, use album.model_copy()
+
+        :param kwargs: parameters of the method of pydantic
+        :type kwargs: Any
+        :raises TypeError: always
+        """
+        raise TypeError("copy() is not supported by ormar models, use model_copy()")
+
     def _fill_copy(
         self, copied: "NewBaseModel", copy_value: Callable[[Any], Any]
     ) -> None:
@@ -2393,41 +2407,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             or (dump_options["exclude_unset"] and field not in self.model_fields_set)
         )
 
-    @typing_extensions.deprecated(
-        "The `dict` method is deprecated; use `model_dump` instead.",
-        category=OrmarDeprecatedSince020,
-    )
-    def dict(  # type: ignore # noqa A003
-        self,
-        *,
-        include: Union[set, builtins.dict, None] = None,
-        exclude: Union[set, builtins.dict, None] = None,
-        by_alias: bool = False,
-        exclude_unset: bool = False,
-        exclude_defaults: bool = False,
-        exclude_none: bool = False,
-        exclude_primary_keys: bool = False,
-        exclude_through_models: bool = False,
-        exclude_list: bool = False,
-        relation_map: Optional[builtins.dict] = None,
-    ) -> "DictStrAny":  # noqa: A003 # pragma: no cover
-        warnings.warn(
-            "The `dict` method is deprecated; use `model_dump` instead.",
-            DeprecationWarning,
-        )
-        return self.model_dump(
-            include=include,
-            exclude=exclude,
-            by_alias=by_alias,
-            exclude_unset=exclude_unset,
-            exclude_defaults=exclude_defaults,
-            exclude_none=exclude_none,
-            exclude_primary_keys=exclude_primary_keys,
-            exclude_through_models=exclude_through_models,
-            exclude_list=exclude_list,
-            relation_map=relation_map,
-        )
-
     def model_dump(  # type: ignore # noqa A003, CFQ002
         self,
         *,
@@ -2621,39 +2600,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             flatten_all=flatten_all,
         )
 
-    @typing_extensions.deprecated(
-        "The `json` method is deprecated; use `model_dump_json` instead.",
-        category=OrmarDeprecatedSince020,
-    )
-    def json(  # type: ignore # noqa A003
-        self,
-        *,
-        include: Union[set, builtins.dict, None] = None,
-        exclude: Union[set, builtins.dict, None] = None,
-        by_alias: bool = False,
-        exclude_unset: bool = False,
-        exclude_defaults: bool = False,
-        exclude_none: bool = False,
-        exclude_primary_keys: bool = False,
-        exclude_through_models: bool = False,
-        **dumps_kwargs: Any,
-    ) -> str:  # pragma: no cover
-        warnings.warn(
-            "The `json` method is deprecated; use `model_dump_json` instead.",
-            DeprecationWarning,
-        )
-        return self.model_dump_json(
-            include=include,
-            exclude=exclude,
-            by_alias=by_alias,
-            exclude_unset=exclude_unset,
-            exclude_defaults=exclude_defaults,
-            exclude_none=exclude_none,
-            exclude_primary_keys=exclude_primary_keys,
-            exclude_through_models=exclude_through_models,
-            **dumps_kwargs,
-        )
-
     def model_dump_json(  # type: ignore # noqa A003
         self,
         *,
@@ -2673,7 +2619,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
     ) -> str:
         """
         Generate a JSON representation of the model, `include` and `exclude`
-        arguments as per `dict()`.
+        arguments as per `model_dump()`.
 
         `encoder` is an optional function to supply as `default` to json.dumps(),
         other arguments as per `json.dumps()`.
@@ -2691,20 +2637,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             flatten_all=flatten_all,
         )
         return self.__pydantic_serializer__.to_json(data, warnings=False).decode()
-
-    @classmethod
-    @typing_extensions.deprecated(
-        "The `construct` method is deprecated; use `model_construct` instead.",
-        category=OrmarDeprecatedSince020,
-    )
-    def construct(
-        cls: type["T"], _fields_set: Union[set[str], None] = None, **values: Any
-    ) -> "T":  # pragma: no cover
-        warnings.warn(
-            "The `construct` method is deprecated; use `model_construct` instead.",
-            DeprecationWarning,
-        )
-        return cls.model_construct(_fields_set=_fields_set, **values)
 
     @classmethod
     def model_construct(
