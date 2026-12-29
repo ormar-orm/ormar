@@ -22,6 +22,7 @@ from typing import (
     cast,
 )
 
+import meteorjson as json
 import pydantic
 import typing_extensions
 from pydantic._internal._model_construction import init_private_attributes
@@ -863,12 +864,16 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 for name, value in state["__dict__"].items()
                 if name not in related_names or name in self_dict
             }
-        self._keep_json_values(models=[self], dumps=[self_dict])
+        for name in self._loaded_json_fields:
+            # the state holds the value of the model, not what a serializer made of it
+            self_dict.pop(name, None)
         # a new dict, as pydantic gives the live __dict__ of the model
         state["__dict__"] = {**state["__dict__"], **self_dict}
         state["__ormar_persisted__"] = (self._orm_persisted, self._orm_persisted_key)
         state["__ormar_pk_only__"] = self.__pk_only__
-        state["__ormar_unloaded__"] = self._unloaded_fields()
+        state["__ormar_unloaded__"] = (
+            self.__ormar_unloaded__ and self._unloaded_fields()
+        )
         nested = self._nested_load_states(dump=self_dict)
         if nested:
             state["__ormar_nested__"] = nested
@@ -1153,17 +1158,16 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
     @classmethod
     def _holds_refused_values(cls, values: builtins.dict[str, Any]) -> bool:
         """
-        Tells if ``__init__()`` would refuse or change a value of a pickled dump
-        that a query takes as it is: a ``NULL`` in a not nullable field, or a
-        string of a JSON field, which it reads as JSON text.
+        Tells if ``__init__()`` would refuse a value of a pickled dump that a
+        query takes as it is: a ``NULL`` in a not nullable field.
 
         Example::
 
-            # options: Any = ormar.JSON()
-            Album._holds_refused_values(values={"id": 1, "options": "5"})
-            # -> True, __init__() would make it 5
+            # rank: int = ormar.Integer(default=0, nullable=False)
+            Album._holds_refused_values(values={"id": 1, "rank": None})
+            # -> True
 
-            Album._holds_refused_values(values={"id": 1, "options": {"a": 1}})
+            Album._holds_refused_values(values={"id": 1, "rank": 5})
             # -> False
 
         :param values: dump of the model
@@ -1171,9 +1175,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: whether the model has to be built as a query builds it
         :rtype: bool
         """
-        for name in cls._loaded_json_fields:
-            if isinstance(values.get(name), str):
-                return True
         for name in cls._not_null_row_fields:
             if values.get(name, name) is None:
                 return True
@@ -1234,6 +1235,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         if refused or cls._holds_refused_values(values=values):
             instance = cls._construct_with_excluded(refused, **values)
         else:
+            for name in cls._loaded_json_fields:
+                if isinstance(values.get(name), str):
+                    # __init__() reads a string as JSON text
+                    values = {**values, name: json.dumps(values[name]).decode()}
             instance = cls(**values)
         if state is True and not left_out:
             # the most common state, restored without a call
