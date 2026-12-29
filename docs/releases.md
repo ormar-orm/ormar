@@ -50,7 +50,7 @@
 * A many to many field of an abstract model can use a `through` model with `IndexColumns`: the link table of each child gets its own index. Defining the child raised `ArgumentError`.
 * Two `IndexColumns` on the same columns, e.g. a full and a partial one, can be inherited, also with explicit names: the second generated name gets a number (`ix_codes_code_2`). Both had the same name, so creating the table failed.
 * `sqlite_where` of an `IndexColumns` takes a string, as `postgresql_where` does; creating the table raised `AttributeError`.
-* A many to many field of an abstract model can use a `through` model with fields of its own, e.g. `post.tags.add(tag, position=2)`. The link model of each child had only the key, so every write raised `ValidationError` ("Object has no attribute 'position'").
+* A many to many field of an abstract model can use a `through` model with fields of its own, e.g. `post.tags.add(tag, position=2)`. The link models of the children had only the key: `add()` silently stored `NULL` in the nullable fields and failed for the required ones. Links written by such models have to be filled in by hand. ([#2184](https://github.com/ormar-orm/ormar/pull/2184))
 
 ### ⚡ Performance
 
