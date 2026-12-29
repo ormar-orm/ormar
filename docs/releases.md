@@ -1,5 +1,11 @@
 # Release notes
 
+## 0.33.0
+
+### 🐛 Fixes
+
+* On pydantic 2.11 and 2.12 a related model given by its key works when its class has a private attribute, e.g. `Track(album=5).album` with `_cache: dict = PrivateAttr(default_factory=dict)` in `Album`. It raised `AttributeError: 'ModelPrivateAttr' object has no attribute 'default_factory_takes_validated_data'`. ([#2183](https://github.com/ormar-orm/ormar/pull/2183))
+
 ## 0.32.1
 
 This release fixes three bugs that silently wrote wrong data to the database, please upgrade:
