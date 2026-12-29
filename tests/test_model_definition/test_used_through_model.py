@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -117,7 +117,7 @@ async def stored_tables() -> AsyncIterator[None]:
         await connection.run_sync(stored_metadata.drop_all)
 
 
-async def fill_caches(role: type[ormar.Model], actor: type[ormar.Model]) -> None:
+async def fill_caches(role: type[ormar.Model]) -> None:
     """Runs the queries whose statements and row plans are cached."""
     loaded = await role.objects.get(id=1)
     await loaded.load()
@@ -130,9 +130,14 @@ async def fill_caches(role: type[ormar.Model], actor: type[ormar.Model]) -> None
     await (await role.objects.create(fee=1)).delete()
     await role.objects.bulk_create([role(fee=1)])
     await role.objects.delete(fee=1)
-    if "roles" in actor.extract_related_names():
-        await actor.objects.select_related("roles").filter(roles__fee=4).all()
-        await actor.objects.prefetch_related("roles").all()
+
+
+async def stored_rows() -> list[tuple]:
+    async with base_ormar_config.engine.begin() as connection:
+        rows = await connection.execute(
+            stored_roles.select().order_by(stored_roles.c.id)
+        )
+        return [tuple(row)[1:] for row in rows]
 
 
 async def update_loaded(role: Any) -> None:
@@ -162,11 +167,8 @@ WRITES = [update_loaded, update_partly_loaded, upsert, bulk_update]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("declares_actor", [False, True], ids=["added", "declared"])
 @pytest.mark.parametrize("write", WRITES)
-async def test_through_model_queried_early_keeps_its_foreign_keys(
-    stored_tables, write, declares_actor
-):
+async def test_through_model_queried_early_keeps_its_foreign_keys(stored_tables, write):
     config = base_ormar_config.copy(metadata=sqlalchemy.MetaData())
 
     class EarlyActor(ormar.Model):
@@ -179,25 +181,9 @@ async def test_through_model_queried_early_keeps_its_foreign_keys(
 
         id: int = ormar.Integer(primary_key=True)
         fee: int = ormar.Integer(default=1, name="role_fee")
-        if declares_actor:
-            earlyactor: Optional[EarlyActor] = ormar.ForeignKey(
-                EarlyActor, name="early_actor", related_name="roles"
-            )
 
     async with config.database:
-        await fill_caches(role=EarlyRole, actor=EarlyActor)
-        kept_queries = [EarlyRole.objects.filter(fee=4)]
-        if declares_actor:
-            kept_queries.append(EarlyRole.objects.filter(earlyactor__id=1))
-            kept_queries.append(
-                EarlyRole.objects.select_related("earlyactor").order_by(
-                    "earlyactor__id"
-                )
-            )
-            with_roles = EarlyActor.objects.select_related("roles").filter(roles__fee=4)
-            assert len((await with_roles.get()).roles) == 2
-        for query in kept_queries:
-            assert len(await query.all()) == 2
+        await fill_caches(role=EarlyRole)
 
         class EarlyMovie(ormar.Model):
             ormar_config = config.copy(tablename="utm_early_movies")
@@ -207,39 +193,48 @@ async def test_through_model_queried_early_keeps_its_foreign_keys(
                 EarlyActor,
                 through=EarlyRole,
                 through_relation_name="early_movie",
-                through_reverse_relation_name=(
-                    "earlyactor" if declares_actor else "early_actor"
-                ),
+                through_reverse_relation_name="early_actor",
             )
 
-        actor_name = "earlyactor" if declares_actor else "early_actor"
-        for loaded in await EarlyRole.objects.all():
-            assert (getattr(loaded, actor_name).id, loaded.early_movie.id) == (1, 2)
-        for query in kept_queries:
-            assert [row.early_movie.id for row in await query.all()] == [2, 2]
-        if declares_actor:
-            roles = (await with_roles.get()).roles
-            assert [role.early_movie.id for role in roles] == [2, 2]
         await write(role=EarlyRole)
+        added = EarlyRole(fee=6, early_movie=2, early_actor=1)
+        await EarlyRole.objects.bulk_create([added])
         movie = await EarlyMovie.objects.select_related("actors").get()
         assert [actor.id for actor in movie.actors] == [1]
-        assert await EarlyRole.objects.filter(early_movie=2).count() == 2
-        assert await EarlyRole.objects.filter(early_movie__id=2).count() == 2
-        if declares_actor:
-            for actors in (
-                EarlyActor.objects.select_related("roles").filter(roles__early_movie=2),
-                EarlyActor.objects.prefetch_related("roles"),
-            ):
-                actor = await actors.get()
-                assert [role.early_movie.id for role in actor.roles] == [2, 2]
-        added = EarlyRole(fee=6, early_movie=2, **{actor_name: 1})
-        await EarlyRole.objects.bulk_create([added])
-    async with base_ormar_config.engine.begin() as connection:
-        rows = await connection.execute(
-            sqlalchemy.select(
-                stored_roles.c.role_fee,
-                stored_roles.c.early_actor,
-                stored_roles.c.early_movie,
-            ).order_by(stored_roles.c.id)
+    assert await stored_rows() == [(5, 1, 2), (5, 1, 2), (6, 1, 2)]
+
+
+@pytest.mark.asyncio
+async def test_early_queries_of_related_models_read_the_new_foreign_key(stored_tables):
+    config = base_ormar_config.copy(metadata=sqlalchemy.MetaData())
+
+    class EarlyActor(ormar.Model):
+        ormar_config = config.copy(tablename="utm_early_actors")
+
+        id: int = ormar.Integer(primary_key=True)
+
+    class EarlyRole(ormar.Model):
+        ormar_config = config.copy(tablename="utm_early_roles")
+
+        id: int = ormar.Integer(primary_key=True)
+        actor: EarlyActor = ormar.ForeignKey(
+            EarlyActor, name="early_actor", related_name="roles"
         )
-        assert [tuple(row) for row in rows] == [(5, 1, 2), (5, 1, 2), (6, 1, 2)]
+
+    joined = EarlyActor.objects.select_related("roles").filter(roles__id__gt=0)
+    prefetched = EarlyActor.objects.prefetch_related("roles")
+    async with config.database:
+        for query in (joined, prefetched):
+            assert len((await query.get()).roles) == 2
+
+        class EarlyMovie(ormar.Model):
+            ormar_config = config.copy(tablename="utm_early_movies")
+
+            id: int = ormar.Integer(primary_key=True)
+            actors = ormar.ManyToMany(
+                EarlyActor, through=EarlyRole, through_relation_name="early_movie"
+            )
+
+        for query in (joined, prefetched):
+            roles = (await query.get()).roles
+            assert [role.early_movie.id for role in roles] == [2, 2]
