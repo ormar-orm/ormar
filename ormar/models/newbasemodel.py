@@ -245,18 +245,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         new_kwargs, deferred_relations = self._process_kwargs(kwargs)
 
-        decoded = (
-            self.serialize_nested_models_json_fields(kwargs=new_kwargs)
-            if self.extract_related_fields()
-            else []
+        self.__pydantic_validator__.validate_python(
+            new_kwargs,
+            self_instance=self,  # type: ignore
         )
-        try:
-            self.__pydantic_validator__.validate_python(
-                new_kwargs,
-                self_instance=self,  # type: ignore
-            )
-        finally:
-            self.restore_nested_models_json_fields(decoded=decoded)
         self._register_related_models(new_kwargs, deferred_relations)
 
     @classmethod
@@ -292,18 +284,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 new_kwargs[field_to_nullify] = None
 
         if not _pk_only:
-            decoded = (
-                instance.serialize_nested_models_json_fields(kwargs=new_kwargs)
-                if instance.extract_related_fields()
-                else []
+            instance.__pydantic_validator__.validate_python(
+                new_kwargs,
+                self_instance=instance,  # type: ignore
             )
-            try:
-                instance.__pydantic_validator__.validate_python(
-                    new_kwargs,
-                    self_instance=instance,  # type: ignore
-                )
-            finally:
-                instance.restore_nested_models_json_fields(decoded=decoded)
         else:
             related_names = instance.extract_related_names()
             fields_set = {

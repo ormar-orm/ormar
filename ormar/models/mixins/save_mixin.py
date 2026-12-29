@@ -323,69 +323,6 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         return model_dict
 
     @classmethod
-    def dump_all_json_fields_to_str(cls, model_dict: dict) -> dict:
-        """
-        Receives dictionary of model that is about to be saved and changes
-        all json fields into strings
-
-        :param model_dict: dictionary of model that is about to be saved
-        :type model_dict: dict
-        :return: dictionary of model that is about to be saved
-        :rtype: dict
-        """
-        for key, value in model_dict.items():
-            if key in cls._json_fields:
-                model_dict[key] = encode_json(value)
-        return model_dict
-
-    @classmethod
-    def serialize_nested_models_json_fields(
-        cls, kwargs: dict
-    ) -> list[tuple["Model", dict[str, Any]]]:
-        """
-        Serializes JSON fields of related model instances passed in kwargs to
-        strings, as pydantic validation of the model validates them again
-        against their JSON fields, which only accept strings.
-
-        The related models keep the serialized values only for the validation:
-        the decoded values are returned, so they can be restored with
-        ``restore_nested_models_json_fields`` afterwards.
-
-        :param kwargs: dictionary of keyword arguments
-        :type kwargs: dict
-        :return: related models with their decoded JSON field values
-        :rtype: list[tuple[Model, dict[str, Any]]]
-        """
-        decoded = []
-        for value in kwargs.values():
-            # getattr first, as isinstance on pydantic model metaclass is slow
-            json_fields = getattr(value, "_json_fields", None)
-            if json_fields and isinstance(value, ormar.Model):
-                values = value.__dict__
-                decoded.append(
-                    (
-                        value,
-                        {name: values[name] for name in json_fields if name in values},
-                    )
-                )
-                value.dump_all_json_fields_to_str(values)
-        return decoded
-
-    @staticmethod
-    def restore_nested_models_json_fields(
-        decoded: list[tuple["Model", dict[str, Any]]],
-    ) -> None:
-        """
-        Restores decoded JSON field values of related models serialized by
-        ``serialize_nested_models_json_fields``.
-
-        :param decoded: related models with their decoded JSON field values
-        :type decoded: list[tuple[Model, dict[str, Any]]]
-        """
-        for model, values in decoded:
-            model.__dict__.update(values)
-
-    @classmethod
     def save_layout(cls) -> SaveLayout:
         """
         Returns the fields the preparation of each saved row looks at,
