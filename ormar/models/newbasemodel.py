@@ -3,7 +3,6 @@ import builtins
 import contextlib
 import copy
 import sys
-import warnings
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -181,35 +180,6 @@ class DumpOptions(TypedDict):
     exclude_none: bool
     exclude_list: bool
     round_trip: bool
-
-
-class InstanceCopy:
-    """
-    Makes ``copy()`` a method of model instances only, on the class it stays the
-    one of pydantic. pydantic takes a class attribute with the name of a field as
-    the default of the field, unless it is its own deprecated method, so a field
-    ``copy: str`` would get ormar's method as its default.
-    """
-
-    def __init__(self, method: Callable[..., Any]) -> None:
-        """
-        :param method: ormar's method
-        :type method: Callable[..., Any]
-        """
-        self.method = method
-
-    def __get__(self, instance: Any, owner: Any = None) -> Any:
-        """
-        :param instance: model the method is read from, None for the class
-        :type instance: Any
-        :param owner: class of the model
-        :type owner: Any
-        :return: ormar's method bound to the model, pydantic's for the class
-        :rtype: Any
-        """
-        if instance is None:
-            return pydantic.BaseModel.copy
-        return self.method.__get__(instance, owner)
 
 
 class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass):
@@ -1441,53 +1411,21 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             copied.__pydantic_fields_set__.update(update)
         return copied
 
-    @typing_extensions.deprecated(
-        "The `copy` method is deprecated; use `model_copy` instead.", category=None
-    )
-    def copy(
-        self,
-        *,
-        include: Union[AbstractSet, Mapping, None] = None,
-        exclude: Union[AbstractSet, Mapping, None] = None,
-        update: Optional[Mapping[str, Any]] = None,
-        deep: bool = False,
-    ) -> typing_extensions.Self:
+    def copy(self, **kwargs: Any) -> typing_extensions.NoReturn:  # type: ignore
         """
-        Deprecated in pydantic, use ``model_copy()``, which it calls. A copy
-        of a part of the fields is not supported.
+        Not supported. The deprecated method of pydantic it replaces leaves out the
+        relations and the save state, so its copy could not be changed or saved.
 
         Example::
 
-            album.copy(update={"name": "Animals"}).name
-            # -> "Animals"
+            album.copy()
+            # -> raises TypeError, use album.model_copy()
 
-            album.copy(exclude={"name"})
-            # -> raises TypeError, use album.model_dump(exclude={"name"})
-
-        :param include: not supported, has to be None
-        :type include: Union[AbstractSet, Mapping, None]
-        :param exclude: not supported, has to be empty
-        :type exclude: Union[AbstractSet, Mapping, None]
-        :param update: values to assign to the copy, by field name
-        :type update: Optional[Mapping[str, Any]]
-        :param deep: whether to make a deep copy
-        :type deep: bool
-        :return: copy of the model
-        :rtype: Self
-        :raises TypeError: if ``include`` or ``exclude`` is given
+        :param kwargs: parameters of the method of pydantic
+        :type kwargs: Any
+        :raises TypeError: always
         """
-        warnings.warn(
-            "The `copy` method is deprecated; use `model_copy` instead.",
-            category=pydantic.PydanticDeprecatedSince20,
-            stacklevel=2,
-        )
-        if include is not None or exclude:
-            raise TypeError(
-                f"copy() of {self.get_name(lower=False)} does not take `include` and "
-                f"`exclude`, use model_dump(include=..., exclude=...) for a part of "
-                f"the fields."
-            )
-        return self.model_copy(update=update, deep=deep)
+        raise TypeError("copy() is not supported by ormar models, use model_copy()")
 
     def _fill_copy(
         self, copied: "NewBaseModel", copy_value: Callable[[Any], Any]
@@ -2887,7 +2825,3 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             relation_values[field] = values
         self.merge_relation_values(target=self_fields, relation_values=relation_values)
         return self_fields
-
-
-# not a decorator, so type checkers see an ordinary method
-NewBaseModel.copy = InstanceCopy(method=NewBaseModel.copy)  # type: ignore

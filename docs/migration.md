@@ -435,7 +435,7 @@ Calls to them now reach the deprecated methods of `pydantic`, which are removed 
 * Parameters that only `ormar` has, e.g. `exclude_primary_keys`, `exclude_through_models`, `exclude_list` or `relation_map`, raise `TypeError`.
 * Arguments of `json.dumps()` given to `json()`, e.g. `indent=2`, raise `TypeError` too. They were ignored before.
 
-`copy()` calls `model_copy()`, see [below](#copy-becomes-the-model_copy).
+`copy()` raises `TypeError`, see [below](#copy-becomes-the-model_copy).
 
 ### `dict()` becomes the `model_dump()`
 
@@ -537,43 +537,12 @@ To read more about construct please refer to `pydantic` documentation.
 
 ### `copy()` becomes the `model_copy()`
 
-`copy()` is deprecated in `pydantic` too. Since version 0.33 it calls `model_copy()`, with the deprecation warning of `pydantic`.
-Before, the copy of a model with relations failed on first use, and the copy of a model without relations could be read and dumped, but not changed or pickled.
+`copy()` is deprecated in `pydantic` and does not know the relations and the save state of an `ormar` model. Since version 0.33 it raises `TypeError`.
 
 ```python
-# ormar < 0.20
+# ormar < 0.33
 new_album = album.copy(update={"name": "Animals"})
 
-# ormar >= 0.20
+# ormar >= 0.33
 new_album = album.model_copy(update={"name": "Animals"})
-```
-
-The values in `update` are validated, so an unknown field or a value of a wrong type raises `ValidationError`.
-
-`copy(include=...)` and `copy(exclude=...)` raise `TypeError`.
-Use `model_dump()` when you need only some of the fields.
-
-```python
-album.copy(exclude={"favorite"})
-# -> raises TypeError
-
-album.model_dump(exclude={"favorite"})
-# -> {"id": None, "name": "Dark Side of the Moon"}
-```
-
-The `copy()` of a plain `pydantic` model that holds an `ormar` model follows the same rule.
-It works unless `include` or `exclude` names fields of the `ormar` model.
-
-```python
-class Shelf(pydantic.BaseModel):
-    album: Album
-    position: int = 0
-
-shelf = Shelf(album=album)
-
-shelf.copy(exclude={"position"}).album.name
-# -> "Dark Side of the Moon"
-
-shelf.copy(exclude={"album": {"name"}})
-# -> raises TypeError
 ```

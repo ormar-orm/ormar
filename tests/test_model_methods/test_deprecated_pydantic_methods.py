@@ -1,5 +1,4 @@
-import pickle
-from typing import Any, Optional, assert_type
+from typing import Any, Optional
 
 import pydantic
 import pytest
@@ -37,10 +36,9 @@ class Track(ormar.Model):
 
 
 class Shelf(pydantic.BaseModel):
-    """Plain pydantic model holding ormar models."""
+    """Plain pydantic model holding an ormar model."""
 
     album: Album
-    others: list[Album] = []
     position: int = 0
 
 
@@ -74,11 +72,6 @@ DUMP_PARAMETERS = [
     pytest.param({"exclude_defaults": True}, id="exclude_defaults"),
     pytest.param({"exclude_none": True}, id="exclude_none"),
 ]
-
-
-@pytest.fixture
-def shelf() -> Shelf:
-    return Shelf(album=Album(**ALBUM_VALUES), others=[Album(id=7, name="Meddle")])
 
 
 @pytest.mark.parametrize("parameters", DUMP_PARAMETERS)
@@ -136,127 +129,32 @@ def test_parameters_pydantic_does_not_take_raise(method, parameters):
         getattr(album, method)(**parameters)
 
 
-def copy_state(model: ormar.Model) -> dict[str, Any]:
-    """What a copy has to share with the one made by ``model_copy()``."""
-    return {
-        "dump": model.model_dump(),
-        "pickled": pickle.loads(pickle.dumps(model)).model_dump(),
-        "fields_set": model.model_fields_set,
-        "saved": model.saved,
-        "pk": model.pk,
-    }
-
-
 @pytest.mark.parametrize(
     "parameters",
     [
         pytest.param({}, id="shallow"),
         pytest.param({"deep": True}, id="deep"),
-        pytest.param({"update": {"id": 9}}, id="update_key"),
-        pytest.param({"update": {"id": 9}, "deep": True}, id="update_deep"),
-        pytest.param({"include": None, "exclude": None}, id="nothing_left_out"),
-        pytest.param({"exclude": set()}, id="empty_exclude"),
+        pytest.param({"update": {"id": 9}}, id="update"),
+        pytest.param({"exclude": {"id"}}, id="exclude"),
     ],
 )
 @pytest.mark.parametrize("model_class, values", MODELS)
-def test_copy_gives_the_result_of_model_copy(model_class, values, parameters):
-    model = model_class(**values)
-
-    with pytest.warns(PydanticDeprecatedSince20, match="`copy` method") as caught:
-        copied = model.copy(**parameters)
-
-    supported = {
-        name: value for name, value in parameters.items() if name in ("update", "deep")
-    }
-    assert [warning.filename for warning in caught] == [__file__]
-    assert copy_state(copied) == copy_state(model.model_copy(**supported))
-
-
-@pytest.mark.filterwarnings("ignore::pydantic.warnings.PydanticDeprecatedSince20")
-def test_copy_is_typed_as_the_model_and_marked_deprecated() -> None:
-    label = Label(id=5, name="Harvest")
-
-    # checked by mypy, returns the value at runtime
-    assert assert_type(label.copy(), Label) == label
-    assert "model_copy" in getattr(label.copy, "__deprecated__")
-
-
-@pytest.mark.filterwarnings("ignore::pydantic.warnings.PydanticDeprecatedSince20")
-def test_copy_can_be_changed_without_the_original():
-    track = Track(id=2, title="Dogs", album=Album(id=1, name="Animals"))
-    copied = track.copy(update={"album": Album(id=4, name="Meddle")})
-    copied.title = "Echoes"
-
-    assert (copied.title, copied.album.pk) == ("Echoes", 4)
-    assert (track.title, track.album.pk) == ("Dogs", 1)
-
-
-@pytest.mark.filterwarnings("ignore::pydantic.warnings.PydanticDeprecatedSince20")
-@pytest.mark.parametrize(
-    "update",
-    [
-        pytest.param({"unknown": 1}, id="unknown_field"),
-        pytest.param({"name": 5}, id="wrong_type"),
-    ],
-)
-def test_copy_validates_the_update(update):
-    with pytest.raises(pydantic.ValidationError):
-        Label(id=5, name="Harvest").copy(update=update)
-
-
-@pytest.mark.filterwarnings("ignore::pydantic.warnings.PydanticDeprecatedSince20")
-@pytest.mark.parametrize(
-    "parameters",
-    [
-        pytest.param({"include": {"id"}}, id="include"),
-        pytest.param({"include": set()}, id="include_nothing"),
-        pytest.param({"exclude": {"name"}}, id="exclude"),
-    ],
-)
-@pytest.mark.parametrize("model_class, values", MODELS)
-def test_copy_of_a_part_of_the_fields_raises(model_class, values, parameters):
-    with pytest.raises(TypeError, match=rf"{model_class.__name__}.*model_dump\("):
+def test_copy_raises(model_class, values, parameters):
+    with pytest.raises(TypeError, match=r"use model_copy\(\)"):
         model_class(**values).copy(**parameters)
 
 
 @pytest.mark.filterwarnings("ignore::pydantic.warnings.PydanticDeprecatedSince20")
-@pytest.mark.parametrize(
-    "parameters",
-    [
-        pytest.param({"exclude": {"album": {"name"}}}, id="exclude"),
-        pytest.param({"include": {"album": {"name"}}}, id="include"),
-        pytest.param({"include": {"others": {0: {"id"}}}}, id="include_in_list"),
-    ],
-)
-def test_outer_copy_of_a_part_of_an_ormar_model_raises(shelf, parameters):
-    with pytest.raises(TypeError, match=r"Album.*model_dump\("):
-        shelf.copy(**parameters)
+def test_outer_copy_raises_only_when_it_copies_the_ormar_model():
+    shelf = Shelf(album=Album(**ALBUM_VALUES))
 
-
-@pytest.mark.filterwarnings("ignore::pydantic.warnings.PydanticDeprecatedSince20")
-@pytest.mark.parametrize(
-    "parameters, copies_album",
-    [
-        pytest.param({}, False, id="shallow"),
-        pytest.param({"deep": True}, True, id="deep"),
-        pytest.param({"update": {"position": 4}}, False, id="update"),
-        pytest.param({"exclude": {"position"}}, True, id="exclude"),
-        pytest.param({"include": {"album"}}, True, id="include"),
-        pytest.param({"exclude": {"others": {0}}}, True, id="exclude_from_list"),
-        pytest.param({"exclude": {"position"}, "deep": True}, True, id="exclude_deep"),
-    ],
-)
-def test_outer_copy_holds_working_ormar_models(shelf, parameters, copies_album):
-    copied = shelf.copy(**parameters)
-
-    assert (copied.album is not shelf.album) is copies_album
-    assert copied.album.model_dump() == shelf.album.model_dump()
-    copied.album.name = "Meddle"
-    assert (shelf.album.name == "Animals") is copies_album
+    assert shelf.copy(update={"position": 4}).album is shelf.album
+    with pytest.raises(TypeError, match=r"use model_copy\(\)"):
+        shelf.copy(exclude={"position"})
 
 
 @pytest.mark.filterwarnings("ignore:Field name:UserWarning")
-@pytest.mark.parametrize("name", ["copy", "dict", "json", "construct"])
+@pytest.mark.parametrize("name", ["dict", "json", "construct"])
 def test_field_named_as_a_deprecated_method_is_as_in_pydantic(name):
     namespace = {"__module__": __name__, "__annotations__": {name: str}}
     plain = type(pydantic.BaseModel)("Plain", (pydantic.BaseModel,), {**namespace})
