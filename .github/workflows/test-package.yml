@@ -14,26 +14,12 @@ concurrency:
 
 jobs:
   tests:
-    name: "Python ${{ matrix.python-version }}${{ matrix.sqlalchemy && format(' / SQLAlchemy {0}', matrix.sqlalchemy) || '' }} / ${{ matrix.database }}"
+    name: "Python ${{ matrix.python-version }} / ${{ matrix.database }}"
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         database: ["mysql", "postgres", "sqlite"]
-        # an empty value keeps the locked SQLAlchemy; with a value in the
-        # dimension the include below adds jobs instead of extending 3.11
-        sqlalchemy: [""]
-        include:
-          # the lowest supported SQLAlchemy, the other jobs use the locked one
-          - python-version: "3.11"
-            sqlalchemy: "2.0.50"
-            database: "mysql"
-          - python-version: "3.11"
-            sqlalchemy: "2.0.50"
-            database: "postgres"
-          - python-version: "3.11"
-            sqlalchemy: "2.0.50"
-            database: "sqlite"
       fail-fast: false
     services:
       # an empty image skips the service, so each job starts only its database
@@ -82,9 +68,12 @@ jobs:
     - name: Install dependencies
       run: poetry install --extras "all"
 
-    - name: Install the lowest supported SQLAlchemy
-      if: matrix.sqlalchemy
-      run: pip install "sqlalchemy[asyncio]==${{ matrix.sqlalchemy }}"
+    - name: Install the lowest supported pydantic and SQLAlchemy
+      # the other Python versions keep the locked ones
+      if: matrix.python-version == '3.11'
+      run: |
+        pip install $(python scripts/lowest_requirements.py)
+        pip check
 
     - name: Grant MySQL global privileges
       if: matrix.database == 'mysql'

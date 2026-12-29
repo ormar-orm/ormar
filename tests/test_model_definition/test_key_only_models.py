@@ -12,6 +12,11 @@ from tests.settings import create_config
 
 base_ormar_config = create_config()
 
+# a default factory of a private attribute can take the data since pydantic 2.13
+PRIVATE_FACTORY_TAKES_DATA = hasattr(
+    pydantic.fields.ModelPrivateAttr, "default_factory_takes_validated_data"
+)
+
 
 class Album(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="ko_albums")
@@ -56,7 +61,9 @@ class Vault(ormar.Model):
     _note: str = pydantic.PrivateAttr()
     _cache: dict = pydantic.PrivateAttr(default_factory=dict)
     _label: str = pydantic.PrivateAttr(
-        default_factory=lambda data: f"vault-{data['id']}-{data['_secret']}"
+        default_factory=(lambda data: f"vault-{data['id']}-{data['_secret']}")
+        if PRIVATE_FACTORY_TAKES_DATA
+        else (lambda: "vault-3-5")
     )
 
 

@@ -25,6 +25,7 @@ from typing import (
 
 import pydantic
 import typing_extensions
+from pydantic._internal._model_construction import init_private_attributes
 from pydantic_core import CoreSchema, PydanticUndefined, to_jsonable_python
 
 import ormar  # noqa I100
@@ -299,9 +300,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             object.__setattr__(instance, "__dict__", new_kwargs)
             object.__setattr__(instance, "__pydantic_fields_set__", fields_set)
             object.__setattr__(instance, "__pydantic_extra__", None)
-            object.__setattr__(
-                instance, "__pydantic_private__", instance._private_defaults()
-            )
+            object.__setattr__(instance, "__pydantic_private__", None)
+            if cls.__private_attributes__:
+                # model_post_init() would also run the hook of the user, on a
+                # model without its other fields
+                init_private_attributes(instance, None)
 
         instance._register_related_models(new_kwargs, deferred_relations)
         return instance
@@ -2454,45 +2457,13 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         if not cls.__pydantic_root_model__:
             object.__setattr__(model, "__pydantic_extra__", _extra)
+            object.__setattr__(model, "__pydantic_private__", None)
 
-        if cls.__pydantic_post_init__:  # pragma: no cover
+        if cls.__pydantic_post_init__:
+            # sets the private attributes too, when the class has any
             model.model_post_init(None)
-        elif not cls.__pydantic_root_model__:
-            # Note: if there are any private attributes,
-            # cls.__pydantic_post_init__ would exist
-            # Since it doesn't, that means that `__pydantic_private__`
-            # should be set to None
-            object.__setattr__(model, "__pydantic_private__", model._private_defaults())
 
         return model
-
-    def _private_defaults(self) -> Optional[builtins.dict[str, Any]]:
-        """
-        Values of the private attributes of a model built without
-        ``model_post_init``, set as pydantic sets them: the defaults of the
-        private attributes that have one (a default factory is called, with the
-        fields and the private attributes collected so far when it takes them),
-        None when the class declares none.
-
-        :return: private attribute values, None without private attributes
-        :rtype: Optional[dict[str, Any]]
-        """
-        attributes = self.__private_attributes__
-        if not attributes:
-            return None
-        collected: builtins.dict[str, Any] = {}
-        for name, attribute in attributes.items():
-            validated_data = (
-                {**self.__dict__, **collected}
-                if attribute.default_factory_takes_validated_data
-                else None
-            )
-            default = attribute.get_default(
-                call_default_factory=True, validated_data=validated_data
-            )
-            if default is not PydanticUndefined:
-                collected[name] = default
-        return collected
 
     @classmethod
     def _construct_relations(cls: type["T"], model: "T", values: builtins.dict) -> None:
