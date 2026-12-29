@@ -1032,15 +1032,12 @@ class Model(ModelRow):
             )
         kept_own_fields = skipped_fields - related_names
         # changes of the kept fields are not written yet, update() still has to
-        kept_changes = kept_own_fields and kept_own_fields & self._changed_fields()
+        kept_changes = kept_own_fields & self._changed_fields()
         was_saved = self.saved
-        columns = self.ormar_config.model_fields
         self._set_loaded_values(
             values={
                 name: instance.__dict__[name]
-                for name, field in type(self).model_fields.items()
-                # a pydantic field kept out of dumps keeps its value
-                if name not in skipped_fields and (name in columns or not field.exclude)
+                for name in self._reloaded_fields() - skipped_fields
             }
         )
         self._take_related_models(loaded=instance)
@@ -1060,6 +1057,28 @@ class Model(ModelRow):
                 ),
             )
         return self
+
+    @classmethod
+    def _reloaded_fields(cls) -> set[str]:
+        """
+        Gives the fields ``load_all()`` takes from the loaded copy of the model:
+        all but the pydantic fields kept out of dumps, which keep their value.
+
+        Example::
+
+            # columns: id, name; hits: int = pydantic.Field(default=0, exclude=True)
+            Album._reloaded_fields()
+            # -> {"id", "name"}
+
+        :return: names of the fields
+        :rtype: set[str]
+        """
+        columns = cls.ormar_config.model_fields
+        return {
+            name
+            for name, field in cls.model_fields.items()
+            if name in columns or not field.exclude
+        }
 
     def _take_related_models(self, loaded: "Model") -> None:
         """

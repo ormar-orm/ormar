@@ -826,6 +826,34 @@ _SQLALCHEMY_ENUM_KWARGS = frozenset(
 )
 
 
+def stores_integers(enum_class: Any, store_values: bool) -> bool:
+    """
+    Tells if an ``Enum`` field is an ``int`` enum stored by value: its column is
+    an ``IntegerEnum`` with a CHECK of the values.
+
+    Example::
+
+        # class Priority(enum.IntEnum)
+        stores_integers(enum_class=Priority, store_values=True)
+        # -> True
+
+        stores_integers(enum_class=Priority, store_values=False)
+        # -> False
+
+    :param enum_class: enum of the field, not checked yet
+    :type enum_class: Any
+    :param store_values: whether the field stores the values of the members
+    :type store_values: bool
+    :return: whether the column holds the integers of the members
+    :rtype: bool
+    """
+    return (
+        store_values
+        and isinstance(enum_class, EnumMeta)
+        and issubclass(enum_class, int)
+    )
+
+
 class IntegerEnum(sqlalchemy.types.TypeDecorator):
     """
     Integer column of an ``int`` enum: stores the member's value and loads it
@@ -880,9 +908,8 @@ class Enum(ModelFieldFactory):
                 if k not in ["cls", "__class__", "kwargs"]
             },
         }
-        if store_values and isinstance(enum_class, EnumMeta):
-            if issubclass(enum_class, int):
-                kwargs["checked_values"] = tuple(int(member) for member in enum_class)
+        if stores_integers(enum_class=enum_class, store_values=store_values):
+            kwargs["checked_values"] = tuple(int(member) for member in enum_class)
         return super().__new__(cls, **kwargs)
 
     @classmethod
@@ -934,7 +961,8 @@ class Enum(ModelFieldFactory):
         :rtype: Any
         """
         enum_cls = kwargs.get("enum_class")
-        if kwargs.get("store_values") and issubclass(enum_cls, int):
+        store_values = kwargs.get("store_values", False)
+        if stores_integers(enum_class=enum_cls, store_values=store_values):
             return IntegerEnum(enum_cls)
         enum_kwargs = {
             key: value

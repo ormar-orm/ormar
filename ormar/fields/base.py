@@ -377,12 +377,8 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         :return: whether rows need no validation of the field
         :rtype: bool
         """
-        if self.is_relation:
-            return True
-        if self.encrypt_secret or self.represent_as_base64_str:
-            return False
-        keeps_values = bool(self.checked_values) and not self.pydantic_type_explicit
-        return keeps_values or self.__pydantic_type__ is self.__type__
+        validated = self.encrypt_secret or self.pydantic_type_explicit
+        return self.dumps_raw_value() and not validated
 
     def construct_table_constraints(self, table_name: str) -> list:
         """

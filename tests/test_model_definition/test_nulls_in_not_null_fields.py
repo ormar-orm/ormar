@@ -1,4 +1,5 @@
 import functools
+import json
 import pickle
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Optional
@@ -125,6 +126,35 @@ class Plan(ormar.Model):
     @classmethod
     def keep(cls, value: Any) -> Any:
         return value
+
+
+class Sticker(ormar.Model):
+    """Its serializers make a pickled related sticker be built from its dump."""
+
+    ormar_config = base_ormar_config.copy(
+        tablename="nnf_stickers", partial_updates=True
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+    label: str = ormar.String(max_length=5)
+    data: Any = ormar.JSON(nullable=True)
+    text: Any = ormar.JSON(nullable=True)
+    options: Any = ormar.JSON(default=dict, nullable=False, sql_nullable=True)
+
+    @pydantic.field_serializer("label")
+    def keep(self, value: str) -> str:
+        return value
+
+    @pydantic.field_serializer("text")
+    def as_text(self, value: Any) -> str:
+        return json.dumps(value)
+
+
+class Sheet(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="nnf_sheets")
+
+    id: int = ormar.Integer(primary_key=True)
+    sticker: Optional[Sticker] = ormar.ForeignKey(Sticker)
 
 
 class BookLabel(ormar.Model):
@@ -358,6 +388,35 @@ async def test_row_values_are_not_compared(rows_with_nulls, columns):
         assert None in [plan.grid]
     with pytest.raises(AttributeError):
         assert None in [plan.zone]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", ["5", "q", 5, {"a": [1]}, None])
+@pytest.mark.parametrize("options", [{"b": 1}, "7", None])
+async def test_json_of_a_model_built_from_its_dump_is_kept(
+    rows_with_nulls, data, options
+):
+    async with base_ormar_config.database.connection() as connection:
+        await connection.execute(
+            Sticker.ormar_config.table.insert().values(
+                id=1,
+                label="a",
+                data=data,
+                text=data,
+                options=sqlalchemy.null() if options is None else options,
+            )
+        )
+        await connection.execute(
+            Sheet.ormar_config.table.insert().values(id=1, sticker=1)
+        )
+    row = await stored(model=Sticker)
+    sheet = await Sheet.objects.select_related("sticker").get()
+    sticker = pickle.loads(pickle.dumps(sheet)).sticker
+    assert {name: getattr(sticker, name) for name in row} == row
+    assert sticker._changed_fields() == set()
+    sticker.label = "b"
+    await sticker.update(_partial=False)
+    assert await stored(model=Sticker) == {**row, "label": "b"}
 
 
 def test_values_given_by_a_user_are_still_validated():

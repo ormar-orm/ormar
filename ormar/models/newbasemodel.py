@@ -36,7 +36,11 @@ from ormar.exceptions import (
 )
 from ormar.fields.foreign_key import ForeignKeyField
 from ormar.fields.key_only import is_placeholder
-from ormar.fields.parsers import decode_bytes, encode_json
+from ormar.fields.parsers import (
+    decode_bytes,
+    deserialize_json_column,
+    encode_json,
+)
 from ormar.models.excludable import (
     ExcludableItems,
     FlattenMap,
@@ -352,12 +356,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         """
         new_kwargs.update(deferred_relations)
         for field in self.extract_related_fields():
-            field.expand_relationship(
-                value=new_kwargs.get(field.name),
-                child=self,
-                to_register=True,
-                typed_key=True,
-            )
+            value = new_kwargs.get(field.name)
+            if value is not None:
+                field.expand_relationship(
+                    value=value, child=self, to_register=True, typed_key=True
+                )
 
     @classmethod
     def trusted_row_construction(cls) -> bool:
@@ -419,16 +422,6 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 name for name, info in cls.model_fields.items() if info.is_required()
             ),
         )
-        type.__setattr__(
-            cls,
-            "_not_null_row_fields",
-            frozenset(
-                name
-                for name, info in cls.model_fields.items()
-                if name in model_fields
-                and not (info.is_required() or model_fields[name].nullable)
-            ),
-        )
         type.__setattr__(cls, "_row_relation_names", tuple(cls.extract_related_names()))
         type.__setattr__(cls, "_row_through_names", tuple(through_names))
         type.__setattr__(cls, "_row_field_order", tuple(cls.model_fields))
@@ -447,6 +440,29 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             or decorators.field_validators
             or decorators.root_validators
             or decorators.model_validators
+        )
+
+    @classmethod
+    def _has_own_serializer(cls, name: str) -> bool:
+        """
+        Tells if a ``field_serializer`` of the class gives the dumped value of a
+        field. A string in the dump of such a JSON field is taken as JSON text,
+        without one it is the value itself.
+
+        Example::
+
+            # @field_serializer("options") returning json.dumps(value)
+            Album._has_own_serializer(name="options")
+            # -> True
+
+        :param name: name of the field
+        :type name: str
+        :return: whether the field has a serializer
+        :rtype: bool
+        """
+        return any(
+            name in serializer.info.fields or "*" in serializer.info.fields
+            for serializer in cls.__pydantic_decorators__.field_serializers.values()
         )
 
     @classmethod
@@ -645,14 +661,14 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: constructed model instance
         :rtype: Self
         """
-        taken = None
+        taken = {}
         not_null_fields = cls._not_null_row_fields
-        for name, value in kwargs.items():
-            if value is None and name in not_null_fields:
-                taken = cls._take_unexpected_nulls(values=kwargs)
-                break
+        if not_null_fields:
+            for name, value in kwargs.items():
+                if value is None and name in not_null_fields:
+                    taken = cls._take_unexpected_nulls(values=kwargs)
+                    break
         if cls._loaded_json_fields:
-            taken = taken or {}
             for name in cls._loaded_json_fields & kwargs.keys():
                 taken[name] = kwargs[name]
                 kwargs[name] = None
@@ -1162,6 +1178,39 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         return NO_FIELDS
 
     @classmethod
+    def _holds_refused_values(cls, values: builtins.dict[str, Any]) -> bool:
+        """
+        Tells if ``__init__()`` would refuse or change a value of a pickled dump
+        that a query takes as it is: a ``NULL`` in a not nullable field, or a
+        string of a JSON field, which it reads as JSON text. The text a
+        serializer made of a JSON field is decoded, in place.
+
+        Example::
+
+            # options: Any = ormar.JSON()
+            Album._holds_refused_values(values={"id": 1, "options": "5"})
+            # -> True, __init__() would make it 5
+
+            Album._holds_refused_values(values={"id": 1, "options": {"a": 1}})
+            # -> False
+
+        :param values: dump of the model
+        :type values: dict[str, Any]
+        :return: whether the model has to be built as a query builds it
+        :rtype: bool
+        """
+        refused = False
+        for name in cls._loaded_json_fields:
+            if isinstance(values.get(name), str):
+                refused = True
+                if cls._has_own_serializer(name=name):
+                    values[name] = deserialize_json_column(value=values[name])
+        for name in cls._not_null_row_fields:
+            if values.get(name, name) is None:
+                refused = True
+        return refused
+
+    @classmethod
     def _construct_validated_from_pickled(
         cls,
         values: builtins.dict[str, Any],
@@ -1213,15 +1262,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             values = {
                 name: value for name, value in values.items() if name not in refused
             }
-        cls.trusted_row_construction()  # fills ``_not_null_row_fields``
-        nulls = cls._take_unexpected_nulls(values=values)
-        instance = (
-            cls._construct_with_excluded(refused, **values)
-            if refused
-            else cls(**values)
-        )
-        if nulls:
-            instance._set_loaded_values(values=nulls)
+        if refused or cls._holds_refused_values(values=values):
+            instance = cls._construct_with_excluded(refused, **values)
+        else:
+            instance = cls(**values)
         if state is True and not left_out:
             # the most common state, restored without a call
             object.__setattr__(instance, "_orm_persisted", True)
@@ -1833,12 +1877,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             kwargs = config.pk.expand_pk_kwarg(kwargs=kwargs)
 
         # extract through fields
-        through_names = cls.extract_through_names()
-        deferred_relations = (
-            {name: kwargs.pop(name, None) for name in through_names}
-            if through_names
-            else {}
-        )
+        deferred_relations = {
+            field_name: kwargs.pop(field_name, None)
+            for field_name in self.extract_through_names()
+        }
 
         extra_is_ignore = cls._extra_is_ignore
         if extra_is_ignore is None:
@@ -1928,6 +1970,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         :rtype: None
         """
+        # object.__setattr__(self, "_orm_id", uuid.uuid4().hex)
         set_attribute = object.__setattr__
         set_attribute(self, "_orm_saved", False)
         set_attribute(self, "_orm_persisted", False)
