@@ -1,5 +1,5 @@
 import pickle
-from typing import Any, Optional
+from typing import Any, Optional, assert_type
 
 import pydantic
 import pytest
@@ -170,6 +170,15 @@ def test_copy_gives_the_result_of_model_copy(model_class, values, parameters):
     }
     assert [warning.filename for warning in caught] == [__file__]
     assert copy_state(copied) == copy_state(model.model_copy(**supported))
+
+
+@pytest.mark.filterwarnings("ignore::pydantic.warnings.PydanticDeprecatedSince20")
+def test_copy_is_typed_as_the_model_and_marked_deprecated() -> None:
+    label = Label(id=5, name="Harvest")
+
+    # checked by mypy, returns the value at runtime
+    assert assert_type(label.copy(), Label) == label
+    assert "model_copy" in getattr(label.copy, "__deprecated__")
 
 
 @pytest.mark.filterwarnings("ignore::pydantic.warnings.PydanticDeprecatedSince20")

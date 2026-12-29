@@ -156,14 +156,20 @@ class DumpOptions(TypedDict):
     round_trip: bool
 
 
-class InstanceCopy(classmethod):
+class InstanceCopy:
     """
     Makes ``copy()`` a method of model instances only, on the class it stays the
     one of pydantic. pydantic takes a class attribute with the name of a field as
     the default of the field, unless it is its own deprecated method, so a field
-    ``copy: str`` would get ormar's method as its default. It is a ``classmethod``
-    as pydantic refuses other descriptors in a model class.
+    ``copy: str`` would get ormar's method as its default.
     """
+
+    def __init__(self, method: Callable[..., Any]) -> None:
+        """
+        :param method: ormar's method
+        :type method: Callable[..., Any]
+        """
+        self.method = method
 
     def __get__(self, instance: Any, owner: Any = None) -> Any:
         """
@@ -176,7 +182,7 @@ class InstanceCopy(classmethod):
         """
         if instance is None:
             return pydantic.BaseModel.copy
-        return self.__func__.__get__(instance, owner)
+        return self.method.__get__(instance, owner)
 
 
 class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass):
@@ -1128,12 +1134,14 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             copied.__pydantic_fields_set__.update(update)
         return copied
 
-    @InstanceCopy
+    @typing_extensions.deprecated(
+        "The `copy` method is deprecated; use `model_copy` instead.", category=None
+    )
     def copy(
         self,
         *,
-        include: Union[set, dict, None] = None,
-        exclude: Union[set, dict, None] = None,
+        include: Union[AbstractSet, Mapping, None] = None,
+        exclude: Union[AbstractSet, Mapping, None] = None,
         update: Optional[Mapping[str, Any]] = None,
         deep: bool = False,
     ) -> typing_extensions.Self:
@@ -1150,9 +1158,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             # -> raises TypeError, use album.model_dump(exclude={"name"})
 
         :param include: not supported, has to be None
-        :type include: Union[set, dict, None]
+        :type include: Union[AbstractSet, Mapping, None]
         :param exclude: not supported, has to be empty
-        :type exclude: Union[set, dict, None]
+        :type exclude: Union[AbstractSet, Mapping, None]
         :param update: values to assign to the copy, by field name
         :type update: Optional[Mapping[str, Any]]
         :param deep: whether to make a deep copy
@@ -2567,3 +2575,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             relation_values[field] = values
         self.merge_relation_values(target=self_fields, relation_values=relation_values)
         return self_fields
+
+
+# not a decorator, so type checkers see an ordinary method
+NewBaseModel.copy = InstanceCopy(method=NewBaseModel.copy)  # type: ignore
