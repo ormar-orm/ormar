@@ -18,6 +18,7 @@ import pytest
 import sqlalchemy
 
 import ormar
+from ormar.exceptions import RelationshipInstanceError
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -266,6 +267,19 @@ class Car(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True, autoincrement=False)
     owner: Optional[Owner] = ormar.ForeignKey(Owner, related_name="cars")
+
+
+class Keyed(ormar.Model):
+    """The key is inherited from an abstract model."""
+
+    ormar_config = base_ormar_config.copy(abstract=True)
+
+    owner: User = ormar.ForeignKey(User, primary_key=True)
+    day: int = ormar.Integer(primary_key=True, autoincrement=False)
+
+
+class Dated(Keyed):
+    ormar_config = base_ormar_config.copy(tablename="keyfk_dated")
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -1025,6 +1039,30 @@ def player_given_the_id_last() -> Any:
     return player
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        *(shape.parent for shape in SHAPES.values()),
+        Settings,
+        Player,
+        Owner,
+        Dated,
+        Post,
+        User,
+        Member,
+    ],
+    ids=lambda model: model.__name__,
+)
+def test_both_sides_know_if_the_foreign_key_is_in_the_primary_key(model: Any) -> None:
+    for name in model.extract_related_names():
+        field = model.ormar_config.model_fields[name]
+        source, foreign_key = (
+            (field.to, field.get_related_name()) if field.virtual else (model, name)
+        )
+        in_key = foreign_key in source.ormar_config.pk.relation_parts
+        assert field.links_primary_key is in_key
+
+
 @pytest.mark.parametrize("children_first", [True, False])
 @pytest.mark.parametrize(
     "build",
@@ -1048,6 +1086,11 @@ def test_child_keeps_a_key_column_set_by_a_foreign_key_outside_the_key(
     del player
     gc.collect()
     assert goal.player.pk == (1, 3)
+
+
+def test_constructed_model_refuses_a_value_that_is_no_key() -> None:
+    with pytest.raises(RelationshipInstanceError):
+        Player.model_construct(id=3, team="x")
 
 
 def test_child_reads_none_while_a_part_of_the_shared_key_is_missing() -> None:

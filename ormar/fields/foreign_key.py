@@ -2025,6 +2025,32 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         return self.to.__class__ == ForwardRef
 
     @cached_property
+    def links_primary_key(self) -> bool:
+        """
+        Tells if the foreign key of the relation is part of the primary key of
+        the model storing it, seen from both sides. Computed once per field, as
+        every registered relation reads it.
+
+        Example::
+
+            # Ledger key: (user -> User, year), Ledger.editor is a plain foreign key
+            Ledger.ormar_config.model_fields["user"].links_primary_key
+            # -> True
+
+            User.ormar_config.model_fields["ledgers"].links_primary_key
+            # -> True
+
+            Ledger.ormar_config.model_fields["editor"].links_primary_key
+            # -> False
+
+        :return: whether setting the relation can change a primary key
+        :rtype: bool
+        """
+        if not self.virtual:
+            return self.primary_key
+        return self.get_related_name() in self.to.ormar_config.pk.relation_parts
+
+    @cached_property
     def _constructor_dispatch(self) -> dict[str, Any]:
         """
         Per-field map from input class name to the constructor handling that
