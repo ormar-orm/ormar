@@ -2,7 +2,7 @@
 source = ormar, tests
 omit = ./tests/test.db, *py.typed*, ${ORMAR_COV_OMIT-}
 data_file = .coverage
-concurrency = greenlet
+concurrency = ${ORMAR_COV_CONCURRENCY-greenlet}
 
 [report]
 omit = ./tests/test.db, *py.typed*, ${ORMAR_COV_OMIT-}

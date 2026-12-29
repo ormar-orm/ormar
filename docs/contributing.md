@@ -61,6 +61,13 @@ mkdocs build
     For more information on how and why ormar works the way it works 
     please see the [API documentation][API documentation]
 
+### Running tests in parallel
+
+`bash scripts/test.sh` runs the whole suite in 4 processes, as the CI does, and `pytest -n 4 tests` does the same without coverage.
+Each process creates a database of its own next to the one in `DATABASE_URL`, e.g. `testsuite_gw0`, and drops it at the end, so on PostgreSQL and MySQL the database user needs the right to create databases.
+Wrap the name of a schema your tests create in `worker_name()` from `tests/worker_database.py`, as a MySQL schema is a database all the processes share.
+Without `-n` pytest runs in one process on the given database.
+
 ### Changing relations
 
 Relation changes run the relation invariant op sequences with every operation enabled.

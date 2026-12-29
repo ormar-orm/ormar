@@ -1,10 +1,10 @@
 """Helpers for selecting which schema tests run on which dialect."""
 
-import os
-
 import pytest
 
-IS_SQLITE = os.getenv("DATABASE_URL", "sqlite:///test.db").startswith("sqlite")
+from tests.settings import DATABASE_URL
+
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
 requires_schemas = pytest.mark.skipif(
     IS_SQLITE,

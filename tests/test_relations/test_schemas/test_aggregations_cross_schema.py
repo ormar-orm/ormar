@@ -13,6 +13,7 @@ import pytest
 import ormar
 from tests.lifespan import init_tests
 from tests.settings import create_config
+from tests.worker_database import worker_name
 
 from .dialect import requires_schemas
 
@@ -22,14 +23,18 @@ base_ormar_config = create_config()
 
 
 class AggAuthor(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="authors", schema="catalog_people")
+    ormar_config = base_ormar_config.copy(
+        tablename="authors", schema=worker_name(name="catalog_people")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
 
 
 class AggBook(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="books", schema="catalog_books")
+    ormar_config = base_ormar_config.copy(
+        tablename="books", schema=worker_name(name="catalog_books")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     author: Optional[AggAuthor] = ormar.ForeignKey(AggAuthor)
@@ -40,7 +45,7 @@ class AggBook(ormar.Model):
 
 class AggReviewer(ormar.Model):
     ormar_config = base_ormar_config.copy(
-        tablename="reviewers", schema="catalog_reviewers"
+        tablename="reviewers", schema=worker_name(name="catalog_reviewers")
     )
 
     id: int = ormar.Integer(primary_key=True)
