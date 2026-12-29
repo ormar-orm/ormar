@@ -235,3 +235,9 @@ def test_unpickled_models_do_not_share_their_json():
     first.data["a"].append(2)
     assert item.data == {"a": [1]}
     assert shelf.__getstate__()["__dict__"]["texts"][0]["data"] is not item.data
+
+
+def test_serializer_used_for_json_only_leaves_the_pickled_value_alone():
+    item = OnlyJson(id=1, label="a", data={"a": 1})
+    assert item.model_dump(mode="json")["data"] == '{"a": 1}'
+    assert pickle.loads(pickle.dumps(item)).data == {"a": 1}
