@@ -2,7 +2,7 @@ import datetime
 import itertools
 import typing
 import warnings
-from typing import Annotated, Any, ForwardRef, Optional, Union
+from typing import Annotated, Any, ForwardRef, Literal, Optional, Union
 
 import pytest
 import sqlalchemy
@@ -124,6 +124,24 @@ CASES = [
         "bare-sql-nullable-only",
         int,
         lambda: ormar.Integer(nullable=False, sql_nullable=True),
+        None,
+    ),
+    (
+        "literal-none-nullable",
+        Literal["a", None],
+        lambda: ormar.String(max_length=5, nullable=True),
+        None,
+    ),
+    (
+        "literal-none-required",
+        Literal["a", None],
+        lambda: ormar.String(max_length=5),
+        OPTIONAL,
+    ),
+    (
+        "union-with-literal-none",
+        Union[int, Literal["a", None]],
+        lambda: ormar.String(max_length=5, nullable=True),
         None,
     ),
     ("optional-json", Optional[dict], lambda: ormar.JSON(), OPTIONAL),
@@ -252,16 +270,17 @@ def test_nothing_changes_but_the_warning():
     assert not model.ormar_config.table.columns["value"].nullable
 
 
-def test_encrypted_column_follows_sql_nullable():
+@pytest.mark.parametrize("nullable, sql_nullable", [(True, False), (False, True)])
+def test_encrypted_column_follows_sql_nullable(nullable, sql_nullable):
     model, _ = build_model(
         annotation=Optional[str],
         field=ormar.String(
             max_length=100,
-            nullable=True,
-            sql_nullable=False,
+            nullable=nullable,
+            sql_nullable=sql_nullable,
             encrypt_secret="secret",
             encrypt_backend=ormar.EncryptBackends.FERNET,
         ),
     )
-    assert model.ormar_config.model_fields["value"].nullable
-    assert not model.ormar_config.table.columns["value"].nullable
+    assert model.ormar_config.model_fields["value"].nullable is nullable
+    assert model.ormar_config.table.columns["value"].nullable is sql_nullable

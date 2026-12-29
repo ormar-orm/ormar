@@ -93,9 +93,10 @@ def resolve_annotation(annotation: Any, namespace: dict) -> Any:
 def split_annotation(annotation: Any) -> tuple[Any, Optional[bool]]:
     """
     Splits an annotation into its core type and whether it accepts None:
-    ``Optional[T]``, ``T | None`` and ``Union[T, None]`` give ``(T, True)``,
-    ``Annotated`` is stripped, other types give ``(annotation, False)``. When the
-    annotation says nothing (missing, ``Any``, a type variable or a name that is
+    ``Optional[T]``, ``T | None``, ``Union[T, None]`` and a ``Literal`` with
+    ``None`` among its values give ``(T, True)``, ``Annotated`` is stripped,
+    other types give ``(annotation, False)``. When the annotation says nothing
+    (missing, ``Any``, a type variable or a name that is
     not defined yet) the second value is None.
 
     Example::
@@ -103,6 +104,7 @@ def split_annotation(annotation: Any) -> tuple[Any, Optional[bool]]:
         split_annotation(annotation=Optional[int])  # (int, True)
         split_annotation(annotation=int | None)  # (int, True)
         split_annotation(annotation=Annotated[Optional[str], "x"])  # (str, True)
+        split_annotation(annotation=Literal["a", None])  # (Literal["a"], True)
         split_annotation(annotation=int)  # (int, False)
         split_annotation(annotation=Union[int, str])  # (Union[int, str], False)
         split_annotation(annotation=Any)  # (Any, None)
@@ -119,15 +121,46 @@ def split_annotation(annotation: Any) -> tuple[Any, Optional[bool]]:
     origin = typing.get_origin(annotation)
     if origin is typing.Annotated:
         return split_annotation(annotation=typing.get_args(annotation)[0])
+    if origin is typing.Literal:
+        values = typing.get_args(annotation)
+        given = tuple(value for value in values if value is not None)
+        core = typing.Literal[given] if given else annotation
+        return core, len(given) < len(values)
     if origin in (Union, types.UnionType):
         members = [arg for arg in typing.get_args(annotation) if arg is not type(None)]
-        core = (
-            split_annotation(annotation=members[0])[0]
-            if len(members) == 1
-            else annotation
-        )
-        return core, len(members) < len(typing.get_args(annotation))
+        splits = [split_annotation(annotation=member) for member in members]
+        core = splits[0][0] if len(splits) == 1 else annotation
+        has_none = len(members) < len(typing.get_args(annotation))
+        return core, has_none or any(allows_none for _, allows_none in splits)
     return annotation, False
+
+
+def only_server_default(field: BaseField) -> bool:
+    """
+    Tells if a field is nullable only because the database fills it: it has a
+    ``server_default``, no other default and no explicit ``nullable``. Such a
+    field may be annotated without ``None``.
+
+    Example::
+
+        # created: datetime = ormar.DateTime(server_default=func.now())
+        only_server_default(field=Album.ormar_config.model_fields["created"])
+        # -> True
+
+        # name: str = ormar.String(max_length=100, nullable=True)
+        only_server_default(field=Album.ormar_config.model_fields["name"])
+        # -> False
+
+    :param field: ormar field
+    :type field: BaseField
+    :return: whether the server default alone makes the field nullable
+    :rtype: bool
+    """
+    return (
+        field.server_default is not None
+        and field.ormar_default is None
+        and not field.nullable_explicit
+    )
 
 
 def annotation_disagrees(field: BaseField) -> Optional[bool]:
@@ -165,12 +198,7 @@ def annotation_disagrees(field: BaseField) -> Optional[bool]:
     _, allows_none = split_annotation(annotation=field.declared_annotation)
     if allows_none is None or allows_none == field.nullable:
         return None
-    if (
-        not allows_none
-        and not field.nullable_explicit
-        and field.server_default is not None
-        and field.ormar_default is None
-    ):
+    if not allows_none and only_server_default(field=field):
         return None
     return allows_none
 
