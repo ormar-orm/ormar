@@ -8,7 +8,7 @@
 * A `UniqueColumns` inherited from a parent model (abstract or not) keeps its dialect arguments, `info`, `comment`, `deferrable` and `initially`; the copy dropped them, so the child table got a plain unique key. An option that was ignored before now takes effect in the child table:
     * `deferrable` and `initially`: SQLite and MySQL have no deferrable unique keys, so `CREATE TABLE` fails there. On PostgreSQL an upsert with this key as its `conflict_target` fails.
     * `postgresql_nulls_not_distinct`: the key allows one `NULL` only, and creating it on a table that holds more fails.
-    * `sqlite_on_conflict`: SQLite resolves a duplicate as the option says, e.g. `"IGNORE"` skips the row instead of raising `IntegrityError`.
+    * `sqlite_on_conflict`: SQLite resolves a duplicate as the option says, e.g. `"IGNORE"` skips the row, and `create()` then raises `ModelPersistenceError` instead of `IntegrityError`, as it gets no key back.
 * `mysql_prefix`, `mysql_length`, `mysql_using` and `mysql_with_parser` of an `IndexColumns` reach the index on MySQL, and their `mariadb_*` forms on MariaDB; SQLAlchemy ignored them because `IndexColumns` is a subclass of `Index`. An index with `unique=True` and `mysql_length=5` is now unique on the first 5 characters only, so values that differ later raise `IntegrityError`; remove `mysql_length` to keep the whole value unique.
 
 ### 🆕 Features
