@@ -867,6 +867,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 for name, value in state["__dict__"].items()
                 if name not in related_names or name in self_dict
             }
+        self._keep_json_values(models=[self], dumps=[self_dict])
         # a new dict, as pydantic gives the live __dict__ of the model
         state["__dict__"] = {**state["__dict__"], **self_dict}
         state["__ormar_persisted__"] = (self._orm_persisted, self._orm_persisted_key)
@@ -912,6 +913,32 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         self._restore_pickled(
             state=(unloaded, nested, persisted, persisted_key), left_out=None
         )
+
+    @staticmethod
+    def _keep_json_values(models: list, dumps: list) -> None:
+        """
+        Puts the values of JSON fields into dumps made for ``pickle`` in place
+        of what a serializer made of them: text would be stored as text by the
+        next ``update()``. They are copied, as two dumps may hold one model.
+
+        Example::
+
+            # options has a field_serializer returning json.dumps(value)
+            dumps = [{"id": 1, "options": '{"a": 1}'}]
+            Album._keep_json_values(models=[album], dumps=dumps)
+            dumps
+            # -> [{"id": 1, "options": {"a": 1}}]
+
+        :param models: models of one class
+        :type models: list
+        :param dumps: the dict of each model in the dump, changed in place
+        :type dumps: list
+        """
+        for name in models[0]._loaded_json_fields:
+            for model, dump in zip(models, dumps):
+                value = model.__dict__.get(name)
+                if name in dump and dump[name] != value:
+                    dump[name] = copy.deepcopy(value)
 
     def _load_state(self, dump: builtins.dict[str, Any]) -> Optional[PickledLoadState]:
         """
@@ -990,6 +1017,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             if not isinstance(dumps[0], dict):
                 # keys, when an overridden model_dump() flattens the relation
                 continue
+            if field.to._loaded_json_fields and not field.to.dumps_raw_values():
+                self._keep_json_values(models=models, dumps=dumps)
             relation_states = [
                 model._load_state(dump=model_dump)
                 for model, model_dump in zip(models, dumps)
@@ -1129,15 +1158,16 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
     def _holds_refused_values(cls, values: builtins.dict[str, Any]) -> bool:
         """
         Tells if ``__init__()`` would refuse or change a value of a pickled dump
-        that a query takes as it is: a ``NULL`` in a not nullable field.
+        that a query takes as it is: a ``NULL`` in a not nullable field, or a
+        string of a JSON field, which it reads as JSON text.
 
         Example::
 
-            # rank: int = ormar.Integer(default=0, nullable=False)
-            Album._holds_refused_values(values={"id": 1, "rank": None})
-            # -> True
+            # options: Any = ormar.JSON()
+            Album._holds_refused_values(values={"id": 1, "options": "5"})
+            # -> True, __init__() would make it 5
 
-            Album._holds_refused_values(values={"id": 1, "rank": 5})
+            Album._holds_refused_values(values={"id": 1, "options": {"a": 1}})
             # -> False
 
         :param values: dump of the model
@@ -1145,6 +1175,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: whether the model has to be built as a query builds it
         :rtype: bool
         """
+        for name in cls._loaded_json_fields:
+            if isinstance(values.get(name), str):
+                return True
         for name in cls._not_null_row_fields:
             if values.get(name, name) is None:
                 return True
