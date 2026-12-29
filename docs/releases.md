@@ -23,7 +23,13 @@
 
 * The `ormar` versions of `dict()`, `json()` and `construct()`, deprecated since 0.20, and `ormar.warnings.OrmarDeprecatedSince020` are removed. Calls reach the deprecated methods of pydantic, which give the same results as `model_dump()`, `model_dump_json()` and `model_construct()`, with pydantic's warning. Parameters that only ormar has, e.g. `album.dict(exclude_primary_keys=True)`, raise `TypeError`, and so does `album.json(indent=2)`, where `indent` was ignored. See the [migration guide](migration.md#deprecated-methods). ([#2181](https://github.com/ormar-orm/ormar/pull/2181))
 * `copy()`, deprecated in pydantic, raises `TypeError`, use `model_copy()`. It left out the relations and the save state, so the copy failed when it was changed or saved, and with relations also in `model_dump()`. The same goes for `copy(include=...)` and `copy(exclude=...)` of a plain pydantic model that holds an ormar model. ([#2181](https://github.com/ormar-orm/ormar/pull/2181))
+
 * An `IndexColumns(..., unique=True)` inherited from a parent model (abstract or not) is unique again. The copy dropped `unique` and every dialect argument (`postgresql_where` too), so the child table got a plain index. `create_all()` or a migration of such a table now fails if it already holds duplicates; remove them first. An inherited `IndexColumns(..., unique=True, postgresql_where=...)` on SQLite or MySQL, which ignore `postgresql_where`, now becomes unique over all rows, so inserts it accepted before can raise `IntegrityError`; use `where=` for a portable condition (MySQL rejects a unique `where=` index at definition).
+* A `UniqueColumns` inherited from a parent model (abstract or not) keeps its dialect arguments, `info`, `comment`, `deferrable` and `initially`; the copy dropped them, so the child table got a plain unique key. An option that was ignored before now takes effect in the child table:
+    * `deferrable` and `initially`: SQLite and MySQL have no deferrable unique keys, so `CREATE TABLE` fails there. On PostgreSQL an upsert with this key as its `conflict_target` fails.
+    * `postgresql_nulls_not_distinct`: the key allows one `NULL` only, and creating it on a table that holds more fails.
+    * `sqlite_on_conflict`: SQLite resolves a duplicate as the option says, e.g. `"IGNORE"` skips the row, and `create()` then raises `ModelPersistenceError` instead of `IntegrityError`, as it gets no key back.
+* `mysql_prefix`, `mysql_length`, `mysql_using` and `mysql_with_parser` of an `IndexColumns` reach the index on MySQL, and their `mariadb_*` forms on MariaDB; SQLAlchemy ignored them because `IndexColumns` is a subclass of `Index`. An index with `unique=True` and `mysql_length=5` is now unique on the first 5 characters only, so values that differ later raise `IntegrityError`; remove `mysql_length` to keep the whole value unique.
 
 ### 🆕 Features
 
@@ -34,6 +40,14 @@
 * **Partial indexes with `IndexColumns(where=)`**
 
     `ormar.IndexColumns("code_hash", unique=True, where="used_at IS NULL")` builds a partial index on PostgreSQL and SQLite from one condition, raw SQL or a SQLAlchemy expression. Before, the condition had to be passed per dialect (`postgresql_where`), and without `sqlite_where` SQLite silently got a unique index over all rows. MySQL has no partial indexes: a unique index with `where` raises `ModelDefinitionError` there, a non-unique one becomes a plain index. See [partial index](models/index.md#partial-index).
+
+* **Index methods with `IndexColumns(method=)`**
+
+    `ormar.IndexColumns("published", method="brin")` builds the index with `gin`, `gist` or `brin` on PostgreSQL and `fulltext` builds a `FULLTEXT` index on MySQL and MariaDB. A method the backend of the model does not have raises `ModelDefinitionError`; pass the dialect argument (`postgresql_using="brin"`) to get the method on its backend and a plain index elsewhere. Operator classes go in `postgresql_ops`. See [index method](models/index.md#index-method).
+
+* **`nulls_not_distinct` for unique indexes and `UniqueColumns`**
+
+    `ormar.IndexColumns("email", unique=True, nulls_not_distinct=True)` and `ormar.UniqueColumns("club", "nickname", nulls_not_distinct=True)` allow one `NULL` only, with `NULLS NOT DISTINCT` on PostgreSQL 15+. SQLite and MySQL have no such option, so the model raises `ModelDefinitionError` there. See [NULLs in unique indexes](models/index.md#nulls-in-unique-indexes).
 
 * `IndexColumns(..., case_insensitive=["title"])` lowers only the listed columns, e.g. `ON books (child, lower(title))`; `True` still lowers all of them.
 
