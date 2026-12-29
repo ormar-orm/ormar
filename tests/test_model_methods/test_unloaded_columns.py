@@ -814,20 +814,24 @@ async def test_pickled_unsaved_parents_keep_states_of_their_children() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pickled_children_rebuilt_differently_keep_no_state() -> None:
+@pytest.mark.parametrize("excluded", [["year"], ["year", "author"], []])
+async def test_pickled_list_with_a_row_twice_keeps_the_first_model(
+    excluded: list[str],
+) -> None:
     async with base_ormar_config.database:
         await seed()
-        books = await Book.objects.exclude_fields("author").order_by("id").all()
-        for book in books:
-            book.pk = None
-        author = Author(id=9, name="H", books=books)
-        # equal dicts in the dump are rebuilt as one book
-        books[1].title, books[1].year = books[0].title, books[0].year
-        books[1].note, books[1].rank = books[0].note, books[0].rank
-        restored = pickled(author)
-        assert [
-            (book.persisted, book._orm_persisted_key) for book in restored.books
-        ] == [(False, None)]
+        author = await Author.objects.get(id=1)
+        first = await Book.objects.exclude_fields(excluded).get(id=1)
+        # listed by hand, ``append()`` keeps a row once
+        list.append(author.books, first)
+        list.append(author.books, await Book.objects.get(id=1))
+        row = await stored_row(first)
+        (book,) = pickled(author).books
+        assert book._unloaded_fields() == set(excluded) - {"author"}
+        assert book.persisted
+        await book.update()
+        # NULL is not written to columns the first model was loaded without
+        assert await stored_row(book) == row
 
 
 @pytest.mark.asyncio

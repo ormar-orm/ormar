@@ -754,10 +754,14 @@ The same applies to the reverse side of a one-to-one relation, which is `None` a
 Both can be read from the database again, as the foreign key is on the other side.
 
 A foreign key with `to_field` may refer to a model loaded without that field, so there is no key to pickle.
-It is `None` after unpickling and counts as not loaded: `update()` skips its column.
+It is `None` after unpickling and counts as not loaded: `update()` skips its column, or raises `ModelPersistenceError` when the foreign key is required.
 
-If a list holds the same row twice (e.g. appended twice), unpickling merges the two models.
-The foreign keys `model_dump()` left out of that list are `None` then.
+If a list holds the same row twice (e.g. appended twice), unpickling keeps the first of the two models.
+
+Related models are restored with the values they were pickled with, like the model itself.
+Their validators do not run again, `model_post_init()` does.
+A related model is still built and validated when its dump may differ from its values: it has a custom `__init__()`, `model_dump()`, field serializer, computed field or `extra="allow"`, or a field of a custom pydantic type or shown as a base64 string.
+Its validators get the loaded columns only.
 
 ## upsert()
 

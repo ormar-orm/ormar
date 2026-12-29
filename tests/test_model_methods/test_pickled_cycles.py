@@ -611,15 +611,14 @@ def test_long_self_relation_chain_is_unpickled(pickled_end: int) -> None:
     assert pickled(chain[pickled_end]).id == chain[pickled_end].id
 
 
-def test_lists_with_the_same_row_twice_are_merged_without_left_out_keys() -> None:
-    # known limit: the keys are matched by position, which a merged list lacks
+def test_lists_with_the_same_row_twice_are_merged_into_the_first_model() -> None:
     author = Author(id=1, name="Ann")
-    editor = Author(id=2, name="Bob")
-    for _ in range(2):
+    for editor_id in (2, 3):
+        editor = Author(id=editor_id, name="Bob")
         author.books.append(Book(id=1, title="B", editor=editor))
     assert len(author.books) == 2
     restored = pickled(author)
-    assert [book.editor for book in restored.books] == [None]
+    assert [book.editor.pk for book in restored.books] == [2]
 
 
 @pytest.mark.asyncio

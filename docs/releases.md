@@ -1,5 +1,25 @@
 # Release notes
 
+## 0.33.0
+
+### ✨ Breaking changes
+
+* **Validators of related models no longer run on `pickle.loads()`**
+
+    A pickled model itself was always restored as it was pickled, without validation, but its related models were built and validated again. A validator that changes its value, e.g. one that hashes or adds a suffix, changed it once more on every load, and one that refuses `None` failed on a column that was not loaded. Now related models are restored as they were pickled too. `model_post_init()` still runs for them. Models with a custom `__init__()`, `model_dump()`, field serializer, computed field or `extra="allow"`, or with a field of a custom pydantic type or shown as a base64 string, are still built and validated, as their dump may differ from their values.
+
+### 🐛 Fixes
+
+* `pickle.loads()` of a model with a related model loaded without a not nullable column, e.g. `Book.objects.select_related("author").exclude_fields("author__rank")`, raised `ValidationError`. The column now stays unloaded, so `update()` skips it. Pickles made by 0.32 load too.
+* `pickle.loads()` raised `ValidationError: Field required` when `model_dump()` left out a required foreign key to break a cycle, e.g. for `Author.objects.select_related("books__reviews")` with a required `Review.author`. The foreign key now reads as a key-only model, as a nullable one does.
+* A related model with no fields besides its primary key and foreign keys became key-only after unpickling, so `save_related()` skipped it and its changes were lost.
+* When a list held the same row twice, the unpickled model forgot its left out foreign keys and which columns were not loaded, and `update()` wrote `NULL` to them. It now keeps those of the first of the two.
+* A related model with a string in a `JSON` column can be unpickled.
+
+### ⚡ Performance
+
+* `pickle.loads()` of a model with related models is faster, e.g. by about 40% for an author with 200 books and 20% with 1000 reviews below them.
+
 ## 0.32.1
 
 This release fixes three bugs that silently wrote wrong data to the database, please upgrade:
