@@ -2023,20 +2023,31 @@ class RelationProxy(Generic[T], list[T]):
         Gives the values of the through model an item of a many to many list
         carries, used to fill the through row when the item is linked. A
         generated primary key of the through model and its relations are left
-        out; a natural key is kept.
+        out; a natural key is kept. Columns the through model was loaded without
+        are left out too: a stored link keeps their values and a new one gets
+        their defaults.
 
         Example::
 
             post = Post(
                 id=1, title="t", tags=[{"id": 1, "posttag": {"sort": 5}}, {"id": 2}]
             )
-            post.tags.through_values(item=post.tags[0])  # {"sort": 5}
-            post.tags.through_values(item=post.tags[1])  # {}
+            post.tags.through_values(item=post.tags[0])
+            # -> {"sort": 5}
+
+            post.tags.through_values(item=post.tags[1])
+            # -> {}
+
+            tags = Post.objects.select_related("tags")
+            post = await tags.exclude_fields("posttag__sort").get(id=1)
+            post.tags.through_values(item=post.tags[0])
+            # -> {}
 
         :param item: item of a many to many list
         :type item: Model
         :return: the fields of the through model the item carries, without
-            its generated primary key and its relations, for the through row
+            its generated primary key, its relations and the columns it was
+            loaded without, for the through row
         :rtype: dict[str, Any]
         """
         through = getattr(item, self.relation.through.get_name(), None)
@@ -2054,6 +2065,7 @@ class RelationProxy(Generic[T], list[T]):
                     if through_key.autoincrement or through_fields[name].has_default()
                 ),
                 *through.extract_related_names(),
+                *through._unloaded_fields(),
             }
         )
 
