@@ -1,7 +1,7 @@
 import copy
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, Sequence, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union, cast
 
 import pydantic
 import sqlalchemy
@@ -277,12 +277,14 @@ def get_constraint_copy(
     :return: copy ColumnCollectionConstraint ormar constraints
     :rtype: Union[UniqueColumns, IndexColumns, CheckColumns]
     """
-    if isinstance(constraint, sqlalchemy.UniqueConstraint):
-        return UniqueColumns(*cast(list[str], constraint._pending_colargs))
-    if isinstance(constraint, sqlalchemy.Index):
-        return index_copy(index=constraint)
-    if isinstance(constraint, sqlalchemy.CheckConstraint):
-        return CheckColumns(constraint.sqltext)
+    constructors: dict[type, Callable[[Any], Any]] = {
+        sqlalchemy.UniqueConstraint: lambda x: UniqueColumns(*x._pending_colargs),
+        sqlalchemy.Index: index_copy,
+        sqlalchemy.CheckConstraint: lambda x: CheckColumns(x.sqltext),
+    }
+    for constraint_class, constructor in constructors.items():
+        if isinstance(constraint, constraint_class):
+            return constructor(constraint)
     raise ValueError(f"{constraint} must be a ColumnCollectionMixin!")
 
 
