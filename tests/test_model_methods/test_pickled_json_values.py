@@ -8,7 +8,7 @@ import pickle
 from typing import Any, Callable, Optional
 
 import pytest
-from pydantic import field_serializer
+from pydantic import field_serializer, field_validator
 
 import ormar
 from tests.lifespan import init_tests
@@ -50,6 +50,20 @@ class Wrapped(Item):
         return handler(value)
 
 
+class Checked(Item):
+    ormar_config = base_ormar_config.copy(tablename="pjson_checked")
+
+    @field_serializer("label")
+    def upper(self, value: str) -> str:
+        return value.upper()
+
+    @field_validator("data")
+    @classmethod
+    def refuse_missing(cls, value: Any) -> Any:
+        assert value is not None
+        return value
+
+
 class Shelf(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="pjson_shelves")
 
@@ -57,6 +71,7 @@ class Shelf(ormar.Model):
     text: Optional[Text] = ormar.ForeignKey(Text, related_name="shelves")
     identity: Optional[Identity] = ormar.ForeignKey(Identity, related_name="shelves")
     wrapped: Optional[Wrapped] = ormar.ForeignKey(Wrapped, related_name="shelves")
+    checked: Optional[Checked] = ormar.ForeignKey(Checked, related_name="shelves")
     texts = ormar.ManyToMany(Text, related_name="listed_on")
     identities = ormar.ManyToMany(Identity, related_name="listed_on")
     wrappeds = ormar.ManyToMany(Wrapped, related_name="listed_on")
@@ -144,3 +159,8 @@ def test_unpickled_models_do_not_share_their_json():
     dumped = shelf.__getstate__()["__dict__"]["texts"][0]["data"]
     assert dumped == {"a": [1]}
     assert dumped is not item.data
+
+
+def test_validators_see_the_unpickled_json():
+    shelf = Shelf(id=1, checked=Checked(id=1, label="a", data={"a": 1}))
+    assert pickle.loads(pickle.dumps(shelf)).checked.data == {"a": 1}
