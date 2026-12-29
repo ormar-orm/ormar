@@ -290,6 +290,34 @@ class Computed(ormar.Model):
         return self.id * 2
 
 
+class Meta(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="relpickle_metas")
+
+    id: int = ormar.Integer(primary_key=True)
+    data: Any = ormar.JSON(nullable=True)
+
+
+class Pair(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="relpickle_pairs")
+
+    id: int = ormar.Integer(primary_key=True)
+    left: Optional[Meta] = ormar.ForeignKey(Meta, related_name="left_of")
+    right: Optional[Meta] = ormar.ForeignKey(Meta, related_name="right_of")
+    book: Optional[Book] = ormar.ForeignKey(Book, related_name="pairs")
+
+
+class ValidatedPair(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="relpickle_validated_pairs")
+
+    id: int = ormar.Integer(primary_key=True)
+    left: Optional[Meta] = ormar.ForeignKey(Meta, related_name="validated_left_of")
+    right: Optional[Meta] = ormar.ForeignKey(Meta, related_name="validated_right_of")
+    book: Optional[Book] = ormar.ForeignKey(Book, related_name="validated_pairs")
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
 class Country(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="relpickle_countries")
 
@@ -644,6 +672,25 @@ async def test_json_of_a_related_model_is_kept(value: Any) -> None:
         author = await author_with("books")()
         author.books[0].__dict__["data"] = value
         assert pickled(author).books[0].data == value
+
+
+@pytest.mark.parametrize("value", ["text", "[1]", {"a": [1]}, ["b"], 5, None])
+@pytest.mark.parametrize("persisted", [False, True])
+@pytest.mark.parametrize("model", [Pair, ValidatedPair])
+def test_json_of_a_model_held_by_two_foreign_keys_is_kept(
+    model: type[ormar.Model], persisted: bool, value: Any
+) -> None:
+    meta = Meta(id=1)
+    meta.__dict__["data"] = value
+    meta.set_persisted(persisted)
+    pair = model(id=1, left=meta, right=meta, book=Book(id=1))
+    book: Any = pair.book
+    related_name = model.ormar_config.model_fields["book"].related_name
+    (nested,) = getattr(restored_book := pickled(pickled(book)), related_name)
+    for restored in (nested, pickled(pair)):
+        assert (restored.left.data, restored.right.data) == (value, value)
+    assert meta.data == value
+    assert restored_book.pk == 1
 
 
 def test_value_the_class_would_refuse_is_kept() -> None:

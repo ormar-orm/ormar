@@ -16,6 +16,7 @@
 * When a list held the same row twice, the unpickled model forgot its left out foreign keys and which columns were not loaded, and `update()` wrote `NULL` to them. It now keeps those of the first of the two. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 * A key-only related model with a field set on it, e.g. `book.author.name = "Ann"` for a book loaded without its author, was unpickled as a full model with defaults in the other fields, and `save_related(save_all=True)` wrote them over the row. It stays key-only. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 * A related model with a string in a `JSON` column can be unpickled. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
+* Saving any model without a required related model names what is missing: `You cannot save review model without by set!` instead of `You cannot save author model without id set!`. ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
 
 ### ⚡ Performance
 
