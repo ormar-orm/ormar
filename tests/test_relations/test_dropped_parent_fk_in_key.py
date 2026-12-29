@@ -222,6 +222,52 @@ class Stock(ormar.Model):
     )
 
 
+class Team(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="keyfk_teams")
+
+    tenant_id: int = ormar.Integer(primary_key=True, autoincrement=False)
+    id: int = ormar.Integer(primary_key=True, autoincrement=False)
+
+
+class Player(ormar.Model):
+    """The key column ``tenant_id`` is shared with a foreign key outside the key."""
+
+    ormar_config = base_ormar_config.copy(tablename="keyfk_players")
+
+    tenant_id: int = ormar.Integer(primary_key=True, autoincrement=False)
+    id: int = ormar.Integer(primary_key=True, autoincrement=False)
+    team: Optional[Team] = ormar.ForeignKey(
+        Team, columns={"tenant_id": "tenant_id", "id": "team_id"}, nullable=True
+    )
+
+
+class Goal(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="keyfk_goals")
+
+    id: int = ormar.Integer(primary_key=True, autoincrement=False)
+    player: Optional[Player] = ormar.ForeignKey(
+        Player,
+        columns={"tenant_id": "player_tenant", "id": "player_id"},
+        related_name="goals",
+    )
+
+
+class Owner(ormar.Model):
+    """The whole key is a column shared with a one to one relation."""
+
+    ormar_config = base_ormar_config.copy(tablename="keyfk_owners")
+
+    id: int = ormar.Integer(primary_key=True, autoincrement=False)
+    user: Optional[User] = ormar.OneToOne(User, name="id", related_name="owner")
+
+
+class Car(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="keyfk_cars")
+
+    id: int = ormar.Integer(primary_key=True, autoincrement=False)
+    owner: Optional[Owner] = ormar.ForeignKey(Owner, related_name="cars")
+
+
 create_test_database = init_tests(base_ormar_config)
 
 
@@ -779,6 +825,91 @@ async def test_moved_parent_updates_its_own_row(
     assert [(row.pk, row.note) for row in rows] == [((2, 7), "moved")]
 
 
+async def bulk_update_note(ledger: Any) -> None:
+    ledger.note = "moved"
+    await Ledger.objects.bulk_update(objects=[ledger])
+
+
+async def upsert_moved(ledger: Any) -> None:
+    ledger.note = "moved"
+    await ledger.upsert()
+
+
+MOVED_WRITES = [
+    pytest.param(lambda ledger: ledger.update(note="moved"), id="update"),
+    pytest.param(upsert_moved, id="upsert"),
+    pytest.param(bulk_update_note, id="bulk-update"),
+]
+
+
+async def moved_ledger(taken: bool) -> Any:
+    """
+    :param taken: save another ledger under the key the ledger moves to
+    :type taken: bool
+    :return: a loaded ledger of the first user, moved by the list of the second
+    :rtype: Any
+    """
+    owners = [await User(id=owner_id).save() for owner_id in (1, 2)]
+    await Ledger(owner=1, year=7, note="own").save()
+    if taken:
+        await Ledger(owner=2, year=7, note="other").save()
+    ledger = await Ledger.objects.get(owner=1)
+    owners[1].ledgers = [ledger]
+    return ledger
+
+
+async def stored_ledgers() -> list[tuple]:
+    """
+    :return: key and note of every ledger row
+    :rtype: list[tuple]
+    """
+    rows = await Ledger.objects.all()
+    return sorted((row.pk, row.note) for row in rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", MOVED_WRITES)
+async def test_moved_parent_is_written_under_its_new_key(
+    write: Callable[[Any], Awaitable[Any]],
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await write(await moved_ledger(taken=False))
+            assert await stored_ledgers() == [((2, 7), "moved")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", MOVED_WRITES)
+async def test_moved_parent_does_not_overwrite_the_row_of_its_new_key(
+    write: Callable[[Any], Awaitable[Any]],
+) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            ledger = await moved_ledger(taken=True)
+            with pytest.raises(sqlalchemy.exc.IntegrityError):
+                async with base_ormar_config.database.transaction():
+                    await write(ledger)
+            assert await stored_ledgers() == [((1, 7), "own"), ((2, 7), "other")]
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_moved_parent_leaves_the_row_of_its_new_key() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await (await moved_ledger(taken=True)).delete()
+            assert await stored_ledgers() == [((2, 7), "other")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("load", ["load", "load_all"])
+async def test_loading_a_moved_parent_reads_its_own_row(load: str) -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            ledger = await moved_ledger(taken=True)
+            await getattr(ledger, load)()
+    assert (ledger.pk, ledger.note) == ((1, 7), "own")
+
+
 @pytest.mark.parametrize(
     "build",
     [IN_MEMORY_BUILDS["construct-model"], IN_MEMORY_BUILDS["construct-key"]],
@@ -870,6 +1001,96 @@ def test_key_of_unique_columns_is_kept_only_when_whole(
     del product
     gc.collect()
     assert (stock.product is not None) is kept
+
+
+def constructed_player() -> Any:
+    return Player.model_construct(id=3, team=Team(tenant_id=1, id=2))
+
+
+def constructed_player_given_goals() -> Any:
+    return Player.model_construct(
+        id=3, team=Team(tenant_id=1, id=2), goals=[Goal(id=1)]
+    )
+
+
+def player_given_the_team_later() -> Any:
+    player = Player.model_construct(id=3)
+    player.team = Team(tenant_id=1, id=2)
+    return player
+
+
+def player_given_the_id_last() -> Any:
+    player = Player.model_construct(team=Team(tenant_id=1, id=2), goals=[Goal(id=1)])
+    player.id = 3
+    return player
+
+
+@pytest.mark.parametrize("children_first", [True, False])
+@pytest.mark.parametrize(
+    "build",
+    [
+        constructed_player,
+        constructed_player_given_goals,
+        player_given_the_team_later,
+        player_given_the_id_last,
+    ],
+)
+def test_child_keeps_a_key_column_set_by_a_foreign_key_outside_the_key(
+    build: Callable[[], Any], children_first: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    register_in_order(
+        monkeypatch=monkeypatch, model=Player, children_first=children_first
+    )
+    player = build()
+    if not player.goals:
+        player.goals = [Goal(id=1)]
+    goal = player.goals[0]
+    del player
+    gc.collect()
+    assert goal.player.pk == (1, 3)
+
+
+def test_child_reads_none_while_a_part_of_the_shared_key_is_missing() -> None:
+    player = Player.model_construct(team=Team(tenant_id=1, id=2))
+    player.goals = [Goal(id=1)]
+    goal = player.goals[0]
+    del player
+    gc.collect()
+    assert goal.player is None
+
+
+def test_child_keeps_a_key_stored_by_a_one_to_one_outside_the_key() -> None:
+    owner = Owner.model_construct(user=User(id=4))
+    owner.cars = [Car(id=1)]
+    car = owner.cars[0]
+    del owner
+    gc.collect()
+    assert car.owner.pk == 4
+
+
+@pytest.mark.asyncio
+async def test_write_keeps_a_key_column_set_by_a_foreign_key_outside_the_key() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await Team(tenant_id=1, id=2).save()
+            await Player(tenant_id=1, id=3, team=(1, 2)).save()
+            player = constructed_player()
+            player.goals = [Goal(id=1)]
+            goal = player.goals[0]
+            del player
+            gc.collect()
+            await goal.save()
+            assert await stored_parent_key(model=Goal, name="player") == (1, 3)
+
+
+def test_key_part_of_a_freed_owner_can_be_set_to_none(shape: Shape) -> None:
+    parent = orphan(shape=shape)
+    child = first_kid(parent)
+    parent.owner = None
+    assert (parent.owner, parent.pk) == (None, None)
+    del parent
+    gc.collect()
+    assert child.parent is None
 
 
 async def set_note(shape: Shape, parent: Any) -> None:

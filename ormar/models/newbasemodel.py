@@ -636,10 +636,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         # ``__dict__`` is read again, as ``validate_assignment`` replaces it;
         # ``pk`` itself is not in it, its change shows in the hash
         current = self.__dict__.get(name)
-        if name != "pk" and current == previous and self.pk is not None:
+        # ``previous`` may be a related model that was freed: not compared
+        changed = previous is not None if current is None else current != previous
+        if name != "pk" and not changed and self.pk is not None:
             return
         key_changed = prev_hash is not None and self._rehash(prev_hash=prev_hash)
-        if key_changed or current != previous:
+        if key_changed or changed:
             self._orm.refresh_children_keys()
 
     def _refresh_key(self) -> None:
@@ -2431,6 +2433,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         extra_allowed = cls.model_config.get("extra") == "allow"
         if not extra_allowed:
             fields_values.update(values)
+        cls.fill_shared_plain_fields(kwargs=fields_values)
         # relations are set by registration below; a raw value left in the slot
         # (a dict of a key made of foreign keys) would break the model's hash
         for name in cls.extract_related_names() & values.keys():

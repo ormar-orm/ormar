@@ -1847,17 +1847,23 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
             return read_field
 
-        primary_key = self.to.ormar_config.pk
-        if from_parent.source_columns() == primary_key.column_aliases():
-            return lambda parent: primary_key.value(instance=parent)
-
         def read_link(parent: Any) -> Any:
             key = from_parent.key_of(model=parent)
             if type(key) is tuple and None in key:
                 return None
             return key
 
-        return read_link
+        primary_key = self.to.ormar_config.pk
+        if from_parent.source_columns() != primary_key.column_aliases():
+            return read_link
+
+        def read_primary_key(parent: Any) -> Any:
+            key = primary_key.value(instance=parent)
+            # a key field not set may share its column with a foreign key
+            # outside the key, which holds the value
+            return read_link(parent) if key is None else key
+
+        return read_primary_key
 
     def flat_fields(self) -> tuple[str, ...]:
         """

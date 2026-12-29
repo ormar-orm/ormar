@@ -172,9 +172,7 @@ class PrimaryKey(abc.ABC):
         relation_field = self.relation_parts.get(field)
         if relation_field is None or not isinstance(value, BaseModel):
             return value
-        return column_value(
-            model=self.owner, data={field: value}, column=relation_field.get_alias()
-        )
+        return relation_field.parent_key(parent=value)
 
     def part_type(self, field: str) -> Any:
         """
@@ -262,8 +260,9 @@ class PrimaryKey(abc.ABC):
 
     def part_reader(self, field: str) -> ColumnReader:
         """
-        Builds the reader of a key field stored in one column, which reads the
-        part as ``part_value`` does.
+        Builds the reader of a key field stored in one column: ``part_value``
+        for every read of ``pk``, with the reader of the related model's key
+        (see ``ForeignKeyField.parent_key``) resolved once.
 
         Example::
 
