@@ -17,19 +17,27 @@ PYPROJECT = Path(__file__).parent.parent / "pyproject.toml"
 
 def lower_bound(constraint: str) -> str:
     """
-    Lower bound of a version constraint.
+    Lower bound of a version constraint. Raises for one that is not written as
+    a single range with ``>=``, as its lowest version would be a guess.
 
     Example::
 
         lower_bound(constraint=">=2.11.9,<2.15")
         # -> "2.11.9"
 
+        lower_bound(constraint="^2.11")
+        # -> raises ValueError
+
     :param constraint: version constraint with a ``>=`` part
     :type constraint: str
     :return: the lowest version the constraint allows
     :rtype: str
+    :raises ValueError: if the constraint is not a range with one ``>=``
     """
-    return re.findall(r">=([^,]+)", constraint)[0]
+    bounds = re.findall(r">=\s*([^\s,|]+)", constraint)
+    if len(bounds) != 1 or re.search(r"[\^~|]|==", constraint):
+        raise ValueError(f"Expected one lower bound (>=) in {constraint!r}")
+    return bounds[0]
 
 
 if __name__ == "__main__":

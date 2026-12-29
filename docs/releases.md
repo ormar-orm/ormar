@@ -5,6 +5,7 @@
 ### 🐛 Fixes
 
 * On pydantic 2.11 and 2.12 a related model given by its key works when its class has a private attribute, e.g. `Track(album=5).album` with `_cache: dict = PrivateAttr(default_factory=dict)` in `Album`. It raised `AttributeError: 'ModelPrivateAttr' object has no attribute 'default_factory_takes_validated_data'`. ([#2183](https://github.com/ormar-orm/ormar/pull/2183))
+* A model built with `model_construct()` can be pickled when its class has a `model_post_init()` and no private attributes. `pickle.dumps()` raised `AttributeError: __pydantic_private__`. ([#2183](https://github.com/ormar-orm/ormar/pull/2183))
 
 ## 0.32.1
 

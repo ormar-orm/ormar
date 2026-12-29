@@ -2457,15 +2457,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         if not cls.__pydantic_root_model__:
             object.__setattr__(model, "__pydantic_extra__", _extra)
-
-        if cls.__pydantic_post_init__:  # pragma: no cover
-            model.model_post_init(None)
-        elif not cls.__pydantic_root_model__:
-            # Note: if there are any private attributes,
-            # cls.__pydantic_post_init__ would exist
-            # Since it doesn't, that means that `__pydantic_private__`
-            # should be set to None
             object.__setattr__(model, "__pydantic_private__", None)
+
+        if cls.__pydantic_post_init__:
+            # sets the private attributes too, when the class has any
+            model.model_post_init(None)
 
         return model
 
