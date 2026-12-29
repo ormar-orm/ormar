@@ -457,8 +457,11 @@ class LoadNode(Node):
             instance = parsed_rows.get(hashable_item)
             if instance is None:
                 self.relation_field.to.build_multi_column_keys(values=item)
-                instance = self.relation_field.to._construct_with_excluded(
-                    fields_to_exclude, **item
+                instance = cast(
+                    "Model",
+                    self.relation_field.to.construct_row_instance(
+                        plan=row_plan, item=item, excluded=fields_to_exclude
+                    ),
                 )
                 instance.set_persisted(persisted=instance.pk is not None)
                 # loaded from the database: nothing to save yet

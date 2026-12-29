@@ -175,6 +175,7 @@ class AliasMixin:
             "_column_readers",
             "_renames_columns",
             "_save_layout",
+            "_ormar_fields_set",
         ):
             if name in cls.__dict__:
                 delattr(cls, name)

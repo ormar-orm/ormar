@@ -85,6 +85,7 @@ def add_cached_properties(new_model: type["Model"]) -> None:
     new_model._key_child_names = None
     new_model._json_fields = set()
     new_model._loaded_json_fields = set()
+    new_model._not_null_row_fields = frozenset()
     new_model._bytes_fields = set()
     new_model._onupdate_fields = set()
     # Lazy-populated in NewBaseModel._process_kwargs on first init per class.

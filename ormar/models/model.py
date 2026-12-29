@@ -852,7 +852,12 @@ class Model(ModelRow):
             if name in own_fields and value is not None
         }
         found = await type(self).objects.get(**lookup)
-        return {name: found.__dict__[name] for name in own_fields}
+        values = {
+            name: found.__dict__[name] for name in own_fields & found.__dict__.keys()
+        }
+        for name in self._extract_db_related_names():
+            values[name] = getattr(found, name)
+        return values
 
     async def load(self: T) -> T:
         """
@@ -885,6 +890,16 @@ class Model(ModelRow):
                 )
             kwargs = self.translate_row_to_fields(row=dict(row))
             self.build_multi_column_keys(values=kwargs)
+        if self.trusted_row_construction():
+            own_names = kwargs.keys() - self.extract_related_names()
+            loaded = {name: kwargs.pop(name) for name in own_names}
+        else:
+            loaded = self._take_unexpected_nulls(values=kwargs)
+            # decoded by the column type, as in ``_construct_with_excluded``
+            for name in self._loaded_json_fields & kwargs.keys():
+                loaded[name] = kwargs.pop(name)
+        if loaded:
+            self._set_loaded_values(values=loaded)
         self.update_from_dict(kwargs)
         self.set_save_status(True)
         self._reset_change_tracking()
@@ -986,7 +1001,15 @@ class Model(ModelRow):
         # changes of the kept fields are not written yet, update() still has to
         kept_changes = kept_own_fields and kept_own_fields & self._changed_fields()
         was_saved = self.saved
-        self.update_from_dict(instance.model_dump(exclude=skipped_fields))
+        columns = self.ormar_config.model_fields
+        self._set_loaded_values(
+            values={
+                name: instance.__dict__[name]
+                for name, field in type(self).model_fields.items()
+                # a pydantic field kept out of dumps keeps its value
+                if name not in skipped_fields and (name in columns or not field.exclude)
+            }
+        )
         self._take_related_models(loaded=instance)
         # loaded: the lists assigned from the database are no edits by hand
         self._orm.forget_hand_edits()

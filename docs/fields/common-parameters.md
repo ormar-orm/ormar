@@ -91,6 +91,7 @@ User(is_active=None)  # ValidationError
     `not_null_defaults=False`, or for single fields with `nullable=True`. Switching an existing
     project needs a migration, see
     [NOT NULL literal defaults](../models/migrations.md#not-null-literal-defaults-not_null_defaults).
+    Until it runs, a row that still holds `NULL` is read as `None`.
 
 ## sql_nullable
 

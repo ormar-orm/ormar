@@ -891,10 +891,12 @@ class ModelRow(NewBaseModel):
         )
         plan = model_cls.get_or_build_row_plan(table_prefix, excludable, plan_cache)
         child_dict = model_cls.apply_row_plan(plan, row, {})
-        child = model_cls._construct_with_excluded(  # type: ignore
-            plan.not_read_field_names, **child_dict
+        return cast(
+            "ModelRow",
+            model_cls.construct_row_instance(
+                plan=plan, item=child_dict, excluded=plan.not_read_field_names
+            ),
         )
-        return child
 
     @classmethod
     def build_row_extraction_plan(

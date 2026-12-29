@@ -235,6 +235,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         _relation_field_names: Optional[frozenset[str]]
         _deferred_relation_names: Optional[frozenset[str]]
         _required_row_fields: frozenset[str]
+        _not_null_row_fields: frozenset[str]
         _row_relation_names: tuple[str, ...]
         _row_through_names: tuple[str, ...]
         _row_field_order: tuple[str, ...]
@@ -420,6 +421,16 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             "_required_row_fields",
             frozenset(
                 name for name, info in cls.model_fields.items() if info.is_required()
+            ),
+        )
+        type.__setattr__(
+            cls,
+            "_not_null_row_fields",
+            frozenset(
+                name
+                for name, info in cls.model_fields.items()
+                if name in model_fields
+                and not (info.is_required() or model_fields[name].nullable)
             ),
         )
         type.__setattr__(cls, "_row_relation_names", tuple(cls.extract_related_names()))
@@ -638,13 +649,21 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: constructed model instance
         :rtype: Self
         """
-        loaded_json = {
-            name: kwargs[name] for name in cls._loaded_json_fields if name in kwargs
-        }
-        for name in loaded_json:
-            kwargs[name] = None
+        taken = None
+        not_null_fields = cls._not_null_row_fields
+        for name, value in kwargs.items():
+            if value is None and name in not_null_fields:
+                taken = cls._take_unexpected_nulls(values=kwargs)
+                break
+        if cls._loaded_json_fields:
+            taken = taken or {}
+            for name in cls._loaded_json_fields & kwargs.keys():
+                taken[name] = kwargs[name]
+                kwargs[name] = None
         instance = cls(**kwargs)
-        instance.__dict__.update(loaded_json)
+        if taken:
+            instance.__dict__.update(taken)
+            instance.__pydantic_fields_set__.update(taken)
         if excluded:
             for field_to_nullify in excluded:
                 instance.__dict__[field_to_nullify] = None
@@ -652,6 +671,65 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         if cls._json_fields and cls.ormar_config.partial_updates:
             instance._snapshot_json_fields()
         return instance
+
+    @classmethod
+    def _take_unexpected_nulls(cls, values: dict[str, Any]) -> dict[str, Any]:
+        """
+        Takes the ``NULL`` values of not nullable fields out of the values of a
+        row, so they are set as they are instead of failing validation. Such
+        rows were written before the field became ``NOT NULL``, or its column
+        is still nullable. Only fields with a default are looked at, a
+        required one can't be left out of the validation.
+
+        Example::
+
+            # rank: int = ormar.Integer(default=0)
+            values = {"id": 1, "rank": None}
+            Album._take_unexpected_nulls(values=values)
+            # -> {"rank": None}
+
+            values
+            # -> {"id": 1}
+
+        :param values: field values of a row, changed in place
+        :type values: dict[str, Any]
+        :return: the values taken out
+        :rtype: dict[str, Any]
+        """
+        nulls = [
+            name for name in cls._not_null_row_fields if values.get(name, name) is None
+        ]
+        return {name: values.pop(name) for name in nulls}
+
+    def _set_loaded_values(self, values: dict[str, Any]) -> None:
+        """
+        Sets own field values read from the database as they are, without
+        validating them again, as rows loaded by a query are set. A key, or
+        another field that foreign keys reference, is assigned when it differs,
+        so the models that refer to this one learn it.
+
+        Example::
+
+            album._set_loaded_values(values={"id": 1, "name": "Rock", "rank": None})
+            album.rank
+            # -> None, also when rank is not nullable
+
+        :param values: values of own fields, no relations
+        :type values: dict[str, Any]
+        :return: None
+        :rtype: None
+        """
+        current = self.__dict__
+        referenced = type(self)._referenced_fields or self.extract_referenced_fields()
+        for name in referenced & values.keys():
+            if values[name] != current.get(name):
+                setattr(self, name, values[name])
+        # read again, assigning a value replaces it
+        self.__dict__.update(values)
+        self.__pydantic_fields_set__.update(values)
+        if self.__ormar_unloaded__:
+            unloaded = self.__ormar_unloaded__.difference(values)
+            object.__setattr__(self, "__ormar_unloaded__", unloaded)
 
     def __setattr__(self, name: str, value: Any) -> None:  # noqa CCR001
         """
@@ -1752,21 +1830,24 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             kwargs = config.pk.expand_pk_kwarg(kwargs=kwargs)
 
         # extract through fields
-        deferred_relations = {
-            field_name: kwargs.pop(field_name, None)
-            for field_name in self.extract_through_names()
-        }
+        through_names = cls.extract_through_names()
+        deferred_relations = (
+            {name: kwargs.pop(name, None) for name in through_names}
+            if through_names
+            else {}
+        )
 
         extra_is_ignore = cls._extra_is_ignore
         if extra_is_ignore is None:
             extra_is_ignore = config.extra == Extra.ignore
             cls._extra_is_ignore = extra_is_ignore
 
+        allowed = cls._allowed_kwarg_names
+        if allowed is None:
+            allowed = frozenset(model_fields.keys()) | pydantic_fields
+            cls._allowed_kwarg_names = allowed
+
         if extra_is_ignore:
-            allowed = cls._allowed_kwarg_names
-            if allowed is None:
-                allowed = frozenset(model_fields.keys()) | pydantic_fields
-                cls._allowed_kwarg_names = allowed
             kwargs = {k: v for k, v in kwargs.items() if k in allowed}
 
         json_fields = cls._json_fields
@@ -1789,16 +1870,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         # Validate unknown kwargs up front so the dispatch loop doesn't need
         # a per-iteration check. ``extra=ignore`` already filtered above, so
         # in that branch no unknowns can remain.
-        if not extra_is_ignore:
-            for k in kwargs:
-                if k not in model_fields and k not in pydantic_fields:
-                    try:
-                        model_fields[k]
-                    except KeyError as e:
-                        raise ModelError(
-                            f"Unknown field '{e.args[0]}' for model "
-                            f"{self.get_name(lower=False)}"
-                        )
+        if not extra_is_ignore and not allowed.issuperset(kwargs):
+            unknown = next(name for name in kwargs if name not in allowed)
+            raise ModelError(
+                f"Unknown field '{unknown}' for model {self.get_name(lower=False)}"
+            )
 
         if not has_json and not has_bytes and not has_relations:
             # Fast path — plain model with no relations/json/bytes. The
@@ -1849,17 +1925,17 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
 
         :rtype: None
         """
-        # object.__setattr__(self, "_orm_id", uuid.uuid4().hex)
-        object.__setattr__(self, "_orm_saved", False)
-        object.__setattr__(self, "_orm_persisted", False)
-        object.__setattr__(self, "_orm_persisted_key", None)
-        object.__setattr__(self, "__cached_hash__", None)
-        object.__setattr__(self, "__setattr_fields__", set())
-        object.__setattr__(self, "__json_snapshot__", None)
-        object.__setattr__(self, "__ormar_unloaded__", NO_FIELDS)
-        object.__setattr__(self, "__pk_only__", False)
-        object.__setattr__(self, "__ormar_excludable__", None)
-        object.__setattr__(
+        set_attribute = object.__setattr__
+        set_attribute(self, "_orm_saved", False)
+        set_attribute(self, "_orm_persisted", False)
+        set_attribute(self, "_orm_persisted_key", None)
+        set_attribute(self, "__cached_hash__", None)
+        set_attribute(self, "__setattr_fields__", set())
+        set_attribute(self, "__json_snapshot__", None)
+        set_attribute(self, "__ormar_unloaded__", NO_FIELDS)
+        set_attribute(self, "__pk_only__", False)
+        set_attribute(self, "__ormar_excludable__", None)
+        set_attribute(
             self,
             "_orm",
             RelationsManager(
