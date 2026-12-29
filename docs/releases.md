@@ -54,6 +54,8 @@
 ### ⚡ Performance
 
 * `pickle.loads()` of a model with related models is faster, by 20-40% for lists of related models (an author with 200 books, 1000 reviews below them). ([#2178](https://github.com/ormar-orm/ormar/pull/2178))
+* A many to many field of an abstract model can use a `through` model with fields of its own, e.g. `post.tags.add(tag, position=2)`. The link model of each child had only the key, so every write raised `ValidationError` ("Object has no attribute 'position'").
+* Two children of an abstract model with a many to many field whose `through` model has `UniqueColumns` can be created on PostgreSQL; both link tables had the same constraint name. The first child keeps the name (`uc_links_note`), the next ones get their own (`uc_links_books_note`), explicit names stay.
 
 ## 0.32.1
 

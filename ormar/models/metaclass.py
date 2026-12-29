@@ -411,6 +411,50 @@ def update_attrs_from_base_config(  # noqa: CCR001
                 setattr(attrs["ormar_config"], param, parent_value)
 
 
+def needs_own_copy(constraint: Any, config: OrmarConfig) -> bool:
+    """
+    Tell whether a child's link table needs its own copy of a constraint of the
+    through model: every index, and a unique key whose generated name is taken
+    by the link table of another child on a backend that can't have both
+    (PostgreSQL). Used by ``copy_and_replace_m2m_through_model``.
+
+    Example::
+
+        # links has UniqueColumns("note"), named uc_links_note, the first child
+        # of the abstract model is defined
+        needs_own_copy(constraint=constraint, config=Link.ormar_config)
+        # -> False, links_posts keeps uc_links_note
+
+        # the second child is defined
+        needs_own_copy(constraint=constraint, config=Link.ormar_config)
+        # -> True, links_books gets uc_links_books_note
+
+    :param constraint: constraint of the through model
+    :type constraint: Any
+    :param config: OrmarConfig of the through model
+    :type config: OrmarConfig
+    :return: the link table gets a copy named after it
+    :rtype: bool
+    """
+    if (
+        not isinstance(constraint, sqlalchemy.UniqueConstraint)
+        or not config.database.rules.schema_wide_unique_names
+    ):
+        return isinstance(constraint, sqlalchemy.Index)
+    columns = "_".join(str(column) for column in constraint._pending_colargs)
+    # a copied link table is named after the original one: links_posts
+    generated_names = {
+        f"uc_{config.tablename[:length]}_{columns}"
+        for length in range(len(config.tablename) + 1)
+    }
+    return constraint.name in generated_names and any(
+        constraint.name == other.name
+        for table in config.metadata.tables.values()
+        if table is not config.table and table.schema == config.metadata.schema
+        for other in table.constraints
+    )
+
+
 def copy_and_replace_m2m_through_model(  # noqa: CFQ002
     field: ManyToManyField,
     field_name: str,
@@ -474,8 +518,8 @@ def copy_and_replace_m2m_through_model(  # noqa: CFQ002
         queryset_class=through_class.ormar_config.queryset_class,
         extra=through_class.ormar_config.extra,
         constraints=[
-            index_copy(index=constraint)
-            if isinstance(constraint, sqlalchemy.Index)
+            get_constraint_copy(constraint=constraint)
+            if needs_own_copy(constraint=constraint, config=through_class.ormar_config)
             else constraint
             for constraint in through_class.ormar_config.constraints
         ],
@@ -483,29 +527,32 @@ def copy_and_replace_m2m_through_model(  # noqa: CFQ002
         view=through_class.ormar_config.view,
         partial_updates=through_class.ormar_config.partial_updates,
         tablename_factory=through_class.ormar_config.tablename_factory,
+        not_null_defaults=False,  # already applied to the fields of through_class
     )
     # a set table keeps the copy from registering one in metadata on creation
     new_config.table = through_class.ormar_config.table
     new_config.signals = through_class.ormar_config.signals
     new_config.requires_ref_update = through_class.ormar_config.requires_ref_update
-    new_config.model_fields = copy.deepcopy(through_class.ormar_config.model_fields)
+    # foreign keys are added later in expanding reverse relation
+    new_config.model_fields = {
+        name: copy.deepcopy(field)
+        for name, field in through_class.ormar_config.model_fields.items()
+        if not field.is_relation
+    }
     new_config.property_fields = copy.deepcopy(
         through_class.ormar_config.property_fields
     )
     copy_name = through_class.__name__ + attrs.get("__name__", "")
     copy_through = cast(
-        type[ormar.Model], type(copy_name, (ormar.Model,), {"ormar_config": new_config})
+        type[ormar.Model],
+        type(
+            copy_name,
+            (ormar.Model,),
+            {**new_config.model_fields, "ormar_config": new_config},
+        ),
     )
-    # create new table with copied columns but remove foreign keys
-    # they will be populated later in expanding reverse relation
-    # if hasattr(new_config, "table"):
     new_config.tablename += "_" + table_name
     new_config.table = None  # type: ignore
-    new_config.model_fields = {
-        name: field
-        for name, field in new_config.model_fields.items()
-        if not field.is_relation
-    }
     _, columns = sqlalchemy_columns_from_model_fields(
         new_config.model_fields, copy_through
     )  # type: ignore
