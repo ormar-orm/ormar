@@ -4,7 +4,7 @@
 
 ### 🐛 Fixes
 
-* `save_related()` no longer writes `NULL` over a through model column that was not loaded, e.g. after `Post.objects.select_related("tags").exclude_fields("posttag__sort")` with `save_all=True`; the row keeps its value. A tag loaded that way and put into the list of another post is linked with the default of the column. For a not nullable column both raised `ValidationError`.
+* `save_related()` no longer writes `NULL` over a through model column that was not loaded, e.g. after `Post.objects.select_related("tags").exclude_fields("posttag__sort")` with `save_all=True`; the row keeps its value. A tag loaded that way and put into the list of another post is linked with the default of the column. For a not nullable column both raised `ValidationError`. ([#2175](https://github.com/ormar-orm/ormar/pull/2175))
 
 ## 0.32.0
 
