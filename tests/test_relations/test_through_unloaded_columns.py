@@ -6,7 +6,7 @@ keeps the value of its row, and a new link gets the default of the column.
 
 import copy
 import pickle
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Awaitable, Callable, NamedTuple, Optional
 
 import pytest
 from pydantic import ValidationError
@@ -121,6 +121,49 @@ async def test_save_related_keeps_unloaded_through_columns(load: str) -> None:
         book = await LOADS[load]().get(id=1)
         assert book.tags[0].booktag._unloaded_fields() >= {"weight", "rank", "note"}
         await book.save_related(save_all=True)
+        assert await stored_link(book_id=1) == STORED
+
+
+async def load_through_own_queryset() -> Book:
+    """
+    :return: the linked book, its tags read by the queryset of the relation
+    :rtype: Book
+    """
+    book = await Book.objects.get(id=1)
+    await book.tags.exclude_fields(
+        ["booktag__weight", "booktag__rank", "booktag__note"]
+    ).all()
+    return book
+
+
+OTHER_LOADS: dict[str, Callable[[], Awaitable[ormar.Model]]] = {
+    # prefetched tags carry no through model
+    "prefetch_related": lambda: (
+        Book.objects.prefetch_related("tags")
+        .exclude_fields(["booktag__weight", "booktag__rank", "booktag__note"])
+        .get(id=1)
+    ),
+    "fields": lambda: (
+        Book.objects.select_related("tags")
+        .fields(["id", "title", "tags__id", "tags__name", "booktag__id"])
+        .get(id=1)
+    ),
+    "own_queryset": load_through_own_queryset,
+    "other_side": lambda: (
+        Tag.objects.select_related("books")
+        .exclude_fields(["booktag__weight", "booktag__rank", "booktag__note"])
+        .get(id=1)
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("load", OTHER_LOADS)
+async def test_link_loaded_in_other_ways_keeps_its_values(load: str) -> None:
+    async with base_ormar_config.database:
+        await seed()
+        loaded = await OTHER_LOADS[load]()
+        await loaded.save_related(save_all=True)
         assert await stored_link(book_id=1) == STORED
 
 
