@@ -1,7 +1,7 @@
 import itertools
 import logging
 import re
-from typing import TYPE_CHECKING, Any, ForwardRef, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, ForwardRef, Optional, TypeGuard, Union, cast
 
 import sqlalchemy
 from sqlalchemy.sql.schema import DEFAULT_NAMING_CONVENTION
@@ -683,27 +683,31 @@ def index_name_fragment(expression: Any) -> str:
     return re.sub(r"[^0-9a-zA-Z]+", "_", str(expression)).strip("_")
 
 
-def is_unique_partial_index(index: IndexColumns) -> bool:
+def is_unique_partial_index(constraint: Any) -> TypeGuard[IndexColumns]:
     """
-    Tell whether an index is a unique ``IndexColumns(where=)``. Used by
+    Tell whether a constraint is a unique ``IndexColumns(where=)``. Used by
     ``validate_index_options``.
 
     Example::
 
         is_unique_partial_index(
-            index=IndexColumns("code", unique=True, where="used_at IS NULL")
+            constraint=IndexColumns("code", unique=True, where="used_at IS NULL")
         )
         # -> True
 
-        is_unique_partial_index(index=IndexColumns("code", unique=True))
+        is_unique_partial_index(constraint=IndexColumns("code", unique=True))
         # -> False
 
-    :param index: index of a model
-    :type index: IndexColumns
-    :return: the index is unique and partial
-    :rtype: bool
+    :param constraint: constraint of a model
+    :type constraint: Any
+    :return: the constraint is a unique partial index
+    :rtype: TypeGuard[IndexColumns]
     """
-    return index.where is not None and bool(index.unique)
+    return (
+        isinstance(constraint, IndexColumns)
+        and constraint.where is not None
+        and bool(constraint.unique)
+    )
 
 
 def has_nulls_not_distinct(constraint: Any) -> bool:
@@ -776,12 +780,12 @@ def validate_index_options(config: "OrmarConfig") -> None:
     for constraint in config.constraints:
         if isinstance(constraint, IndexColumns):
             validate_index_method(index=constraint, config=config)
-            if not rules.partial_indexes and is_unique_partial_index(index=constraint):
-                raise ormar.ModelDefinitionError(
-                    f"{rules.backend_name} has no partial indexes: "
-                    f"the unique index of {config.tablename} with where="
-                    f"{constraint.where!r} would be unique over all rows"
-                )
+        if not rules.partial_indexes and is_unique_partial_index(constraint=constraint):
+            raise ormar.ModelDefinitionError(
+                f"{rules.backend_name} has no partial indexes: "
+                f"the unique index of {config.tablename} with where="
+                f"{constraint.where!r} would be unique over all rows"
+            )
         if not rules.nulls_not_distinct and has_nulls_not_distinct(
             constraint=constraint
         ):
