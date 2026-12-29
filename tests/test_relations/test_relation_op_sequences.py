@@ -35,6 +35,7 @@ Semantics the invariants encode:
 """
 
 import gc
+import itertools
 import operator
 import os
 import random
@@ -47,6 +48,7 @@ import pytest
 
 import ormar
 from ormar.fields import ForeignKeyField
+from ormar.fields.link import key_value
 from ormar.fields.relation_kind import FORWARD_ONE_TO_ONE
 from ormar.relations.hand_edits import HandEdits
 from ormar.relations.utils import referent
@@ -55,15 +57,20 @@ from tests.lifespan import init_tests
 from tests.model_zoo import (
     LOADS,
     ZOO_MODELS,
+    Account,
     Album,
+    Comment,
     Course,
+    Enrollment,
     Label,
+    Mark,
     Node,
     Order,
     OrderLine,
     Passport,
     Person,
     Post,
+    Profile,
     Sticker,
     Student,
     Tag,
@@ -103,6 +110,7 @@ FOREIGN_KEYS = (
     (Node, "parent"),
     (Sticker, "label"),
     (OrderLine, "order"),
+    (Comment, "profile"),
 )
 """Foreign keys set by the operations, as ``(child model, field name)``."""
 
@@ -111,6 +119,7 @@ REVERSE_LISTS = (
     (Node, "children"),
     (Label, "stickers"),
     (Order, "lines"),
+    (Profile, "comments"),
 )
 """Reverse foreign key lists, as ``(owner model, field name)``."""
 
@@ -139,6 +148,9 @@ INITIAL_ROWS = {
     Course: 2,
     Order: 2,
     OrderLine: 3,
+    Account: 3,
+    Comment: 3,
+    Mark: 2,
 }
 """Number of rows of each model a world starts with, none of them linked."""
 
@@ -147,6 +159,17 @@ ROW_VALUES: dict[type[ormar.Model], Callable[[int], dict]] = {
     Order: lambda number: {"tenant_id": 1, "number": number},
 }
 """Values of initial row ``number`` where more than ``{"id": number}``."""
+
+
+KEYED_PARENTS: dict[type[ormar.Model], tuple[tuple[str, ...], str]] = {
+    Profile: (("account",), "comments"),
+    Enrollment: (("student", "course"), "marks"),
+}
+"""
+Models whose primary key is made of foreign keys, mapped to ``(foreign keys of
+the key, name of the list of children)``. No row of them exists at the start:
+operations build them.
+"""
 
 
 class Ref(NamedTuple):
@@ -677,7 +700,11 @@ def parent_key(parent: ormar.Model, field_name: str, model_name: str) -> dict:
         ForeignKeyField,
         MODELS_BY_NAME[model_name].ormar_config.model_fields[field_name],
     )
-    return {name: getattr(parent, name) for name in field.target_fields()}
+    values = {name: getattr(parent, name) for name in field.target_fields()}
+    return {
+        name: value.pk if isinstance(value, ormar.Model) else value
+        for name, value in values.items()
+    }
 
 
 async def init_child_by_key(
@@ -801,6 +828,155 @@ async def create_child(
     child = await model_cls.objects.create(**child_values)
     world.hold(models=[child])
     return [child]
+
+
+def keyed_parent_candidates(
+    world: World, models: tuple[type[ormar.Model], ...]
+) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :param models: models of ``KEYED_PARENTS`` to build
+    :type models: tuple[type[ormar.Model], ...]
+    :return: ``(model name, owners, children)`` for a new parent whose key
+        refers to the owners and is not taken by a held instance, with up to
+        two children whose rows have no parent
+    :rtype: list[tuple]
+    """
+    candidates: list[tuple] = []
+    for model_cls in models:
+        key_names, list_name = KEYED_PARENTS[model_cls]
+        fields = model_cls.ormar_config.model_fields
+        child_cls = fields[list_name].to
+        links = linked_rows(
+            world=world,
+            model_cls=child_cls,
+            field_name=fields[list_name].get_related_name(),
+        )
+        children: dict = {}
+        for child in world.instances(model_cls=child_cls):
+            if not links[row_key(model=child)]:
+                children.setdefault(row_key(model=child), child)
+        sample = world.rng.sample(list(children.values()), k=min(2, len(children)))
+        taken = {parent.pk for parent in world.instances(model_cls=model_cls)}
+        owners_of_key = [
+            world.instances(model_cls=fields[name].to) for name in key_names
+        ]
+        candidates.extend(
+            (model_cls.__name__, owners, tuple(sample))
+            for owners in itertools.product(*owners_of_key)
+            if key_value(parts=tuple(owner.pk for owner in owners)) not in taken
+        )
+    return candidates
+
+
+async def build_keyed_parent(
+    world: World,
+    model_name: str,
+    owners: tuple,
+    children: tuple,
+    constructed: bool = False,
+) -> list[ormar.Model]:
+    """
+    Build a parent whose primary key is made of foreign keys in memory, with
+    its owners and its children given at once.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model_name: name of the model of the parent
+    :type model_name: str
+    :param owners: models the key refers to
+    :type owners: tuple
+    :param children: children to put in the list
+    :type children: tuple
+    :param constructed: build the parent with ``model_construct()``
+    :type constructed: bool
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    model_cls = MODELS_BY_NAME[model_name]
+    key_names, list_name = KEYED_PARENTS[model_cls]
+    build = model_cls.model_construct if constructed else model_cls
+    values: dict[str, Any] = {**dict(zip(key_names, owners)), list_name: list(children)}
+    world.hold(models=[build(**values)])
+    return []
+
+
+async def create_keyed_parent(
+    world: World, model_name: str, owners: tuple, children: tuple
+) -> list[ormar.Model]:
+    """
+    Create a parent whose primary key is made of foreign keys in the
+    database, and link its children to it.
+
+    :param world: world of the sequence
+    :type world: World
+    :param model_name: name of the model of the parent
+    :type model_name: str
+    :param owners: models the key refers to
+    :type owners: tuple
+    :param children: children to link
+    :type children: tuple
+    :return: the parent and the children
+    :rtype: list[ormar.Model]
+    """
+    model_cls = MODELS_BY_NAME[model_name]
+    key_names, list_name = KEYED_PARENTS[model_cls]
+    key_values: dict[str, Any] = dict(zip(key_names, owners))
+    parent = await model_cls.objects.create(**key_values)
+    for child in children:
+        await getattr(parent, list_name).add(child)
+    world.hold(models=[parent])
+    return [parent, *children]
+
+
+def keyed_parent_move_candidates(world: World) -> list[tuple]:
+    """
+    :param world: world of the sequence
+    :type world: World
+    :return: ``(account, profile)`` to move a profile to an account whose row
+        has no profile, from the list of that account; the rows of the profile
+        and of its account have no other held instance, which would keep the
+        old link
+    :rtype: list[tuple]
+    """
+    taken = {profile.pk for profile in world.instances(model_cls=Profile)}
+    free_accounts = [
+        account
+        for account in world.instances(model_cls=Account)
+        if account.pk not in taken
+    ]
+    return [
+        (account, profile)
+        for profile in world.instances(model_cls=Profile)
+        if not has_twin(world=world, model=profile)
+        and not any(
+            has_twin(world=world, model=held)
+            for held in held_models(model=profile, relation_name="account")
+        )
+        for account in free_accounts
+    ]
+
+
+async def move_keyed_parent(
+    world: World, account: Account, profile: Profile
+) -> list[ormar.Model]:
+    """
+    Give a profile to another account from the account's side, which changes
+    the primary key of the profile.
+
+    :param world: world of the sequence
+    :type world: World
+    :param account: account to put the profile in
+    :type account: Account
+    :param profile: held profile
+    :type profile: Profile
+    :return: no model written to the database
+    :rtype: list[ormar.Model]
+    """
+    account.profiles = [profile]
+    assert profile.pk == account.id
+    return []
 
 
 def foreign_key_candidates(
@@ -1296,6 +1472,27 @@ def row_candidates(world: World) -> list[tuple]:
     ]
 
 
+def linked_only_as_parent(model: ormar.Model) -> bool:
+    """
+    :param model: held instance
+    :type model: ormar.Model
+    :return: whether the instance lists children of a reverse foreign key or
+        one to one, and its other links are the foreign keys of its primary key
+        only, which a key-only parent restored for the children holds too
+    :rtype: bool
+    """
+    fields = model.ormar_config.model_fields
+    linked = [
+        name
+        for name in model.extract_related_names()
+        if name not in model.ormar_config.pk.relation_parts
+        and held_models(model=model, relation_name=name)
+    ]
+    return bool(linked) and all(
+        fields[name].virtual and not fields[name].is_multi for name in linked
+    )
+
+
 def own_pk_candidates(world: World) -> list[tuple]:
     """
     :param world: world of the sequence
@@ -1501,27 +1698,28 @@ def parent_drop_candidates(world: World) -> list[tuple]:
     :param world: world of the sequence
     :type world: World
     :return: ``(instance,)`` for every held instance linked only as the
-        parent of a reverse foreign key or one to one, and listing exactly the
-        held instances whose foreign key holds it, so after it is dropped
-        its children alone refer to it; a ``Label`` is left out, as the
-        key-only label restored from a ``to_field`` key has no pk, so the
-        checks see another row
+        parent of a reverse foreign key or one to one (see
+        ``linked_only_as_parent``), and listing exactly the held instances whose
+        foreign key holds it, so after it is dropped its children alone refer
+        to it; a ``Label`` is left out, as the key-only label restored from a
+        ``to_field`` key has no pk, so the checks see another row
     :rtype: list[tuple]
     """
     candidates = []
-    for (model,) in row_candidates(world=world):
-        fields = model.ormar_config.model_fields
-        children = {
-            relation_name: held_models(model=model, relation_name=relation_name)
-            for relation_name in model.extract_related_names()
-        }
-        linked = [name for name, related in children.items() if related]
-        if not linked or any(
-            not fields[name].virtual or fields[name].is_multi or type(model) is Label
-            for name in linked
-        ):
+    keyed_parents = [
+        (model,)
+        for model_cls in KEYED_PARENTS
+        for model in world.instances(model_cls=model_cls)
+    ]
+    for (model,) in [*row_candidates(world=world), *keyed_parents]:
+        if type(model) is Label or not linked_only_as_parent(model=model):
             continue
-        listed = {id(child) for related in children.values() for child in related}
+        listed = {
+            id(child)
+            for relation_name in model.extract_related_names()
+            if model.ormar_config.model_fields[relation_name].virtual
+            for child in held_models(model=model, relation_name=relation_name)
+        }
         holders = {
             id(held)
             for held in world.held
@@ -2126,6 +2324,30 @@ OPS = (
         candidates=new_child_candidates,
         run=create_child,
         worlds=(DATABASE,),
+    ),
+    Op(
+        name="init_keyed_parent",
+        candidates=partial(keyed_parent_candidates, models=(Profile, Enrollment)),
+        run=build_keyed_parent,
+        worlds=(MEMORY,),
+    ),
+    Op(
+        name="construct_keyed_parent",
+        candidates=partial(keyed_parent_candidates, models=(Profile, Enrollment)),
+        run=partial(build_keyed_parent, constructed=True),
+        worlds=(MEMORY,),
+    ),
+    Op(
+        name="create_keyed_parent",
+        candidates=partial(keyed_parent_candidates, models=(Profile,)),
+        run=create_keyed_parent,
+        worlds=(DATABASE,),
+    ),
+    Op(
+        name="move_keyed_parent",
+        candidates=keyed_parent_move_candidates,
+        run=move_keyed_parent,
+        worlds=(MEMORY,),
     ),
     Op(
         name="attach",
@@ -3003,6 +3225,79 @@ REGRESSION_TRAILS = {
             ),
             Step(
                 op_name="drop_parent", args=(Ref(model_name="Album", pk=101, twin=0),)
+            ),
+        ],
+    ),
+    # a parent whose key is a foreign key could register its children before
+    # that foreign key (by the hash seed), so they remembered no key: once the
+    # parent was dropped, they read None and update() wrote NULL
+    "child_of_a_loaded_parent_keyed_by_a_foreign_key": (
+        DATABASE,
+        [
+            Step(
+                op_name="create_keyed_parent",
+                args=(
+                    "Profile",
+                    (Ref(model_name="Account", pk=1, twin=0),),
+                    (Ref(model_name="Comment", pk=1, twin=0),),
+                ),
+            ),
+            Step(op_name="load", args=("Profile", 1)),
+            Step(
+                op_name="drop_parent", args=(Ref(model_name="Profile", pk=1, twin=1),)
+            ),
+        ],
+    ),
+    # the same with a key of two foreign keys, built in memory
+    "child_of_a_dropped_parent_keyed_by_two_foreign_keys": (
+        MEMORY,
+        [
+            Step(
+                op_name="init_keyed_parent",
+                args=(
+                    "Enrollment",
+                    (
+                        Ref(model_name="Student", pk=1, twin=0),
+                        Ref(model_name="Course", pk=2, twin=0),
+                    ),
+                    (Ref(model_name="Mark", pk=1, twin=0),),
+                ),
+            ),
+            Step(
+                op_name="drop_parent",
+                args=(Ref(model_name="Enrollment", pk=(1, 2), twin=0),),
+            ),
+        ],
+    ),
+    # the child kept the old key of a parent moved from the list of another
+    # account, and of one whose account changed its key
+    "child_follows_the_key_of_a_moved_parent": (
+        MEMORY,
+        [
+            Step(
+                op_name="construct_keyed_parent",
+                args=(
+                    "Profile",
+                    (Ref(model_name="Account", pk=1, twin=0),),
+                    (Ref(model_name="Comment", pk=1, twin=0),),
+                ),
+            ),
+            Step(
+                op_name="move_keyed_parent",
+                args=(
+                    Ref(model_name="Account", pk=2, twin=0),
+                    Ref(model_name="Profile", pk=1, twin=0),
+                ),
+            ),
+            Step(
+                op_name="change_pk_plain",
+                args=(Ref(model_name="Account", pk=2, twin=0),),
+            ),
+            # reading the key of a profile whose account was freed raised
+            # ReferenceError
+            Step(
+                op_name="drop_parent",
+                args=(Ref(model_name="Profile", pk=101, twin=0),),
             ),
         ],
     ),

@@ -27,10 +27,12 @@ from ormar.fields.link import (
     key_value,
 )
 from ormar.queryset.templates.slots import PK_SLOT
+from ormar.relations.utils import is_dead_proxy
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.fields import ForeignKeyField
     from ormar.models import Model, NewBaseModel
+    from ormar.relations import Relation
 
 
 @functools.lru_cache(maxsize=None)
@@ -94,6 +96,20 @@ class KeyLayout:
     multi_column_positions: tuple[int, ...]
     shared_column_readers: tuple[tuple[str, tuple[ColumnReader, ...]], ...]
 
+    @functools.cached_property
+    def value_readers(self) -> tuple[ColumnReader, ...]:
+        """
+        :return: reader of each part of the key value out of the values of a
+            model by field name, built on the first read of a key value
+        :rtype: tuple[ColumnReader, ...]
+        """
+        key = self.key
+        if self.simple:
+            return tuple(key.part_reader(field=field) for field in key.fields)
+        return tuple(
+            key.owner.column_reader(column=column) for column in self.column_aliases
+        )
+
 
 def not_scalar(parts: tuple[Any, ...]) -> bool:
     """
@@ -156,9 +172,7 @@ class PrimaryKey(abc.ABC):
         relation_field = self.relation_parts.get(field)
         if relation_field is None or not isinstance(value, BaseModel):
             return value
-        return column_value(
-            model=self.owner, data={field: value}, column=relation_field.get_alias()
-        )
+        return relation_field.parent_key(parent=value)
 
     def part_type(self, field: str) -> Any:
         """
@@ -243,6 +257,43 @@ class PrimaryKey(abc.ABC):
                 if len(fields) > 1
             ),
         )
+
+    def part_reader(self, field: str) -> ColumnReader:
+        """
+        Builds the reader of a key field stored in one column: ``part_value``
+        for every read of ``pk``, with the reader of the related model's key
+        (see ``ForeignKeyField.parent_key``) resolved once.
+
+        Example::
+
+            # Ledger key: (user -> User, year)
+            read_user = Ledger.ormar_config.pk.part_reader(field="user")
+            read_user({"user": User(id=1), "year": 7})
+            # -> 1
+
+            read_user({"user": 1})
+            # -> 1
+
+        :param field: key field name
+        :type field: str
+        :return: callable reading the key part out of the values of a model
+        :rtype: ColumnReader
+        """
+        relation_field = self.relation_parts.get(field)
+        if relation_field is None:
+            return operator.methodcaller("get", field)
+        # built on first use: the related model may still be a forward reference
+        key_readers: list[ColumnReader] = []
+
+        def read_related(data: Any) -> Any:
+            value = data.get(field)
+            if not isinstance(value, BaseModel):
+                return value
+            if not key_readers:
+                key_readers.append(relation_field.parent_key_reader())
+            return key_readers[0](value)
+
+        return read_related
 
     def slot_names(self, count: int) -> tuple[str, ...]:
         """
@@ -406,6 +457,34 @@ class PrimaryKey(abc.ABC):
         :rtype: Any
         """
 
+    def value_with_freed(self, instance: "NewBaseModel") -> Any:
+        """
+        Reads a key of an instance whose related model in the key was freed: a
+        freed part is the key its relation remembers (see
+        ``Relation.stored_key``), without building a key-only model of it.
+
+        Example::
+
+            # Ledger key: (user -> User, year)
+            user = await User.objects.select_related(related="ledgers").get(id=1)
+            ledger = user.ledgers[0]
+            del user
+            Ledger.ormar_config.pk.value_with_freed(instance=ledger)
+            # -> (1, 7)
+
+        :param instance: model instance
+        :type instance: NewBaseModel
+        :return: key value of the instance, ``None`` when any part is not set
+        :rtype: Any
+        """
+        values = instance.__dict__
+        stored_keys = {
+            name: cast("Relation", instance._orm._get(name)).stored_key(field=field)
+            for name, field in self.relation_parts.items()
+            if is_dead_proxy(value=values.get(name))
+        }
+        return self.value_from(data={**values, **stored_keys})
+
     @abc.abstractmethod
     def to_dict(self, value: Any) -> dict[str, Any]:
         """
@@ -503,10 +582,12 @@ class SingleColumnKey(PrimaryKey):
         :return: value of the key field, ``None`` if not set
         :rtype: Any
         """
-        value = instance.__dict__.get(self.field)
-        if self.relation_parts:
-            return self.part_value(field=self.field, value=value)
-        return value
+        if not self.relation_parts:
+            return instance.__dict__.get(self.field)
+        try:
+            return self.value_from(data=instance.__dict__)
+        except ReferenceError:
+            return self.value_with_freed(instance=instance)
 
     def to_dict(self, value: Any) -> dict[str, Any]:
         """
@@ -533,10 +614,9 @@ class SingleColumnKey(PrimaryKey):
         :return: value of the key field, ``None`` when not set
         :rtype: Any
         """
-        value = data.get(self.field)
-        if self.relation_parts:
-            return self.part_value(field=self.field, value=value)
-        return value
+        if not self.relation_parts:
+            return data.get(self.field)
+        return self.layout().value_readers[0](data)
 
     def flat_parts(self, value: Any) -> tuple[Any, ...]:
         """
@@ -635,7 +715,10 @@ class CompositeKey(PrimaryKey):
         :return: tuple of the key parts, ``None`` when any part is not set
         :rtype: Any
         """
-        return self.value_from(data=instance.__dict__)
+        try:
+            return self.value_from(data=instance.__dict__)
+        except ReferenceError:
+            return self.value_with_freed(instance=instance)
 
     def value_from(self, data: Mapping[str, Any]) -> Any:
         """
@@ -644,13 +727,7 @@ class CompositeKey(PrimaryKey):
         :return: tuple of the key parts, ``None`` when any part is not set
         :rtype: Any
         """
-        if self.layout().simple:
-            parts = tuple(
-                self.part_value(field=field, value=data.get(field))
-                for field in self.fields
-            )
-        else:
-            parts = self.column_parts(data=data)
+        parts = tuple([read(data) for read in self.layout().value_readers])
         return None if None in parts else parts
 
     def flat_parts(self, value: Any) -> tuple[Any, ...]:

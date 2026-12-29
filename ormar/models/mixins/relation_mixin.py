@@ -26,6 +26,7 @@ class RelationMixin:
         _related_fields: Optional[list]
         _related_field_map: Optional[dict[str, ForeignKeyField]]
         _referenced_fields: Optional[frozenset[str]]
+        _key_child_names: Optional[tuple[str, ...]]
         get_name: Callable
 
     @classmethod
@@ -111,6 +112,34 @@ class RelationMixin:
             referenced = frozenset(names)
             cls._referenced_fields = referenced
         return referenced
+
+    @classmethod
+    def extract_key_child_names(cls) -> tuple[str, ...]:
+        """
+        Returns the reverse relations whose models hold the foreign key back to
+        this model in their primary key, so their key changes with the key of
+        this model (see ``RelationsManager.refresh_children_keys``). Cached in
+        cls._key_child_names and reset together with cls._related_fields.
+
+        Example::
+
+            # Ledger key: (user -> User, year), the key of Session is its id
+            User.extract_key_child_names()  # User has "ledgers" and "sessions"
+            # -> ("ledgers",)
+
+        :return: names of the reverse relations
+        :rtype: tuple[str, ...]
+        """
+        names = cls._key_child_names
+        if names is None:
+            names = tuple(
+                field.name
+                for field in cls.extract_related_fields()
+                if field.kind in (REVERSE_FOREIGN_KEY, REVERSE_ONE_TO_ONE)
+                and field.get_related_name() in field.to.ormar_config.pk.relation_parts
+            )
+            cls._key_child_names = names
+        return names
 
     @classmethod
     def extract_through_names(cls) -> set[str]:

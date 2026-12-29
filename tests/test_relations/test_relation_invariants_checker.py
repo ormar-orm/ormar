@@ -169,6 +169,21 @@ def test_unsynced_list_slot_is_reported() -> None:
     )
 
 
+def test_stale_parent_key_is_reported() -> None:
+    album = Album(id=1, tracks=[Track(id=1)])
+    foreign_key = Track.ormar_config.model_fields["album"]
+    album._orm.key_cell(field=foreign_key).value = 9
+    assert check_relations(models=[album]) == RelationReport(
+        stale_parent_keys={Slot(owner=ALBUM, field_name="album"): (9, 1)}
+    )
+
+
+def test_stale_hash_is_reported() -> None:
+    album = Album(id=1)
+    object.__setattr__(album, "__cached_hash__", hash((2, Album)))
+    assert check_relations(models=[album]) == RelationReport(stale_hashes={ALBUM})
+
+
 def track_held_both_ways() -> tuple[Album, Track]:
     """
     :return: an album and a track holding each other strongly: the list holds

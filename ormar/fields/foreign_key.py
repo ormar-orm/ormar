@@ -1825,8 +1825,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
     def parent_key_reader(self) -> Callable[[Any], Any]:
         """
         Build the reader of ``parent_key``: a plain field referenced alone is
-        read from the parent's ``__dict__``, other keys through the link seen
-        from the parent.
+        read from the parent's ``__dict__``, a primary key of several columns or
+        holding a foreign key as ``pk`` reads it, other keys through the link
+        seen from the parent.
 
         :return: callable reading the key of a parent
         :rtype: Callable[[Any], Any]
@@ -1852,7 +1853,17 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
                 return None
             return key
 
-        return read_link
+        primary_key = self.to.ormar_config.pk
+        if from_parent.source_columns() != primary_key.column_aliases():
+            return read_link
+
+        def read_primary_key(parent: Any) -> Any:
+            key = primary_key.value(instance=parent)
+            # a key field not set may share its column with a foreign key
+            # outside the key, which holds the value
+            return read_link(parent) if key is None else key
+
+        return read_primary_key
 
     def flat_fields(self) -> tuple[str, ...]:
         """
@@ -2012,6 +2023,32 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :rtype: bool
         """
         return self.to.__class__ == ForwardRef
+
+    @cached_property
+    def links_primary_key(self) -> bool:
+        """
+        Tells if the foreign key of the relation is part of the primary key of
+        the model storing it, seen from both sides. Computed once per field, as
+        every registered relation reads it.
+
+        Example::
+
+            # Ledger key: (user -> User, year), Ledger.editor is a plain foreign key
+            Ledger.ormar_config.model_fields["user"].links_primary_key
+            # -> True
+
+            User.ormar_config.model_fields["ledgers"].links_primary_key
+            # -> True
+
+            Ledger.ormar_config.model_fields["editor"].links_primary_key
+            # -> False
+
+        :return: whether setting the relation can change a primary key
+        :rtype: bool
+        """
+        if not self.virtual:
+            return self.primary_key
+        return self.get_related_name() in self.to.ormar_config.pk.relation_parts
 
     @cached_property
     def _constructor_dispatch(self) -> dict[str, Any]:
