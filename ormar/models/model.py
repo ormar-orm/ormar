@@ -984,7 +984,7 @@ class Model(ModelRow):
             )
         kept_own_fields = skipped_fields - related_names
         # changes of the kept fields are not written yet, update() still has to
-        kept_changes = kept_own_fields and kept_own_fields & self._changed_fields()
+        kept_changes = kept_own_fields & self._changed_fields()
         was_saved = self.saved
         self.update_from_dict(instance.model_dump(exclude=skipped_fields))
         self._take_related_models(loaded=instance)
