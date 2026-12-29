@@ -1197,8 +1197,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         """
         models = []
         plain_name = self.plain_field_name()
+        restores_dumps = self.to.dumps_raw_values()
         # models read by one query mostly share one state
-        previous_state, refused = None, frozenset[str]()
+        previous_state, refused, is_key_only = None, frozenset[str](), False
         for index, dump in enumerate(value):
             state = value.state(index=index)
             left_out = (
@@ -1209,23 +1210,27 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             if state is not previous_state:
                 previous_state = state
                 refused = self.to._refused_unloaded(state=state)
+                is_key_only = isinstance(state, tuple) and state[0] is None
+            model = None
             # the dump of a full model has all its fields, checked first as cheap
-            if plain_name not in dump and self.is_pickled_key_only(
-                dump=dump, state=state, left_out=left_out
+            if is_key_only or (
+                plain_name not in dump
+                and self.is_pickled_key_only(dump=dump, state=state, left_out=left_out)
             ):
-                key = vars(self.typed_key_only(value=dump))
-                model = self.model_of_dict(
-                    value={**dump, **key}, parent=child, key_only=True
-                )
-                model._restore_pickled(state=state, left_out=left_out)
-            else:
-                if self.required_back_reference is not None:
-                    dump = self.with_required_back_reference(value=dump, parent=child)
-                model = self.to._construct_from_pickled(
-                    values=dump,
+                model = self.to._construct_key_only_from_pickled(
+                    values=self.with_left_out_key(dump=dump, left_out=left_out),
                     state=state,
                     left_out=left_out,
-                    refused=refused,
+                )
+            elif self.required_back_reference is not None:
+                dump = self.with_required_back_reference(value=dump, parent=child)
+            if model is None and restores_dumps and not refused:
+                model = self.to._construct_from_raw_dump(
+                    values=dump, state=state, left_out=left_out
+                )
+            if model is None:
+                model = self.to._construct_validated_from_pickled(
+                    values=dump, state=state, left_out=left_out, refused=refused
                 )
             if to_register:
                 self.register_relation(model=model, child=child)
@@ -1237,9 +1242,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
     ) -> bool:
         """
         Tells if a pickled related model whose dump lacks ``plain_field_name()``
-        was key-only. For a model with no field besides its key the dumps of
-        both look the same and the load state tells them apart. A foreign key of
-        the primary key that the dump of a key-only model left out is added.
+        was key-only and its load state does not say so. For a model with no
+        field besides its key the dumps of both look the same, then only a full
+        model has a state (ormar 0.32 pickled no difference).
 
         Example::
 
@@ -1268,11 +1273,41 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         is_full_state = isinstance(state, tuple) and state[0] is not None
         if is_full_state and self.plain_field_name() is None:
             return False
-        for name in self.target_field_set() & (left_out or {}).keys():
-            key = cast(dict, left_out)[name].value
-            if key is not UNREAD_KEY:
-                dump[name] = key
-        return self.is_key_only_dict(value=dump)
+        return self.is_key_only_dict(
+            value=self.with_left_out_key(dump=dump, left_out=left_out)
+        )
+
+    def with_left_out_key(
+        self, dump: dict, left_out: Optional[dict[str, ParentKey]]
+    ) -> dict:
+        """
+        Adds the foreign keys of the primary key that the dump of a key-only
+        model left out. The passed dump is not modified.
+
+        Example::
+
+            # the key of Vote is (author -> Author, number)
+            field.with_left_out_key(
+                dump={"number": 1},
+                left_out={"author": ParentKey(field=author, value=2)},
+            )
+            # -> {"number": 1, "author": 2}
+
+        :param dump: dump of the related model
+        :type dump: dict
+        :param left_out: foreign keys its dump left out
+        :type left_out: Optional[dict[str, ParentKey]]
+        :return: the dump, or its copy with the keys
+        :rtype: dict
+        """
+        if not left_out:
+            return dump
+        keys = {
+            name: left_out[name].value
+            for name in self.target_field_set() & left_out.keys()
+            if left_out[name].value is not UNREAD_KEY
+        }
+        return {**dump, **keys}
 
     def check_key_dict(self, value: dict) -> None:
         """

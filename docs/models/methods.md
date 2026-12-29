@@ -760,7 +760,8 @@ If a list holds the same row twice (e.g. appended twice), unpickling keeps the f
 
 Related models are restored with the values they were pickled with, like the model itself.
 Their validators do not run again, `model_post_init()` does.
-A related model is still built and validated when its dump may differ from its values: it has a custom `__init__()`, `model_dump()`, field serializer, computed field or `extra="allow"`, or a field of a custom pydantic type or shown as a base64 string.
+A related model is still built and validated when its dump may differ from its values.
+That is a model with a custom `__init__()`, `model_dump()`, field serializer, computed field or `extra="allow"`, or with a field that is not an ormar field, is shown as a base64 string or has its own pydantic type (`overwrite_pydantic_type`).
 Its validators get the loaded columns only.
 
 ## upsert()

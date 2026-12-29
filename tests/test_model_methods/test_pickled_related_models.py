@@ -4,16 +4,20 @@ validating them again, with the columns the query did not read still unloaded,
 and with the required foreign keys ``model_dump()`` left out to break cycles.
 """
 
+import dataclasses
 import enum
 import pickle
 import uuid
-from typing import Any, Awaitable, Callable, Literal, Optional
+from typing import Annotated, Any, Awaitable, Callable, Literal, Optional
 
 import pytest
 from pydantic import (
     BaseModel,
+    Json,
+    PlainSerializer,
     PrivateAttr,
     ValidationError,
+    computed_field,
     field_serializer,
     field_validator,
 )
@@ -21,7 +25,7 @@ from pydantic import (
 import ormar
 from ormar.exceptions import ModelError, ModelPersistenceError
 from ormar.models.newbasemodel import NO_FIELDS
-from ormar.relations.relation import UNREAD_KEY
+from ormar.relations.relation import UNREAD_KEY, ParentKey
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -197,6 +201,79 @@ class WithLiteral(ormar.Model):
     )
     rank: int = ormar.Integer(default=3, nullable=False)
     book: Optional[Book] = ormar.ForeignKey(Book, related_name="literals")
+
+
+class Address(BaseModel):
+    city: str = "Lodz"
+
+
+@dataclasses.dataclass
+class Point:
+    x: int = 1
+
+
+class Shape(ormar.Model):
+    ormar_config = base_ormar_config.copy(abstract=True)
+
+    id: int = ormar.Integer(primary_key=True)
+    address: Address = Address(city="Gdansk")
+
+
+class PydanticModelField(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="relpickle_model_fields")
+
+    id: int = ormar.Integer(primary_key=True)
+    book: Optional[Book] = ormar.ForeignKey(Book, related_name="model_fields_list")
+    value: Address = Address()
+
+
+class PydanticListField(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="relpickle_list_fields")
+
+    id: int = ormar.Integer(primary_key=True)
+    book: Optional[Book] = ormar.ForeignKey(Book, related_name="list_fields")
+    value: list[Address] = [Address()]
+
+
+class DataclassField(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="relpickle_dataclass_fields")
+
+    id: int = ormar.Integer(primary_key=True)
+    book: Optional[Book] = ormar.ForeignKey(Book, related_name="dataclass_fields")
+    value: Point = Point()
+
+
+class InheritedField(Shape):
+    ormar_config = base_ormar_config.copy(tablename="relpickle_inherited_fields")
+
+    book: Optional[Book] = ormar.ForeignKey(Book, related_name="inherited_fields")
+
+
+class SerializedField(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="relpickle_serialized_fields")
+
+    id: int = ormar.Integer(primary_key=True)
+    book: Optional[Book] = ormar.ForeignKey(Book, related_name="serialized_fields")
+    value: Annotated[int, PlainSerializer(str)] = 5
+
+
+class ModelInJson(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="relpickle_models_in_json")
+
+    id: int = ormar.Integer(primary_key=True)
+    book: Optional[Book] = ormar.ForeignKey(Book, related_name="models_in_json")
+    value: Any = ormar.JSON(overwrite_pydantic_type=Json[Address])
+
+
+class Computed(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="relpickle_computed")
+
+    id: int = ormar.Integer(primary_key=True)
+    book: Optional[Book] = ormar.ForeignKey(Book, related_name="computed")
+
+    @computed_field
+    def double(self) -> int:
+        return self.id * 2
 
 
 class Country(ormar.Model):
@@ -505,6 +582,34 @@ async def test_bytes_shown_as_base64_are_kept() -> None:
         assert restored.status == "done"
 
 
+@pytest.mark.parametrize("persisted", [False, True])
+@pytest.mark.parametrize(
+    "model, name, value",
+    [
+        (PydanticModelField, "value", Address(city="Radom")),
+        (PydanticListField, "value", [Address(city="Radom"), Address()]),
+        (DataclassField, "value", Point(x=3)),
+        (InheritedField, "address", Address(city="Radom")),
+        (SerializedField, "value", 7),
+        (ModelInJson, "value", Address(city="Radom")),
+        (Computed, "double", 2),
+    ],
+)
+def test_values_dumped_in_another_form_are_restored(
+    model: type[ormar.Model], name: str, value: Any, persisted: bool
+) -> None:
+    given = {} if model is Computed else {name: value}
+    if model is ModelInJson:
+        given = {name: value.model_dump()}
+    child = model(id=1, book=Book(id=1), **given)
+    child.set_persisted(persisted)
+    related_name = model.ormar_config.model_fields["book"].related_name
+    (restored,) = getattr(pickled(child.book), related_name)
+    assert getattr(restored, name) == getattr(child, name) == value
+    assert type(getattr(restored, name)) is type(value)
+    assert restored.persisted is persisted
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value", ["text", ["a", {"b": None}], None])
 async def test_json_of_a_related_model_is_kept(value: Any) -> None:
@@ -548,17 +653,88 @@ async def test_left_out_required_to_field_key(excluded: list[str]) -> None:
         assert (await Sale.objects.get(id=1)).country.iso == "PL"
 
 
-@pytest.mark.parametrize("unsaved_author", [False, True])
-def test_cycle_built_in_code(unsaved_author: bool) -> None:
-    author = Author(id=None if unsaved_author else 1, name="Ann")
+@pytest.mark.parametrize("author_id", [1, None])
+def test_cycle_built_in_code(author_id: Optional[int]) -> None:
+    author = Author(id=author_id, name="Ann")
     book = Book(id=1, author=author)
     author.books[0].memos = [Memo(id=1, text="m", author=author, book=book)]
-    if unsaved_author:
-        # there is no key to keep, so the model is refused as when it is built
-        with pytest.raises(ValidationError, match="author"):
-            pickled(author)
-    else:
-        assert pickled(author).books[0].memos[0].author.pk == 1
+    memo = pickled(author).books[0].memos[0]
+    # an author not saved yet has no key to keep
+    assert (memo.author.pk if memo.author else None) == author_id
+
+
+def test_unsaved_related_models_are_not_validated_again() -> None:
+    saved = Checked(id=1, name="a", rank=1)
+    saved.set_persisted(True)
+    books = [
+        Book(id=1, checked=saved),
+        Book(id=2, checked=Checked(id=2, name="b", rank=1)),
+    ]
+    VALIDATED.clear()
+    author = pickled(Author(id=1, name="Ann", books=books))
+    assert [book.checked.name for book in author.books] == ["a", "b"]
+    assert [book.checked.persisted for book in author.books] == [True, False]
+    assert VALIDATED == []
+
+
+@pytest.mark.asyncio
+async def test_unsaved_model_without_other_fields_is_saved_after_unpickling() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        book = await Book.objects.get(id=1)
+        book.notes = [Note(id=5, author=1)]
+        restored = pickled(book)
+        assert not restored.notes[0].__pk_only__
+        await restored.save_related()
+        note = await Note.objects.get(id=5)
+        await note.delete()
+        assert note.author.pk == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persisted", [False, True])
+async def test_key_only_model_with_a_field_set_stays_key_only(persisted: bool) -> None:
+    async with base_ormar_config.database:
+        await seed()
+        book = await Book.objects.get(id=1)
+        assert book.author is not None
+        book.author.set_persisted(persisted)
+        book.author.name = "Zoe"
+        restored = pickled(pickled(book))
+        author = restored.author
+        assert author.__pk_only__ and author.persisted is persisted
+        assert (author.pk, author.name, author.rank) == (1, "Zoe", None)
+        assert author.__setattr_fields__ == {"name"}
+        await restored.save_related(save_all=True)
+        stored = await Author.objects.get(id=1)
+        assert (stored.name, stored.rank, stored.color) == (
+            "Ann",
+            7,
+            PickledColor.blue,
+        )
+
+
+def test_key_only_model_with_a_pydantic_field_set_stays_key_only() -> None:
+    book = Book(id=1, model_fields_list=[1], computed=[4])
+    book.model_fields_list[0].value = Address(city="Radom")
+    restored = pickled(book)
+    field_model, computed = restored.model_fields_list[0], restored.computed[0]
+    assert field_model.__pk_only__ and computed.__pk_only__
+    assert field_model.value == Address(city="Radom")
+    assert (computed.pk, computed.double) == (4, 8)
+
+
+def test_key_only_model_with_json_and_a_relation_set_stays_key_only() -> None:
+    author = Author(id=1, name="Ann", books=[2])
+    author.books[0].data = {"a": [1]}
+    checked = Checked(id=3, name="c", rank=1)
+    checked.set_persisted(True)
+    author.books[0].checked = checked
+    restored = pickled(pickled(author))
+    book = restored.books[0]
+    assert (book.pk, book.__pk_only__, book.data) == (2, True, {"a": [1]})
+    assert (book.checked.name, book.checked.persisted) == ("c", True)
+    assert book.author.name == "Ann"
 
 
 @pytest.mark.asyncio
@@ -612,13 +788,10 @@ def test_state_pickled_by_ormar_0_32_loads(ambiguous: bool) -> None:
 
 def test_unread_key_of_a_key_only_model_is_not_a_key() -> None:
     field = Book.ormar_config.model_fields["votes"]
-    key = Vote.ormar_config.model_fields["author"]
+    author = Vote.ormar_config.model_fields["author"]
+    unread = ParentKey(field=author, value=UNREAD_KEY)  # type: ignore[arg-type]
     dump = {"number": 1}
-    unread = type("Key", (), {"field": key, "value": UNREAD_KEY})()
-    assert not field.is_pickled_key_only(
-        dump=dump, state=None, left_out={"author": unread}
-    )
-    assert dump == {"number": 1}
+    assert field.with_left_out_key(dump=dump, left_out={"author": unread}) == dump
 
 
 class WithSerializer(ormar.Model):
@@ -668,6 +841,9 @@ class WithDump(ormar.Model):
         (WithExtra, False),
         (WithType, False),
         (WithDump, False),
+        (Computed, False),
+        (PydanticModelField, False),
+        (InheritedField, False),
     ],
 )
 def test_dumps_raw_values(model: type[ormar.Model], expected: bool) -> None:

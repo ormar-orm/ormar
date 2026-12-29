@@ -69,7 +69,10 @@ from ormar.models.metaclass import ModelMetaclass
 from ormar.models.modelproxy import ModelTableProxy
 from ormar.models.utils import Extra
 from ormar.queryset.field_accessor import FieldAccessor
-from ormar.relations.pickled_relation import PickledRelation
+from ormar.relations.pickled_relation import (
+    add_pickled_states,
+    as_pickled_relation,
+)
 from ormar.relations.relation import (
     DROPPED_PARENT,
     UNREAD_KEY,
@@ -140,6 +143,29 @@ NestedLoadStates = builtins.dict[
     Union[str, tuple[str, str]],
     Union[PickledLoadState, list[Optional[PickledLoadState]], Hashable, list[Hashable]],
 ]
+
+
+def full_state(state: Optional[PickledLoadState]) -> tuple[Any, ...]:
+    """
+    Spells out the short load states of a full model, so they differ from those
+    of a key-only model, which are None or start with None.
+
+    Example::
+
+        full_state(state=True)
+        # -> (frozenset(), None)
+
+        full_state(state=None)
+        # -> (frozenset(), None, False, None)
+
+    :param state: load state of a full model
+    :type state: Optional[PickledLoadState]
+    :return: the same state as a tuple
+    :rtype: tuple[Any, ...]
+    """
+    if state is None:
+        return (NO_FIELDS, None, False, None)
+    return (NO_FIELDS, None) if state is True else state
 
 
 class DumpOptions(TypedDict):
@@ -424,8 +450,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         itself: they were validated when the pickled models were built.
 
         The model must have none of: a custom ``__init__`` or ``model_dump()``,
-        serializers of its own fields, extra fields, fields of a custom pydantic
-        type or shown as base64 strings. Computed once per class.
+        serializers of its own fields, computed or extra fields, fields that are
+        not ormar fields, of a custom pydantic type or shown as base64 strings.
+        Computed once per class.
 
         Example::
 
@@ -452,6 +479,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             and cls.model_dump is NewBaseModel.model_dump
             and cls.model_config.get("extra") != "allow"
             and not decorators.model_serializers
+            and not cls.model_computed_fields
+            # fields declared for pydantic only, e.g. a nested pydantic model
+            and cls.model_fields.keys() <= cls.ormar_config.model_fields.keys()
             # ormar adds serializers of the relations itself
             and all(
                 related_names.issuperset(serializer.info.fields)
@@ -824,8 +854,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         unloaded = state.pop("__ormar_unloaded__", NO_FIELDS)
         nested = state.pop("__ormar_nested__", None)
         flatten_paths = state.pop("__ormar_flatten__", None)
-        if nested:
-            self._add_pickled_states(values=relations, nested=nested)
+        self._wrap_related_dumps(values=relations, nested=nested)
         super().__setstate__(state)
         self._initialize_internal_attributes()
         if flatten_paths:
@@ -871,9 +900,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             unloaded = self._unloaded_fields()
         nested = self._nested_load_states(dump=dump) or None
         persisted = self._orm_persisted
-        if self.__pk_only__ and (nested or persisted):
-            # None tells it from a full model that has no field but its key
-            return (None, nested, persisted, self._orm_persisted_key)
+        if self.__pk_only__:
+            holds_more = len(dump) > len(self.ormar_config.pk.fields)
+            if nested or persisted or holds_more:
+                # None tells it from a full model, also when a field was set on it
+                return (None, nested, persisted, self._orm_persisted_key)
+            return None
         if persisted and self._orm_persisted_key is None:
             return (unloaded, nested) if unloaded or nested else True
         if not (unloaded or nested or persisted):
@@ -924,8 +956,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             if field.plain_field_name() is None and not field.is_through:
                 # told apart from key-only models, whose dumps look the same
                 relation_states = [
-                    (NO_FIELDS, None) if state is True else state
-                    for state in relation_states
+                    full_state(state=state) if not model.__pk_only__ else state
+                    for model, state in zip(models, relation_states)
                 ]
             first = relation_states[0]
             if first is not None and relation_states.count(first) == len(models):
@@ -991,41 +1023,35 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             elif keys[0] is not None:
                 states[(field.name, name)] = keys[0]
 
-    @staticmethod
-    def _add_pickled_states(
-        values: builtins.dict[str, Any], nested: NestedLoadStates
+    @classmethod
+    def _wrap_related_dumps(
+        cls, values: builtins.dict[str, Any], nested: Optional[NestedLoadStates]
     ) -> None:
         """
-        Puts the pickled load states and left out foreign keys of the related
-        models next to their dumps, so each model is rebuilt with its own.
+        Turns the dumps of related models into ``PickledRelation``, with their
+        load states (see ``add_pickled_states``), so the relation fields restore
+        the models instead of validating the dumps like dicts given by a user.
 
         Example::
 
-            # an author loaded with "books__reviews", Bob (id 2) wrote the reviews
-            values = {"reviews": [{"id": 5, "text": "r"}]}  # of a book
-            nested = {"reviews": True, ("reviews", "author"): 2}
-            Book._add_pickled_states(values=values, nested=nested)
-            values["reviews"].states, values["reviews"].left_out
-            # -> (True, {"author": 2})
+            values = {"id": 1, "reviews": [{"id": 5, "text": "r"}]}  # of a book
+            Book._wrap_related_dumps(values=values, nested={"reviews": True})
+            values["reviews"], values["reviews"].states
+            # -> (PickledRelation([{"id": 5, "text": "r"}]), True)
 
         :param values: dump of a model, its relations are changed in place
         :type values: dict[str, Any]
         :param nested: load states of the related models by relation name
-        :type nested: NestedLoadStates
+        :type nested: Optional[NestedLoadStates]
         """
-        for relation_name, states in nested.items():
-            name, foreign_key = (
-                relation_name
-                if isinstance(relation_name, tuple)
-                else (relation_name, None)
-            )
-            relation = values[name]
-            if relation.__class__ is not PickledRelation:
-                relation = values[name] = PickledRelation(value=relation)
-            if foreign_key is None:
-                relation.states = states
-            else:
-                relation.left_out[foreign_key] = states
+        for name, value in values.items():
+            value_class = value.__class__
+            if (
+                value_class is dict or value_class is list
+            ) and name in cls.extract_related_field_map():
+                values[name] = as_pickled_relation(value=value)
+        if nested:
+            add_pickled_states(relations=values, nested=nested)
 
     @classmethod
     def _refused_unloaded(cls, state: Optional[PickledLoadState]) -> frozenset[str]:
@@ -1059,7 +1085,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         return NO_FIELDS
 
     @classmethod
-    def _construct_from_pickled(
+    def _construct_validated_from_pickled(
         cls,
         values: builtins.dict[str, Any],
         state: Optional[PickledLoadState],
@@ -1067,14 +1093,13 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         refused: frozenset[str],
     ) -> typing_extensions.Self:
         """
-        Rebuilds a related model of an unpickled model. When its dump holds the
-        field values unchanged (see ``dumps_raw_values``) they are taken as they
-        are, as those of the root model; otherwise the loaded ones are validated.
+        Rebuilds a related model of an unpickled model through ``__init__()``,
+        when its dump can't be taken as it is (see ``dumps_raw_values``).
 
         Example::
 
             state = (frozenset({"rank"}), None)
-            author = Author._construct_from_pickled(
+            author = Author._construct_validated_from_pickled(
                 values={"id": 1, "name": "Ann", "rank": None},
                 state=state,
                 left_out=None,
@@ -1095,15 +1120,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :return: the rebuilt model
         :rtype: Self
         """
-        nested = state[1] if isinstance(state, tuple) else None
-        if nested:
-            cls._add_pickled_states(values=values, nested=nested)
-        if not refused and cls.dumps_raw_values():
-            instance = cls._construct_from_raw_dump(
-                values=values, state=state, left_out=left_out
-            )
-            if instance is not None:
-                return instance
+        nested = state[1] if state.__class__ is tuple else None  # type: ignore
+        cls._wrap_related_dumps(values=values, nested=nested)
         if left_out:
             model_fields = cls.ormar_config.model_fields
             values = {
@@ -1121,8 +1139,64 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             instance = cls._construct_with_excluded(refused, **loaded)
         else:
             instance = cls(**values)
-        instance._restore_pickled(state=state, left_out=left_out)
+        if state is True and not left_out:
+            # the most common state, restored without a call
+            object.__setattr__(instance, "_orm_persisted", True)
+        else:
+            instance._restore_pickled(state=state, left_out=left_out)
         return instance
+
+    @classmethod
+    def _construct_key_only_from_pickled(
+        cls,
+        values: builtins.dict[str, Any],
+        state: Optional[PickledLoadState],
+        left_out: Optional[builtins.dict[str, ParentKey]],
+    ) -> typing_extensions.Self:
+        """
+        Rebuilds a key-only related model of an unpickled model. It stays
+        key-only with the fields set on it since, so ``save_related()`` does not
+        write defaults over the other columns of its row.
+
+        Example::
+
+            author = Author._construct_key_only_from_pickled(
+                values={"id": 1, "name": "Ann"},
+                state=(None, None, False, None),
+                left_out=None,
+            )
+            author.__pk_only__, author.name, author.__setattr_fields__
+            # -> (True, "Ann", {"name"})
+
+        :param values: dump of the model
+        :type values: dict[str, Any]
+        :param state: pickled load state of the model
+        :type state: Optional[PickledLoadState]
+        :param left_out: foreign keys the dump left out to break cycles
+        :type left_out: Optional[dict[str, ParentKey]]
+        :return: the rebuilt key-only model
+        :rtype: Self
+        """
+        if state is None or state is True:
+            # nothing but its key
+            instance = cls._internal_construct(_pk_only=True, **values)
+            instance._restore_pickled(state=state, left_out=left_out)
+            return cast(typing_extensions.Self, instance)
+        cls._wrap_related_dumps(values=values, nested=state[1])
+        held_names = {*cls.ormar_config.pk.fields, *cls.extract_related_field_map()}
+        held = {name: value for name, value in values.items() if name in held_names}
+        instance = cls._internal_construct(_pk_only=True, **held)
+        for name in values.keys() & cls.model_fields.keys() - held_names:
+            if cls.dumps_raw_values():
+                instance.__dict__[name] = values[name]
+                instance.__pydantic_fields_set__.add(name)
+            else:
+                setattr(instance, name, values[name])
+        instance.__setattr_fields__.update(
+            values.keys() & cls.model_fields.keys() - set(cls.ormar_config.pk.fields)
+        )
+        instance._restore_pickled(state=state, left_out=left_out)
+        return cast(typing_extensions.Self, instance)
 
     @classmethod
     def _construct_from_raw_dump(
@@ -1164,7 +1238,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         for name, value in values.items():
             if name in relation_fields:
                 if value is not None:
-                    related[name] = value
+                    related[name] = as_pickled_relation(value=value)
             elif name in data:
                 data[name] = value
                 missing -= 1
@@ -1172,6 +1246,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 return None
         if missing:
             return None
+        if isinstance(state, tuple) and state[1]:
+            add_pickled_states(relations=related, nested=state[1])
         instance = cls.__new__(cls)
         instance._initialize_internal_attributes()
         for name, value in related.items():

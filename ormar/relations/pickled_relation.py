@@ -84,3 +84,53 @@ class PickledRelation(list):
                 self.parent_keys[(name, value)] = key
             keys[name] = key
         return keys
+
+
+def add_pickled_states(relations: dict[str, Any], nested: dict[Any, Any]) -> None:
+    """
+    Puts the pickled load states and left out foreign keys of related models
+    next to their dumps.
+
+    Example::
+
+        # a book loaded with its reviews, all written by the author 2
+        relations = {"reviews": PickledRelation(value=[{"id": 5, "text": "r"}])}
+        nested = {"reviews": True, ("reviews", "author"): 2}
+        add_pickled_states(relations=relations, nested=nested)
+        relations["reviews"].states, relations["reviews"].left_out
+        # -> (True, {"author": 2})
+
+    :param relations: relations of a model by name
+    :type relations: dict[str, Any]
+    :param nested: load states of the related models by relation name, and keys
+        by relation and foreign key name (see ``NestedLoadStates``)
+    :type nested: dict[Any, Any]
+    """
+    for relation_name, states in nested.items():
+        if isinstance(relation_name, tuple):
+            name, foreign_key = relation_name
+            relations[name].left_out[foreign_key] = states
+        else:
+            relations[relation_name].states = states
+
+
+def as_pickled_relation(value: Any) -> Any:
+    """
+    Wraps the dump of a relation in a ``PickledRelation``.
+
+    Example::
+
+        as_pickled_relation(value=[{"id": 1}])
+        # -> PickledRelation([{"id": 1}])
+
+        as_pickled_relation(value=[])
+        # -> []
+
+    :param value: value of a relation in a pickled dump
+    :type value: Any
+    :return: the wrapped dumps; a value without a dump, e.g. None, an empty list
+        or keys of an overridden ``model_dump()``, is returned as it is
+    :rtype: Any
+    """
+    first = value[0] if value.__class__ is list and value else value
+    return PickledRelation(value=value) if first.__class__ is dict else value
