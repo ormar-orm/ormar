@@ -1,8 +1,10 @@
+import itertools
 import logging
 import re
 from typing import TYPE_CHECKING, Any, ForwardRef, Optional, Union, cast
 
 import sqlalchemy
+from sqlalchemy.sql.schema import DEFAULT_NAMING_CONVENTION
 
 import ormar  # noqa: I100, I202
 from ormar.databases.dialects import rules_for
@@ -741,9 +743,68 @@ def validate_partial_indexes(config: "OrmarConfig") -> None:
             )
 
 
+def taken_index_names(config: "OrmarConfig") -> set[str]:
+    """
+    Return the names a generated index name can clash with: those of the
+    constraints of the model and of the indexes sqlalchemy names itself for
+    fields with ``index=True``. Used by ``set_constraint_names``.
+
+    Example::
+
+        # table codes, constraints=[IndexColumns("title", name="ix_title")],
+        # code: str = ormar.String(max_length=50, index=True)
+        taken_index_names(config=Code.ormar_config)
+        # -> {"ix_title", "ix_codes_code"}
+
+    :param config: OrmarConfig of the Model without sqlalchemy table constructed
+    :type config: Model class OrmarConfig
+    :return: names in use
+    :rtype: set[str]
+    """
+    taken = {str(constraint.name) for constraint in config.constraints}
+    # with a schema or an own naming convention sqlalchemy names them differently
+    has_schema = bool(config.schema or config.metadata.schema)
+    if (
+        not has_schema
+        and config.metadata.naming_convention == DEFAULT_NAMING_CONVENTION
+    ):
+        taken.update(
+            f"ix_{config.tablename}_{column.name}"
+            for column in config.columns
+            if column.index
+        )
+    return taken
+
+
+def free_index_name(*, name: str, taken: set[str]) -> str:
+    """
+    Return the generated name of an index, with a number added when it is in
+    use. Used by ``set_constraint_names`` for a full and a partial index on the
+    same columns.
+
+    Example::
+
+        free_index_name(name="ix_codes_code", taken=set())
+        # -> "ix_codes_code"
+
+        free_index_name(name="ix_codes_code", taken={"ix_codes_code"})
+        # -> "ix_codes_code_2"
+
+    :param name: generated name
+    :type name: str
+    :param taken: names in use
+    :type taken: set[str]
+    :return: name not in use
+    :rtype: str
+    """
+    numbered = (f"{name}_{number}" for number in itertools.count(start=2))
+    return next(free for free in itertools.chain([name], numbered) if free not in taken)
+
+
 def set_constraint_names(config: "OrmarConfig") -> None:
     """
     Populates the names on IndexColumns and UniqueColumns and CheckColumns constraints.
+    A second index on the same columns gets a number, e.g. ``ix_codes_code_2``.
 
     :param config: OrmarConfig of the Model without sqlalchemy table constructed
     :type config: Model class OrmarConfig
@@ -762,7 +823,11 @@ def set_constraint_names(config: "OrmarConfig") -> None:
                 index_name_fragment(expression) for expression in constraint.expressions
             )
             constraint.name = sqlalchemy.quoted_name(
-                f"ix_{config.tablename}_{'_'.join(fragments)}", quote=None
+                free_index_name(
+                    name=f"ix_{config.tablename}_{'_'.join(fragments)}",
+                    taken=taken_index_names(config=config),
+                ),
+                quote=None,
             )
         elif isinstance(constraint, sqlalchemy.CheckConstraint) and not constraint.name:
             sql_condition: str = str(constraint.sqltext).replace(" ", "_")

@@ -553,6 +553,7 @@ Two unused codes cannot share a hash, while used codes may repeat it.
 
 In raw SQL a `:` followed by a word is read as a bind parameter, which has no value here and becomes `NULL`.
 Write it as `\:`, or pass a SQLAlchemy expression instead. The PostgreSQL cast `::` needs no escape.
+In an expression give the column its type when the value is an enum or a `UUID`, so the value is written as the column stores it.
 
 ```python
 ormar.IndexColumns("code_hash", where=r"kind = '\:live'")
@@ -577,7 +578,7 @@ The condition for one dialect only can still be set with `postgresql_where` or `
     Alembic autogenerate writes the condition when it creates the index.
     It does not notice a condition added to or changed on an existing index.
     Give the index an explicit `name` and rename it when you change the condition, or drop and create it in the migration by hand.
-    The generated name does not include the condition, so a full and a partial index on the same columns also need an explicit `name`.
+    The generated name does not include the condition: a second index on the same columns gets a number, e.g. `ix_pairing_codes_code_hash_2`.
 
 !!!note
     A model inheriting from another model, abstract or not, gets its indexes with their `unique`, `where` and dialect arguments.

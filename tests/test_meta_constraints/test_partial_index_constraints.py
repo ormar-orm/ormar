@@ -264,6 +264,75 @@ def test_explicit_index_name_is_not_inherited(
     ] == expected
 
 
+@pytest.mark.parametrize("name", [None, "ix_live"], ids=["generated", "explicit"])
+def test_second_index_on_the_same_columns_gets_a_number(name: Optional[str]) -> None:
+    config = make_config()
+
+    class Parent(ormar.Model):
+        ormar_config = config.copy(
+            abstract=True,
+            constraints=[
+                ormar.IndexColumns("code_hash"),
+                ormar.IndexColumns("code_hash", where="id > 1", name=name),
+                ormar.IndexColumns("code_hash", where="id > 2"),
+            ],
+        )
+
+        id: int = ormar.Integer(primary_key=True)
+        code_hash: str = ormar.String(max_length=50)
+
+    class First(Parent):
+        ormar_config = config.copy(tablename="first")
+
+    class Second(First):
+        ormar_config = config.copy(tablename="second")
+
+    for model in (First, Second):
+        table = model.ormar_config.table
+        assert sorted(str(index.name) for index in table.indexes) == [
+            f"ix_{table.name}_code_hash",
+            f"ix_{table.name}_code_hash_2",
+            f"ix_{table.name}_code_hash_3",
+        ]
+
+
+@pytest.mark.parametrize(
+    "convention, schema, expected",
+    [
+        (None, None, ["ix_first_code_hash", "ix_first_code_hash_2"]),
+        (None, "shop", ["ix_first_code_hash", "ix_shop_first_code_hash"]),
+        (
+            {"ix": "own_%(column_0_name)s"},
+            None,
+            ["ix_first_code_hash", "own_code_hash"],
+        ),
+    ],
+    ids=["default", "schema", "naming-convention"],
+)
+def test_inherited_index_beside_an_indexed_field_has_its_own_name(
+    convention: Any, schema: Optional[str], expected: list[str]
+) -> None:
+    config = make_config()
+    config.metadata = sqlalchemy.MetaData(naming_convention=convention)
+
+    class Parent(ormar.Model):
+        ormar_config = config.copy(
+            abstract=True,
+            constraints=[
+                ormar.IndexColumns("code_hash", where="id > 1", name="ix_live")
+            ],
+        )
+
+        id: int = ormar.Integer(primary_key=True)
+        code_hash: str = ormar.String(max_length=50, index=True)
+
+    class First(Parent):
+        ormar_config = config.copy(tablename="first", schema=schema)
+
+    names = [str(index.name) for index in First.ormar_config.table.indexes]
+    assert sorted(names) == expected
+
+
 @inherited_from
 def test_inherited_index_keeps_info_and_raw_sql(abstract: bool) -> None:
     models = make_inheriting_models(
