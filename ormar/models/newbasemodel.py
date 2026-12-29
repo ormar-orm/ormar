@@ -1128,8 +1128,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
     @classmethod
     def _holds_refused_values(cls, values: builtins.dict[str, Any]) -> bool:
         """
-        Tells if ``__init__()`` would refuse or change a value of a pickled dump
-        that a query takes as it is: a ``NULL`` in a not nullable field.
+        Tells if ``__init__()`` would refuse a value of a pickled dump that a
+        query takes as it is: a ``NULL`` in a not nullable field.
 
         Example::
 
