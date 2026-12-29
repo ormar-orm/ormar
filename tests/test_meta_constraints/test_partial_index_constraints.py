@@ -11,7 +11,7 @@ from typing import Any, Optional, cast
 import pytest
 import sqlalchemy
 from sqlalchemy.dialects import mysql, postgresql, sqlite
-from sqlalchemy.schema import CreateIndex
+from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlalchemy.sql import ClauseElement
 
 import ormar
@@ -434,6 +434,66 @@ def test_inherited_expression_index_checks_its_columns() -> None:
             ormar_config = config.copy(tablename="child")
 
             title: str = ormar.String(max_length=50, name="renamed")
+
+
+@pytest.mark.parametrize(
+    "constraint, expected",
+    [
+        (lambda: ormar.UniqueColumns("note"), "uc_link_note UNIQUE (note)"),
+        (
+            lambda: ormar.UniqueColumns("note", name="uq_mine"),
+            "uq_mine UNIQUE (note)",
+        ),
+        (
+            lambda: ormar.UniqueColumns("note", deferrable=True, initially="DEFERRED"),
+            "uc_link_note UNIQUE (note) DEFERRABLE INITIALLY DEFERRED",
+        ),
+        (
+            lambda: ormar.UniqueColumns("note", postgresql_nulls_not_distinct=True),
+            "uc_link_note UNIQUE NULLS NOT DISTINCT (note)",
+        ),
+        (
+            lambda: ormar.CheckColumns("position > 0", name="ck_mine"),
+            "ck_mine CHECK (position > 0)",
+        ),
+        (
+            lambda: postgresql.ExcludeConstraint(
+                (sqlalchemy.column("position"), "="), name="ex_mine", using="btree"
+            ),
+            "ex_mine EXCLUDE USING btree (position WITH =)",
+        ),
+    ],
+    ids=["unique", "named", "deferrable", "nulls-not-distinct", "check", "exclude"],
+)
+def test_inherited_link_table_keeps_other_constraints_as_they_are(
+    constraint: Any, expected: str
+) -> None:
+    config = make_config()
+
+    class Tag(ormar.Model):
+        ormar_config = config.copy(tablename="tag")
+
+        id: int = ormar.Integer(primary_key=True)
+
+    class Link(ormar.Model):
+        ormar_config = config.copy(tablename="link", constraints=[constraint()])
+
+        id: int = ormar.Integer(primary_key=True)
+        note: Optional[str] = ormar.String(max_length=50, nullable=True)
+        position: int = ormar.Integer(default=1)
+
+    class Tagged(ormar.Model):
+        ormar_config = config.copy(abstract=True)
+
+        id: int = ormar.Integer(primary_key=True)
+        tags = ormar.ManyToMany(Tag, through=Link, related_name="tagged")
+
+    class Post(Tagged):
+        ormar_config = config.copy(tablename="post")
+
+    table = config.metadata.tables["link_post"]
+    ddl = str(CreateTable(table).compile(dialect=DIALECTS["postgresql"]))
+    assert f"CONSTRAINT {expected}," in ddl
 
 
 CONFLICT_RULES = {

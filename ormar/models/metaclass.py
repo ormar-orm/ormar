@@ -393,7 +393,9 @@ def copy_and_replace_m2m_through_model(  # noqa: CFQ002
         queryset_class=through_class.ormar_config.queryset_class,
         extra=through_class.ormar_config.extra,
         constraints=[
-            get_constraint_copy(constraint=constraint)
+            index_copy(index=constraint)
+            if isinstance(constraint, sqlalchemy.Index)
+            else constraint
             for constraint in through_class.ormar_config.constraints
         ],
         order_by=through_class.ormar_config.orders_by,

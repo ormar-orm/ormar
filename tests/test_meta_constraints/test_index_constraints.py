@@ -49,14 +49,11 @@ class LabelLink(ormar.Model):
         tablename="label_links",
         constraints=[
             ormar.fields.constraints.IndexColumns("note", unique=True),
-            ormar.fields.constraints.UniqueColumns("note", "position"),
-            ormar.fields.constraints.CheckColumns("position > 0"),
         ],
     )
 
     id: int = ormar.Integer(primary_key=True)
     note: str = ormar.String(max_length=100)
-    position: int = ormar.Integer(default=1)
 
 
 class Labelled(ormar.Model):
@@ -72,6 +69,34 @@ class Box(Labelled):
 
 class Jar(Labelled):
     ormar_config = base_ormar_config.copy(tablename="jars")
+
+
+class SortedLink(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        tablename="sorted_links",
+        constraints=[
+            ormar.fields.constraints.UniqueColumns("note", name="uq_sorted_note"),
+            ormar.fields.constraints.CheckColumns(
+                "position > 0 AND position < 100000 AND (note = 'a' OR position > 2)",
+                name="ck_sorted_position",
+            ),
+        ],
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+    note: str = ormar.String(max_length=100)
+    position: int = ormar.Integer(default=1)
+
+
+class SortedLabelled(ormar.Model):
+    ormar_config = base_ormar_config.copy(abstract=True)
+
+    id: int = ormar.Integer(primary_key=True)
+    labels = ormar.ManyToMany(Label, through=SortedLink, related_name="sorted")
+
+
+class Crate(SortedLabelled):
+    ormar_config = base_ormar_config.copy(tablename="crates")
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -119,17 +144,32 @@ async def test_unique_index_inherited_from_concrete_model_is_unique():
                 await StaffBadge.objects.create(code="a")
 
 
+def link_table(model):
+    return model.ormar_config.model_fields["labels"].through.ormar_config.table
+
+
 @pytest.mark.parametrize("model", [Box, Jar])
-def test_inherited_through_model_has_its_own_constraints(model):
-    table = model.ormar_config.model_fields["labels"].through.ormar_config.table
+def test_inherited_through_model_has_its_own_index(model):
+    table = link_table(model=model)
     assert table.name == f"label_links_{model.ormar_config.tablename}"
     assert [(index.name, index.unique) for index in table.indexes] == [
         (f"ix_{table.name}_note", True)
     ]
-    names = {
-        type(constraint).__name__: constraint.name
-        for constraint in table.constraints
-        if constraint.name
-    }
-    assert names["UniqueColumns"] == f"uc_{table.name}_note_position"
-    assert names["CheckColumns"] == f"check_{table.name}_position_>_0"
+
+
+@pytest.mark.asyncio
+async def test_inherited_through_model_keeps_named_constraints_in_the_database():
+    def reflected(connection):
+        inspector = sqlalchemy.inspect(connection)
+        name = link_table(model=Crate).name
+        return {
+            constraint["name"]
+            for constraint in [
+                *inspector.get_unique_constraints(name),
+                *inspector.get_check_constraints(name),
+            ]
+        }
+
+    async with base_ormar_config.engine.connect() as connection:
+        names = await connection.run_sync(reflected)
+    assert names == {"uq_sorted_note", "ck_sorted_position"}

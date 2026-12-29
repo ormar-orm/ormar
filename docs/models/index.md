@@ -579,6 +579,7 @@ The condition for one dialect only can still be set with `postgresql_where` or `
     It does not notice a condition added to or changed on an existing index.
     Give the index an explicit `name` and rename it when you change the condition, or drop and create it in the migration by hand.
     The generated name does not include the condition: a second index on the same columns gets a number, e.g. `ix_pairing_codes_code_hash_2`.
+    The numbers follow the order in `constraints`, so add a new index after the existing one or give it an explicit `name`; otherwise it takes the name of the existing index and Alembic misses it.
 
 !!!note
     A model inheriting from another model, abstract or not, gets its indexes with their `unique`, `where` and dialect arguments.
