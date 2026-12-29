@@ -91,6 +91,7 @@ all = [
 # Testing
 pytest = ">=8.2,<10.0"
 pytest-cov = ">=7,<8"
+pytest-xdist = ">=3.8,<4"
 codecov = "^2.1.13"
 pytest-asyncio = ">=1.1.0,<2.0"
 fastapi = ">=0.125.0"

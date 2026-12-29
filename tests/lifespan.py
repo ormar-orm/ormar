@@ -11,6 +11,7 @@ from sqlalchemy.schema import CreateSchema, DropSchema, DropTable
 from ormar import OrmarConfig
 from ormar.models.helpers.sqlalchemy import validate_cross_schema_constraints
 from tests.settings import ASYNC_DATABASE_URL
+from tests.worker_database import WORKER
 
 
 class DropTableCascade(DropTable):
@@ -59,6 +60,8 @@ def create_schemas(
     schemas = collect_schemas(config.metadata)
     if connection.dialect.name not in ("postgresql", "mysql"):
         return
+    # a MySQL schema is a database, which all pytest-xdist workers share
+    assert all(schema.endswith(WORKER) for schema in schemas), "use worker_name()"
     for schema in schemas:
         connection.execute(CreateSchema(schema, if_not_exists=True))
 

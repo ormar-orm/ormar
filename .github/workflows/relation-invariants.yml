@@ -63,4 +63,4 @@ jobs:
       env:
         DATABASE_URL: ${{ matrix.database == 'mysql' && 'mysql://username:password@127.0.0.1:3306/testsuite' || matrix.database == 'postgres' && 'postgresql://username:password@localhost:5432/testsuite' || 'sqlite:///testsuite' }}
         ORMAR_INVARIANT_SEEDS: "300"
-      run: PYTHONPATH=. pytest tests/test_relations/test_relation_op_sequences.py
+      run: PYTHONPATH=. pytest -n 4 --dist worksteal tests/test_relations/test_relation_op_sequences.py

@@ -6,6 +6,11 @@ permissions:
     pull-requests: write
     contents: write
 
+# A new push to a PR cancels its previous run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
     autoapprove:
       name: Auto Approve a PR by dependabot

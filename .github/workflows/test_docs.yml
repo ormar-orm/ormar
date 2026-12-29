@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [ master ]
 
+# A new push to a PR cancels its previous run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   tests_docs:
     name: "Python ${{ matrix.python-version }}"
