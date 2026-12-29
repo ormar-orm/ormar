@@ -25,7 +25,7 @@ from ormar.queryset.write_statements import (
     UpdateWrite,
     row_template,
 )
-from ormar.relations.aliases import build_prefixed_columns, prefixed_table
+from ormar.relations.aliases import prefixed_table
 
 T = TypeVar("T", bound="Model")
 
@@ -74,7 +74,6 @@ class Model(ModelRow):
         super().reset_column_caches()
         TEMPLATE_CACHES.clear()
         build_shared_row_plan.cache_clear()
-        build_prefixed_columns.cache_clear()
         prefixed_table.cache_clear()
 
     async def _execute_query(

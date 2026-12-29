@@ -641,7 +641,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         taken: dict[str, Any] = {}
         not_null_fields = cls._not_null_row_fields
         for name, value in kwargs.items():
-            # stored before the field became not null
+            # a NULL the column allows and the field does not
             if value is None and name in not_null_fields:
                 taken[name] = value
         for name in taken:
@@ -1860,12 +1860,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             extra_is_ignore = config.extra == Extra.ignore
             cls._extra_is_ignore = extra_is_ignore
 
-        allowed = cls._allowed_kwarg_names
-        if allowed is None:
-            allowed = frozenset(model_fields.keys()) | pydantic_fields
-            cls._allowed_kwarg_names = allowed
-
         if extra_is_ignore:
+            allowed = cls._allowed_kwarg_names
+            if allowed is None:
+                allowed = frozenset(model_fields.keys()) | pydantic_fields
+                cls._allowed_kwarg_names = allowed
             kwargs = {k: v for k, v in kwargs.items() if k in allowed}
 
         json_fields = cls._json_fields
@@ -1888,11 +1887,16 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         # Validate unknown kwargs up front so the dispatch loop doesn't need
         # a per-iteration check. ``extra=ignore`` already filtered above, so
         # in that branch no unknowns can remain.
-        if not extra_is_ignore and not allowed.issuperset(kwargs):
-            unknown = next(name for name in kwargs if name not in allowed)
-            raise ModelError(
-                f"Unknown field '{unknown}' for model {self.get_name(lower=False)}"
-            )
+        if not extra_is_ignore:
+            for k in kwargs:
+                if k not in model_fields and k not in pydantic_fields:
+                    try:
+                        model_fields[k]
+                    except KeyError as e:
+                        raise ModelError(
+                            f"Unknown field '{e.args[0]}' for model "
+                            f"{self.get_name(lower=False)}"
+                        )
 
         if not has_json and not has_bytes and not has_relations:
             # Fast path — plain model with no relations/json/bytes. The
@@ -1944,17 +1948,16 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         :rtype: None
         """
         # object.__setattr__(self, "_orm_id", uuid.uuid4().hex)
-        set_attribute = object.__setattr__
-        set_attribute(self, "_orm_saved", False)
-        set_attribute(self, "_orm_persisted", False)
-        set_attribute(self, "_orm_persisted_key", None)
-        set_attribute(self, "__cached_hash__", None)
-        set_attribute(self, "__setattr_fields__", set())
-        set_attribute(self, "__json_snapshot__", None)
-        set_attribute(self, "__ormar_unloaded__", NO_FIELDS)
-        set_attribute(self, "__pk_only__", False)
-        set_attribute(self, "__ormar_excludable__", None)
-        set_attribute(
+        object.__setattr__(self, "_orm_saved", False)
+        object.__setattr__(self, "_orm_persisted", False)
+        object.__setattr__(self, "_orm_persisted_key", None)
+        object.__setattr__(self, "__cached_hash__", None)
+        object.__setattr__(self, "__setattr_fields__", set())
+        object.__setattr__(self, "__json_snapshot__", None)
+        object.__setattr__(self, "__ormar_unloaded__", NO_FIELDS)
+        object.__setattr__(self, "__pk_only__", False)
+        object.__setattr__(self, "__ormar_excludable__", None)
+        object.__setattr__(
             self,
             "_orm",
             RelationsManager(

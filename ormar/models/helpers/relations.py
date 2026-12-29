@@ -110,13 +110,11 @@ def reset_relation_caches(model: type["Model"]) -> None:
     model._key_child_names = None
     model._through_names = None
     model._relation_field_names = None
-    model._pydantic_field_names = None
     model._allowed_kwarg_names = None
     model._deferred_relation_names = None
     model._trusted_rows = None
     model._renames_columns = None
     model._save_layout = None
-    model.__ormar_fields_validators__ = None
     RelationGraph.changed()
 
 
