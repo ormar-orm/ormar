@@ -136,6 +136,17 @@ async def load_through_own_queryset() -> Book:
     return book
 
 
+async def reload_without_through_columns() -> Book:
+    """
+    :return: the linked book, reloaded with its tags by ``load_all()``
+    :rtype: Book
+    """
+    book = await Book.objects.get(id=1)
+    return await book.load_all(
+        exclude=["tags__booktag__weight", "tags__booktag__rank", "tags__booktag__note"]
+    )
+
+
 OTHER_LOADS: dict[str, Callable[[], Awaitable[ormar.Model]]] = {
     # prefetched tags carry no through model
     "prefetch_related": lambda: (
@@ -149,6 +160,7 @@ OTHER_LOADS: dict[str, Callable[[], Awaitable[ormar.Model]]] = {
         .get(id=1)
     ),
     "own_queryset": load_through_own_queryset,
+    "load_all": reload_without_through_columns,
     "other_side": lambda: (
         Tag.objects.select_related("books")
         .exclude_fields(["booktag__weight", "booktag__rank", "booktag__note"])
@@ -175,6 +187,18 @@ async def test_new_link_gets_defaults_of_unloaded_through_columns(load: str) -> 
         tag = (await LOADS[load]().get(id=1)).tags[0]
         other = await Book.objects.get(id=2)
         other.tags.append(tag)
+        await other.save_related()
+        assert await stored_link(book_id=2) == DEFAULTS
+        assert await stored_link(book_id=1) == STORED
+
+
+@pytest.mark.asyncio
+async def test_new_link_of_a_reloaded_tag_gets_the_defaults() -> None:
+    async with base_ormar_config.database:
+        await seed()
+        book = await reload_without_through_columns()
+        other = await Book.objects.get(id=2)
+        other.tags.append(book.tags[0])
         await other.save_related()
         assert await stored_link(book_id=2) == DEFAULTS
         assert await stored_link(book_id=1) == STORED
