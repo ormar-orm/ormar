@@ -9,6 +9,47 @@ if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel
 
 
+def changes_key_part(
+    field: "ForeignKeyField", key_owner: "Model", related: "Model"
+) -> bool:
+    """
+    Tells if registering ``related`` changes the primary key of the model storing
+    ``field``, a foreign key of that primary key. A model being built holds the
+    value registered next already, and a loaded one often gets another instance
+    of the same row, so mostly the key stays as it is.
+
+    Example::
+
+        # Ledger key: (user -> User, year)
+        field = Ledger.ormar_config.model_fields["user"]
+        ledger = Ledger(user=User(id=1), year=7)
+        changes_key_part(field=field, key_owner=ledger, related=User(id=1))
+        # -> False
+
+        changes_key_part(field=field, key_owner=ledger, related=User(id=2))
+        # -> True
+
+    :param field: foreign key that is part of the primary key of its model
+    :type field: ForeignKeyField
+    :param key_owner: model storing the foreign key
+    :type key_owner: Model
+    :param related: model about to be registered for the foreign key
+    :type related: Model
+    :return: whether the primary key of ``key_owner`` changes
+    :rtype: bool
+    """
+    held = key_owner.__dict__.get(field.name)
+    if held is None or held is related:
+        return held is None
+    relation = key_owner._orm._relations.get(field.name)
+    if relation is None or relation.related_models is None:
+        # the value given at init is registered now
+        return False
+    # the remembered key of a held model that was freed, the current one else
+    held_key = relation.stored_key(field=field)
+    return bool(held_key != field.parent_key(parent=related))
+
+
 class RelationsManager:
     """
     Manages relations on a Model, each Model has it's own instance.
@@ -84,6 +125,11 @@ class RelationsManager:
         tracks=[track])`` or ``select_related("tracks")``, then ``track.album =
         album``) keeps holding it, and ``child`` refers back weakly instead.
 
+        Another value of a foreign key that is part of the primary key of the
+        model storing it changes that primary key: the key of its row is
+        remembered for the next write, and its hash and the key its children keep
+        are refreshed (see ``NewBaseModel._refresh_key``).
+
         :param parent: parent model on which relation should be registered
         :type parent: Model
         :param child: child model to register
@@ -91,15 +137,24 @@ class RelationsManager:
         :param field: field with relation definition
         :type field: ForeignKeyField
         """
-        back_relation = parent._orm._get(field.get_related_name())
+        related_name = field.get_related_name()
+        back_relation = parent._orm._get(related_name)
         owner_relation = child._orm._get(field.name)
         # the model storing the foreign key holds the set value, also when it
         # was loaded without the key (see ``_unloaded_fields``)
-        key_owner = parent if field.virtual else child
+        key_owner, foreign_key = (
+            (parent, related_name) if field.virtual else (child, field.name)
+        )
         if key_owner.__ormar_unloaded__:
-            key_owner._mark_loaded(
-                name=field.get_related_name() if field.virtual else field.name
-            )
+            key_owner._mark_loaded(name=foreign_key)
+        key_field = key_owner.ormar_config.pk.relation_parts.get(foreign_key)
+        changes_key = key_field is not None and changes_key_part(
+            field=key_field,
+            key_owner=key_owner,
+            related=child if field.virtual else parent,
+        )
+        if changes_key:
+            key_owner.remember_persisted_key()
         held = False
         if back_relation is not None and not field.virtual:
             held = back_relation.add(child=child, weak=True)
@@ -107,6 +162,8 @@ class RelationsManager:
             owner_relation.add(child=parent, weak=held)
         if back_relation is not None and field.virtual:
             back_relation.add(child=child, weak=True)
+        if changes_key:
+            key_owner._refresh_key()
 
     def detach(self, name: str) -> None:
         """
@@ -168,7 +225,9 @@ class RelationsManager:
         Passes the new key of the owner (its primary key, or a field a
         ``to_field`` foreign key references) to the children that refer to it
         weakly, listed or not, so they keep the current key once the owner is
-        dropped. Called when a field of the owner changes its key.
+        dropped. Models whose primary key holds the foreign key to the owner get
+        a new key with it, so they refresh their own children the same way.
+        Called when a field of the owner changes its key.
 
         Example::
 
@@ -177,6 +236,14 @@ class RelationsManager:
             album.id = 101  # setting the field calls refresh_children_keys()
             key.value  # -> 101
 
+            # Ledger key: (user -> User, year), Entry.ledger -> Ledger
+            user = User(id=1)
+            ledger = Ledger(user=user, year=7, entries=[Entry(id=1)])
+            user.id = 2
+            entry = ledger.entries[0]
+            del ledger
+            entry.ledger.pk  # -> (2, 7)
+
         :return: None
         :rtype: None
         """
@@ -184,6 +251,11 @@ class RelationsManager:
             owner = self.owner
             for key in self._parent_keys.values():
                 key.refresh(parent=owner)
+        for name in self.owner.extract_key_child_names():
+            relation = self._relations.get(name)
+            if relation is not None:
+                for child in relation.live_models():
+                    child._refresh_key()
 
     def remove(
         self, name: str, child: Union["NewBaseModel", type["NewBaseModel"]]

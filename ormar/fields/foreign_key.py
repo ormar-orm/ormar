@@ -1825,8 +1825,9 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
     def parent_key_reader(self) -> Callable[[Any], Any]:
         """
         Build the reader of ``parent_key``: a plain field referenced alone is
-        read from the parent's ``__dict__``, other keys through the link seen
-        from the parent.
+        read from the parent's ``__dict__``, a primary key of several columns or
+        holding a foreign key as ``pk`` reads it, other keys through the link
+        seen from the parent.
 
         :return: callable reading the key of a parent
         :rtype: Callable[[Any], Any]
@@ -1845,6 +1846,10 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
                 return parent.__dict__.get(target_field)
 
             return read_field
+
+        primary_key = self.to.ormar_config.pk
+        if from_parent.source_columns() == primary_key.column_aliases():
+            return lambda parent: primary_key.value(instance=parent)
 
         def read_link(parent: Any) -> Any:
             key = from_parent.key_of(model=parent)

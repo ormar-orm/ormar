@@ -75,6 +75,7 @@ from ormar.relations.relation import (
     Relation,
 )
 from ormar.relations.relation_manager import RelationsManager
+from ormar.relations.relation_proxy import RelationProxy
 from ormar.relations.utils import is_dead_proxy
 from ormar.warnings import OrmarDeprecatedSince020
 
@@ -628,6 +629,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         object.__setattr__(self, name, value)
         if name in self.ormar_config.model_fields:
             self.__setattr_fields__.add(name)
+        if value is not None and name in self.ormar_config.pk.relation_parts:
+            # ``RelationsManager.add`` refreshed the key with the related model
+            return
 
         # ``__dict__`` is read again, as ``validate_assignment`` replaces it;
         # ``pk`` itself is not in it, its change shows in the hash
@@ -637,6 +641,27 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         key_changed = prev_hash is not None and self._rehash(prev_hash=prev_hash)
         if key_changed or current != previous:
             self._orm.refresh_children_keys()
+
+    def _refresh_key(self) -> None:
+        """
+        Updates what depends on the primary key after a foreign key that is
+        part of it was registered, or after the key of its related model
+        changed: the hash, if it was computed before, and the keys the
+        children keep (see ``RelationsManager.refresh_children_keys``).
+
+        Example::
+
+            # Ledger key: (user -> User, year)
+            ledger = Ledger(user=User(id=1), year=7)
+            other_user = User(id=2)
+            other_user.ledgers = [ledger]  # calls ledger._refresh_key()
+            hash(ledger) == hash(Ledger(user=2, year=7))
+            # -> True
+        """
+        prev_hash = self.__cached_hash__
+        if prev_hash is not None:
+            self._rehash(prev_hash=prev_hash)
+        self._orm.refresh_children_keys()
 
     def _rehash(self, prev_hash: int) -> bool:
         """
@@ -1223,10 +1248,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             # proxy stays un-materialized — there is nothing in an
             # empty proxy to migrate hashes for.
             relation_proxy = relation.related_models
-            if is_dead_proxy(relation_proxy):
+            if relation_proxy is None or is_dead_proxy(relation_proxy):
                 continue
-            if hasattr(relation_proxy, "update_cache"):
-                relation_proxy.update_cache(  # type: ignore
+            # a type check: ``hasattr`` for a missing name is slow on a model
+            if isinstance(relation_proxy, RelationProxy):
+                relation_proxy.update_cache(
                     prev_hash=prev_hash, new_hash=new_hash, item=self
                 )
                 if recurse and relation.is_many_to_many:
@@ -1234,16 +1260,16 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                     # by hand, list this model back, so their lists are
                     # re-keyed too; reverse foreign key children hold a single
                     # model and keep no key
-                    for related in relation.models_listing_owner():
+                    for related in relation.live_models():
                         self._update_cache_of_relations(
                             relations=related._orm._relations.values(),
                             prev_hash=prev_hash,
                             new_hash=new_hash,
                             recurse=False,
                         )
-            elif recurse and hasattr(relation_proxy, "_orm"):
+            elif recurse:
                 self._update_cache_of_relations(
-                    relations=relation_proxy._orm._relations.values(),  # type: ignore
+                    relations=relation_proxy._orm._relations.values(),
                     prev_hash=prev_hash,
                     new_hash=new_hash,
                     recurse=False,
@@ -2411,6 +2437,12 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             fields_values[name] = None
         object.__setattr__(model, "__dict__", fields_values)
         model._initialize_internal_attributes()
+        for name, field in cls.ormar_config.pk.relation_parts.items():
+            if name in values:
+                # the key is complete before registration reads or hashes it
+                fields_values[name] = values[name] = field.expand_relationship(
+                    value=values[name], child=model, to_register=False
+                )
         cls._construct_relations(model=model, values=values)
         object.__setattr__(model, "__pydantic_fields_set__", _fields_set)
         return cls._pydantic_model_construct_finalizer(

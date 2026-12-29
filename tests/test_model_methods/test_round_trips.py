@@ -16,7 +16,9 @@ import ormar
 from tests.allocation_counters import frozen_heap
 from tests.lifespan import init_tests
 from tests.model_zoo import (
+    Account,
     Album,
+    Comment,
     Course,
     Label,
     Node,
@@ -25,6 +27,7 @@ from tests.model_zoo import (
     Passport,
     Person,
     Post,
+    Profile,
     Sticker,
     Student,
     Tag,
@@ -121,6 +124,9 @@ GRAPHS: dict[str, Callable[[], Awaitable[ormar.Model]]] = {
     "to_field_reverse_loaded": loaded(model_cls=Label),
     "composite_fk_loaded": loaded(model_cls=OrderLine),
     "composite_fk_reverse_loaded": loaded(model_cls=Order, pk=(1, 1)),
+    "fk_to_a_key_of_fk_loaded": loaded(model_cls=Comment),
+    "reverse_fk_of_a_key_of_fk_loaded": loaded(model_cls=Profile),
+    "reverse_fk_in_a_key_loaded": loaded(model_cls=Account),
 }
 """Relation graphs to rebuild, by name."""
 
@@ -166,6 +172,10 @@ async def rows(create_test_database: Any) -> AsyncIterator[None]:
         order = await Order.objects.create(tenant_id=1, number=1)
         for pk in (1, 2):
             await OrderLine.objects.create(id=pk, order=order)
+        account = await Account.objects.create(id=1)
+        profile = await Profile.objects.create(account=account)
+        for pk in (1, 2):
+            await Comment.objects.create(id=pk, profile=profile)
         yield
 
 
