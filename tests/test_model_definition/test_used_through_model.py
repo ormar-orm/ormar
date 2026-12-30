@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 import pytest_asyncio
@@ -217,7 +217,7 @@ async def test_early_queries_of_related_models_read_the_new_foreign_key(stored_t
         ormar_config = config.copy(tablename="utm_early_roles")
 
         id: int = ormar.Integer(primary_key=True)
-        actor: EarlyActor = ormar.ForeignKey(
+        actor: Optional[EarlyActor] = ormar.ForeignKey(
             EarlyActor, name="early_actor", related_name="roles"
         )
 

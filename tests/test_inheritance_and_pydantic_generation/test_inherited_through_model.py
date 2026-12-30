@@ -39,9 +39,9 @@ class LabelLink(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     position: int = ormar.Integer(default=1)
     note: Optional[str] = ormar.String(max_length=20, nullable=True, name="db_note")
-    meta: pydantic.Json = ormar.JSON(nullable=True)
-    raw: bytes = ormar.LargeBinary(max_length=20, nullable=True)
-    kind: Kind = ormar.Enum(
+    meta: Optional[pydantic.Json] = ormar.JSON(nullable=True)
+    raw: Optional[bytes] = ormar.LargeBinary(max_length=20, nullable=True)
+    kind: Optional[Kind] = ormar.Enum(
         enum_class=Kind, default=Kind.main, enum_name="through_kind"
     )
     changed: Optional[datetime.date] = ormar.Date(

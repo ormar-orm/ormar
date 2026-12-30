@@ -27,13 +27,13 @@ class Example(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=200, default="aaa")
-    created: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
-    created_day: datetime.date = ormar.Date(default=datetime.date.today)
-    created_time: datetime.time = ormar.Time(default=time)
+    created: Optional[datetime.datetime] = ormar.DateTime(default=datetime.datetime.now)
+    created_day: Optional[datetime.date] = ormar.Date(default=datetime.date.today)
+    created_time: Optional[datetime.time] = ormar.Time(default=time)
     description: Optional[str] = ormar.Text(nullable=True)
     value: Optional[float] = ormar.Float(nullable=True)
-    data: pydantic.Json = ormar.JSON(default={})
-    size: MyEnum = ormar.Enum(enum_class=MyEnum, default=MyEnum.SMALL)
+    data: Optional[pydantic.Json] = ormar.JSON(default={})
+    size: Optional[MyEnum] = ormar.Enum(enum_class=MyEnum, default=MyEnum.SMALL)
 
 
 class ExampleNonAutoIncrement(ormar.Model):
@@ -47,7 +47,7 @@ class EnumExample(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="enum_example")
 
     id: int = ormar.Integer(primary_key=True)
-    size: MyEnum = ormar.Enum(enum_class=MyEnum, default=MyEnum.SMALL)
+    size: Optional[MyEnum] = ormar.Enum(enum_class=MyEnum, default=MyEnum.SMALL)
 
 
 create_test_database = init_tests(base_ormar_config)

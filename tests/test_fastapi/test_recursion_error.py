@@ -28,7 +28,7 @@ class User(ormar.Model):
     password: str = ormar.String(unique=True, max_length=100)
     verified: bool = ormar.Boolean(default=False)
     verify_key: Optional[str] = ormar.String(unique=True, max_length=100, nullable=True)
-    created_at: datetime = ormar.DateTime(default=datetime.now())
+    created_at: Optional[datetime] = ormar.DateTime(default=datetime.now())
 
     ormar_config = base_ormar_config.copy(tablename="users")
 
@@ -39,9 +39,9 @@ class UserSession(ormar.Model):
     """
 
     id: uuid.UUID = ormar.UUID(primary_key=True, default=uuid.uuid4)
-    user: User = ormar.ForeignKey(User)
+    user: Optional[User] = ormar.ForeignKey(User)
     session_key: str = ormar.String(unique=True, max_length=64)
-    created_at: datetime = ormar.DateTime(default=datetime.now())
+    created_at: Optional[datetime] = ormar.DateTime(default=datetime.now())
 
     ormar_config = base_ormar_config.copy(tablename="user_sessions")
 
@@ -66,8 +66,8 @@ class Quiz(ormar.Model):
     id: uuid.UUID = ormar.UUID(primary_key=True, default=uuid.uuid4)
     title: str = ormar.String(max_length=100)
     description: Optional[str] = ormar.String(max_length=300, nullable=True)
-    created_at: datetime = ormar.DateTime(default=datetime.now())
-    updated_at: datetime = ormar.DateTime(default=datetime.now())
+    created_at: Optional[datetime] = ormar.DateTime(default=datetime.now())
+    updated_at: Optional[datetime] = ormar.DateTime(default=datetime.now())
     user_id: uuid.UUID = ormar.UUID(foreign_key=User.id)
     questions: Json = ormar.JSON(nullable=False)
 

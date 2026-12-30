@@ -42,7 +42,7 @@ class ToDo(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     text: str = ormar.String(max_length=500)
     completed: bool = ormar.Boolean(default=False)
-    pairs: pydantic.Json = ormar.JSON(default=[])
+    pairs: Optional[pydantic.Json] = ormar.JSON(default=[])
     size = ormar.Enum(enum_class=MySize, default=MySize.SMALL)
 
 
@@ -66,7 +66,7 @@ class ItemConfig(ormar.Model):
 
     id: Optional[int] = ormar.Integer(primary_key=True)
     item_id: str = ormar.String(max_length=32, index=True)
-    pairs: pydantic.Json = ormar.JSON(default=["2", "3"])
+    pairs: Optional[pydantic.Json] = ormar.JSON(default=["2", "3"])
     size = ormar.Enum(enum_class=MySize, default=MySize.SMALL)
 
 

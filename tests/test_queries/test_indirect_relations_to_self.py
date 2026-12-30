@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Optional
 
 import pytest
 
@@ -15,17 +16,17 @@ class Node(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=120)
     type: str = ormar.String(max_length=12, default="FLOW")
-    created_at: datetime = ormar.DateTime(timezone=True, default=datetime.now)
+    created_at: Optional[datetime] = ormar.DateTime(timezone=True, default=datetime.now)
 
 
 class Edge(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="edge")
 
     id: str = ormar.String(primary_key=True, max_length=12)
-    src_node: Node = ormar.ForeignKey(Node, related_name="next_edges")
-    dst_node: Node = ormar.ForeignKey(Node, related_name="previous_edges")
+    src_node: Optional[Node] = ormar.ForeignKey(Node, related_name="next_edges")
+    dst_node: Optional[Node] = ormar.ForeignKey(Node, related_name="previous_edges")
     order: int = ormar.Integer(default=1)
-    created_at: datetime = ormar.DateTime(timezone=True, default=datetime.now)
+    created_at: Optional[datetime] = ormar.DateTime(timezone=True, default=datetime.now)
 
 
 create_test_database = init_tests(base_ormar_config)

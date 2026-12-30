@@ -40,8 +40,8 @@ class AuthorXPosts(ormar.Model):
         tablename="authors_x_posts", constraints=[ormar.UniqueColumns("author", "post")]
     )
     id: int = ormar.Integer(primary_key=True)
-    author: Optional[int] = ormar.Integer(default=None)
-    post: Optional[int] = ormar.Integer(default=None)
+    author: int = ormar.Integer(default=None)
+    post: int = ormar.Integer(default=None)
 
 
 Post.update_forward_refs()

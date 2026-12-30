@@ -31,8 +31,12 @@ class DateFieldsModelNoSubclass(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="test_date_models")
 
     date_id: int = ormar.Integer(primary_key=True)
-    created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
-    updated_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+    created_date: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.now
+    )
+    updated_date: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.now
+    )
 
 
 class DateFieldsModel(ormar.Model):
@@ -49,10 +53,10 @@ class DateFieldsModel(ormar.Model):
         ],
     )
 
-    created_date: datetime.datetime = ormar.DateTime(
+    created_date: Optional[datetime.datetime] = ormar.DateTime(
         default=datetime.datetime.now, name="creation_date"
     )
-    updated_date: datetime.datetime = ormar.DateTime(
+    updated_date: Optional[datetime.datetime] = ormar.DateTime(
         default=datetime.datetime.now, name="modification_date"
     )
 
@@ -69,9 +73,11 @@ class Car(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=50)
-    owner: Person = ormar.ForeignKey(Person)
-    co_owner: Person = ormar.ForeignKey(Person, related_name="coowned")
-    created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+    owner: Optional[Person] = ormar.ForeignKey(Person)
+    co_owner: Optional[Person] = ormar.ForeignKey(Person, related_name="coowned")
+    created_date: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.now
+    )
 
 
 class Car2(ormar.Model):
@@ -79,15 +85,17 @@ class Car2(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=50)
-    owner: Person = ormar.ForeignKey(Person, related_name="owned")
+    owner: Optional[Person] = ormar.ForeignKey(Person, related_name="owned")
     co_owners: RelationProxy[Person] = ormar.ManyToMany(Person, related_name="coowned")
-    created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+    created_date: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.now
+    )
 
 
 class Bus(Car):
     ormar_config = base_ormar_config.copy(tablename="buses")
 
-    owner: Person = ormar.ForeignKey(Person, related_name="buses")
+    owner: Optional[Person] = ormar.ForeignKey(Person, related_name="buses")
     max_persons: int = ormar.Integer()
 
 
