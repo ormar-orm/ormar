@@ -59,9 +59,8 @@ class Book(ormar.Model):
     author: Author = ormar.ForeignKey(Author)  # nullable, annotated without None
     note: Optional[str] = ormar.String(max_length=100)  # NOT NULL, annotated Optional
 
-# OrmarAnnotationNullabilityWarning: Model Book: the annotation of fields author says
-# not None but the field is nullable, and the annotation of fields note says Optional
-# but the field is NOT NULL. Make them agree: ...
+# OrmarAnnotationNullabilityWarning: Model Book: annotations disagree with the fields:
+# author is nullable, note is NOT NULL. Change the annotation, or pass nullable= ...
 ```
 
 Make them agree by changing the annotation (`author: Optional[Author]`) or by passing `nullable`
