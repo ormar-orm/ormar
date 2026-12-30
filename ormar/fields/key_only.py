@@ -247,3 +247,22 @@ class KeyTypes:
             return key
         typed = self.adapter.validate_python(dict(zip(self.columns, key)))
         return tuple(typed[column] for column in self.columns)
+
+    def convert_single(self, value: Any) -> Any:
+        """
+        Converts the key of one column to its type.
+
+        Example::
+
+            KeyTypes("AlbumKey", ("id",), (int,)).convert_single(value="1")
+            # -> 1
+
+        :param value: value of the column
+        :type value: Any
+        :raises ValidationError: if the value does not fit the type, or the key
+            has more columns
+        :return: the value converted
+        :rtype: Any
+        """
+        column = self.columns[0]
+        return self.adapter.validate_python({column: value})[column]
