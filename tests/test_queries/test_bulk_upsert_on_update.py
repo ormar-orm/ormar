@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Optional
 
 import pytest
 from sqlalchemy.dialects import mysql
@@ -31,7 +32,7 @@ class Counter(ormar.Model):
     code: str = ormar.String(max_length=20, unique=True)
     price: int = ormar.Integer(default=0)
     revision: int = ormar.Integer(default=0, on_update=7)
-    touched: datetime = ormar.DateTime(
+    touched: Optional[datetime] = ormar.DateTime(
         default=datetime(2000, 1, 1), on_update=touched_now, name="touched_at"
     )
 

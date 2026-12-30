@@ -93,7 +93,7 @@ class UserProject(orm.Model):
 class Label(orm.Model):
     id: int = orm.Integer(name="id", primary_key=True)
     title: str = orm.String(max_length=100)
-    description: str = orm.Text(default="")
+    description: Optional[str] = orm.Text(default="")
     type: str = orm.String(max_length=100, default="")
 
     ormar_config = base_ormar_config.copy(tablename="labels")
@@ -102,7 +102,7 @@ class Label(orm.Model):
 class Project(orm.Model):
     id: int = orm.Integer(name="id", primary_key=True)
     name: str = orm.String(max_length=100)
-    description: str = orm.Text(default="")
+    description: Optional[str] = orm.Text(default="")
     git_url: str = orm.String(max_length=500, default="")
     labels: Optional[Union[list[Label], Label]] = orm.ManyToMany(
         Label, through=ProjectLabel, ondelete="CASCADE", onupdate="CASCADE"
@@ -122,14 +122,14 @@ class Project(orm.Model):
 
 class Issue(orm.Model):
     id: int = orm.Integer(name="id", primary_key=True)
-    summary: str = orm.Text(default="")
-    description: str = orm.Text(default="")
-    changelog: str = orm.Text(default="")
+    summary: Optional[str] = orm.Text(default="")
+    description: Optional[str] = orm.Text(default="")
+    changelog: Optional[str] = orm.Text(default="")
     link: str = orm.String(max_length=500)
     issue_type: str = orm.String(max_length=100)
     key: str = orm.String(max_length=100)
     change_type: str = orm.String(max_length=100, default="")
-    data: pydantic.Json = orm.JSON(default={})
+    data: Optional[pydantic.Json] = orm.JSON(default={})
 
     ormar_config = base_ormar_config.copy(tablename="issues")
 
@@ -145,26 +145,30 @@ class User(orm.Model):
 class Branch(orm.Model):
     id: int = orm.Integer(name="id", primary_key=True)
     name: str = orm.String(max_length=200)
-    description: str = orm.Text(default="")
+    description: Optional[str] = orm.Text(default="")
     automatic_tags: bool = orm.Boolean(default=False)
     is_it_locked: bool = orm.Boolean(default=True)
     prefix_tag: str = orm.String(max_length=50, default="")
     postfix_tag: str = orm.String(max_length=50, default="")
-    project: Project = orm.ForeignKey(Project, ondelete="CASCADE", onupdate="CASCADE")
+    project: Optional[Project] = orm.ForeignKey(
+        Project, ondelete="CASCADE", onupdate="CASCADE"
+    )
 
     ormar_config = base_ormar_config.copy(tablename="branches")
 
 
 class Changelog(orm.Model):
     id: int = orm.Integer(name="id", primary_key=True)
-    content: str = orm.Text(default="")
-    version: str = orm.Text(default="")
+    content: Optional[str] = orm.Text(default="")
+    version: Optional[str] = orm.Text(default="")
     past_changelog: int = orm.Integer(default=0)
-    label: Label = orm.ForeignKey(
+    label: Optional[Label] = orm.ForeignKey(
         Label, nullable=True, ondelete="CASCADE", onupdate="CASCADE"
     )
-    project: Project = orm.ForeignKey(Project, ondelete="CASCADE", onupdate="CASCADE")
-    created_date: datetime = orm.DateTime(default=datetime.utcnow())
+    project: Optional[Project] = orm.ForeignKey(
+        Project, ondelete="CASCADE", onupdate="CASCADE"
+    )
+    created_date: Optional[datetime] = orm.DateTime(default=datetime.utcnow())
 
     ormar_config = base_ormar_config.copy(tablename="changelogs")
 
@@ -173,7 +177,7 @@ class Commit(orm.Model):
     id: str = orm.String(max_length=500, primary_key=True)
     short_id: str = orm.String(max_length=500)
     title: str = orm.String(max_length=500)
-    message: str = orm.Text(default="")
+    message: Optional[str] = orm.Text(default="")
     url = orm.String(max_length=500, default="")
     author_name = orm.String(max_length=500, default="")
     labels: Optional[Union[list[Label], Label]] = orm.ManyToMany(
@@ -192,9 +196,9 @@ class MergeRequest(orm.Model):
     title: str = orm.String(max_length=500)
     state: str = orm.String(max_length=100)
     merge_status: str = orm.String(max_length=100)
-    description: str = orm.Text(default="")
-    source: Branch = orm.ForeignKey(Branch, related_name="source")
-    target: Branch = orm.ForeignKey(Branch, related_name="target")
+    description: Optional[str] = orm.Text(default="")
+    source: Optional[Branch] = orm.ForeignKey(Branch, related_name="source")
+    target: Optional[Branch] = orm.ForeignKey(Branch, related_name="target")
     labels: Optional[Union[list[Label], Label]] = orm.ManyToMany(
         Label, through=MergeRequestLabel, ondelete="CASCADE", onupdate="CASCADE"
     )
@@ -204,14 +208,16 @@ class MergeRequest(orm.Model):
     issues: Optional[Union[list[Issue], Issue]] = orm.ManyToMany(
         Issue, through=MergeRequestIssue, ondelete="CASCADE", onupdate="CASCADE"
     )
-    project: Project = orm.ForeignKey(Project, ondelete="CASCADE", onupdate="CASCADE")
+    project: Optional[Project] = orm.ForeignKey(
+        Project, ondelete="CASCADE", onupdate="CASCADE"
+    )
 
     ormar_config = base_ormar_config.copy(tablename="merge_requests")
 
 
 class Push(orm.Model):
     id: int = orm.Integer(name="id", primary_key=True)
-    branch: Branch = orm.ForeignKey(
+    branch: Optional[Branch] = orm.ForeignKey(
         Branch, nullable=True, ondelete="CASCADE", onupdate="CASCADE"
     )
     has_locking_changes: bool = orm.Boolean(default=False)
@@ -227,8 +233,12 @@ class Push(orm.Model):
         ondelete="CASCADE",
         onupdate="CASCADE",
     )
-    author: User = orm.ForeignKey(User, ondelete="CASCADE", onupdate="CASCADE")
-    project: Project = orm.ForeignKey(Project, ondelete="CASCADE", onupdate="CASCADE")
+    author: Optional[User] = orm.ForeignKey(
+        User, ondelete="CASCADE", onupdate="CASCADE"
+    )
+    project: Optional[Project] = orm.ForeignKey(
+        Project, ondelete="CASCADE", onupdate="CASCADE"
+    )
 
     ormar_config = base_ormar_config.copy(tablename="pushes")
 
@@ -237,9 +247,11 @@ class Tag(orm.Model):
     id: int = orm.Integer(name="id", primary_key=True)
     name: str = orm.String(max_length=200)
     ref: str = orm.String(max_length=200)
-    project: Project = orm.ForeignKey(Project, ondelete="CASCADE", onupdate="CASCADE")
+    project: Optional[Project] = orm.ForeignKey(
+        Project, ondelete="CASCADE", onupdate="CASCADE"
+    )
     title: str = orm.String(max_length=200, default="")
-    description: str = orm.Text(default="")
+    description: Optional[str] = orm.Text(default="")
     commits: Optional[Union[list[Commit], Commit]] = orm.ManyToMany(
         Commit,
         through=TagCommit,
@@ -254,10 +266,10 @@ class Tag(orm.Model):
     labels: Optional[Union[list[Label], Label]] = orm.ManyToMany(
         Label, through=TagLabel, ondelete="CASCADE", onupdate="CASCADE"
     )
-    user: User = orm.ForeignKey(
+    user: Optional[User] = orm.ForeignKey(
         User, nullable=True, ondelete="CASCADE", onupdate="CASCADE"
     )
-    branch: Branch = orm.ForeignKey(
+    branch: Optional[Branch] = orm.ForeignKey(
         Branch, nullable=True, ondelete="CASCADE", onupdate="CASCADE"
     )
 
@@ -267,12 +279,12 @@ class Tag(orm.Model):
 class Release(orm.Model):
     id: int = orm.Integer(name="id", primary_key=True)
     title: str = orm.String(max_length=200, default="")
-    description: str = orm.Text(default="")
-    tag: Tag = orm.ForeignKey(Tag, ondelete="CASCADE", onupdate="CASCADE")
+    description: Optional[str] = orm.Text(default="")
+    tag: Optional[Tag] = orm.ForeignKey(Tag, ondelete="CASCADE", onupdate="CASCADE")
     changelogs: list[Changelog] = orm.ManyToMany(
         Changelog, through=ChagenlogRelease, ondelete="CASCADE", onupdate="CASCADE"
     )
-    data: pydantic.Json = orm.JSON(default={})
+    data: Optional[pydantic.Json] = orm.JSON(default={})
 
     ormar_config = base_ormar_config.copy(tablename="releases")
 

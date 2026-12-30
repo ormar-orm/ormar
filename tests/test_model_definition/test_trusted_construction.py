@@ -33,12 +33,14 @@ class Plain(ormar.Model):
     amount: decimal.Decimal = ormar.Decimal(max_digits=10, decimal_places=2)
     ratio: float = ormar.Float(default=1.5)
     flag: bool = ormar.Boolean(default=True)
-    day: datetime.date = ormar.Date(default=datetime.date(2020, 1, 1))
-    stamp: datetime.datetime = ormar.DateTime(default=datetime.datetime(2020, 1, 1))
-    payload: dict = ormar.JSON(default={})
-    uid: uuid.UUID = ormar.UUID(default=uuid.uuid4)
-    color: Color = ormar.Enum(enum_class=Color, default=Color.RED)
-    blob: bytes = ormar.LargeBinary(max_length=50, default=b"x")
+    day: Optional[datetime.date] = ormar.Date(default=datetime.date(2020, 1, 1))
+    stamp: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime(2020, 1, 1)
+    )
+    payload: Optional[dict] = ormar.JSON(default={})
+    uid: Optional[uuid.UUID] = ormar.UUID(default=uuid.uuid4)
+    color: Optional[Color] = ormar.Enum(enum_class=Color, default=Color.RED)
+    blob: Optional[bytes] = ormar.LargeBinary(max_length=50, default=b"x")
     note: Optional[str] = ormar.String(max_length=100, nullable=True)
 
 
@@ -109,7 +111,7 @@ class EnumValues(ormar.Model):
     model_config = pydantic.ConfigDict(use_enum_values=True)
 
     id: int = ormar.Integer(primary_key=True)
-    color: Color = ormar.Enum(enum_class=Color, default=Color.RED)
+    color: Optional[Color] = ormar.Enum(enum_class=Color, default=Color.RED)
 
 
 class Stripped(ormar.Model):

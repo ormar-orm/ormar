@@ -30,7 +30,7 @@ class Artist(ormar.Model):
     previous: Optional[Country] = ormar.Enum(
         enum_class=Country, store_values=True, nullable=True
     )
-    size: ArtistSize = ormar.Enum(
+    size: Optional[ArtistSize] = ormar.Enum(
         enum_class=ArtistSize, store_values=True, default=ArtistSize.SMALL
     )
 

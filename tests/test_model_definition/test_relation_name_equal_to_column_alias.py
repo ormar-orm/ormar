@@ -1,3 +1,5 @@
+from typing import Optional
+
 import pytest
 
 import ormar
@@ -18,7 +20,7 @@ class Post(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="alias_posts")
 
     id: int = ormar.Integer(primary_key=True)
-    writer: Author = ormar.ForeignKey(Author)
+    writer: Optional[Author] = ormar.ForeignKey(Author)
 
 
 class Article(ormar.Model):
@@ -26,7 +28,7 @@ class Article(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=50, name="articles", default="t")
-    author: Author = ormar.ForeignKey(Author)
+    author: Optional[Author] = ormar.ForeignKey(Author)
 
 
 class Tag(ormar.Model):
@@ -47,7 +49,7 @@ class Review(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="alias_reviews")
 
     id: int = ormar.Integer(primary_key=True)
-    writer: Author = ormar.ForeignKey(Author, name="author_fk")
+    writer: Optional[Author] = ormar.ForeignKey(Author, name="author_fk")
 
 
 create_test_database = init_tests(base_ormar_config)
