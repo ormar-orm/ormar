@@ -289,6 +289,22 @@ class HandEdits:
         """
         self._free(records=self.removed, model=model)
 
+    def forget_addition(self, model: Any) -> None:
+        """
+        Drops the record of ``model`` put into the list by hand, as ``add()``
+        linked it in the database already.
+
+        Example::
+
+            record.note_added(model=tag, entry=tag, parent=None)
+            record.forget_addition(model=tag)
+            record.added  # -> {}
+
+        :param model: the model itself
+        :type model: Any
+        """
+        self._free(records=self.added, model=model)
+
 
 class HandEditsPlan(NamedTuple):
     """
