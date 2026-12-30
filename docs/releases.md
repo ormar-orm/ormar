@@ -33,7 +33,7 @@
 
 ### 🆕 Features
 
-* **Warning when an annotation disagrees with the field's nullability**
+* **Warning when an annotation disagrees with the field's nullability** ([#2113](https://github.com/ormar-orm/ormar/pull/2113))
 
     The annotation of a field does not decide if it is nullable, the field parameters do. A model whose fields are annotated `Optional[T]` / `T | None` but are `NOT NULL`, or annotated `T` but are nullable (e.g. `author: Author = ormar.ForeignKey(Author)`, or a callable default without `nullable=False`), now emits one `OrmarAnnotationNullabilityWarning` (a `UserWarning`, exported from `ormar`) listing them. Nothing else changes. Make them agree by changing the annotation or by passing `nullable=`; a field whose only default is a `server_default` is not reported. Projects that run with `filterwarnings = error` (e.g. in pytest) fail at import for such models until the annotations agree or the warning is filtered. See [the annotation does not set nullability](fields/common-parameters.md#the-annotation-does-not-set-nullability).
 
@@ -53,7 +53,6 @@
 
 ### 🐛 Fixes
 
-* An encrypted field follows `sql_nullable`, as other fields do: with `nullable=True, sql_nullable=False` its column is `NOT NULL`, and with `nullable=False, sql_nullable=True` it is nullable. The column used `nullable` and ignored `sql_nullable`; Alembic autogenerate shows the change for existing tables.
 * `load_all(exclude=...)` with an excluded field of a related model that is not nullable, e.g. a literal default under `not_null_defaults=True`, no longer raises `ValidationError`. The related models are attached as the query loaded them instead of being dumped and validated again, so the excluded field reads `None`, as with `exclude_fields()`.
 
     Behaviour change: related models are no longer validated again, as with `get()`, and they keep `saved=True` and the fields set by the load. The reloaded model is marked as saved too, as after `load()`, unless an excluded field with `nullable=False` kept a value of its own; then it keeps the save status it had. `save_related(follow=True)` right after `load_all()` no longer rewrites them, nor re-creates a many to many link deleted in the meantime. A related model reloaded with `exclude="relation__field"` remembers the columns it was loaded without, so its `update()` no longer writes `NULL` into them, nor does `save_related(save_all=True)` into the columns of a through model (the exception named in 0.32.1), and a child removed by hand from a list after `load_all()` is unlinked by `save_related()`; both were forgotten. `load_all(exclude="books")` followed by `save_related(follow=True)` no longer clears the foreign key of the books listed before. `load_all()` of a model with many children is also about 25% faster.

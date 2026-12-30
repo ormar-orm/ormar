@@ -465,7 +465,7 @@ class BaseField(FieldInfo):  # type: ignore[misc]
                 encrypt_backend=self.encrypt_backend,
                 encrypt_custom_backend=self.encrypt_custom_backend,
             ),
-            nullable=self.sql_nullable,
+            nullable=self.nullable,
             index=self.index,
             unique=self.unique,
             default=self.ormar_default,
