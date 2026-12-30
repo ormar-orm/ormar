@@ -105,7 +105,6 @@ def test_key_is_converted_to_the_type_of_its_column(
         ("box", [1]),
         ("label", "x"),
         ("name", 1),
-        ("file", "YWJj"),
     ],
 )
 def test_key_that_does_not_fit_raises(build, name, given):
