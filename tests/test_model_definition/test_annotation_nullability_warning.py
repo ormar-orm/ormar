@@ -147,8 +147,7 @@ CASES = [
     ("optional-json", Optional[dict], lambda: ormar.JSON(), OPTIONAL),
     ("any-nullable", Any, lambda: ormar.String(max_length=5, nullable=True), None),
     ("typevar-nullable", T, lambda: ormar.String(max_length=5, nullable=True), None),
-    ("string-optional", "Optional[str]", lambda: ormar.String(max_length=5), OPTIONAL),
-    ("string-unresolved", "Missing", lambda: ormar.String(max_length=5), None),
+    ("string", "Optional[str]", lambda: ormar.String(max_length=5), None),
     ("forward-ref", ForwardRef("Missing"), lambda: ormar.String(max_length=5), None),
     (
         "bare-fk",

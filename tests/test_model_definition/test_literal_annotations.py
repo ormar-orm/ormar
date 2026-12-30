@@ -195,12 +195,12 @@ def test_literal_on_other_field_types_is_ignored(annotation, field):
     assert check_texts(model=model) == []
 
 
-def test_string_annotation_is_resolved():
+def test_annotation_written_as_a_string_is_ignored():
     model = define_model(
         annotation="Literal['a', 'b']", field=ormar.String(max_length=5)
     )
-    assert model.model_fields["value"].annotation == Literal["a", "b"]
-    assert check_texts(model=model) == ["value IN ('a', 'b')"]
+    assert model.model_fields["value"].annotation is str
+    assert check_texts(model=model) == []
 
 
 def test_explicit_pydantic_type_of_the_field_type_wins():

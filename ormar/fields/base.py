@@ -60,7 +60,7 @@ class BaseField(FieldInfo):  # type: ignore[misc]
             "is_relation", None
         )  # ForeignKeyField + subclasses
         self.is_through: bool = kwargs.pop("is_through", False)  # ThroughFields
-        # annotation written on the model class, resolved when it could be
+        # annotation written on the model class
         self.declared_annotation: Any = None
         # the only values the column takes, limited by a CHECK constraint: of a
         # Literal annotation, or of an int enum stored by value

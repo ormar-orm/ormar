@@ -50,8 +50,9 @@ Account(mode="guest")  # ValidationError
   `op.drop_constraint(...)` and `op.create_check_constraint(...)` to the migration yourself.
 * Values that do not fit the field (`Literal[1]` on a `String`, `Literal[True]` on an `Integer`, a
   value longer than `max_length`), and a default that is none of the values, raise
-  `ModelDefinitionError`. A `Literal` on other field types is
-  ignored, as any other annotation.
+  `ModelDefinitionError`. A `Literal` on other field types is ignored, as any other annotation.
+* An annotation written as a string is ignored too, so `Literal` does nothing in a module with
+  `from __future__ import annotations`.
 * Members of a `str` or `int` enum count as the plain values they are: `Literal[Priority.HIGH]` is
   `Literal[2]`. Use `ormar.Enum` to get members back.
 * Rows of the database are read as they are, also with a value outside of the `Literal` that was
