@@ -1,7 +1,6 @@
 import decimal
 import typing
 import uuid
-import warnings
 
 import pydantic
 import pytest
@@ -10,7 +9,6 @@ from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.schema import CreateTable
 
 import ormar
-from ormar.warnings import OrmarDefaultChangeSince031
 from tests.lifespan import init_tests
 from tests.schema_helpers import AddColumn
 from tests.settings import create_config
@@ -117,15 +115,6 @@ create_test_database = init_tests(base_ormar_config)
 NOT_NULL_FIELDS = ["flag", "count", "ratio", "price", "name"]
 
 
-def deprecations(caught: list[warnings.WarningMessage]) -> list[str]:
-    """Messages of the not_null_defaults deprecation warnings caught."""
-    return [
-        str(item.message)
-        for item in caught
-        if issubclass(item.category, OrmarDefaultChangeSince031)
-    ]
-
-
 @pytest.mark.parametrize("field_name", NOT_NULL_FIELDS)
 def test_flag_makes_literal_defaults_not_null(field_name):
     field = Setting.ormar_config.model_fields[field_name]
@@ -189,8 +178,9 @@ def test_none_is_rejected_under_the_flag():
 def test_config_copy_passes_the_flag_on():
     assert not_null_config.copy().not_null_defaults is True
     assert not_null_config.copy(not_null_defaults=False).not_null_defaults is False
-    assert base_ormar_config.not_null_defaults is None
-    assert base_ormar_config.copy().not_null_defaults is None
+    assert base_ormar_config.not_null_defaults is True
+    assert base_ormar_config.copy().not_null_defaults is True
+    assert LooseEntry.ormar_config.copy().not_null_defaults is False
 
 
 @pytest.mark.parametrize("field_name,field_type", [("active", bool), ("revision", int)])
@@ -216,83 +206,57 @@ def test_through_model_columns_are_not_affected():
     ] == [column.nullable for column in legacy_columns.ormar_config.table.columns]
 
 
-def test_unset_flag_warns_once_per_model_listing_the_fields():
+def test_default_config_makes_literal_defaults_not_null():
     metadata = sqlalchemy.MetaData()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
 
-        class Product(ormar.Model):
-            ormar_config = base_ormar_config.copy(
-                metadata=metadata, tablename="products"
-            )
+    class Product(ormar.Model):
+        ormar_config = base_ormar_config.copy(metadata=metadata, tablename="products")
 
-            id: int = ormar.Integer(primary_key=True)
-            stock: int = ormar.Integer(default=0)
-            visible: bool = ormar.Boolean(default=True)
-            kept: int = ormar.Integer(default=1, nullable=True)
-            loose: int = ormar.Integer(default=2, sql_nullable=True)
+        id: int = ormar.Integer(primary_key=True)
+        stock: int = ormar.Integer(default=0)
+        kept: typing.Optional[int] = ormar.Integer(default=1, nullable=True)
+        loose: int = ormar.Integer(default=2, sql_nullable=True)
 
-        class ProductProxy(Product):
-            ormar_config = base_ormar_config.copy(metadata=metadata, proxy=True)
+    class ProductProxy(Product):
+        ormar_config = base_ormar_config.copy(metadata=metadata, proxy=True)
 
-        class Plain(ormar.Model):
-            ormar_config = base_ormar_config.copy(metadata=metadata, tablename="plain")
+    class Draft(ormar.Model):
+        ormar_config = base_ormar_config.copy(metadata=metadata, abstract=True)
 
-            id: int = ormar.Integer(primary_key=True)
-            title: str = ormar.String(max_length=10)
+        ready: bool = ormar.Boolean(default=False)
 
-        class Draft(ormar.Model):
-            ormar_config = base_ormar_config.copy(metadata=metadata, abstract=True)
+    class Article(Draft):
+        ormar_config = base_ormar_config.copy(metadata=metadata, tablename="articles")
 
-            ready: bool = ormar.Boolean(default=False)
+        id: int = ormar.Integer(primary_key=True)
 
-        class Article(Draft):
-            ormar_config = base_ormar_config.copy(
-                metadata=metadata, tablename="articles"
-            )
-
-            id: int = ormar.Integer(primary_key=True)
-
-    messages = deprecations(caught=caught)
-    assert len(messages) == 2
-    assert messages[0] == (
-        "Model Product: fields with a literal default (stock, visible) are "
-        "nullable; in Ormar 0.33 they become NOT NULL and non-Optional by default. "
-        "Fields with a literal default and an explicit sql_nullable (loose) are "
-        "Optional; in Ormar 0.33 they become non-Optional by default. "
-        "Set not_null_defaults=True in OrmarConfig to opt in now, "
-        "not_null_defaults=False to keep the current behaviour, or nullable=True "
-        "on single fields. Deprecated in Ormar V0.31, the default changes in V0.33."
-    )
-    assert messages[1].startswith(
-        "Model Article: fields with a literal default (ready) are nullable; "
-        "in Ormar 0.33 they become NOT NULL and non-Optional by default. Set "
-    )
-    assert caught[0].filename == __file__
-    assert caught[0].message.expected_removal == (1, 0)
-    assert Product.ormar_config.model_fields["stock"].nullable
-    assert Product.ormar_config.table.columns["stock"].nullable
+    columns = Product.ormar_config.table.columns
+    assert not Product.ormar_config.model_fields["stock"].nullable
+    assert not columns["stock"].nullable
+    assert Product.ormar_config.model_fields["kept"].nullable
+    assert columns["kept"].nullable
+    assert not Product.ormar_config.model_fields["loose"].nullable
+    assert columns["loose"].nullable
     assert ProductProxy.ormar_config.table is Product.ormar_config.table
-    assert not Plain.ormar_config.model_fields["title"].nullable
-    assert Article.ormar_config.model_fields["ready"].nullable
+    assert Draft.ormar_config.model_fields["ready"].nullable
+    assert not Article.ormar_config.model_fields["ready"].nullable
 
 
-@pytest.mark.parametrize("flag", [True, False])
-def test_set_flag_does_not_warn(flag):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+def test_explicit_none_flag_means_true():
+    config = ormar.OrmarConfig(
+        metadata=sqlalchemy.MetaData(),
+        database=base_ormar_config.database,
+        not_null_defaults=None,
+    )
 
-        class Order(ormar.Model):
-            ormar_config = base_ormar_config.copy(
-                metadata=sqlalchemy.MetaData(),
-                tablename="orders",
-                not_null_defaults=flag,
-            )
+    class Gauge(ormar.Model):
+        ormar_config = config.copy(tablename="gauges")
 
-            id: int = ormar.Integer(primary_key=True)
-            paid: bool = ormar.Boolean(default=False)
+        id: int = ormar.Integer(primary_key=True)
+        level: int = ormar.Integer(default=0)
 
-    assert Order.ormar_config.model_fields["paid"].nullable is not flag
+    assert not Gauge.ormar_config.model_fields["level"].nullable
+    assert not Gauge.ormar_config.table.columns["level"].nullable
 
 
 @pytest.mark.parametrize(
