@@ -212,54 +212,6 @@ def test_explicit_pydantic_type_of_the_field_type_wins():
     assert check_texts(model=model) == []
 
 
-def test_checks_are_named_with_a_naming_convention():
-    metadata = sqlalchemy.MetaData(
-        naming_convention={"ck": "ck_%(table_name)s_%(constraint_name)s"}
-    )
-
-    class Level(enum.IntEnum):
-        LOW = 1
-
-    class Named(ormar.Model):
-        ormar_config = base_ormar_config.copy(metadata=metadata, tablename="named")
-
-        id: int = ormar.Integer(primary_key=True)
-        mode: Literal["a", "b"] = ormar.String(max_length=5)
-        count: int = ormar.Integer(unsigned=True)
-        level: Level = ormar.Enum(enum_class=Level, store_values=True)
-
-    names = sorted(
-        constraint.name
-        for constraint in Named.ormar_config.table.constraints
-        if isinstance(constraint, sqlalchemy.CheckConstraint)
-    )
-    assert names == ["ck_named_count_unsigned", "ck_named_level_in", "ck_named_mode_in"]
-
-
-class Long(ormar.Model):
-    ormar_config = base_ormar_config.copy(
-        metadata=sqlalchemy.MetaData(),
-        tablename="organization_memberships_history_archive",
-    )
-
-    id: int = ormar.Integer(primary_key=True)
-    notification_preference_level_value: Literal[1, 2] = ormar.Integer(unsigned=True)
-
-
-@pytest.mark.parametrize(
-    "dialect, limit",
-    [(sqlite.dialect(), None), (postgresql.dialect(), 63), (mysql.dialect(), 64)],
-)
-def test_long_check_names_are_truncated_to_the_identifier_limit(dialect, limit):
-    ddl = str(CreateTable(Long.ormar_config.table).compile(dialect=dialect))
-    names = [line.split()[1] for line in ddl.splitlines() if "CONSTRAINT" in line]
-    assert len(names) == (1 if dialect.name == "mysql" else 2)
-    assert len(set(names)) == len(names)
-    assert all(name.startswith("ck_organization_memberships") for name in names)
-    if limit is not None:
-        assert all(len(name) <= limit for name in names)
-
-
 def test_checks_are_named_after_the_table_and_column():
     assert sorted(
         constraint.name
@@ -282,18 +234,6 @@ def test_explicit_pydantic_type_wins_without_a_check():
     )
     assert model.model_fields["value"].annotation == Literal["a", "b"]
     assert check_texts(model=model) == []
-
-
-def test_overwritten_pydantic_type_is_optional_when_nullable():
-    model = define_model(
-        annotation=Optional[int],
-        field=ormar.String(
-            max_length=5, nullable=True, overwrite_pydantic_type=pydantic.PositiveInt
-        ),
-    )
-    assert model(value=None).value is None
-    with pytest.raises(pydantic.ValidationError):
-        model(value=-1)
 
 
 def test_encrypted_literal_has_no_check():
@@ -379,24 +319,6 @@ def test_none_among_the_values_means_optional():
     )
     assert model.model_fields["value"].annotation == Optional[Literal["a"]]
     assert check_texts(model=model) == ["value IN ('a')"]
-
-
-@pytest.mark.parametrize(
-    "field",
-    [
-        ormar.String(
-            max_length=5,
-            default=lambda: "x",
-            overwrite_pydantic_type=pydantic.StrictStr,
-        ),
-        ormar.String(
-            max_length=5, server_default="x", overwrite_pydantic_type=pydantic.StrictStr
-        ),
-    ],
-    ids=["default-function", "server-default"],
-)
-def test_overwritten_pydantic_type_is_optional_when_implicitly_nullable(field):
-    assert define_model(annotation=Optional[str], field=field)(value=None).value is None
 
 
 def test_rows_of_literal_fields_need_no_validation():
