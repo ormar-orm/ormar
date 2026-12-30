@@ -2177,6 +2177,10 @@ class RelationProxy(Generic[T], list[T]):
                 child=item, **(through_values or {})
             )
             self._register_on_owner(item=item)
+            record = self.relation.hand_edits
+            if record is not None:
+                # linked now: save_related() would write its row over this one
+                record.forget_addition(model=item)
         else:
             # a saved child is known to exist, so only an unsaved one (i.e. with
             # a preset pk) needs the existence check; read it before setattr
