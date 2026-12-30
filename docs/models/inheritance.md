@@ -511,6 +511,8 @@ abstract parent model you may lose your data on through table if not careful.
     Note that original table name and model name of the Through model is never used.
     Only the cloned models tables are created and used.
 
+    The cloned models have the fields and constraints of the Through model, but not its own methods and validators.
+
 !!!warning
     Note that each subclass of the Model that has `ManyToMany` relation defined generates
     a new `Through` model, meaning also **new database table**.
