@@ -311,7 +311,7 @@ def test_encrypted_literal_has_no_check():
 
 def test_relation_with_a_literal_annotation_is_left_alone():
     model = define_model(
-        annotation=Literal[1],
+        annotation=Optional[Literal[1]],
         field=ormar.ForeignKey(Owner, related_name="literal_probes"),
     )
     assert check_texts(model=model) == []
