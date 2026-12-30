@@ -1,4 +1,5 @@
 from enum import Enum
+from typing import Optional
 
 import ormar
 from tests.lifespan import init_tests
@@ -16,7 +17,7 @@ class EnumExample(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="enum_example")
 
     id: int = ormar.Integer(primary_key=True)
-    size: MyEnum = ormar.Enum(enum_class=MyEnum, default=MyEnum.SMALL)
+    size: Optional[MyEnum] = ormar.Enum(enum_class=MyEnum, default=MyEnum.SMALL)
 
 
 create_test_database = init_tests(base_ormar_config)

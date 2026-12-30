@@ -15,7 +15,7 @@ class TableBase(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     created_by: str = ormar.String(max_length=20, default="test")
-    created_at: datetime.datetime = ormar.DateTime(
+    created_at: Optional[datetime.datetime] = ormar.DateTime(
         timezone=True, default=datetime.datetime.now
     )
     last_modified_by: Optional[str] = ormar.String(max_length=20, nullable=True)

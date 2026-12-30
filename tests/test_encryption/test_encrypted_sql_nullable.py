@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 
 import ormar
@@ -12,7 +14,7 @@ def test_encrypted_column_follows_sql_nullable(nullable, sql_nullable):
         ormar_config = base_ormar_config.copy(tablename=f"secrets_{nullable}".lower())
 
         id: int = ormar.Integer(primary_key=True)
-        value: str = ormar.String(
+        value: Any = ormar.String(
             max_length=100,
             nullable=nullable,
             sql_nullable=sql_nullable,

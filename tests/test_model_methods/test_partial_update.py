@@ -40,7 +40,7 @@ class Booking(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     status: str = ormar.String(max_length=20, default="new")
     paid: bool = ormar.Boolean(default=False)
-    updated_at: datetime = ormar.DateTime(
+    updated_at: Optional[datetime] = ormar.DateTime(
         default=datetime(2000, 1, 1), on_update=datetime.now
     )
 

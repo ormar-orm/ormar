@@ -63,23 +63,23 @@ class Excluded(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="default_excluded")
 
     id: int = ormar.Integer(primary_key=True)
-    notes: str = ormar.Text(default="note")
-    payload: dict = ormar.JSON(default={"key": 1})
-    data: bytes = ormar.LargeBinary(max_length=10, default=b"bytes")
-    color: Color = ormar.Enum(enum_class=Color, default=Color.RED)
-    shade: str = ormar.String(max_length=10, default=Color.BLUE)
-    token: uuid.UUID = ormar.UUID(default=uuid.uuid4)
-    counter: int = ormar.Integer(default=lambda: 1)
-    flag_as_int: bool = ormar.Boolean(default=0)
-    number_as_str: int = ormar.Integer(default="5")
-    number_as_enum: int = ormar.Integer(default=Level.LOW)
-    number_as_bool: int = ormar.Integer(default=True)
-    huge_ratio: float = ormar.Float(default=10**400)
-    not_a_number: float = ormar.Float(default=float("nan"))
-    infinite_price: decimal.Decimal = ormar.Decimal(
+    notes: Optional[str] = ormar.Text(default="note")
+    payload: Optional[dict] = ormar.JSON(default={"key": 1})
+    data: Optional[bytes] = ormar.LargeBinary(max_length=10, default=b"bytes")
+    color: Optional[Color] = ormar.Enum(enum_class=Color, default=Color.RED)
+    shade: Optional[str] = ormar.String(max_length=10, default=Color.BLUE)
+    token: Optional[uuid.UUID] = ormar.UUID(default=uuid.uuid4)
+    counter: Optional[int] = ormar.Integer(default=lambda: 1)
+    flag_as_int: Optional[bool] = ormar.Boolean(default=0)
+    number_as_str: Optional[int] = ormar.Integer(default="5")
+    number_as_enum: Optional[int] = ormar.Integer(default=Level.LOW)
+    number_as_bool: Optional[int] = ormar.Integer(default=True)
+    huge_ratio: Optional[float] = ormar.Float(default=10**400)
+    not_a_number: Optional[float] = ormar.Float(default=float("nan"))
+    infinite_price: Optional[decimal.Decimal] = ormar.Decimal(
         default=decimal.Decimal("Infinity"), max_digits=10, decimal_places=2
     )
-    secret: str = ormar.String(
+    secret: Optional[str] = ormar.String(
         max_length=200,
         default="hidden",
         encrypt_secret="secret123",
@@ -104,7 +104,7 @@ class Membership(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="default_memberships")
 
     id: int = ormar.Integer(primary_key=True)
-    account: Account = ormar.ForeignKey(
+    account: Optional[Account] = ormar.ForeignKey(
         Account,
         columns={"tenant_id": "tenant_id", "login": "account_login"},
         related_name="memberships",

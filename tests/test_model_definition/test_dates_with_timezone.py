@@ -1,4 +1,5 @@
 from datetime import date, datetime, time, timedelta, timezone
+from typing import Optional
 
 import pytest
 
@@ -13,10 +14,10 @@ class DateFieldsModel(ormar.Model):
     ormar_config = base_ormar_config.copy()
 
     id: int = ormar.Integer(primary_key=True)
-    created_date: datetime = ormar.DateTime(
+    created_date: Optional[datetime] = ormar.DateTime(
         default=datetime.now(tz=timezone(timedelta(hours=3))), timezone=True
     )
-    updated_date: datetime = ormar.DateTime(
+    updated_date: Optional[datetime] = ormar.DateTime(
         default=datetime.now(tz=timezone(timedelta(hours=3))),
         name="modification_date",
         timezone=True,

@@ -35,8 +35,8 @@ class Setting(ormar.Model):
         default=decimal.Decimal("1.50"), max_digits=10, decimal_places=2
     )
     name: str = ormar.String(max_length=20, default="main")
-    notes: str = ormar.Text(default="note")
-    token: uuid.UUID = ormar.UUID(default=uuid.uuid4)
+    notes: typing.Optional[str] = ormar.Text(default="note")
+    token: typing.Optional[uuid.UUID] = ormar.UUID(default=uuid.uuid4)
     optional_name: typing.Optional[str] = ormar.String(
         max_length=20, default="x", nullable=True
     )
@@ -59,18 +59,20 @@ class LegacySetting(ormar.Model):
     )
 
     id: int = ormar.Integer(primary_key=True)
-    flag: bool = ormar.Boolean(default=False)
+    flag: typing.Optional[bool] = ormar.Boolean(default=False)
     tags: list[Tag] = ormar.ManyToMany(Tag)
 
 
 class AuditMixin:
-    revision: int = ormar.Integer(default=1)
+    # nullable in one child and NOT NULL in the other
+    revision: typing.Any = ormar.Integer(default=1)
 
 
 class BaseEntry(ormar.Model):
     ormar_config = base_ormar_config.copy(abstract=True)
 
-    active: bool = ormar.Boolean(default=True)
+    # nullable in one child and NOT NULL in the other
+    active: typing.Any = ormar.Boolean(default=True)
     note: typing.Optional[str] = ormar.String(max_length=20, default="-", nullable=True)
 
 

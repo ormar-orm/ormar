@@ -65,7 +65,7 @@ def make_ticket_model(tablename: str, where: Any) -> type[ormar.Model]:
         id: int = ormar.Integer(primary_key=True)
         code: str = ormar.String(max_length=50)
         kind: str = ormar.String(max_length=50, default="live")
-        status: Status = ormar.Enum(
+        status: Optional[Status] = ormar.Enum(
             enum_class=Status, default=Status.live, enum_name="partial_status"
         )
         score: int = ormar.Integer(default=0)

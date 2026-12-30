@@ -43,7 +43,9 @@ class Shift(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="ckv_shifts")
 
     id: int = ormar.Integer(primary_key=True)
-    membership: Membership = ormar.ForeignKey(Membership, related_name="shifts")
+    membership: Optional[Membership] = ormar.ForeignKey(
+        Membership, related_name="shifts"
+    )
 
 
 class Profile(ormar.Model):
@@ -64,7 +66,9 @@ class Widget(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="ckv_widgets")
 
     id: int = ormar.Integer(primary_key=True)
-    settings: Settings = ormar.ForeignKey(Settings, related_name="widgets")
+    settings: Settings = ormar.ForeignKey(
+        Settings, related_name="widgets", nullable=False
+    )
 
 
 class Product(ormar.Model):
@@ -188,6 +192,7 @@ async def create_rows() -> None:
 def test_init_takes_the_key(key: Any) -> None:
     shift = Shift(id=1, membership=key)
 
+    assert shift.membership is not None
     assert shift.membership.__pk_only__
     assert shift.membership.pk == MEMBERSHIP_KEY
 
@@ -197,12 +202,14 @@ def test_setattr_takes_the_key(key: Any) -> None:
     shift = Shift(id=1, membership=(3, "bob", 4))
     shift.membership = key
 
+    assert shift.membership is not None
     assert shift.membership.pk == MEMBERSHIP_KEY
 
 
 def test_validate_json_takes_the_key_with_nested_lists() -> None:
     shift = Shift.model_validate_json('{"id": 1, "membership": [1, [1, "alice"], 2]}')
 
+    assert shift.membership is not None
     assert shift.membership.pk == MEMBERSHIP_KEY
 
 
