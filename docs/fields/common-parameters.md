@@ -69,9 +69,9 @@ Make them agree by changing the annotation (`author: Optional[Author]`) or by pa
 
 * A field whose only default is a `server_default` may be annotated without `None`, as the
   database fills it.
-* Primary keys, many to many and reverse relations, fields without an annotation, and
-  annotations that cannot be read yet (`Any`, a type variable, a `ForwardRef` or a string naming
-  a model defined later) are not checked.
+* Primary keys, many to many and reverse relations, and fields without an annotation or with one
+  that does not tell (`Any`, a type variable, a `ForwardRef`) are not checked, and neither are
+  annotations written as strings, so none in a module with `from __future__ import annotations`.
 * Abstract models and proxy models do not warn; each concrete model checks its own and its
   inherited fields.
     
