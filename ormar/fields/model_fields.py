@@ -8,7 +8,7 @@ from typing import Any, Optional
 import pydantic
 import sqlalchemy
 from sqlalchemy.dialects import mysql
-from sqlalchemy.sql.base import SchemaEventTarget
+from sqlalchemy.sql.naming import conv
 
 import ormar  # noqa I101
 from ormar import ModelDefinitionError  # noqa I101
@@ -269,15 +269,34 @@ class IntegerField(BaseField):
 
     unsigned: bool = False
 
-    def construct_table_constraints(self) -> list:
+    def construct_table_constraints(self, table_name: str) -> list:
         """
-        :return: the ``>= 0`` check of an unsigned column, empty otherwise
+        Adds the ``>= 0`` CHECK of an unsigned integer column to the
+        constraints of the field. The check is created only on databases
+        without unsigned integers (MySQL uses ``INTEGER UNSIGNED`` instead).
+
+        Example::
+
+            # plays: int = ormar.Integer(unsigned=True, default=0)
+            field = Album.ormar_config.model_fields["plays"]
+            field.construct_table_constraints(table_name="albums")
+            # [CheckConstraint "ck_albums_plays_unsigned"], in SQLite DDL:
+            # CONSTRAINT ck_albums_plays_unsigned CHECK (plays >= 0)
+
+        :param table_name: name of the table of the field, used in the names
+        :type table_name: str
+        :return: the constraints of the field plus the ``>= 0`` check of an
+            unsigned column
         :rtype: list
         """
+        constraints = super().construct_table_constraints(table_name=table_name)
         if not self.unsigned:
-            return []
-        check = sqlalchemy.CheckConstraint(sqlalchemy.column(self.get_alias()) >= 0)
-        return [check.ddl_if(callable_=creates_unsigned_check)]
+            return constraints
+        check = sqlalchemy.CheckConstraint(
+            sqlalchemy.column(self.get_alias()) >= 0,
+            name=conv(f"ck_{table_name}_{self.get_alias()}_unsigned"),
+        )
+        return [*constraints, check.ddl_if(callable_=creates_unsigned_check)]
 
 
 class Integer(ModelFieldFactory, int):
@@ -805,11 +824,39 @@ _SQLALCHEMY_ENUM_KWARGS = frozenset(
 )
 
 
-class IntegerEnum(sqlalchemy.types.TypeDecorator, SchemaEventTarget):
+def stores_integers(enum_class: Any, store_values: bool) -> bool:
+    """
+    Tells if an ``Enum`` field is an ``int`` enum stored by value: its column is
+    an ``IntegerEnum`` with a CHECK of the values.
+
+    Example::
+
+        # class Priority(enum.IntEnum)
+        stores_integers(enum_class=Priority, store_values=True)
+        # -> True
+
+        stores_integers(enum_class=Priority, store_values=False)
+        # -> False
+
+    :param enum_class: enum of the field, not checked yet
+    :type enum_class: Any
+    :param store_values: whether the field stores the values of the members
+    :type store_values: bool
+    :return: whether the column holds the integers of the members
+    :rtype: bool
+    """
+    return (
+        store_values
+        and isinstance(enum_class, EnumMeta)
+        and issubclass(enum_class, int)
+    )
+
+
+class IntegerEnum(sqlalchemy.types.TypeDecorator):
     """
     Integer column of an ``int`` enum: stores the member's value and loads it
-    back as the member, with a CHECK constraint limiting the column to the
-    enum's values::
+    back as the member. The CHECK limiting the column to the enum's values is
+    a constraint of the table (see ``BaseField.construct_table_constraints``)::
 
         country INTEGER CHECK (country IN (1, 2))
     """
@@ -817,22 +864,22 @@ class IntegerEnum(sqlalchemy.types.TypeDecorator, SchemaEventTarget):
     impl = sqlalchemy.Integer
     cache_ok = True
 
-    def __init__(self, enum_class: type[E]) -> None:
+    def __init__(self, enum_class: Optional[type[E]] = None) -> None:
+        """
+        :param enum_class: enum of the column; left out in Alembic migrations,
+            which render the type without it and only need the integer column
+        :type enum_class: Optional[type[E]]
+        """
         super().__init__()
         self.enum_class = enum_class
-
-    def _set_parent(self, parent: Any, **kwargs: Any) -> None:
-        sqlalchemy.event.listen(parent, "after_parent_attach", self._add_check)
-
-    def _add_check(self, column: sqlalchemy.Column, table: sqlalchemy.Table) -> None:
-        values = [int(member) for member in self.enum_class]
-        table.append_constraint(sqlalchemy.CheckConstraint(column.in_(values)))
 
     def process_bind_param(self, value: Any, dialect: Any) -> Optional[int]:
         return None if value is None else int(value)
 
     def process_result_value(self, value: Any, dialect: Any) -> Any:
-        return None if value is None else self.enum_class(value)
+        if value is None or self.enum_class is None:
+            return value
+        return self.enum_class(value)
 
 
 class Enum(ModelFieldFactory):
@@ -859,6 +906,8 @@ class Enum(ModelFieldFactory):
                 if k not in ["cls", "__class__", "kwargs"]
             },
         }
+        if stores_integers(enum_class=enum_class, store_values=store_values):
+            kwargs["checked_values"] = tuple(int(member) for member in enum_class)
         return super().__new__(cls, **kwargs)
 
     @classmethod
@@ -910,7 +959,8 @@ class Enum(ModelFieldFactory):
         :rtype: Any
         """
         enum_cls = kwargs.get("enum_class")
-        if kwargs.get("store_values") and issubclass(enum_cls, int):
+        store_values = kwargs.get("store_values", False)
+        if stores_integers(enum_class=enum_cls, store_values=store_values):
             return IntegerEnum(enum_cls)
         enum_kwargs = {
             key: value
