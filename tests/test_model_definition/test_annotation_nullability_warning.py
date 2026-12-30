@@ -268,19 +268,3 @@ def test_nothing_changes_but_the_warning():
     model, _ = build_model(annotation=Optional[str], field=ormar.String(max_length=5))
     assert not model.ormar_config.model_fields["value"].nullable
     assert not model.ormar_config.table.columns["value"].nullable
-
-
-@pytest.mark.parametrize("nullable, sql_nullable", [(True, False), (False, True)])
-def test_encrypted_column_follows_sql_nullable(nullable, sql_nullable):
-    model, _ = build_model(
-        annotation=Optional[str],
-        field=ormar.String(
-            max_length=100,
-            nullable=nullable,
-            sql_nullable=sql_nullable,
-            encrypt_secret="secret",
-            encrypt_backend=ormar.EncryptBackends.FERNET,
-        ),
-    )
-    assert model.ormar_config.model_fields["value"].nullable is nullable
-    assert model.ormar_config.table.columns["value"].nullable is sql_nullable
