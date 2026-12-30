@@ -1,6 +1,19 @@
 import decimal
 import math
-from typing import TYPE_CHECKING, Any, Literal, Optional, Union, get_origin, overload
+from types import UnionType
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ForwardRef,
+    Literal,
+    Optional,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    overload,
+)
 
 import sqlalchemy
 from pydantic.fields import FieldInfo, _Unset
@@ -275,6 +288,175 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         return self.ormar_default is not None or (
             self.server_default is not None and use_server
         )
+
+    def nullable_by_server_default(self) -> bool:
+        """
+        Checks if the field is nullable only because of its ``server_default``.
+
+        :return: result of the check
+        :rtype: bool
+        """
+        return (
+            self.server_default is not None
+            and self.ormar_default is None
+            and not self.nullable_explicit
+        )
+
+    def has_comparable_annotation(self) -> bool:
+        """
+        Checks if the annotation written on the model can be compared with
+        ``nullable``: not for primary keys, many to many and reverse relations,
+        nor when it does not tell, e.g. ``Any`` or one written as a string.
+
+        :return: result of the check
+        :rtype: bool
+        """
+        annotation = self.declared_annotation
+        return (
+            not self.primary_key
+            and self.is_valid_uni_relation()
+            and annotation not in (None, Any)
+            and not isinstance(annotation, (str, ForwardRef, TypeVar))
+        )
+
+    def annotation_allows_none(self) -> bool:
+        """
+        Checks if the annotation written on the model allows None.
+
+        :return: result of the check
+        :rtype: bool
+        """
+        # pydantic takes the type out of ``Annotated``
+        info = FieldInfo.from_annotation(self.declared_annotation)
+        members = get_args(info.annotation)
+        return type(None) in members or None in members
+
+    def annotation_disagrees(self) -> bool:
+        """
+        Checks if the field is annotated ``Optional`` but NOT NULL, or without
+        None but nullable.
+
+        Example::
+
+            # year: int = ormar.Integer(nullable=True)
+            Album.ormar_config.model_fields["year"].annotation_disagrees()
+            # -> True
+
+        :return: result of the check
+        :rtype: bool
+        """
+        if not self.has_comparable_annotation() or self.nullable_by_server_default():
+            return False
+        return self.annotation_allows_none() != self.nullable
+
+    def literal_values(self) -> tuple:
+        """
+        Gives the values of a ``Literal`` annotation, ``Optional`` or not.
+
+        Example::
+
+            # status: Optional[Literal["draft", "done"]] = ormar.String(...)
+            Album.ormar_config.model_fields["status"].literal_values()
+            # -> ("draft", "done")
+
+        :return: the values without None, empty for any other annotation
+        :rtype: tuple
+        """
+        # pydantic takes the type out of ``Annotated``
+        inner = FieldInfo.from_annotation(self.declared_annotation).annotation
+        if get_origin(inner) in (Union, UnionType):
+            members = [member for member in get_args(inner) if member is not type(None)]
+            inner = members[0] if len(members) == 1 else None
+        if get_origin(inner) is not Literal:
+            return ()
+        return tuple(value for value in get_args(inner) if value is not None)
+
+    def keeps_literal(self) -> bool:
+        """
+        Checks if a ``Literal`` annotation becomes the type of the field: of a
+        string or integer field without an explicit ``overwrite_pydantic_type``.
+
+        :return: result of the check
+        :rtype: bool
+        """
+        return (
+            self.__type__ in (str, int)
+            and not self.is_relation
+            and not self.pydantic_type_explicit
+        )
+
+    def can_store(self, value: Any) -> bool:
+        """
+        Checks if a string or integer field can store a ``Literal`` value.
+
+        :param value: value of the ``Literal`` annotation
+        :type value: Any
+        :return: whether the value has the type and the length of the field
+        :rtype: bool
+        """
+        if isinstance(value, bool) or not isinstance(value, self.__type__):
+            return False
+        max_length = getattr(self, "max_length", None)
+        return max_length is None or len(cast(str, value)) <= max_length
+
+    def default_outside(self, values: tuple) -> bool:
+        """
+        Checks if the default written in the field is none of the given values.
+        Functions and SQL expressions are not known in advance, so they pass.
+
+        :param values: values the field takes
+        :type values: tuple
+        :return: whether the default, or the ``server_default``, is another value
+        :rtype: bool
+        """
+        default = self.ormar_default
+        if default is not None and not callable(default):
+            return default not in values
+        server_default = self.server_default
+        return isinstance(server_default, str) and server_default not in map(
+            str, values
+        )
+
+    def apply_literal_annotation(self) -> None:
+        """
+        Keeps a ``Literal`` annotation of a string or integer field as its
+        pydantic type, and its values for the CHECK constraint of the column.
+        Enum members among the values count as the strings or integers they are.
+
+        Example::
+
+            # status: Literal["draft", "published"] = ormar.String(max_length=10)
+            Album.ormar_config.model_fields["status"].checked_values
+            # -> ("draft", "published")
+            Album(status="archived")
+            # -> ValidationError
+
+        :raises ModelDefinitionError: if a value does not fit the field, or the
+            default is none of the values
+        :return: None
+        :rtype: None
+        """
+        given = self.literal_values()
+        if not given or not self.keeps_literal():
+            return
+        if not all(self.can_store(value=value) for value in given):
+            raise ModelDefinitionError(
+                f"Literal annotation of field {self.name} has values {given!r} that "
+                f"do not fit the field: a string field takes str values up to its "
+                f"max_length, an integer field takes int values."
+            )
+        # enum members become the strings or integers they are stored as
+        values = tuple(
+            str.__str__(value) if isinstance(value, str) else int(value)
+            for value in given
+        )
+        if self.default_outside(values=values):
+            raise ModelDefinitionError(
+                f"The default of field {self.name} is not one of the values of its "
+                f"Literal annotation: {values!r}."
+            )
+        self.checked_values = values
+        self.__pydantic_type__ = Literal[values]  # type: ignore[assignment]
 
     def has_on_update(self) -> bool:
         """
