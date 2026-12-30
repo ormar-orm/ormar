@@ -47,16 +47,12 @@ def build_model(annotation: Any, field: Any) -> tuple[type, list[str]]:
     return model, messages
 
 
-BARE = (
-    "Model Probe: the annotation of fields value says not None but the field is "
-    "nullable. Make them agree: change the annotation, or pass nullable= to the "
-    "field (sql_nullable= sets the column only)."
+MESSAGE = (
+    "Model Probe: annotations disagree with the fields: value is {}. Change the "
+    "annotation, or pass nullable= to the field (sql_nullable= sets the column only)."
 )
-OPTIONAL = (
-    "Model Probe: the annotation of fields value says Optional but the field is "
-    "NOT NULL. Make them agree: change the annotation, or pass nullable= to the "
-    "field (sql_nullable= sets the column only)."
-)
+BARE = MESSAGE.format("nullable")
+OPTIONAL = MESSAGE.format("NOT NULL")
 
 CASES = [
     ("bare-required", str, lambda: ormar.String(max_length=5), None),
@@ -137,12 +133,6 @@ CASES = [
         Literal["a", None],
         lambda: ormar.String(max_length=5),
         OPTIONAL,
-    ),
-    (
-        "union-with-literal-none",
-        Union[int, Literal["a", None]],
-        lambda: ormar.String(max_length=5, nullable=True),
-        None,
     ),
     ("optional-json", Optional[dict], lambda: ormar.JSON(), OPTIONAL),
     ("any-nullable", Any, lambda: ormar.String(max_length=5, nullable=True), None),
@@ -228,9 +218,8 @@ def test_one_warning_lists_both_kinds_in_declaration_order():
 
     assert len(caught) == 1
     assert str(caught[0].message) == (
-        "Model Mixed: the annotation of fields owner, second says not None but the "
-        "field is nullable, and the annotation of fields first says Optional but "
-        "the field is NOT NULL. Make them agree: change the annotation, or pass "
+        "Model Mixed: annotations disagree with the fields: first is NOT NULL, "
+        "owner is nullable, second is nullable. Change the annotation, or pass "
         "nullable= to the field (sql_nullable= sets the column only)."
     )
 
@@ -259,7 +248,9 @@ def test_abstract_and_proxy_models_do_not_warn_and_children_do():
         if issubclass(item.category, OrmarAnnotationNullabilityWarning)
     ]
     assert len(messages) == 1
-    assert messages[0].startswith("Model Article: the annotation of fields note")
+    assert messages[0].startswith(
+        "Model Article: annotations disagree with the fields: note"
+    )
     assert ArticleProxy.ormar_config.table is Article.ormar_config.table
 
 

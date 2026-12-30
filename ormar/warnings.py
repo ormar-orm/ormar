@@ -12,10 +12,9 @@ class OrmarAnnotationNullabilityWarning(UserWarning):
             name: str = ormar.String(max_length=100, nullable=True)
 
 
-        # OrmarAnnotationNullabilityWarning: Model Album: the annotation of
-        # fields name says not None but the field is nullable. Make them agree:
-        # change the annotation, or pass nullable= to the field (sql_nullable=
-        # sets the column only).
+        # OrmarAnnotationNullabilityWarning: Model Album: annotations disagree
+        # with the fields: name is nullable. Change the annotation, or pass
+        # nullable= to the field (sql_nullable= sets the column only).
 
         warnings.filterwarnings(
             "ignore", category=ormar.OrmarAnnotationNullabilityWarning

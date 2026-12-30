@@ -3,9 +3,7 @@ import warnings
 from types import MappingProxyType, UnionType
 from typing import (
     TYPE_CHECKING,
-    Annotated,
     Any,
-    Callable,
     ForwardRef,
     Literal,
     Optional,
@@ -62,31 +60,45 @@ def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
     return attrs, model_fields
 
 
-def takes_literal(field: BaseField, annotation: Any) -> bool:
+def literal_values(annotation: Any) -> tuple:
     """
-    Tells if the annotation is a ``Literal`` the field keeps: that of a string
-    or integer field without an explicit ``overwrite_pydantic_type``.
+    Gives the values of a ``Literal`` annotation, ``Optional`` or not.
 
     Example::
 
-        status = Album.ormar_config.model_fields["status"]  # ormar.String()
-        takes_literal(field=status, annotation=Literal["draft"])
-        # -> True
+        literal_values(annotation=Optional[Literal["draft", "done"]])
+        # -> ("draft", "done")
 
-        price = Album.ormar_config.model_fields["price"]  # ormar.Float()
-        takes_literal(field=price, annotation=Literal[1])
-        # -> False
+        literal_values(annotation=str)
+        # -> ()
+
+    :param annotation: annotation of a field
+    :type annotation: Any
+    :return: the values without None, empty for any other annotation
+    :rtype: tuple
+    """
+    # pydantic takes the type out of ``Annotated``
+    inner = FieldInfo.from_annotation(annotation).annotation
+    if get_origin(inner) in (Union, UnionType):
+        members = [member for member in get_args(inner) if member is not type(None)]
+        inner = members[0] if len(members) == 1 else None
+    if get_origin(inner) is not Literal:
+        return ()
+    return tuple(value for value in get_args(inner) if value is not None)
+
+
+def keeps_literal(field: BaseField) -> bool:
+    """
+    Tells if a field keeps a ``Literal`` annotation: a string or integer field
+    without an explicit ``overwrite_pydantic_type``.
 
     :param field: ormar field
     :type field: BaseField
-    :param annotation: its annotation without None, see ``split_annotation``
-    :type annotation: Any
     :return: whether the annotation becomes the type of the field
     :rtype: bool
     """
     return (
-        get_origin(annotation) is Literal
-        and field.__type__ in (str, int)
+        field.__type__ in (str, int)
         and not field.is_relation
         and not field.pydantic_type_explicit
     )
@@ -182,10 +194,9 @@ def apply_literal_annotation(field: BaseField) -> None:
     :return: None
     :rtype: None
     """
-    literal, _ = split_annotation(annotation=field.declared_annotation)
-    if not takes_literal(field=field, annotation=literal):
+    given = literal_values(annotation=field.declared_annotation)
+    if not given or not keeps_literal(field=field):
         return
-    given = get_args(literal)
     if not all(fits_field(field=field, value=value) for value in given):
         raise ModelDefinitionError(
             f"Literal annotation of field {field.name} has values {given!r} that "
@@ -205,132 +216,32 @@ def apply_literal_annotation(field: BaseField) -> None:
     field.__pydantic_type__ = Literal[values]  # type: ignore[assignment]
 
 
-def split_literal(annotation: Any) -> tuple[Any, bool]:
+def allows_none(annotation: Any) -> bool:
     """
-    Splits a ``Literal`` into its other values and whether ``None`` is one of
-    them, see ``split_annotation``.
+    Tells if an annotation allows None.
 
     Example::
 
-        split_literal(annotation=Literal["a", None])
-        # -> (Literal["a"], True)
-
-    :param annotation: ``Literal`` annotation
-    :type annotation: Any
-    :return: the ``Literal`` without None and whether None is allowed
-    :rtype: tuple[Any, bool]
-    """
-    values = get_args(annotation)
-    given = tuple(value for value in values if value is not None)
-    return Literal[given] if given else annotation, len(given) < len(values)
-
-
-def split_union(annotation: Any) -> tuple[Any, bool]:
-    """
-    Splits a union into its only member besides ``None``, or itself when it has
-    more, and whether one of its members allows None, see ``split_annotation``.
-
-    Example::
-
-        split_union(annotation=Optional[int])
-        # -> (int, True)
-
-        split_union(annotation=Union[int, str])
-        # -> (Union[int, str], False)
-
-    :param annotation: ``Optional`` or another union
-    :type annotation: Any
-    :return: core type and whether None is allowed
-    :rtype: tuple[Any, bool]
-    """
-    members = get_args(annotation)
-    given = [member for member in members if member is not type(None)]
-    splits = [split_annotation(annotation=member) for member in given]
-    allows_none = len(given) < len(members) or any(allows for _, allows in splits)
-    return splits[0][0] if len(splits) == 1 else annotation, allows_none
-
-
-ANNOTATION_SPLITTERS: dict[Any, Callable[[Any], tuple[Any, Optional[bool]]]] = {
-    Annotated: lambda annotation: split_annotation(annotation=get_args(annotation)[0]),
-    Literal: split_literal,
-    Union: split_union,
-    UnionType: split_union,
-}
-"""Splits an annotation by its origin, see ``split_annotation``."""
-
-
-def split_annotation(annotation: Any) -> tuple[Any, Optional[bool]]:
-    """
-    Splits an annotation into its core type and whether it accepts None. When
-    the annotation says nothing (missing, ``Any``, a type variable or one written
-    as a string) the second value is None.
-
-    Example::
-
-        split_annotation(annotation=Optional[int])
-        # -> (int, True)
-
-        split_annotation(annotation=Annotated[Literal["a", None], "x"])
-        # -> (Literal["a"], True)
-
-        split_annotation(annotation=int)
-        # -> (int, False)
-
-        split_annotation(annotation=Any)
-        # -> (Any, None)
+        allows_none(annotation=Annotated[Optional[int], "meta"])
+        # -> True
 
     :param annotation: annotation of a field
     :type annotation: Any
-    :return: core type and whether None is allowed (None when unknown)
-    :rtype: tuple[Any, Optional[bool]]
+    :return: whether None is one of its members
+    :rtype: bool
     """
-    if annotation in (None, Any, object) or isinstance(
-        annotation, (TypeVar, ForwardRef, str)
-    ):
-        return annotation, None
-    splitter = ANNOTATION_SPLITTERS.get(get_origin(annotation))
-    return splitter(annotation) if splitter else (annotation, False)
+    # pydantic takes the type out of ``Annotated``
+    members = get_args(FieldInfo.from_annotation(annotation).annotation)
+    return type(None) in members or None in members
 
 
-def annotation_allows_none(field: BaseField) -> Optional[bool]:
+def filled_by_database(field: BaseField) -> bool:
     """
-    Tells if the annotation of a field allows None. Primary keys, many to many
-    and reverse relations are not compared with their annotation.
-
-    Example::
-
-        # year: Optional[int] = ormar.Integer(nullable=False)
-        annotation_allows_none(field=Album.ormar_config.model_fields["year"])
-        # -> True
-
-        # id: int = ormar.Integer(primary_key=True)
-        annotation_allows_none(field=Album.ormar_config.model_fields["id"])
-        # -> None
-
-    :param field: ormar field of a concrete model
-    :type field: BaseField
-    :return: whether None is allowed, None when there is nothing to compare
-    :rtype: Optional[bool]
-    """
-    if field.primary_key or field.virtual or field.is_multi:
-        return None
-    return split_annotation(annotation=field.declared_annotation)[1]
-
-
-def only_server_default(field: BaseField) -> bool:
-    """
-    Tells if a field is nullable only because the database fills it: it has a
-    ``server_default``, no other default and no explicit ``nullable``.
-
-    Example::
-
-        # created: datetime = ormar.DateTime(server_default=func.now())
-        only_server_default(field=Album.ormar_config.model_fields["created"])
-        # -> True
+    Tells if a field is nullable only because of its ``server_default``.
 
     :param field: ormar field
     :type field: BaseField
-    :return: whether the server default alone makes the field nullable
+    :return: whether nothing else makes the field nullable
     :rtype: bool
     """
     return (
@@ -340,75 +251,54 @@ def only_server_default(field: BaseField) -> bool:
     )
 
 
-def is_optional_but_not_null(field: BaseField) -> bool:
+def has_no_say(field: BaseField) -> bool:
     """
-    Tells if a field is annotated ``Optional`` but is NOT NULL.
+    Tells if the annotation of a field is not compared with its nullability:
+    for primary keys, many to many and reverse relations, and when it does not
+    tell, e.g. ``Any`` or an annotation written as a string.
 
-    Example::
-
-        # year: Optional[int] = ormar.Integer(nullable=False)
-        is_optional_but_not_null(field=Album.ormar_config.model_fields["year"])
-        # -> True
-
-    :param field: ormar field of a concrete model
+    :param field: ormar field
     :type field: BaseField
-    :return: whether the annotation has to lose its None, or the field get it
+    :return: whether there is nothing to compare
     :rtype: bool
     """
-    return not field.nullable and annotation_allows_none(field=field) is True
-
-
-def is_bare_but_nullable(field: BaseField) -> bool:
-    """
-    Tells if a field is annotated without None but is nullable. A field that is
-    nullable only because of a ``server_default`` is fine: the database fills
-    it, so it is not None once saved.
-
-    Example::
-
-        # name: str = ormar.String(max_length=100, nullable=True)
-        is_bare_but_nullable(field=Album.ormar_config.model_fields["name"])
-        # -> True
-
-        # created: datetime = ormar.DateTime(server_default=func.now())
-        is_bare_but_nullable(field=Album.ormar_config.model_fields["created"])
-        # -> False
-
-    :param field: ormar field of a concrete model
-    :type field: BaseField
-    :return: whether the annotation has to get None, or the field lose it
-    :rtype: bool
-    """
+    annotation = field.declared_annotation
     return (
-        field.nullable
-        and annotation_allows_none(field=field) is False
-        and not only_server_default(field=field)
+        field.primary_key
+        or field.virtual
+        or field.is_multi
+        or annotation in (None, Any)
+        or isinstance(annotation, (str, ForwardRef, TypeVar))
     )
+
+
+def annotation_disagrees(field: BaseField) -> bool:
+    """
+    Tells if a field is annotated ``Optional`` but NOT NULL, or without None but
+    nullable.
+
+    Example::
+
+        # year: int = ormar.Integer(nullable=True)
+        annotation_disagrees(field=Album.ormar_config.model_fields["year"])
+        # -> True
+
+    :param field: ormar field of a concrete model
+    :type field: BaseField
+    :return: whether the annotation or the field should change
+    :rtype: bool
+    """
+    if has_no_say(field=field) or filled_by_database(field=field):
+        return False
+    return allows_none(annotation=field.declared_annotation) != field.nullable
 
 
 def warn_annotation_nullability(
     attrs: dict, model_fields: dict, model_name: str
 ) -> None:
     """
-    Emits one ``OrmarAnnotationNullabilityWarning`` for a concrete model whose
-    fields have annotations that disagree with their nullability, listing them.
-    Nothing changes: the nullability comes from the field parameters.
-    Called by the metaclass for every model class.
-
-    Example::
-
-        class Album(ormar.Model):
-            ormar_config = base_ormar_config.copy()
-
-            id: int = ormar.Integer(primary_key=True)
-            name: str = ormar.String(max_length=100, nullable=True)
-            year: Optional[int] = ormar.Integer(nullable=False)
-
-
-        # OrmarAnnotationNullabilityWarning: Model Album: the annotation of
-        # fields name says not None but the field is nullable, and the
-        # annotation of fields year says Optional but the field is NOT NULL.
-        # Make them agree: ...
+    Emits one ``OrmarAnnotationNullabilityWarning`` for a concrete model, listing
+    the fields whose annotations disagree with their nullability.
 
     :param attrs: namespace of the class being constructed
     :type attrs: dict
@@ -422,71 +312,20 @@ def warn_annotation_nullability(
     ormar_config = attrs["ormar_config"]
     if ormar_config.abstract or ormar_config.proxy:
         return
-    bare_names = [
-        name
+    fields = [
+        f"{name} is {'nullable' if field.nullable else 'NOT NULL'}"
         for name, field in model_fields.items()
-        if is_bare_but_nullable(field=field)
+        if annotation_disagrees(field=field)
     ]
-    optional_names = [
-        name
-        for name, field in model_fields.items()
-        if is_optional_but_not_null(field=field)
-    ]
-    if not bare_names and not optional_names:
-        return
-    warnings.warn(
-        OrmarAnnotationNullabilityWarning(
-            get_annotation_nullability_message(
-                model_name=model_name,
-                bare_names=bare_names,
-                optional_names=optional_names,
-            )
-        ),
-        stacklevel=3,
-    )
-
-
-def get_annotation_nullability_message(
-    model_name: str, bare_names: list[str], optional_names: list[str]
-) -> str:
-    """
-    Builds the message of ``OrmarAnnotationNullabilityWarning``, with a
-    clause for each kind of disagreement that has fields.
-
-    Example::
-
-        get_annotation_nullability_message(
-            model_name="Album", bare_names=["name"], optional_names=[]
+    if fields:
+        warnings.warn(
+            OrmarAnnotationNullabilityWarning(
+                f"Model {model_name}: annotations disagree with the fields: "
+                f"{', '.join(fields)}. Change the annotation, or pass nullable= to "
+                f"the field (sql_nullable= sets the column only)."
+            ),
+            stacklevel=3,
         )
-        # "Model Album: the annotation of fields name says not None but the
-        # field is nullable. Make them agree: change the annotation, or pass
-        # nullable= to the field (sql_nullable= sets the column only)."
-
-    :param model_name: name of the model class
-    :type model_name: str
-    :param bare_names: nullable fields annotated without None
-    :type bare_names: list[str]
-    :param optional_names: NOT NULL fields annotated as Optional
-    :type optional_names: list[str]
-    :return: warning message
-    :rtype: str
-    """
-    clauses = []
-    if bare_names:
-        clauses.append(
-            f"the annotation of fields {', '.join(bare_names)} says not None "
-            f"but the field is nullable"
-        )
-    if optional_names:
-        clauses.append(
-            f"the annotation of fields {', '.join(optional_names)} says "
-            f"Optional but the field is NOT NULL"
-        )
-    return (
-        f"Model {model_name}: {', and '.join(clauses)}. Make them agree: change "
-        f"the annotation, or pass nullable= to the field (sql_nullable= sets the "
-        f"column only)."
-    )
 
 
 def set_relation_pydantic_field(model: type["Model"], field: BaseField) -> None:
