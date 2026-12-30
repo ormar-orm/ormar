@@ -451,7 +451,7 @@ def test_key_with_a_missing_part_stays_unset(path: str) -> None:
 @pytest.mark.parametrize("path", PATHS)
 def test_single_key_of_another_type_is_refused(path: str) -> None:
     with pytest.raises(RelationshipInstanceError):
-        PATHS[path](Item, "1")
+        PATHS[path](Item, "x")
 
 
 @pytest.mark.parametrize("owner", [Hub, Board])

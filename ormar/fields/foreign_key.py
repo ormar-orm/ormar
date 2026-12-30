@@ -1,5 +1,4 @@
 import sys
-import uuid
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -14,7 +13,7 @@ from typing import (
 )
 
 import sqlalchemy
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 import ormar  # noqa I101
 from ormar.exceptions import ModelDefinitionError, RelationshipInstanceError
@@ -1449,9 +1448,8 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         Converts the values of a key of several columns given by a user to the
         types of the columns. A key given with one item per key field (see
         ``CompositeKey.is_field_tuple``) becomes one with a value per column.
-        Keys of one column are returned as given: they have to have the type of
-        the field already (see ``checked_key``). Keys read from the database
-        don't go through here.
+        Keys of one column are returned as given, ``checked_key`` converts them.
+        Keys read from the database don't go through here.
 
         Example::
 
@@ -1462,9 +1460,6 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             field.typed_key(value=("1", ("1", "alice"), "2"))  # (1, "alice", 2)
             field.typed_key(value=("x", "alice", 2))
             # pydantic ValidationError: tenant_id is not an integer
-
-            # Track.album -> Album, whose key is id
-            Track.ormar_config.model_fields["album"].typed_key(value="1")  # "1"
 
         :param value: key of the related model
         :type value: Any
@@ -1900,24 +1895,32 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
 
     def checked_key(self, value: Any) -> Any:
         """
-        Checks that a raw key matches the type of the referenced field(s).
+        Checks that a raw key matches the type of the referenced field(s). A key
+        of one column given as another type is converted as pydantic does it.
+
+        Example::
+
+            # Track.album -> Album, whose key is an integer
+            Track.ormar_config.model_fields["album"].checked_key(value="1")
+            # -> 1
 
         :param value: value of a related pk / fk column
         :type value: Any
         :raises RelationshipInstanceError: if value does not match the pk type
-        :return: the key, a string converted for a UUID key
+        :return: the key in the type of the referenced field
         :rtype: Any
         """
         value_type = self.target_value_type()
-        if value_type == uuid.UUID and isinstance(value, str):
-            value = uuid.UUID(value)
-        if not isinstance(value, value_type):
+        if isinstance(value, value_type):
+            return value
+        try:
+            return self.key_types().convert_single(value=value)
+        except ValidationError as error:
             raise RelationshipInstanceError(
                 f"Relationship error - ForeignKey {self.to.__name__} "
                 f"is of type {value_type} "
                 f"while {type(value)} passed as a parameter."
-            )
-        return value
+            ) from error
 
     def value_to_validate(
         self, value: Any, child: Union["Model", "NewBaseModel"]

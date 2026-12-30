@@ -92,7 +92,7 @@ def test_vanished_exempt_link_is_reported() -> None:
 
 def test_lost_foreign_key_is_reported() -> None:
     # a key of the wrong type cannot build a key-only parent
-    parent = Node.model_construct(id="1", children=[Node(id=2)])
+    parent = Node.model_construct(id="x", children=[Node(id=2)])
     child = parent.children[0]
     del parent
     gc.collect()
