@@ -1,3 +1,5 @@
+from typing import Optional
+
 from tests.settings import create_config
 
 base_ormar_config = create_config()
@@ -19,7 +21,7 @@ class Pet(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=50)
-    owner: Person = ormar.ForeignKey(Person, ondelete="CASCADE")
+    owner: Optional[Person] = ormar.ForeignKey(Person, ondelete="CASCADE")
 
 
 def test_fields_exist():

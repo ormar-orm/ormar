@@ -18,7 +18,7 @@ class Author(ormar.Model):
 class Book(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="books")
     id: int = ormar.Integer(primary_key=True)
-    author: Author = ormar.ForeignKey(Author, name="author_id")
+    author: Optional[Author] = ormar.ForeignKey(Author, name="author_id")
     my_data: dict | None = ormar.JSON(nullable=True)
 
 

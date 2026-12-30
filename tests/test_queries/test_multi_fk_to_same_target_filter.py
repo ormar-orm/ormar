@@ -1,3 +1,5 @@
+from typing import Optional
+
 import pytest
 
 import ormar
@@ -18,15 +20,15 @@ class Port(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="port")
 
     id: int = ormar.Integer(primary_key=True)
-    switch: Switch = ormar.ForeignKey(Switch)
+    switch: Optional[Switch] = ormar.ForeignKey(Switch)
 
 
 class Link(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="link")
 
     id: int = ormar.Integer(primary_key=True)
-    a_port: Port = ormar.ForeignKey(Port, related_name="a_links")
-    z_port: Port = ormar.ForeignKey(Port, related_name="z_links")
+    a_port: Optional[Port] = ormar.ForeignKey(Port, related_name="a_links")
+    z_port: Optional[Port] = ormar.ForeignKey(Port, related_name="z_links")
 
 
 create_test_database = init_tests(base_ormar_config)

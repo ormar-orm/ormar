@@ -70,7 +70,7 @@ class Review(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="ltt_reviews")
 
     id: int = ormar.Integer(primary_key=True)
-    membership: Membership = ormar.ForeignKey(  # type: ignore[assignment]
+    membership: Optional[Membership] = ormar.ForeignKey(  # type: ignore[assignment]
         ForwardRef("Membership"),
         columns={
             "tenant_id": "m_tenant",
