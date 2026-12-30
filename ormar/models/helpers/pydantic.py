@@ -113,12 +113,8 @@ def get_field_annotation(field: BaseField) -> Any:
     :return: annotation used by pydantic
     :rtype: Any
     """
-    if (
-        field.__pydantic_type__ is not None
-        and field.__type__ != field.__pydantic_type__
-    ):
-        return field.__pydantic_type__
-    return field.__type__ if not field.nullable else Optional[field.__type__]
+    annotation = field.__pydantic_type__ or field.__type__
+    return Optional[annotation] if field.nullable else annotation
 
 
 def apply_not_null_defaults(attrs: dict, model_fields: dict) -> dict:
