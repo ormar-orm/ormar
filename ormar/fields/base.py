@@ -1,6 +1,17 @@
 import decimal
 import math
-from typing import TYPE_CHECKING, Any, Literal, Optional, Union, get_origin, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ForwardRef,
+    Literal,
+    Optional,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+    overload,
+)
 
 import sqlalchemy
 from pydantic.fields import FieldInfo, _Unset
@@ -270,6 +281,66 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         return self.ormar_default is not None or (
             self.server_default is not None and use_server
         )
+
+    def nullable_by_server_default(self) -> bool:
+        """
+        Checks if the field is nullable only because of its ``server_default``.
+
+        :return: result of the check
+        :rtype: bool
+        """
+        return (
+            self.server_default is not None
+            and self.ormar_default is None
+            and not self.nullable_explicit
+        )
+
+    def has_comparable_annotation(self) -> bool:
+        """
+        Checks if the annotation written on the model can be compared with
+        ``nullable``: not for primary keys, many to many and reverse relations,
+        nor when it does not tell, e.g. ``Any`` or one written as a string.
+
+        :return: result of the check
+        :rtype: bool
+        """
+        annotation = self.declared_annotation
+        return (
+            not self.primary_key
+            and self.is_valid_uni_relation()
+            and annotation not in (None, Any)
+            and not isinstance(annotation, (str, ForwardRef, TypeVar))
+        )
+
+    def annotation_allows_none(self) -> bool:
+        """
+        Checks if the annotation written on the model allows None.
+
+        :return: result of the check
+        :rtype: bool
+        """
+        # pydantic takes the type out of ``Annotated``
+        info = FieldInfo.from_annotation(self.declared_annotation)
+        members = get_args(info.annotation)
+        return type(None) in members or None in members
+
+    def annotation_disagrees(self) -> bool:
+        """
+        Checks if the field is annotated ``Optional`` but NOT NULL, or without
+        None but nullable.
+
+        Example::
+
+            # year: int = ormar.Integer(nullable=True)
+            Album.ormar_config.model_fields["year"].annotation_disagrees()
+            # -> True
+
+        :return: result of the check
+        :rtype: bool
+        """
+        if not self.has_comparable_annotation() or self.nullable_by_server_default():
+            return False
+        return self.annotation_allows_none() != self.nullable
 
     def has_on_update(self) -> bool:
         """

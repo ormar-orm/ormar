@@ -1,7 +1,7 @@
 import copy
 import warnings
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ForwardRef, Optional, TypeVar, Union, get_args
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import pydantic
 from pydantic import ConfigDict
@@ -48,83 +48,6 @@ def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
     return attrs, model_fields
 
 
-def allows_none(annotation: Any) -> bool:
-    """
-    Tells if an annotation allows None.
-
-    Example::
-
-        allows_none(annotation=Annotated[Optional[int], "meta"])
-        # -> True
-
-    :param annotation: annotation of a field
-    :type annotation: Any
-    :return: whether None is one of its members
-    :rtype: bool
-    """
-    # pydantic takes the type out of ``Annotated``
-    members = get_args(FieldInfo.from_annotation(annotation).annotation)
-    return type(None) in members or None in members
-
-
-def filled_by_database(field: BaseField) -> bool:
-    """
-    Tells if a field is nullable only because of its ``server_default``.
-
-    :param field: ormar field
-    :type field: BaseField
-    :return: whether nothing else makes the field nullable
-    :rtype: bool
-    """
-    return (
-        field.server_default is not None
-        and field.ormar_default is None
-        and not field.nullable_explicit
-    )
-
-
-def has_no_say(field: BaseField) -> bool:
-    """
-    Tells if the annotation of a field is not compared with its nullability:
-    for primary keys, many to many and reverse relations, and when it does not
-    tell, e.g. ``Any`` or an annotation written as a string.
-
-    :param field: ormar field
-    :type field: BaseField
-    :return: whether there is nothing to compare
-    :rtype: bool
-    """
-    annotation = field.declared_annotation
-    return (
-        field.primary_key
-        or field.virtual
-        or field.is_multi
-        or annotation in (None, Any)
-        or isinstance(annotation, (str, ForwardRef, TypeVar))
-    )
-
-
-def annotation_disagrees(field: BaseField) -> bool:
-    """
-    Tells if a field is annotated ``Optional`` but NOT NULL, or without None but
-    nullable.
-
-    Example::
-
-        # year: int = ormar.Integer(nullable=True)
-        annotation_disagrees(field=Album.ormar_config.model_fields["year"])
-        # -> True
-
-    :param field: ormar field of a concrete model
-    :type field: BaseField
-    :return: whether the annotation or the field should change
-    :rtype: bool
-    """
-    if has_no_say(field=field) or filled_by_database(field=field):
-        return False
-    return allows_none(annotation=field.declared_annotation) != field.nullable
-
-
 def warn_annotation_nullability(
     attrs: dict, model_fields: dict, model_name: str
 ) -> None:
@@ -147,7 +70,7 @@ def warn_annotation_nullability(
     fields = [
         f"{name} is {'nullable' if field.nullable else 'NOT NULL'}"
         for name, field in model_fields.items()
-        if annotation_disagrees(field=field)
+        if field.annotation_disagrees()
     ]
     if fields:
         warnings.warn(
