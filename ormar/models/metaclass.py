@@ -483,6 +483,7 @@ def copy_and_replace_m2m_through_model(  # noqa: CFQ002
         view=through_class.ormar_config.view,
         partial_updates=through_class.ormar_config.partial_updates,
         tablename_factory=through_class.ormar_config.tablename_factory,
+        not_null_defaults=False,  # already applied to the fields of through_class
     )
     # a set table keeps the copy from registering one in metadata on creation
     new_config.table = through_class.ormar_config.table
@@ -493,19 +494,21 @@ def copy_and_replace_m2m_through_model(  # noqa: CFQ002
         through_class.ormar_config.property_fields
     )
     copy_name = through_class.__name__ + attrs.get("__name__", "")
+    own_fields = {
+        name: field
+        for name, field in new_config.model_fields.items()
+        if not field.is_relation
+    }
     copy_through = cast(
-        type[ormar.Model], type(copy_name, (ormar.Model,), {"ormar_config": new_config})
+        type[ormar.Model],
+        type(copy_name, (ormar.Model,), {**own_fields, "ormar_config": new_config}),
     )
     # create new table with copied columns but remove foreign keys
     # they will be populated later in expanding reverse relation
     # if hasattr(new_config, "table"):
     new_config.tablename += "_" + table_name
     new_config.table = None  # type: ignore
-    new_config.model_fields = {
-        name: field
-        for name, field in new_config.model_fields.items()
-        if not field.is_relation
-    }
+    new_config.model_fields = own_fields
     _, columns = sqlalchemy_columns_from_model_fields(
         new_config.model_fields, copy_through
     )  # type: ignore
