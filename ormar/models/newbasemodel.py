@@ -358,6 +358,11 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 field.expand_relationship(
                     value=value, child=self, to_register=True, typed_key=True
                 )
+                if field.is_multi and not self.__pk_only__:
+                    # as after an assignment, so save_related() links them
+                    self._orm.get(field.name).note_assigned(  # type: ignore
+                        listed_before=[]
+                    )
 
     @classmethod
     def trusted_row_construction(cls) -> bool:
@@ -648,6 +653,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 taken[name] = kwargs[name]
                 kwargs[name] = None
         instance = cls(**kwargs)
+        # loaded: the related models are linked in the database already
+        instance._orm.forget_hand_edits()
         if taken:
             instance.__dict__.update(taken)
             instance.__pydantic_fields_set__.update(taken)
@@ -1240,6 +1247,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                     # __init__() reads a string as JSON text
                     values = {**values, name: json.dumps(values[name]).decode()}
             instance = cls(**values)
+            instance._orm.forget_hand_edits()
         if state is True and not left_out:
             # the most common state, restored without a call
             object.__setattr__(instance, "_orm_persisted", True)

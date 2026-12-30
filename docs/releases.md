@@ -60,6 +60,7 @@
 
 ### 🐛 Fixes
 
+* `save_related()` links the saved models of a many to many relation given when the model is created: `Post(tags=[news])` and `Post.objects.create(tags=[news])` followed by `save_related()` store the link, as `post.tags = [news]` does. It was silently left out, while new models and keys in the same list were linked.
 * A nullable field with `overwrite_pydantic_type` accepts `None`: the overwritten type was not made `Optional`, so `None` raised `ValidationError` (also after a dump and init). This includes fields that are nullable without `nullable=True`, because of a default function or a `server_default`; their JSON schema allows `null` now too. Pass `nullable=False` to keep `None` out. ([#2193](https://github.com/ormar-orm/ormar/pull/2193))
 * `table.to_metadata()` and Alembic autogenerate no longer repeat the `CHECK` of an int enum stored by value, and the migration rendered for such a column runs: it failed on the missing `enum_class`. ([#2194](https://github.com/ormar-orm/ormar/pull/2194))
 * An encrypted field follows `sql_nullable`, as other fields do: with `nullable=True, sql_nullable=False` its column is `NOT NULL`, and with `nullable=False, sql_nullable=True` it is nullable. The column used `nullable` and ignored `sql_nullable`; Alembic autogenerate shows the change for existing tables. ([#2191](https://github.com/ormar-orm/ormar/pull/2191))
