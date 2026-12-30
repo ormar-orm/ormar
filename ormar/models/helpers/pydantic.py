@@ -43,6 +43,7 @@ def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
         field.name = field_name
         # a copied through model has none, nobody wrote its class
         field.declared_annotation = annotations.get(field_name)
+        field.apply_literal_annotation()
         model_fields[field_name] = field
         annotations[field_name] = get_field_annotation(field=field)
     return attrs, model_fields
@@ -106,7 +107,19 @@ def set_relation_pydantic_field(model: type["Model"], field: BaseField) -> None:
 def get_field_annotation(field: BaseField) -> Any:
     """
     Returns the pydantic annotation of an ormar field: the overwritten pydantic
-    type if one was given, otherwise the field type, Optional when nullable.
+    type if one was given (a ``Literal`` annotation included), otherwise the
+    field type, Optional when nullable.
+
+    Example::
+
+        fields = Album.ormar_config.model_fields
+        # status: Literal["draft", "published"] = ormar.String(max_length=10)
+        get_field_annotation(field=fields["status"])
+        # Literal["draft", "published"]
+        # stars: Optional[Literal[1, 2, 3]] = ormar.Integer(nullable=True)
+        get_field_annotation(field=fields["stars"])  # Optional[Literal[1, 2, 3]]
+        # name: str = ormar.String(max_length=10)
+        get_field_annotation(field=fields["name"])  # str
 
     :param field: ormar field
     :type field: BaseField

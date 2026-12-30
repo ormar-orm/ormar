@@ -4,6 +4,7 @@
 
 ### ✨ Breaking changes
 
+* A `Literal` annotation on a `String`, `Text` or integer field whose values do not fit it (e.g. `x: Literal[1] = ormar.String(max_length=5)`, `Literal[True]` on an `Integer`, or a value longer than `max_length`), or whose values leave out the field's `default` or `server_default`, raises `ModelDefinitionError`; it was silently replaced with the field type. Fix the annotation or the field. A `Literal` on other field types (`Boolean`, `Float`, `Enum`, dates, `JSON`, ...) is still ignored. ([#2114](https://github.com/ormar-orm/ormar/pull/2114))
 * The `CHECK` constraints ormar adds to columns have names: `ck_<table>_<column>_in` for int enums stored by value, `ck_<table>_<column>_unsigned` for unsigned integers. The names are final: a `ck` naming convention on the metadata does not reformat them (before, such a convention raised `InvalidRequestError` at definition for unsigned and int enum fields), and names longer than the database's identifier limit are truncated with a hash suffix. Existing databases keep the names the database gave those checks (e.g. `thing_u_check` on PostgreSQL), so a later `op.drop_constraint(...)` has to use the old name; Alembic does not compare `CHECK` constraints. ([#2194](https://github.com/ormar-orm/ormar/pull/2194))
 * The `CHECK` of an int enum stored by value belongs to the table, no longer to the column type. A migration that uses the type in `op.add_column()` has to add the constraint itself, and a foreign key to such a column gets no `CHECK` of its own. ([#2194](https://github.com/ormar-orm/ormar/pull/2194))
 * **Fields with a literal default are NOT NULL** (announced in 0.31.0) ([#2111](https://github.com/ormar-orm/ormar/pull/2111))
@@ -34,6 +35,10 @@
 * `mysql_prefix`, `mysql_length`, `mysql_using` and `mysql_with_parser` of an `IndexColumns` reach the index on MySQL, and their `mariadb_*` forms on MariaDB; SQLAlchemy ignored them because `IndexColumns` is a subclass of `Index`. An index with `unique=True` and `mysql_length=5` is now unique on the first 5 characters only, so values that differ later raise `IntegrityError`; remove `mysql_length` to keep the whole value unique.
 
 ### 🆕 Features
+
+* **`Literal` annotations are kept and checked in the database** ([#2114](https://github.com/ormar-orm/ormar/pull/2114), [#1579](https://github.com/ormar-orm/ormar/issues/1579))
+
+    `mode: Literal["user", "admin"] = ormar.String(max_length=10)` validates the value against the literals and adds `CHECK (mode IN ('user', 'admin'))` to the column; a `Literal` of ints works on `Integer`, `SmallInteger` and `BigInteger`, and `Optional[Literal[...]]` on nullable fields. The annotation used to be silently replaced with `str`. Rows are read as they are, as fast as before: a value outside of the `Literal`, stored before the `CHECK` existed, is returned by queries, `load()` and `load_all()`; only models with validators (or other options that need every row validated) refuse it. `pickle.loads()` refuses it in a related model that is built from its dump, e.g. one with a `field_serializer`. The OpenAPI schema lists the values as an `enum`, and mypy accepts the annotation (the field stubs return the annotated type). Alembic autogenerate does not detect `CHECK` changes, see [Literal values](fields/field-types.md#literal-values). Thanks to @MaximSrour for the request and the first version in #1580.
 
 * **Warning when an annotation disagrees with the field's nullability** ([#2113](https://github.com/ormar-orm/ormar/pull/2113))
 

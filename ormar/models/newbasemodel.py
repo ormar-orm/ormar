@@ -374,8 +374,9 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         - a custom ``__init__``
         - validators of any kind, private attributes or ``model_post_init``
         - extra fields (``extra="allow"``)
-        - fields whose pydantic type differs from the column type, encrypted
-          fields or fields represented as base64 strings
+        - fields whose pydantic type differs from the column type (a
+          ``Literal`` of the column type is fine), encrypted fields or fields
+          represented as base64 strings
         - value-changing model config (``VALUE_CHANGING_CONFIG``: enum values,
           string transformations, number coercion, strict mode)
 
@@ -404,12 +405,7 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         trusted = (
             cls.__init__ is NewBaseModel.__init__
             and set(cls.model_fields) == set(model_fields).difference(through_names)
-            and all(
-                (field.is_relation or field.__pydantic_type__ is field.__type__)
-                and not field.encrypt_secret
-                and not field.represent_as_base64_str
-                for field in model_fields.values()
-            )
+            and all(field.takes_row_values() for field in model_fields.values())
             and not cls._has_validators()
             and not cls.__private_attributes__
             and cls.__pydantic_post_init__ is None

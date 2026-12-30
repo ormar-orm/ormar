@@ -86,6 +86,7 @@ class ModelFieldFactory:
         encrypt_custom_backend = kwargs.pop("encrypt_custom_backend", None)
 
         overwrite_pydantic_type = kwargs.pop("overwrite_pydantic_type", None)
+        pydantic_type_explicit = overwrite_pydantic_type is not None
 
         nullable_explicit = nullable is not None
         sql_nullable_explicit = sql_nullable is not None
@@ -119,6 +120,7 @@ class ModelFieldFactory:
             sql_nullable=sql_nullable,
             nullable_explicit=nullable_explicit,
             sql_nullable_explicit=sql_nullable_explicit,
+            pydantic_type_explicit=pydantic_type_explicit,
             index=kwargs.pop("index", False),
             unique=kwargs.pop("unique", False),
             autoincrement=autoincrement,
