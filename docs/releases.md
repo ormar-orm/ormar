@@ -53,6 +53,7 @@
 
 ### 🐛 Fixes
 
+* A nullable field with `overwrite_pydantic_type` accepts `None`: the overwritten type was not made `Optional`, so `None` raised `ValidationError` (also after a dump and init). This includes fields that are nullable without `nullable=True`, because of a default function or a `server_default`; their JSON schema allows `null` now too. Pass `nullable=False` to keep `None` out.
 * An encrypted field follows `sql_nullable`, as other fields do: with `nullable=True, sql_nullable=False` its column is `NOT NULL`, and with `nullable=False, sql_nullable=True` it is nullable. The column used `nullable` and ignored `sql_nullable`; Alembic autogenerate shows the change for existing tables. ([#2191](https://github.com/ormar-orm/ormar/pull/2191))
 * `load_all(exclude=...)` with an excluded field of a related model that is not nullable, e.g. a literal default under `not_null_defaults=True`, no longer raises `ValidationError`. The related models are attached as the query loaded them instead of being dumped and validated again, so the excluded field reads `None`, as with `exclude_fields()`.
 
