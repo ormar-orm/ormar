@@ -1,4 +1,5 @@
 import copy
+import warnings
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Optional, Union
 
@@ -9,6 +10,7 @@ from pydantic.fields import FieldInfo
 from ormar.exceptions import ModelDefinitionError  # noqa: I100, I202
 from ormar.fields import BaseField
 from ormar.models.helpers.rebuild import mark_for_rebuild
+from ormar.warnings import OrmarAnnotationNullabilityWarning
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import Model
@@ -36,11 +38,49 @@ def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
     potential_fields = {}
 
     potential_fields.update(get_potential_fields(attrs))
+    annotations = attrs["__annotations__"]
     for field_name, field in potential_fields.items():
         field.name = field_name
+        # a copied through model has none, nobody wrote its class
+        field.declared_annotation = annotations.get(field_name)
         model_fields[field_name] = field
-        attrs["__annotations__"][field_name] = get_field_annotation(field=field)
+        annotations[field_name] = get_field_annotation(field=field)
     return attrs, model_fields
+
+
+def warn_annotation_nullability(
+    attrs: dict, model_fields: dict, model_name: str
+) -> None:
+    """
+    Emits one ``OrmarAnnotationNullabilityWarning`` for a concrete model, listing
+    the fields whose annotations disagree with their nullability.
+
+    :param attrs: namespace of the class being constructed
+    :type attrs: dict
+    :param model_fields: ormar fields of the model, including inherited ones
+    :type model_fields: dict[str, BaseField]
+    :param model_name: name of the model class
+    :type model_name: str
+    :return: None
+    :rtype: None
+    """
+    ormar_config = attrs["ormar_config"]
+    if ormar_config.abstract or ormar_config.proxy:
+        return
+    fields = [
+        f"{name} is {'nullable' if field.nullable else 'NOT NULL'}"
+        for name, field in model_fields.items()
+        if field.annotation_disagrees()
+    ]
+    if fields:
+        warnings.warn(
+            OrmarAnnotationNullabilityWarning(
+                f"Model {model_name}: annotations disagree with the fields: "
+                f"{', '.join(fields)}. Change the annotation, or pass nullable= to "
+                f"the field (sql_nullable= sets the column only)."
+            ),
+            stacklevel=3,
+        )
 
 
 def set_relation_pydantic_field(model: type["Model"], field: BaseField) -> None:

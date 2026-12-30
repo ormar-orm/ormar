@@ -46,8 +46,12 @@ class AuditMixin:
 
 
 class DateFieldsMixins:
-    created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
-    updated_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+    created_date: datetime.datetime = ormar.DateTime(
+        default=datetime.datetime.now, nullable=False
+    )
+    updated_date: datetime.datetime = ormar.DateTime(
+        default=datetime.datetime.now, nullable=False
+    )
 
 
 # a models can inherit from one or more mixins
@@ -109,8 +113,12 @@ class DateFieldsModel(ormar.Model):
         database=db,
     )
 
-    created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
-    updated_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+    created_date: datetime.datetime = ormar.DateTime(
+        default=datetime.datetime.now, nullable=False
+    )
+    updated_date: datetime.datetime = ormar.DateTime(
+        default=datetime.datetime.now, nullable=False
+    )
 
 
 # that way you do not have to provide metadata and database in concrete class
@@ -153,10 +161,10 @@ class DateFieldsModel(ormar.Model):
     )
 
     created_date: datetime.datetime = ormar.DateTime(
-        default=datetime.datetime.now, name="creation_date"
+        default=datetime.datetime.now, name="creation_date", nullable=False
     )
     updated_date: datetime.datetime = ormar.DateTime(
-        default=datetime.datetime.now, name="modification_date"
+        default=datetime.datetime.now, name="modification_date", nullable=False
     )
 
 
@@ -302,10 +310,12 @@ class Car(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=50)
-    owner: Person = ormar.ForeignKey(Person)
+    owner: Optional[Person] = ormar.ForeignKey(Person)
     # note that we refer to the Person model again so we **have to** provide related_name
-    co_owner: Person = ormar.ForeignKey(Person, related_name="coowned")
-    created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+    co_owner: Optional[Person] = ormar.ForeignKey(Person, related_name="coowned")
+    created_date: datetime.datetime = ormar.DateTime(
+        default=datetime.datetime.now, nullable=False
+    )
 
 
 class Truck(Car):
@@ -353,7 +363,7 @@ class Bus(Car):
     ormar_config = base_ormar_config.copy(tablename="buses")
 
     # new field that changes the related_name
-    owner: Person = ormar.ForeignKey(Person, related_name="buses")
+    owner: Optional[Person] = ormar.ForeignKey(Person, related_name="buses")
     max_persons: int = ormar.Integer()
 ```
 
@@ -417,11 +427,13 @@ class Car2(ormar.Model):
     name: str = ormar.String(max_length=50)
     # note the related_name - needs to be unique across Person
     # model, regardless of how many different models leads to Person
-    owner: Person = ormar.ForeignKey(Person, related_name="owned")
+    owner: Optional[Person] = ormar.ForeignKey(Person, related_name="owned")
     co_owners: list[Person] = ormar.ManyToMany(
         Person, through=PersonsCar, related_name="coowned"
     )
-    created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+    created_date: datetime.datetime = ormar.DateTime(
+        default=datetime.datetime.now, nullable=False
+    )
 
 
 # child models define only additional Fields

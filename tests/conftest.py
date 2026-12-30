@@ -17,6 +17,15 @@ collect_ignore = (
     else []
 )
 
+
+def pytest_configure(config):
+    """Fails a test model whose annotation disagrees with its nullability."""
+    # here, as in pyproject.toml it would import ormar before coverage starts
+    config.addinivalue_line(
+        "filterwarnings", "error::ormar.warnings.OrmarAnnotationNullabilityWarning"
+    )
+
+
 # Every template and trusted construction is also built the old way and compared.
 cross_check.install()
 
