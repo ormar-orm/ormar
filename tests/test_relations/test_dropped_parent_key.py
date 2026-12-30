@@ -686,7 +686,7 @@ async def test_copy_made_before_a_key_change_holds_the_parent(
 
 
 def test_parent_key_of_the_wrong_type_reads_none_after_the_drop() -> None:
-    author = Author.model_construct(id="1", books=[Book(id=1)])
+    author = Author.model_construct(id="x", books=[Book(id=1)])
     book = author.books[0]
     del author
     gc.collect()
