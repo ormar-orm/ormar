@@ -1,5 +1,4 @@
 import copy
-import sys
 import warnings
 from types import MappingProxyType, UnionType
 from typing import (
@@ -55,49 +54,10 @@ def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
     for field_name, field in potential_fields.items():
         field.name = field_name
         # a copied through model has none, nobody wrote its class
-        field.declared_annotation = resolve_annotation(
-            annotation=annotations.get(field_name), namespace=attrs
-        )
+        field.declared_annotation = annotations.get(field_name)
         model_fields[field_name] = field
         annotations[field_name] = get_field_annotation(field=field)
     return attrs, model_fields
-
-
-def resolve_annotation(annotation: Any, namespace: dict) -> Any:
-    """
-    Evaluates an annotation written as a string or ``ForwardRef`` (e.g. with
-    ``from __future__ import annotations``) in the module of the class and the
-    class namespace. Other annotations are returned as they are. Used to read
-    the annotation of a field before pydantic resolves it.
-
-    Example::
-
-        namespace = {"__module__": "app.models"}  # module imports Optional
-        resolve_annotation(annotation="Optional[int]", namespace=namespace)
-        # Optional[int]
-        resolve_annotation(annotation=ForwardRef("int"), namespace=namespace)
-        # int
-        resolve_annotation(annotation=int, namespace=namespace)  # int
-        resolve_annotation(annotation="NotDefinedYet", namespace=namespace)
-        # None
-
-    :param annotation: annotation from the class body
-    :type annotation: Any
-    :param namespace: namespace of the class being constructed
-    :type namespace: dict
-    :return: the evaluated annotation, None when it cannot be evaluated yet
-    :rtype: Any
-    """
-    if isinstance(annotation, ForwardRef):
-        annotation = annotation.__forward_arg__
-    if not isinstance(annotation, str):
-        return annotation
-    module = sys.modules.get(namespace.get("__module__", ""))
-    module_namespace = vars(module) if module is not None else {}
-    try:
-        return eval(annotation, module_namespace, namespace)  # noqa: S307
-    except Exception:  # noqa: BLE001
-        return None
 
 
 def split_literal(annotation: Any) -> tuple[Any, bool]:
@@ -157,8 +117,8 @@ ANNOTATION_SPLITTERS: dict[Any, Callable[[Any], tuple[Any, Optional[bool]]]] = {
 def split_annotation(annotation: Any) -> tuple[Any, Optional[bool]]:
     """
     Splits an annotation into its core type and whether it accepts None. When
-    the annotation says nothing (missing, ``Any``, a type variable or a name
-    that is not defined yet) the second value is None.
+    the annotation says nothing (missing, ``Any``, a type variable or one written
+    as a string) the second value is None.
 
     Example::
 
@@ -174,7 +134,7 @@ def split_annotation(annotation: Any) -> tuple[Any, Optional[bool]]:
         split_annotation(annotation=Any)
         # -> (Any, None)
 
-    :param annotation: resolved annotation of a field
+    :param annotation: annotation of a field
     :type annotation: Any
     :return: core type and whether None is allowed (None when unknown)
     :rtype: tuple[Any, Optional[bool]]

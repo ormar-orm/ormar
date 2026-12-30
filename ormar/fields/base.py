@@ -58,7 +58,7 @@ class BaseField(FieldInfo):  # type: ignore[misc]
             "is_relation", None
         )  # ForeignKeyField + subclasses
         self.is_through: bool = kwargs.pop("is_through", False)  # ThroughFields
-        # annotation written on the model class, resolved when it could be
+        # annotation written on the model class
         self.declared_annotation: Any = None
         # reverse relations: name of the not nullable foreign key on the related
         # model that leads back here, set when the reverse field is registered
