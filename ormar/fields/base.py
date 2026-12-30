@@ -15,6 +15,7 @@ from typing import (
 
 import sqlalchemy
 from pydantic.fields import FieldInfo, _Unset
+from sqlalchemy.sql.naming import conv
 
 import ormar  # noqa I101
 from ormar import ModelDefinitionError
@@ -71,6 +72,9 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         self.is_through: bool = kwargs.pop("is_through", False)  # ThroughFields
         # annotation written on the model class
         self.declared_annotation: Any = None
+        # the only values the column takes, limited by a CHECK constraint: of an
+        # int enum stored by value
+        self.checked_values: tuple = kwargs.pop("checked_values", ())
         # reverse relations: name of the not nullable foreign key on the related
         # model that leads back here, set when the reverse field is registered
         self.required_back_reference: Optional[str] = kwargs.pop(
@@ -423,12 +427,33 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         pydantic_type = self.__pydantic_type__
         return pydantic_type is self.__type__ or get_origin(pydantic_type) is Literal
 
-    def construct_table_constraints(self) -> list:
+    def construct_table_constraints(self, table_name: str) -> list:
         """
-        :return: table-level constraints of the field, none for plain fields
+        Builds the table-level constraints a field adds to its table: here the
+        CHECK of the values of an int enum stored by value.
+
+        Example::
+
+            # level: Level = ormar.Enum(enum_class=Level, store_values=True)
+            field = Album.ormar_config.model_fields["level"]
+            field.construct_table_constraints(table_name="albums")
+            # -> [CONSTRAINT ck_albums_level_in CHECK (level IN (1, 2))]
+
+        :param table_name: name of the table, part of the constraint names as
+            MySQL needs them unique per schema
+        :type table_name: str
+        :return: table-level constraints of the field, encrypted columns have none
         :rtype: list
         """
-        return []
+        if not self.checked_values or self.encrypt_secret:
+            return []
+        column: sqlalchemy.ColumnClause = sqlalchemy.column(self.get_alias())
+        return [
+            sqlalchemy.CheckConstraint(
+                column.in_(self.checked_values),
+                name=conv(f"ck_{table_name}_{self.get_alias()}_in"),
+            )
+        ]
 
     def get_column(self, name: str) -> sqlalchemy.Column:
         """
