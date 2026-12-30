@@ -19,11 +19,10 @@ collect_ignore = (
 
 
 def pytest_configure(config):
-    """Registers the suite-wide warning filters."""
-    # test models mix annotations and nullability on purpose; the warning is
-    # covered by tests/test_model_definition/test_annotation_nullability_warning.py
+    """Fails a test model whose annotation disagrees with its nullability."""
+    # here, as in pyproject.toml it would import ormar before coverage starts
     config.addinivalue_line(
-        "filterwarnings", "ignore::ormar.warnings.OrmarAnnotationNullabilityWarning"
+        "filterwarnings", "error::ormar.warnings.OrmarAnnotationNullabilityWarning"
     )
 
 
