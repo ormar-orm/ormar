@@ -54,10 +54,10 @@ def populate_pydantic_default_values(attrs: dict) -> tuple[dict, dict]:
     annotations = attrs["__annotations__"]
     for field_name, field in potential_fields.items():
         field.name = field_name
-        if field_name in annotations:
-            field.declared_annotation = resolve_annotation(
-                annotation=annotations[field_name], namespace=attrs
-            )
+        # a copied through model has none, nobody wrote its class
+        field.declared_annotation = resolve_annotation(
+            annotation=annotations.get(field_name), namespace=attrs
+        )
         model_fields[field_name] = field
         annotations[field_name] = get_field_annotation(field=field)
     return attrs, model_fields
