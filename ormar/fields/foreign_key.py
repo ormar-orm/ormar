@@ -1913,14 +1913,18 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         value_type = self.target_value_type()
         if isinstance(value, value_type):
             return value
+        refused = RelationshipInstanceError(
+            f"Relationship error - ForeignKey {self.to.__name__} "
+            f"is of type {value_type} "
+            f"while {type(value)} passed as a parameter."
+        )
+        # a string for a bytes key may be base64 or plain text
+        if value_type in (tuple, bytes):
+            raise refused
         try:
             return self.key_types().convert_single(value=value)
         except ValidationError as error:
-            raise RelationshipInstanceError(
-                f"Relationship error - ForeignKey {self.to.__name__} "
-                f"is of type {value_type} "
-                f"while {type(value)} passed as a parameter."
-            ) from error
+            raise refused from error
 
     def value_to_validate(
         self, value: Any, child: Union["Model", "NewBaseModel"]

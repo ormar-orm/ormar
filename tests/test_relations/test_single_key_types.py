@@ -2,8 +2,10 @@ import datetime
 import uuid
 from typing import Any, Optional
 
+import pydantic
 import pytest
 import pytest_asyncio
+import sqlalchemy
 
 import ormar
 from ormar.exceptions import RelationshipInstanceError
@@ -97,11 +99,47 @@ def test_key_is_converted_to_the_type_of_its_column(
 @pytest.mark.parametrize("build", [init, assign])
 @pytest.mark.parametrize(
     "name, given",
-    [("box", "x"), ("box", 1.5), ("box", [1]), ("label", "x"), ("name", 1)],
+    [
+        ("box", "x"),
+        ("box", 1.5),
+        ("box", [1]),
+        ("label", "x"),
+        ("name", 1),
+        ("file", "YWJj"),
+    ],
 )
 def test_key_that_does_not_fit_raises(build, name, given):
     with pytest.raises(RelationshipInstanceError, match="passed as a parameter"):
         build(name=name, value=given)
+
+
+def test_string_for_a_bytes_key_raises():
+    # MySQL cannot create a table with such a key
+    config = base_ormar_config.copy(metadata=sqlalchemy.MetaData())
+
+    class File(ormar.Model):
+        ormar_config = config.copy(tablename="skt_files")
+
+        id: bytes = ormar.LargeBinary(primary_key=True, max_length=20)
+
+    class Page(ormar.Model):
+        ormar_config = config.copy(tablename="skt_pages")
+
+        id: int = ormar.Integer(primary_key=True)
+        file: Optional[File] = ormar.ForeignKey(File)
+
+    assert Page(id=1, file=b"abc").file.id == b"abc"
+    with pytest.raises(RelationshipInstanceError):
+        Page(id=1, file="YWJj")
+
+
+@pytest.mark.parametrize("name", ["box", "label"])
+def test_key_that_does_not_fit_is_a_validation_error_in_a_request(name):
+    class Request(pydantic.BaseModel):
+        item: Item
+
+    with pytest.raises(pydantic.ValidationError, match="passed as a parameter"):
+        Request.model_validate({"item": {"id": 1, name: "x"}})
 
 
 def test_json_keys_of_a_list_are_converted():

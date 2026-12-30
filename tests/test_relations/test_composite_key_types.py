@@ -450,7 +450,10 @@ def test_key_with_a_missing_part_stays_unset(path: str) -> None:
 
 @pytest.mark.parametrize("path", PATHS)
 def test_single_key_of_another_type_is_refused(path: str) -> None:
-    with pytest.raises(RelationshipInstanceError):
+    # raised while pydantic validates, the error becomes a ValidationError
+    validated = path == "model_validate"
+    error = pydantic.ValidationError if validated else RelationshipInstanceError
+    with pytest.raises(error, match="passed as a parameter"):
         PATHS[path](Item, "x")
 
 
