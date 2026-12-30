@@ -22,6 +22,7 @@ from typing import (
     cast,
 )
 
+import meteorjson as json
 import pydantic
 import typing_extensions
 from pydantic._internal._model_construction import init_private_attributes
@@ -828,11 +829,16 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 for name, value in state["__dict__"].items()
                 if name not in related_names or name in self_dict
             }
+        for name in self._loaded_json_fields:
+            # the state holds the value of the model, not what a serializer made of it
+            self_dict.pop(name, None)
         # a new dict, as pydantic gives the live __dict__ of the model
         state["__dict__"] = {**state["__dict__"], **self_dict}
         state["__ormar_persisted__"] = (self._orm_persisted, self._orm_persisted_key)
         state["__ormar_pk_only__"] = self.__pk_only__
-        state["__ormar_unloaded__"] = self._unloaded_fields()
+        state["__ormar_unloaded__"] = (
+            self.__ormar_unloaded__ and self._unloaded_fields()
+        )
         nested = self._nested_load_states(dump=self_dict)
         if nested:
             state["__ormar_nested__"] = nested
@@ -873,6 +879,32 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         self._restore_pickled(
             state=(unloaded, nested, persisted, persisted_key), left_out=None
         )
+
+    @staticmethod
+    def _keep_json_values(models: list, dumps: list) -> None:
+        """
+        Puts the values of JSON fields into dumps made for ``pickle`` in place
+        of what a serializer made of them: text would be stored as text by the
+        next ``update()``. They are copied, as two dumps may hold one model.
+
+        Example::
+
+            # options has a field_serializer returning json.dumps(value)
+            dumps = [{"id": 1, "options": '{"a": 1}'}]
+            Album._keep_json_values(models=[album], dumps=dumps)
+            dumps
+            # -> [{"id": 1, "options": {"a": 1}}]
+
+        :param models: models of one class
+        :type models: list
+        :param dumps: the dict of each model in the dump, changed in place
+        :type dumps: list
+        """
+        for name in models[0]._loaded_json_fields:
+            for model, dump in zip(models, dumps):
+                value = model.__dict__.get(name)
+                if name in dump and dump[name] != value:
+                    dump[name] = copy.deepcopy(value)
 
     def _load_state(self, dump: builtins.dict[str, Any]) -> Optional[PickledLoadState]:
         """
@@ -951,6 +983,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             if not isinstance(dumps[0], dict):
                 # keys, when an overridden model_dump() flattens the relation
                 continue
+            if field.to._loaded_json_fields and not field.to.dumps_raw_values():
+                self._keep_json_values(models=models, dumps=dumps)
             relation_states = [
                 model._load_state(dump=model_dump)
                 for model, model_dump in zip(models, dumps)
@@ -1140,6 +1174,10 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
             }
             instance = cls._construct_with_excluded(refused, **loaded)
         else:
+            for name in cls._loaded_json_fields:
+                if isinstance(values.get(name), str):
+                    # __init__() reads a string as JSON text
+                    values = {**values, name: json.dumps(values[name]).decode()}
             instance = cls(**values)
         if state is True and not left_out:
             # the most common state, restored without a call
