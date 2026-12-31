@@ -31,7 +31,7 @@
 
 ### 🐛 Fixes
 
-* An `iterate()` loop left early in a transaction (`break`, an exception, a cancelled task) with `native_execution=False` left its result open. On SQLite with Python 3.12 and 3.13 the open cursor kept a read lock, also after the commit and `disconnect()`, so other connections failed to write with `database is locked` until the garbage collector ran. The result is now closed with the loop.
+* An `iterate()` loop left early in a transaction (`break`, an exception, a cancelled task) with `native_execution=False` left its result open. On SQLite with Python 3.12 and 3.13 the open cursor kept a read lock, also after the commit and `disconnect()`, so other connections failed to write with `database is locked` until the garbage collector ran. The result is now closed with the loop. ([#2200](https://github.com/ormar-orm/ormar/pull/2200))
 * `pk` in `values()`, `values_list()` and `fields()`, alone or after a relation (`author__pk`), names the primary key; `values_list(["pk", "title"])` dropped it and returned only the titles. ([#2120](https://github.com/ormar-orm/ormar/pull/2120))
 * `pk` works in `exclude_fields()` too, alone or after a relation: `exclude_fields("pk").values()` leaves the primary key out of the result; it was ignored. Models still load their primary key, as for any excluded key field. ([#2120](https://github.com/ormar-orm/ormar/pull/2120))
 * `sum()` returns the type of the field on every database: a sum of an `Integer` field was a `Decimal` on MySQL, of a `BigInteger` field a `Decimal` on PostgreSQL and MySQL, and of a `Decimal` field a `float` on SQLite. ([#2121](https://github.com/ormar-orm/ormar/pull/2121))
