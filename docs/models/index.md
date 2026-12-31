@@ -255,6 +255,21 @@ on first use:
 database = DatabaseConnection(DATABASE_URL, pool_size=20, min_connections=5)
 ```
 
+`connect()` waits until every connection it opens up front is open. A connection the
+server or a proxy never answers holds it for the driver's connect timeout, which is
+60 seconds on asyncpg, longer than most startup timeouts. Pass a shorter one in
+`connect_args`, under the driver's own name:
+
+```python
+# asyncpg
+database = DatabaseConnection(DATABASE_URL, connect_args={"timeout": 5})
+# asyncmy and aiomysql
+database = DatabaseConnection(DATABASE_URL, connect_args={"connect_timeout": 5})
+```
+
+When `connect()` fails or is cancelled, the database stays disconnected and every
+connection it opened is closed, so calling `connect()` again starts over.
+
 `iterate()` outside a transaction reads from a separate pool that opens connections
 on first use; `iterate_pool_size` (default 5) sets its size and its overflow, see
 [iterate](../queries/read.md#iterate). One process can open up to

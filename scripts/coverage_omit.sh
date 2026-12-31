@@ -11,9 +11,11 @@ mysql="$NATIVE/adapters/asyncmy.py,$TESTS/test_native_adapter_asyncmy.py,$TESTS/
 # partial indexes do not exist on MySQL, the module is not collected there
 partial="*/tests/test_meta_constraints/test_partial_index_db.py"
 sqlite="$NATIVE/adapters/aiosqlite.py,$TESTS/test_native_adapter_aiosqlite.py"
+# interrupts a statement running on a server
+servers="$TESTS/test_interrupted_statement.py"
 
 case "${DATABASE_URL:-sqlite}" in
     postgresql*) echo "$mysql,$sqlite" ;;
     mysql*) echo "$pg,$sqlite,$partial" ;;
-    *) echo "$pg,$mysql" ;;
+    *) echo "$pg,$mysql,$servers" ;;
 esac
