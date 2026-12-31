@@ -49,12 +49,12 @@ class Author(ormar.Model):
         encrypt_secret="udxc32",
         encrypt_backend=ormar.EncryptBackends.HASH,
     )
-    birth_year: int = ormar.Integer(
+    birth_year: Optional[int] = ormar.Integer(
         nullable=True,
         encrypt_secret="secure89key%^&psdijfipew",
         encrypt_backend=ormar.EncryptBackends.FERNET,
     )
-    test_text: str = ormar.Text(default="", **default_fernet)
+    test_text: Optional[str] = ormar.Text(default="", **default_fernet)
     test_bool: bool = ormar.Boolean(nullable=False, **default_fernet)
     test_float: float = ormar.Float(**default_fernet)
     test_float2: Optional[float] = ormar.Float(nullable=True, **default_fernet)
@@ -62,8 +62,8 @@ class Author(ormar.Model):
     test_date = ormar.Date(default=datetime.date.today, **default_fernet)
     test_time = ormar.Time(default=datetime.time, **default_fernet)
     test_json = ormar.JSON(default={}, **default_fernet)
-    test_bigint: int = ormar.BigInteger(default=0, **default_fernet)
-    test_smallint: int = ormar.SmallInteger(default=0, **default_fernet)
+    test_bigint: Optional[int] = ormar.BigInteger(default=0, **default_fernet)
+    test_smallint: Optional[int] = ormar.SmallInteger(default=0, **default_fernet)
     test_decimal = ormar.Decimal(scale=2, precision=10, **default_fernet)
     test_decimal2 = ormar.Decimal(max_digits=10, decimal_places=2, **default_fernet)
     test_bytes = ormar.LargeBinary(max_length=100, **default_fernet)

@@ -69,7 +69,7 @@ class QueryDefinitionError(AsyncOrmException):
     pass
 
 
-class RelationshipInstanceError(AsyncOrmException):
+class RelationshipInstanceError(AsyncOrmException, ValueError):
     pass
 
 

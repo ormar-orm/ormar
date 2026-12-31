@@ -77,7 +77,7 @@ class DatabaseConnection:
             reads from outside a transaction, and its overflow; 0 makes
             ``iterate()`` read on the main pool.
             ``json_serializer`` and ``json_deserializer`` of JSON columns
-            default to orjson.
+            default to meteorjson.
         """
         self._force_rollback = options.pop("force_rollback", False)
         self._url = url

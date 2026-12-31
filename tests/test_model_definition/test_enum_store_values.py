@@ -3,6 +3,7 @@ from typing import Optional
 
 import pytest
 import sqlalchemy
+from sqlalchemy.dialects import sqlite
 
 import ormar
 from ormar import ModelDefinitionError
@@ -30,7 +31,7 @@ class Artist(ormar.Model):
     previous: Optional[Country] = ormar.Enum(
         enum_class=Country, store_values=True, nullable=True
     )
-    size: ArtistSize = ormar.Enum(
+    size: Optional[ArtistSize] = ormar.Enum(
         enum_class=ArtistSize, store_values=True, default=ArtistSize.SMALL
     )
 
@@ -52,8 +53,29 @@ def test_int_enum_gets_integer_column_with_check():
         for constraint in table.constraints
         if isinstance(constraint, sqlalchemy.CheckConstraint)
     ]
-    assert "store_values_artists.country IN (1, 2)" in checks
-    assert "store_values_artists.previous IN (1, 2)" in checks
+    assert "country IN (1, 2)" in checks
+    assert "previous IN (1, 2)" in checks
+
+
+def test_copied_table_has_each_check_once():
+    copied = Artist.ormar_config.table.to_metadata(sqlalchemy.MetaData())
+    names = sorted(
+        constraint.name
+        for constraint in copied.constraints
+        if isinstance(constraint, sqlalchemy.CheckConstraint) and constraint.name
+    )
+    assert names == [
+        "ck_store_values_artists_country_in",
+        "ck_store_values_artists_previous_in",
+    ]
+
+
+def test_column_type_without_the_enum_stores_integers():
+    # Alembic renders the type without its arguments in a migration
+    column_type = type(Artist.ormar_config.table.c.country.type)()
+    dialect = sqlite.dialect()
+    assert column_type.process_bind_param(value=Country.UK, dialect=dialect) == 1
+    assert column_type.process_result_value(value=1, dialect=dialect) == 1
 
 
 def test_other_enum_stores_values_as_strings():

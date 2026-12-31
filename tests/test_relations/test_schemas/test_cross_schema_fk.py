@@ -7,6 +7,7 @@ import pytest
 import ormar
 from tests.lifespan import init_tests
 from tests.settings import create_config
+from tests.worker_database import worker_name
 
 from .dialect import requires_schemas
 
@@ -16,14 +17,18 @@ base_ormar_config = create_config()
 
 
 class XSUser(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="users", schema="public_app")
+    ormar_config = base_ormar_config.copy(
+        tablename="users", schema=worker_name(name="public_app")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
 
 
 class XSAuditEvent(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="events", schema="audit_log")
+    ormar_config = base_ormar_config.copy(
+        tablename="events", schema=worker_name(name="audit_log")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     actor: Optional[XSUser] = ormar.ForeignKey(XSUser)
@@ -37,7 +42,7 @@ def test_fk_constraint_uses_schema_qualified_target():  # pragma: no cover
     fks = list(XSAuditEvent.ormar_config.table.c["actor"].foreign_keys)
     assert len(fks) == 1
     target = fks[0].target_fullname
-    assert target.startswith("public_app.users.")
+    assert target.startswith(f"{worker_name(name='public_app')}.users.")
 
 
 @pytest.mark.asyncio

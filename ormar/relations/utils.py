@@ -1,6 +1,8 @@
 from typing import Any
 from weakref import ProxyTypes
 
+from ormar.exceptions import ModelPersistenceError
+
 
 def is_proxy(value: Any) -> bool:
     """
@@ -68,3 +70,35 @@ def is_same_model(stored: Any, model: Any) -> bool:
     :rtype: bool
     """
     return referent(stored) is model
+
+
+def required_key_error(
+    children: str, owner_name: str, field_name: str
+) -> ModelPersistenceError:
+    """
+    Builds the error raised before children with a required (not nullable)
+    foreign key would be unlinked and kept, by ``remove()``, ``clear()`` or
+    ``save_related()``; nothing is written when it is raised.
+
+    Example::
+
+        required_key_error(children="book 1", owner_name="album", field_name="author")
+        # -> ModelPersistenceError("Cannot unlink book 1 from album: the foreign
+        #    key 'author' is required, so it cannot be set to None. Delete it
+        #    (keep_reversed=False) or move it to another album.")
+
+    :param children: the children that would be unlinked, e.g. ``book 1``
+    :type children: str
+    :param owner_name: name of the model the children point at
+    :type owner_name: str
+    :param field_name: name of the children's foreign key
+    :type field_name: str
+    :return: the error raised before unlinking children whose foreign key is
+        required, as it cannot be set to None
+    :rtype: ModelPersistenceError
+    """
+    return ModelPersistenceError(
+        f"Cannot unlink {children} from {owner_name}: the foreign key "
+        f"'{field_name}' is required, so it cannot be set to None. Delete "
+        f"it (keep_reversed=False) or move it to another {owner_name}."
+    )
