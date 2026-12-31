@@ -40,7 +40,7 @@ from ormar.databases.native.adapters.base import (
 from ormar.databases.native.backend import NativeBackend
 from ormar.databases.native.compiler import NativeCompiler
 from ormar.databases.query_executor import QueryExecutor
-from ormar.databases.transaction import Transaction
+from ormar.databases.transaction import Transaction, ensure_usable
 from ormar.fields.parsers import deserialize_json_column, serialize_json_column
 
 _transaction_connection: ContextVar[Optional[AsyncConnection]] = ContextVar(
@@ -568,6 +568,7 @@ class DatabaseConnection:
         trans_conn = self.get_transaction_connection()
         if trans_conn is not None:
             # Inside a transaction - reuse the transaction's connection
+            ensure_usable(connection=trans_conn)
             yield QueryExecutor(
                 connection=trans_conn,
                 native=self.native_backend,
@@ -627,6 +628,8 @@ class DatabaseConnection:
                     Transaction(self, engine=self._iterate_engine or self.engine)
                 )
                 connection = transaction.connection
+            else:
+                ensure_usable(connection=connection)
             executor = QueryExecutor(
                 connection=connection,
                 native=self.native_backend,
