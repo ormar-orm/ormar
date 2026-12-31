@@ -3,22 +3,22 @@ A statement interrupted inside a transaction (cancelled, e.g. by a timeout the
 code catches) closes the transaction's connection, so the transaction is rolled
 back. Later statements of the transaction, a savepoint and its commit raise
 ``TransactionInterruptedError``, a ``PendingRollbackError``; leaving the block
-with an error rolls back as before. A transaction cancelled while it begins closes
-its connection too.
+with an error rolls back as before. A transaction that fails to begin closes its
+connection too.
 """
 
 import asyncio
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable, List, Type
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import exc
+from sqlalchemy import event, exc
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 import ormar
 from ormar.exceptions import TransactionInterruptedError
 from tests.lifespan import init_tests
-from tests.settings import DATABASE_URL, create_config
+from tests.settings import create_config
 
 base_ormar_config = create_config()
 database = base_ormar_config.database
@@ -119,25 +119,21 @@ async def test_force_rollback_after_interruption_rolls_back() -> None:
         await interrupt()
 
 
+@pytest.mark.usefixtures("notes")
 @pytest.mark.asyncio
-async def test_transaction_after_an_interrupted_begin_commits(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("error", [asyncio.CancelledError, OSError])
+async def test_failed_begin_closes_the_connection(
+    monkeypatch: pytest.MonkeyPatch, error: Type[BaseException]
 ) -> None:
-    """The server ran the BEGIN, the task was cancelled before it knew."""
+    async def failing_begin(connection: AsyncConnection) -> None:
+        raise error
 
-    async def interrupted_begin(connection: AsyncConnection) -> None:
-        if DATABASE_URL.startswith("postgresql"):
-            raw = await connection.get_raw_connection()
-            await raw.driver_connection.execute("BEGIN")  # type: ignore[union-attr]
-        raise asyncio.CancelledError
-
-    async with database:
-        with monkeypatch.context() as patch:
-            patch.setattr(database, "start_driver_transaction", interrupted_begin)
-            with pytest.raises(asyncio.CancelledError):
-                await database.transaction().__aenter__()
-        async with database.transaction():
-            await Note.objects.create(text="kept")
-    # read on a new connection: the one that wrote it sees it uncommitted too
-    async with database:
-        assert await Note.objects.filter(text="kept").delete() == 1
+    closed: List[Any] = []
+    event.listen(
+        database.engine.sync_engine, "invalidate", lambda *args: closed.append(args)
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(database, "start_driver_transaction", failing_begin)
+        with pytest.raises(error):
+            await database.transaction().__aenter__()
+    assert len(closed) == 1
