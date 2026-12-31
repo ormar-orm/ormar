@@ -176,7 +176,9 @@ class DatabaseConnection:
                 except BaseException as error:
                     await self._dispose_shielded(engines=self._forget_engines())
                     current = asyncio.current_task()
-                    if creation.cancelled() and not (current and current.cancelling()):
+                    # cancelling(): a driver may turn the cancellation into an
+                    # error of its own, so the task does not end as cancelled
+                    if creation.cancelling() and not (current and current.cancelling()):
                         raise ConnectionError(
                             "disconnect() stopped connect() while it opened the pool"
                         ) from error
