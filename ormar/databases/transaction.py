@@ -108,12 +108,18 @@ class Transaction:
             try:
                 transaction = await self._database.begin_transaction(connection)
             except BaseException:
-                # __aexit__ does not run when __aenter__ fails (a dead pooled
-                # connection, a cancelled task): give the connection back
-                # before the task's queries could pick it up
-                await self._database.release_transaction_connection(
-                    connection=connection, ended=False, raise_errors=False
-                )
+                # __aexit__ does not run when __aenter__ fails (a cancelled
+                # task, a dead pooled connection): give the connection back
+                # before the task's queries could pick it up. It is closed, not
+                # pooled: the server may have run the BEGIN, and a transaction
+                # left open would swallow the next one, whose commit would
+                # save nothing
+                try:
+                    await connection.invalidate()
+                finally:
+                    await self._database.release_transaction_connection(
+                        connection=connection, ended=False, raise_errors=False
+                    )
                 raise
             self._connection = connection
             self._transaction = transaction

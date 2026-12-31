@@ -3,14 +3,17 @@ A statement interrupted inside a transaction (cancelled, e.g. by a timeout the
 code catches) closes the transaction's connection, so the transaction is rolled
 back. Later statements of the transaction, a savepoint and its commit raise
 ``TransactionInterruptedError``, a ``PendingRollbackError``; leaving the block
-with an error rolls back as before.
+with an error rolls back as before. A transaction that fails to begin closes its
+connection too.
 """
 
-from typing import Any, AsyncIterator, Awaitable, Callable
+import asyncio
+from typing import Any, AsyncIterator, Awaitable, Callable, List, Type
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import exc
+from sqlalchemy import event, exc
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 import ormar
 from ormar.exceptions import TransactionInterruptedError
@@ -114,3 +117,23 @@ async def test_force_rollback_after_interruption_rolls_back() -> None:
     async with database.transaction(force_rollback=True):
         await Note.objects.create(text="lost")
         await interrupt()
+
+
+@pytest.mark.usefixtures("notes")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [asyncio.CancelledError, OSError])
+async def test_failed_begin_closes_the_connection(
+    monkeypatch: pytest.MonkeyPatch, error: Type[BaseException]
+) -> None:
+    async def failing_begin(connection: AsyncConnection) -> None:
+        raise error
+
+    closed: List[Any] = []
+    event.listen(
+        database.engine.sync_engine, "invalidate", lambda *args: closed.append(args)
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(database, "start_driver_transaction", failing_begin)
+        with pytest.raises(error):
+            await database.transaction().__aenter__()
+    assert len(closed) == 1
