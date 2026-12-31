@@ -64,7 +64,7 @@ class OrmarConfig:
         exclude_parent_fields: list[str]
         constraints: list[TableConstraint]
         partial_updates: Optional[bool]
-        not_null_defaults: Optional[bool]
+        not_null_defaults: bool
 
     def __init__(
         self,
@@ -84,7 +84,7 @@ class OrmarConfig:
         view: bool = False,
         partial_updates: Optional[bool] = None,
         tablename_factory: Optional[Callable[[str], str]] = None,
-        not_null_defaults: Optional[bool] = None,
+        not_null_defaults: bool = True,
     ) -> None:
         self.pk = None  # type: ignore
         self.metadata = metadata  # type: ignore

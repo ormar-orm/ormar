@@ -1,15 +1,13 @@
 import copy
 import sys
-import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union, cast
 
 import pydantic
 import sqlalchemy
 from pydantic import field_serializer
 from pydantic._internal._generics import PydanticGenericMetadata
 from pydantic.fields import ComputedFieldInfo, FieldInfo
-from pydantic_core.core_schema import SerializerFunctionWrapHandler
 from sqlalchemy.sql.schema import ColumnCollectionConstraint
 
 import ormar  # noqa I100
@@ -17,15 +15,19 @@ import ormar.fields.constraints
 from ormar import ModelDefinitionError  # noqa I100
 from ormar.exceptions import ModelError
 from ormar.fields import BaseField
-from ormar.fields.constraints import CheckColumns, IndexColumns, UniqueColumns
+from ormar.fields.constraints import (
+    CheckColumns,
+    IndexColumns,
+    UniqueColumns,
+    option_kwargs,
+)
 from ormar.fields.foreign_key import ForeignKeyField
-from ormar.fields.key_only import is_placeholder
 from ormar.fields.many_to_many import ManyToManyField
 from ormar.models.descriptors import (
     JsonDescriptor,
     PkDescriptor,
     PydanticDescriptor,
-    RelationDescriptor,
+    relation_descriptor,
 )
 from ormar.models.descriptors.descriptors import BytesDescriptor
 from ormar.models.helpers import (
@@ -43,8 +45,9 @@ from ormar.models.helpers import (
     populate_config_tablename_columns_and_pk,
     populate_default_options_values,
     sqlalchemy_columns_from_model_fields,
+    warn_annotation_nullability,
 )
-from ormar.models.helpers.relations import serialized_relation_value
+from ormar.models.helpers.relations import relation_serializer
 from ormar.models.ormar_config import OrmarConfig
 from ormar.models.quick_access_views import quick_access_set
 from ormar.queryset import FieldAccessor, QuerySet
@@ -80,6 +83,7 @@ def add_cached_properties(new_model: type["Model"]) -> None:
     new_model._related_fields = None
     new_model._related_field_map = None
     new_model._referenced_fields = None
+    new_model._key_child_names = None
     new_model._json_fields = set()
     new_model._loaded_json_fields = set()
     new_model._bytes_fields = set()
@@ -99,7 +103,7 @@ def add_property_fields(new_model: type["Model"], attrs: dict) -> None:  # noqa:
     Checks class namespace for properties or functions with computed_field.
     If attribute have decorator_info it was decorated with @computed_field.
 
-    Functions like this are exposed in dict() (therefore also fastapi result).
+    Functions like this are exposed in model_dump() (therefore also fastapi result).
     Names of property fields are cached for quicker access / extraction.
 
     :param new_model: newly constructed model
@@ -167,7 +171,9 @@ def verify_constraint_names(
         x.name: x.get_alias() for x in base_class.ormar_config.model_fields.values()
     }
     old_aliases.update(new_aliases)
-    constraints_columns = [x._pending_colargs for x in parent_value]
+    constraints_columns = [
+        constraint_column_names(columns=x._pending_colargs) for x in parent_value
+    ]
     for column_set in constraints_columns:
         if any(x not in old_aliases.values() for x in column_set):
             raise ModelDefinitionError(
@@ -180,33 +186,186 @@ def verify_constraint_names(
             )
 
 
+def constraint_column_names(columns: Sequence[Any]) -> list[str]:
+    """
+    Return the names of the columns of a constraint, given as names or as the
+    columns sqlalchemy found in its SQL expressions; raw SQL (``text()``) names
+    no column it can be checked by. Used to check that the columns of a
+    constraint are fields of the model.
+
+    Example::
+
+        constraint_column_names(columns=["child", column("title")])
+        # ["child", "title"]
+
+    :param columns: pending columns of the constraint
+    :type columns: Sequence[Any]
+    :return: column names
+    :rtype: list[str]
+    """
+    return [
+        constraint_column
+        if isinstance(constraint_column, str)
+        else constraint_column.name
+        for constraint_column in columns
+        if constraint_column is not None
+    ]
+
+
+def inherited_dialect_kwargs(
+    *,
+    constraint: Union[sqlalchemy.Index, sqlalchemy.UniqueConstraint],
+    options: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Dialect keywords of a parent constraint that a copy has to pass itself:
+    all but the ones its ormar options set again, as passing both would be
+    refused (see ``add_option_kwargs``).
+
+    Example::
+
+        index = IndexColumns(
+            "created", method="brin", postgresql_with={"pages_per_range": 32}
+        )
+        inherited_dialect_kwargs(
+            constraint=index,
+            options={"where": None, "method": "brin", "nulls_not_distinct": False},
+        )
+        # {"postgresql_with": {"pages_per_range": 32}}, postgresql_using is
+        # set again by method="brin"
+
+    :param constraint: index or unique key of the parent model
+    :type constraint: Union[sqlalchemy.Index, sqlalchemy.UniqueConstraint]
+    :param options: ormar options of the constraint, passed to the copy
+    :type options: dict[str, Any]
+    :return: dialect keywords for the copy
+    :rtype: dict[str, Any]
+    """
+    set_by_options = {
+        key
+        for dialect_kwargs in option_kwargs(**options).values()
+        for key in dialect_kwargs
+    }
+    return {
+        key: value
+        for key, value in constraint.dialect_kwargs.items()
+        if key not in set_by_options
+    }
+
+
+def index_copy(index: sqlalchemy.Index) -> IndexColumns:
+    """
+    Copy an index for a model inheriting it from an abstract or a concrete
+    parent, with its uniqueness, condition, method, ``info`` and dialect
+    keywords. Its name is generated again for the new table, and columns bound
+    to the table of a concrete parent are copied by name.
+
+    Example::
+
+        # BaseCode has its own table "base_codes" and constraints=[
+        #     IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+        # ]
+        class Code(BaseCode):
+            ormar_config = base_ormar_config.copy(tablename="codes")
+
+
+        # Code gets the copy of the index:
+        # CREATE UNIQUE INDEX ix_codes_code_hash ON codes (code_hash)
+        # WHERE used_at IS NULL
+
+    :param index: index of the parent model
+    :type index: sqlalchemy.Index
+    :return: copy of the index
+    :rtype: IndexColumns
+    """
+    options: dict[str, Any] = {
+        "where": getattr(index, "where", None),
+        "method": getattr(index, "method", None),
+        "nulls_not_distinct": getattr(index, "nulls_not_distinct", False),
+    }
+    return IndexColumns(
+        *(
+            expression.name if isinstance(expression, sqlalchemy.Column) else expression
+            for expression in index.expressions
+        ),
+        unique=index.unique,
+        info=dict(index.info),
+        **options,
+        **inherited_dialect_kwargs(constraint=index, options=options),
+    )
+
+
+def unique_copy(constraint: sqlalchemy.UniqueConstraint) -> UniqueColumns:
+    """
+    Copy a unique key for a model inheriting it, with ``nulls_not_distinct``,
+    ``info``, comment, deferrability and dialect keywords; its name is generated again
+    for the new table.
+
+    Example::
+
+        # abstract BasePage has constraints=[
+        #     UniqueColumns("owner", "slug", nulls_not_distinct=True)
+        # ]
+        class Page(BasePage):
+            ormar_config = base_ormar_config.copy(tablename="pages")
+
+
+        # Page gets the copy of the unique key, on PostgreSQL:
+        # CONSTRAINT uc_pages_owner_slug UNIQUE NULLS NOT DISTINCT (owner, slug)
+
+    :param constraint: unique key of the parent model
+    :type constraint: sqlalchemy.UniqueConstraint
+    :return: copy of the unique key
+    :rtype: UniqueColumns
+    """
+    options: dict[str, Any] = {
+        "nulls_not_distinct": getattr(constraint, "nulls_not_distinct", False)
+    }
+    return UniqueColumns(
+        *constraint._pending_colargs,
+        info=dict(constraint.info),
+        comment=constraint.comment,
+        deferrable=constraint.deferrable,
+        initially=constraint.initially,
+        **options,
+        **inherited_dialect_kwargs(constraint=constraint, options=options),
+    )
+
+
 def get_constraint_copy(
-    constraint: ColumnCollectionConstraint,
+    constraint: Union[ColumnCollectionConstraint, sqlalchemy.Index],
 ) -> Union[UniqueColumns, IndexColumns, CheckColumns]:
     """
-    Copy the constraint and unpacking it's values
+    Copy a constraint of a parent model for a model inheriting it, as the
+    same ormar constraint class: a unique constraint with ``unique_copy``, an
+    index with ``index_copy``, a check by its SQL.
+
+    Example::
+
+        get_constraint_copy(constraint=UniqueColumns("a", "b"))
+        # UniqueColumns("a", "b")
+        get_constraint_copy(constraint=UniqueColumns("a", "b", nulls_not_distinct=True))
+        # UniqueColumns("a", "b", nulls_not_distinct=True)
+        get_constraint_copy(constraint=CheckColumns("a > 1"))
+        # CheckColumns("a > 1")
+        get_constraint_copy(constraint="x")
+        # ValueError: x must be a ColumnCollectionMixin!
 
     :raises ValueError: if non subclass of ColumnCollectionConstraint
     :param constraint: an instance of the ColumnCollectionConstraint class
-    :type constraint: Instance of ColumnCollectionConstraint child
+    :type constraint: Union[ColumnCollectionConstraint, sqlalchemy.Index]
     :return: copy ColumnCollectionConstraint ormar constraints
     :rtype: Union[UniqueColumns, IndexColumns, CheckColumns]
     """
-
-    constraints = {
-        sqlalchemy.UniqueConstraint: lambda x: UniqueColumns(*x._pending_colargs),
-        sqlalchemy.Index: lambda x: IndexColumns(*x._pending_colargs),
+    constructors: dict[type, Callable[[Any], Any]] = {
+        sqlalchemy.UniqueConstraint: unique_copy,
+        sqlalchemy.Index: index_copy,
         sqlalchemy.CheckConstraint: lambda x: CheckColumns(x.sqltext),
     }
-    checks = (key if isinstance(constraint, key) else None for key in constraints)
-    target_class = next((target for target in checks if target is not None), None)
-    constructor: Optional[Callable] = (
-        constraints.get(target_class) if target_class else None
-    )
-    if not constructor:
-        raise ValueError(f"{constraint} must be a ColumnCollectionMixin!")
-
-    return constructor(constraint)
+    for constraint_class, constructor in constructors.items():
+        if isinstance(constraint, constraint_class):
+            return constructor(constraint)
+    raise ValueError(f"{constraint} must be a ColumnCollectionMixin!")
 
 
 def update_attrs_from_base_config(  # noqa: CCR001
@@ -315,11 +474,17 @@ def copy_and_replace_m2m_through_model(  # noqa: CFQ002
         abstract=through_class.ormar_config.abstract,
         queryset_class=through_class.ormar_config.queryset_class,
         extra=through_class.ormar_config.extra,
-        constraints=through_class.ormar_config.constraints,
+        constraints=[
+            index_copy(index=constraint)
+            if isinstance(constraint, sqlalchemy.Index)
+            else constraint
+            for constraint in through_class.ormar_config.constraints
+        ],
         order_by=through_class.ormar_config.orders_by,
         view=through_class.ormar_config.view,
         partial_updates=through_class.ormar_config.partial_updates,
         tablename_factory=through_class.ormar_config.tablename_factory,
+        not_null_defaults=False,  # already applied to the fields of through_class
     )
     # a set table keeps the copy from registering one in metadata on creation
     new_config.table = through_class.ormar_config.table
@@ -330,19 +495,21 @@ def copy_and_replace_m2m_through_model(  # noqa: CFQ002
         through_class.ormar_config.property_fields
     )
     copy_name = through_class.__name__ + attrs.get("__name__", "")
+    own_fields = {
+        name: field
+        for name, field in new_config.model_fields.items()
+        if not field.is_relation
+    }
     copy_through = cast(
-        type[ormar.Model], type(copy_name, (ormar.Model,), {"ormar_config": new_config})
+        type[ormar.Model],
+        type(copy_name, (ormar.Model,), {**own_fields, "ormar_config": new_config}),
     )
     # create new table with copied columns but remove foreign keys
     # they will be populated later in expanding reverse relation
     # if hasattr(new_config, "table"):
     new_config.tablename += "_" + table_name
     new_config.table = None  # type: ignore
-    new_config.model_fields = {
-        name: field
-        for name, field in new_config.model_fields.items()
-        if not field.is_relation
-    }
+    new_config.model_fields = own_fields
     _, columns = sqlalchemy_columns_from_model_fields(
         new_config.model_fields, copy_through
     )  # type: ignore
@@ -631,64 +798,13 @@ def add_field_descriptor(
     :type new_model: type["Model]
     """
     if field.is_relation:
-        setattr(new_model, name, RelationDescriptor(name=name))
+        setattr(new_model, name, relation_descriptor(name=name, field=field))
     elif field.__type__ == pydantic.Json:
         setattr(new_model, name, JsonDescriptor(name=name))
     elif field.__type__ is bytes:
         setattr(new_model, name, BytesDescriptor(name=name))
     else:
         setattr(new_model, name, PydanticDescriptor(name=name))
-
-
-def get_serializer(field_name: str) -> Callable:
-    """
-    Build the serializer of a relation field, used by pydantic-core
-    (``TypeAdapter``, a FastAPI ``response_model``), which reads the value
-    from the model's ``__dict__``.
-
-    :param field_name: name of the relation field
-    :type field_name: str
-    :return: wrap serializer of the field
-    :rtype: Callable
-    """
-
-    def serialize(
-        self: "Model",
-        value: Optional["Model"],
-        handler: SerializerFunctionWrapHandler,
-    ) -> Any:
-        """
-        Serialize the value resolved by ``serialized_relation_value``: a weak
-        reference to a dropped parent gives the key-only parent the relation
-        restores (see ``Relation.get``). The placeholder of a required relation
-        of a key-only model is serialized as ``None``, as ``model_dump`` leaves
-        it out.
-        """
-        value = serialized_relation_value(
-            model=self, field_name=field_name, value=value
-        )
-        if self.__pk_only__ and is_placeholder(model=value):
-            return None
-        try:
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore", message="Pydantic serializer warnings"
-                )
-                return handler(value)
-        except ValueError as exc:
-            if not str(exc).startswith("Circular reference"):
-                raise exc
-            # Pydantic >= 2.13 dispatches the wrap serializer with
-            # broader value types (e.g. QuerysetProxy for M2M reverse
-            # accessors) where 2.12 unwrapped to Model first. Earlier
-            # pydantic versions never reach this branch with a non-
-            # Model value, so the None return is uncovered on the
-            # 2.11 floor pinned in CI.
-            if value is None or not hasattr(value, "ormar_config"):
-                return None  # pragma: no cover
-            return value.reference_dict()
-
-    return serialize
 
 
 class ModelMetaclass(pydantic._internal._model_construction.ModelMetaclass):
@@ -713,7 +829,7 @@ class ModelMetaclass(pydantic._internal._model_construction.ModelMetaclass):
 
         Extracts settings and fields from parent classes.
         Fetches methods decorated with @computed_field decorator
-        to expose them later in dict().
+        to expose them later in model_dump().
 
         Construct parent pydantic Metaclass/ Model.
 
@@ -744,6 +860,9 @@ class ModelMetaclass(pydantic._internal._model_construction.ModelMetaclass):
             )
         if "ormar_config" in attrs:
             model_fields = apply_not_null_defaults(
+                attrs=attrs, model_fields=model_fields
+            )
+            warn_annotation_nullability(
                 attrs=attrs, model_fields=model_fields, model_name=name
             )
             attrs["model_config"]["ignored_types"] = (OrmarConfig,)
@@ -752,7 +871,7 @@ class ModelMetaclass(pydantic._internal._model_construction.ModelMetaclass):
                 if field.is_relation:
                     decorator = field_serializer(
                         field_name, mode="wrap", check_fields=False
-                    )(get_serializer(field_name=field_name))
+                    )(relation_serializer(field_name=field_name))
                     attrs[f"serialize_{field_name}"] = decorator
 
         with building_schemas():

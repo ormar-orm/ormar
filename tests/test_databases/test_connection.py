@@ -7,6 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncTransaction
 
 import ormar
 from ormar.databases.connection import PENDING_RELEASES, DatabaseConnection
+from ormar.databases.native.adapters.base import (
+    established_raw_connection,
+    execute_mutex,
+    statements_waiting,
+)
 from ormar.databases.query_executor import QueryExecutor
 from tests.lifespan import init_tests
 from tests.settings import (
@@ -551,17 +556,32 @@ async def test_error_in_transaction_with_invalidated_connection_is_raised():
 @pytest.mark.asyncio
 async def test_cancel_scope_while_transaction_waits_for_statement_releases_it():
     database = base_ormar_config.database
-    started = asyncio.Event()
+    held = asyncio.Event()
+
+    async def run_statement_until_cancelled(scope: anyio.CancelScope) -> None:
+        # holds the lock like a running statement until the end of the
+        # transaction waits for it, then cancels the scope
+        raw = established_raw_connection(
+            connection=database.get_transaction_connection()
+        )
+        mutex = execute_mutex(raw=raw)
+        async with mutex:
+            held.set()
+            while not statements_waiting(mutex=mutex):
+                await asyncio.sleep(0)
+            scope.cancel()
+
     async with database:
         # an anyio cancel scope (FastAPI timeouts) cancels every later await
         # too, including the wait for the release
-        with anyio.move_on_after(0.1):
+        with anyio.CancelScope() as scope:
             async with database.transaction():
                 await Team.objects.create(name="cancelled")
                 sibling = asyncio.create_task(
-                    run_slow_statement(database=database, started=started)
+                    run_statement_until_cancelled(scope=scope)
                 )
-                await started.wait()
+                await held.wait()
+        assert scope.cancelled_caught
         await asyncio.gather(sibling, *PENDING_RELEASES)
         assert not await Team.objects.filter(name="cancelled").exists()
         await assert_no_transaction_left(database)
