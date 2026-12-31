@@ -24,7 +24,9 @@ class ConnectFailure:
     """
     Replaces the dialect's ``connect`` so its ``failing_call``-th call fails
     (``mode="raise"``) or never answers (``mode="stall"``), as a connection
-    the server or a proxy drops or holds; every other call connects.
+    the server or a proxy drops or holds; every other call connects. With
+    ``mode="stall-until-cancelled"`` its cancellation ends in a driver error,
+    as asyncmy's does.
     """
 
     def __init__(self, mode: str, failing_call: int) -> None:
@@ -42,8 +44,13 @@ class ConnectFailure:
             failure.calls += 1
             if failure.calls != failure.failing_call:
                 return original(dialect, *args, **kwargs)
-            if failure.mode == "stall":
-                await_only(asyncio.Event().wait())
+            if failure.mode != "raise":
+                try:
+                    await_only(asyncio.Event().wait())
+                except asyncio.CancelledError:
+                    if failure.mode == "stall":
+                        raise
+                    raise OSError("Cancelled during execution") from None
             raise ConnectionError("rejected SSL upgrade")
 
         monkeypatch.setattr(dialect_class, "connect", connect)
@@ -176,11 +183,12 @@ def test_connect_lock_works_in_each_event_loop() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("force_rollback", [False, True])
+@pytest.mark.parametrize("mode", ["stall", "stall-until-cancelled"])
 async def test_disconnect_stops_a_connect_that_stalls(
-    monkeypatch: pytest.MonkeyPatch, force_rollback: bool
+    monkeypatch: pytest.MonkeyPatch, mode: str, force_rollback: bool
 ) -> None:
     # the second connection never answers, the first one is open meanwhile
-    failure = ConnectFailure(mode="stall", failing_call=2)
+    failure = ConnectFailure(mode=mode, failing_call=2)
     failure.patch(monkeypatch=monkeypatch)
     database = DatabaseConnection(
         ASYNC_DATABASE_URL, pool_size=POOL_SIZE, force_rollback=force_rollback
