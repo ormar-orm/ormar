@@ -455,15 +455,27 @@ class QuerysetProxy(Generic[T]):
         Return a list of dictionaries with column values in order of the fields
         passed or all fields from queried models.
 
+        With ``fields`` the keys come in the order of ``fields`` (a set has no
+        order, so its fields come in model order); columns not named, like
+        those of through models, come after them.
+
         To filter for given row use filter/exclude methods before values,
         to limit number of rows use limit/offset or paginate before values.
 
         Note that it always return a list even for one row from database.
 
+        Example::
+
+            genre = await Genre.objects.get(name="scifi")
+            await genre.books.values(fields=["pages", "title"])
+            # [{"pages": 100, "title": "Dune"}]
+
         :param exclude_through: flag if through models should be excluded
         :type exclude_through: bool
         :param fields: field name or list of field names to extract from db
         :type fields:  Union[list, str, set, dict]
+        :return: one dictionary per row
+        :rtype: list
         """
         return await self.queryset.values(
             fields=fields, exclude_through=exclude_through
@@ -479,6 +491,11 @@ class QuerysetProxy(Generic[T]):
         Return a list of tuples with column values in order of the fields passed or
         all fields from queried models.
 
+        With ``fields`` the values come in the order of ``fields``, so they can be
+        unpacked in that order (a set has no order, so its fields come in model
+        order); columns not named, like those of through models, come after
+        them.
+
         When one field is passed you can flatten the list of tuples into list of values
         of that single field.
 
@@ -487,12 +504,24 @@ class QuerysetProxy(Generic[T]):
 
         Note that it always return a list even for one row from database.
 
+        Example::
+
+            genre = await Genre.objects.get(name="scifi")
+            await genre.books.values_list(fields=["pages", "title"])
+            # [(100, "Dune")]
+            await genre.books.values_list(
+                fields="title", flatten=True, exclude_through=True
+            )
+            # ["Dune"]
+
         :param exclude_through: flag if through models should be excluded
         :type exclude_through: bool
         :param fields: field name or list of field names to extract from db
         :type fields: Union[str, list[str]]
         :param flatten: when one field is passed you can flatten the list of tuples
         :type flatten: bool
+        :return: one tuple per row, or one value per row when flattened
+        :rtype: list
         """
         return await self.queryset.values(
             fields=fields,

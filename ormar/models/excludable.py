@@ -8,7 +8,9 @@ from ormar.queryset.utils import (
     build_flatten_map,
     extract_access_chains,
     get_relationship_alias_model_and_str,
+    requested_groups,
     translate_list_to_dict,
+    translate_pk_paths,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -361,6 +363,9 @@ class ExcludableItems:
         self._flatten_paths: set[PathParts] = set()
         self._flatten_map_cache: Optional[FlattenMap] = None
         self._included_relation_paths: set[PathParts] = set()
+        # included paths in the order ``fields()`` named them, for the order
+        # of ``values()`` (see ``requested_groups``)
+        self.include_groups: tuple[tuple[str, ...], ...] = ()
 
     @classmethod
     def from_excludable(cls, other: "ExcludableItems") -> "ExcludableItems":
@@ -377,6 +382,7 @@ class ExcludableItems:
             new_excludable.items[key] = value.get_copy()
         new_excludable._flatten_paths = set(other._flatten_paths)
         new_excludable._included_relation_paths = set(other._included_relation_paths)
+        new_excludable.include_groups = other.include_groups
         return new_excludable
 
     def include_entry_count(self) -> int:
@@ -608,6 +614,9 @@ class ExcludableItems:
         :param slot: which slot to write parsed values into
         :type slot: Slot
         """
+        items = translate_pk_paths(fields=items, model_cls=model_cls)
+        if slot == "include":
+            self.include_groups += tuple(requested_groups(fields=items))
         if isinstance(items, str):
             items = {items}
 
