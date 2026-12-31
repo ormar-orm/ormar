@@ -14,6 +14,7 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Tuple
 
 import pytest
 import pytest_asyncio
+from sqlalchemy.ext.asyncio import AsyncResult
 
 import ormar
 from ormar.databases.transaction import Transaction
@@ -297,3 +298,65 @@ async def test_buffered_iterate_on_any_backend(
     monkeypatch.setattr(database.rules, "buffered_iterate", True)
     scenario, outside, _ = SCENARIOS[name]
     assert await run_isolated(scenario=scenario, in_transaction=False) == outside
+
+
+async def leave_with_break() -> None:
+    async for _ in Song.objects.iterate():
+        break
+
+
+async def leave_with_exception() -> None:
+    with contextlib.suppress(ValueError):
+        async for _ in Song.objects.iterate():
+            raise ValueError("loop body")
+
+
+async def leave_with_cancel() -> None:
+    in_loop = asyncio.Event()
+
+    async def loop() -> None:
+        async for _ in Song.objects.iterate():
+            in_loop.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(loop())
+    await in_loop.wait()
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def leave_closing_the_iterator() -> None:
+    async with contextlib.aclosing(Song.objects.iterate()) as songs:
+        async for _ in songs:
+            break
+
+
+@pytest.mark.usefixtures("songs")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "leave",
+    [
+        leave_with_break,
+        leave_with_exception,
+        leave_with_cancel,
+        leave_closing_the_iterator,
+    ],
+)
+async def test_loop_left_early_closes_the_sqlalchemy_result(
+    leave: Callable[[], Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An open result keeps a SQLite read lock, also after the transaction."""
+    results: List[AsyncResult] = []
+    init = AsyncResult.__init__
+
+    def recording_init(self: AsyncResult, real_result: Any) -> None:
+        init(self, real_result)
+        results.append(self)
+
+    monkeypatch.setattr(AsyncResult, "__init__", recording_init)
+    with sqlalchemy_path(database):
+        async with database.transaction():
+            await leave()
+            await settle()
+    assert [result.closed for result in results] == [True]
