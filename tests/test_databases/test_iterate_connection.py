@@ -311,11 +311,19 @@ async def leave_with_exception() -> None:
             raise ValueError("loop body")
 
 
-async def leave_with_timeout() -> None:
-    with contextlib.suppress(TimeoutError):
-        async with asyncio.timeout(0.05):
-            async for _ in Song.objects.iterate():
-                await asyncio.sleep(60)
+async def leave_with_cancel() -> None:
+    in_loop = asyncio.Event()
+
+    async def loop() -> None:
+        async for _ in Song.objects.iterate():
+            in_loop.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(loop())
+    await in_loop.wait()
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
 
 
 async def leave_closing_the_iterator() -> None:
@@ -331,7 +339,7 @@ async def leave_closing_the_iterator() -> None:
     [
         leave_with_break,
         leave_with_exception,
-        leave_with_timeout,
+        leave_with_cancel,
         leave_closing_the_iterator,
     ],
 )
