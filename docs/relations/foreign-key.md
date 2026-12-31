@@ -65,7 +65,7 @@ A course put into another department's list by hand, e.g. `other.courses.append(
 
     Link one object per row, or load the list again with `await department.courses.all()`.
 
-A course the department lists, e.g. after `Department(courses=[course])` or `select_related("courses")`, refers back to the department weakly, so holding only the course does not keep the department alive. Once the department is gone, `course.department` reads a pk-only `Department` with the key the department had last, like a course loaded without `select_related()`, and `update()` keeps the foreign key. A copy of the course made with `copy.copy()` or `model_copy()` holds the department itself.
+A course the department lists, e.g. after `Department(courses=[course])` or `select_related("courses")`, refers back to the department weakly, so holding only the course does not keep the department alive. Once the department is gone, `course.department` reads a pk-only `Department` with the key the department had last, like a course loaded without `select_related()`, and `update()` keeps the foreign key. A course taken out of `department.courses` by hand, e.g. with `pop()` or `del`, keeps that key too. A copy of the course made with `copy.copy()` or `model_copy()` holds the department itself.
 
 Setting `course.department = department` again for a course the department lists keeps it that way: the department holds the course, and `course.department` refers back weakly. Only a different department makes the course hold its department.
 
@@ -99,6 +99,15 @@ department.courses[0].model_dump()
 Once the department is freed, only its key is kept: `{"id": 2, "department": {"id": 1}}`.
 
 A required relation of a pk-only model that was not given holds a placeholder keyed with `-1`. The placeholder is left out of `model_dump()`, `model_dump_json()` and pickling, and is `null` in `TypeAdapter` and a FastAPI `response_model`.
+
+A related model holding only its key is serialized by `TypeAdapter` and a FastAPI `response_model` as `model_dump()` shows it: by its key, without its own relations.
+
+```python
+department.model_dump()
+# {"id": 1, "name": "Science", "courses": [{"id": 2}]}
+TypeAdapter(Department).dump_python(department)
+# {"id": 1, "name": "Science", "courses": [{"id": 2}]}
+```
 
 ### Skipping reverse relation
 
@@ -175,6 +184,15 @@ assert course.pk is not None # child model was saved
 assert course.department == department
 # relation on parent model is also set
 assert department.courses[0] == course 
+```
+
+A child that is already saved can be given by its key or a dict holding it, without loading it first.
+Only the foreign key column of the child is written then, also when the list holds the child with unsaved edits:
+
+```python
+await department.courses.add(2)  # the course with id 2
+await department.courses.add({"id": 3})
+await department.courses.remove(2)
 ```
 
 !!!warning
@@ -457,6 +475,54 @@ Foreign keys in the primary key are not nullable. A foreign key stored in severa
 columns can be part of the key too (see
 [link tables keyed by foreign keys to several columns](#link-tables-keyed-by-foreign-keys-to-several-columns)).
 
+A primary key can't hold itself. A foreign key to the model itself in its primary key, or
+primary keys of two models referencing each other, raise `ModelDefinitionError`: the key
+would take its own columns. A foreign key to the model itself with `to_field=` a unique field
+can be part of the key, as it references a plain column:
+
+```python
+class Folder(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="folders")
+
+    parent: "Folder" = ormar.ForeignKey(ForwardRef("Folder"), primary_key=True)
+    name: str = ormar.String(max_length=10, primary_key=True)
+
+
+Folder.update_forward_refs()
+# ModelDefinitionError: The primary key of Folder holds itself through
+# Folder.parent -> Folder. ...
+
+class Folder(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="folders")
+
+    parent: "Folder" = ormar.ForeignKey(
+        ForwardRef("Folder"), primary_key=True, to_field="code"
+    )
+    name: str = ormar.String(max_length=10, primary_key=True)
+    code: str = ormar.String(max_length=10, unique=True)
+
+
+Folder.update_forward_refs()
+# PRIMARY KEY (parent, name), parent REFERENCES folders (code): names unique per parent
+```
+
+Such a key has no root: the first row references itself (`Folder(parent="r", name="root", code="r")`).
+MySQL refuses that row with a foreign key error unless the foreign key has `db_constraint=False`.
+
+A folder loaded with `select_related("parent")` dumps its parent without the parent's own `parent`, as a self relation is dumped once.
+That `parent` is a part of the parent's key, so `Folder(**folder.model_dump())` and `Folder.model_validate_json(folder.model_dump_json())` raise `ValidationError` (`parent` field required).
+Dump the parent as its key to rebuild the folder:
+
+```python
+folder = await Folder.objects.select_related("parent").get(code="d")
+folder.model_dump()["parent"]  # {"name": "root", "code": "r"}, no parent of its own
+Folder(**folder.model_dump(exclude={"parent": {"name"}}))  # parent {"code": "r"}: works
+```
+
+A foreign key to a model whose primary key is a foreign key not resolved yet raises
+`ModelDefinitionError` too: declare the model it leads to and call `update_forward_refs()`
+of the model first. Primary keys of two models referencing each other can't be resolved.
+
 ## Foreign keys to several columns
 
 A foreign key to a model with a composite primary key, or to a set of columns that is
@@ -507,6 +573,12 @@ line.model_dump(flatten_fields={"order"})["order"]  # {"tenant_id": 1, "number":
   `None` and matches `order__isnull=True`.
 * `unique=True` (and `OneToOne`) adds a unique constraint over all the columns,
   `index=True` one index over them.
+* The values of a key you give are converted to the types of the referenced fields:
+  after `line.order = ("1", "7")` or
+  `line.order = {"tenant_id": "1", "number": "7"}` the key `line.order.pk` is `(1, 7)`.
+  A value that can't be converted, e.g. `("x", 7)`, raises pydantic `ValidationError`
+  and the relation stays as it was, also when it is one key of a list. Filter values
+  and keys read from the database are not converted.
 * A key can also be given as a list (`[1, 7]`, as JSON has no tuples). In
   `get_pydantic(flatten_fields=...)` the relation is a typed dict of the referenced
   fields, validated per field.
@@ -608,7 +680,7 @@ class Shift(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="shifts")
 
     id: int = ormar.Integer(primary_key=True)
-    membership: Membership = ormar.ForeignKey(Membership)
+    membership: Optional[Membership] = ormar.ForeignKey(Membership)
     # membership_tenant_id, membership_member_login, membership_team_code
     # FOREIGN KEY (...) REFERENCES memberships (tenant_id, member_login, team_code)
 
@@ -633,7 +705,15 @@ shift.model_dump(flatten_fields={"membership"})["membership"]
   column names are `<field>_<key column>`.
 * A key value is the flat tuple of the key columns (`membership.pk`). A dict of the
   key fields works too, with a foreign key in the key given as a model, a dict of its
-  fields or its own key tuple.
+  fields or its own key tuple. So does a tuple with one item per key field, each
+  foreign key of several columns given the same way:
+  `membership=(1, (1, "alice"), "core")`.
+* A key value with too many or too few parts raises `QueryDefinitionError`, in
+  `filter()` too.
+* A dict of the key fields given to the relation is checked the same way. A column
+  several key fields share must get one value from each of them:
+  `Shift(membership={"tenant_id": 1, "member": (2, "alice"), "team": "core"})` raises
+  `QueryDefinitionError`, at init, on assignment and in `model_validate()`.
 * Flattened output (`flatten_fields`, `get_pydantic(flatten_fields=...)`) and
   `values()` give the dict of the key fields, where a foreign key in the key is
   represented by its own flattened value (nested dicts above). `values_list()` gives
@@ -668,6 +748,23 @@ You can build the dictionary yourself or get it from existing model with `model_
 ```Python hl_lines="41-42"
 --8<-- "../docs_src/relations/docs001.py"
 ```
+
+A dict holding only the key of the related model gives a key-only model, like the key itself.
+`save_related()` does not write it, so the other columns of its row stay as they are.
+A key field that is itself a foreign key can be given by its key, a dict of its key or a model:
+
+```python
+widget = Widget(settings={"profile": {"member": {"tenant_id": 1, "login": "alice"}}})
+widget.settings.pk  # (1, "alice"), a key-only Settings
+widget = Widget(settings={"profile": (1, "alice")})
+widget.settings.pk  # (1, "alice"), the same key-only Settings
+await widget.save_related()  # writes no Settings row, its theme stays as stored
+
+widget = Widget(settings={"profile": (1, "alice"), "theme": "light"})
+await widget.save_related()  # a full Settings: UPDATE settings SET theme='light' ...
+```
+
+A dict with other fields builds a full model, and `save_related()` writes all its columns.
 
 ### None
 

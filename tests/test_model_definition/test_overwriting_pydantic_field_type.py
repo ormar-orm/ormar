@@ -2,6 +2,7 @@ from typing import Optional
 
 import pydantic
 import pytest
+import sqlalchemy
 from pydantic import Json, PositiveInt, ValidationError
 
 import ormar
@@ -67,3 +68,24 @@ async def test_saving():
         await User(email="test@as.eu").save()
         test = await User.objects.get()
         assert test.email == "test@as.eu"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        ormar.Integer(nullable=True, overwrite_pydantic_type=PositiveInt),
+        ormar.Integer(default=lambda: 1, overwrite_pydantic_type=PositiveInt),
+        ormar.Integer(server_default="1", overwrite_pydantic_type=PositiveInt),
+    ],
+    ids=["nullable", "default-function", "server-default"],
+)
+def test_overwritten_type_of_a_nullable_field_takes_none(field):
+    class Probe(ormar.Model):
+        ormar_config = base_ormar_config.copy(metadata=sqlalchemy.MetaData())
+
+        id: int = ormar.Integer(primary_key=True)
+        value: Optional[int] = field
+
+    assert Probe(value=None).value is None
+    with pytest.raises(ValidationError):
+        Probe(value=-1)

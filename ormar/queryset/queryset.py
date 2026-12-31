@@ -86,9 +86,15 @@ from ormar.queryset.utils import (
     get_or_create_with_retry,
     get_relationship_alias_model_and_str,
     normalize_slice,
+    requested_groups,
     to_many_relation_paths,
+    translate_pk_paths,
 )
-from ormar.queryset.values_columns import extract_values, values_column_map
+from ormar.queryset.values_columns import (
+    extract_values,
+    field_positions,
+    values_column_map,
+)
 from ormar.queryset.write_statements import (
     BulkUpdateWrite,
     DeleteWrite,
@@ -123,6 +129,53 @@ def dump_for_save(obj: "Model") -> dict:
     :rtype: dict
     """
     return dict(obj.__dict__)
+
+
+def rows_by_columns(
+    rows: list[dict[str, Any]], columns: tuple[str, ...]
+) -> dict[tuple[str, ...], list[dict[str, Any]]]:
+    """
+    Group the rows of ``bulk_update`` by the updated columns each row holds, so
+    a model holding only some fields (a key-only model, or one loaded without
+    some columns) writes those, as its ``update()`` does. Rows holding none of
+    them are left out.
+
+    Example::
+
+        rows_by_columns(
+            rows=[{"new_id": 1, "new_name": "a"}, {"new_id": 2}],
+            columns=("name",),
+        )  # -> {("name",): [{"new_id": 1, "new_name": "a"}]}
+        rows_by_columns(
+            rows=[
+                {"new_id": 1, "new_name": "a", "new_title": "t"},
+                {"new_id": 2, "new_title": "u"},
+            ],
+            columns=("name", "title"),
+        )
+        # -> {
+        #     ("name", "title"): [{"new_id": 1, "new_name": "a", "new_title": "t"}],
+        #     ("title",): [{"new_id": 2, "new_title": "u"}],
+        # }
+
+    :param rows: parameters of each row, keyed ``new_<column>``
+    :type rows: list[dict[str, Any]]
+    :param columns: updated columns
+    :type columns: tuple[str, ...]
+    :return: rows by the columns they update
+    :rtype: dict[tuple[str, ...], list[dict[str, Any]]]
+    """
+    all_keys = {"new_" + column for column in columns}
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for row in rows:
+        row_columns = (
+            columns
+            if row.keys() >= all_keys
+            else tuple(column for column in columns if "new_" + column in row)
+        )
+        if row_columns:
+            groups.setdefault(row_columns, []).append(row)
+    return groups
 
 
 if TYPE_CHECKING:  # pragma no cover
@@ -954,7 +1007,7 @@ class QuerySet(Generic[T]):
         )
 
         select_to_add, prefetch_to_add = self._classify_flatten_paths(
-            excludable._flatten_paths
+            excludable.flatten_paths
         )
         new_select = sorted(set(self._select_related) | select_to_add)
         new_prefetch = sorted(set(self._prefetch_related) | prefetch_to_add)
@@ -1051,7 +1104,7 @@ class QuerySet(Generic[T]):
             model_cls=self.model_cls,  # type: ignore
             slot=slot,
         )
-        if excludable._flatten_paths:
+        if excludable.flatten_paths:
             excludable.validate_flatten_vs_excludable(
                 source_model=self.model_cls  # type: ignore
             )
@@ -1216,14 +1269,31 @@ class QuerySet(Generic[T]):
         Return a list of dictionaries with column values in order of the fields
         passed or all fields from queried models.
 
+        With ``fields`` the keys come in the order of ``fields`` (a set has no
+        order, so its fields come in model order); columns not named, like
+        those of through models, come after them. Without ``fields`` the keys
+        follow the ``fields()`` calls of the queryset the same way, and come
+        in model order without them. ``pk`` names the primary key.
+
         To filter for given row use filter/exclude methods before values,
         to limit number of rows use limit/offset or paginate before values.
 
-        Annotations are returned too: all of them when no ``fields`` are
-        given, otherwise only the ones named in ``fields``. They always come
-        after the fields.
+        Annotations are returned too: all of them, after the fields, when no
+        ``fields`` are given, otherwise only the ones named in ``fields``, at
+        their place.
 
         Note that it always return a list even for one row from database.
+
+        Example::
+
+            await Book.objects.values(fields=["author__name", "title"])
+            # [{"author__name": "Ann", "title": "Dune"}]
+            await Book.objects.values(fields=["pages", "pk"])
+            # [{"pages": 100, "id": 1}]
+            await Book.objects.fields(columns="pages").fields(columns="title").values()
+            # [{"pages": 100, "title": "Dune"}]
+            await Book.objects.values(fields={"pages", "title"})
+            # [{"title": "Dune", "pages": 100}], a set keeps model order
 
         :param exclude_through: flag if through models should be excluded
         :type exclude_through: bool
@@ -1233,7 +1303,11 @@ class QuerySet(Generic[T]):
         :type _as_dict: bool
         :param fields: field name or list of field names to extract from db
         :type fields:  Union[list, str, set, dict]
+        :return: one dictionary per row
+        :rtype: list
         """
+        if fields:
+            fields = translate_pk_paths(fields=fields, model_cls=self.model)
         queryset, annotation_names, model_columns = self._values_queryset(fields=fields)
         excludable = queryset._excludable.with_projection_exclusions(
             source_model=self.model,
@@ -1256,6 +1330,10 @@ class QuerySet(Generic[T]):
             exclude_through=exclude_through,
             column_names=list(rows[0].keys()) if model_columns else [],  # type: ignore
             annotation_names=annotation_names,
+            field_order=field_positions(
+                groups=requested_groups(fields=fields or ())
+                + list(self._excludable.include_groups)
+            ),
         )
         result = extract_values(rows=rows, columns=columns, as_dict=_as_dict)
         names = columns.returned_names()
@@ -1315,6 +1393,12 @@ class QuerySet(Generic[T]):
         Return a list of tuples with column values in order of the fields passed or
         all fields from queried models.
 
+        With ``fields`` the values come in the order of ``fields``, so they can be
+        unpacked in that order (a set has no order, so its fields come in model
+        order); columns not named, like those of through models, come after
+        them. Without ``fields`` the values follow the ``fields()`` calls of the
+        queryset the same way, and come in model order without them.
+
         When one field is passed you can flatten the list of tuples into list of values
         of that single field.
 
@@ -1323,12 +1407,23 @@ class QuerySet(Generic[T]):
 
         Note that it always return a list even for one row from database.
 
+        Example::
+
+            await Book.objects.values_list(fields=["pages", "title"])
+            # [(100, "Dune")]
+            await Book.objects.values_list(fields="title", flatten=True)
+            # ["Dune"]
+            await Book.objects.values_list(fields=["shelf", "pages"])
+            # [((1, 7), 100)], a composite foreign key as a tuple
+
         :param exclude_through: flag if through models should be excluded
         :type exclude_through: bool
         :param fields: field name or list of field names to extract from db
         :type fields: Union[str, list[str]]
         :param flatten: when one field is passed you can flatten the list of tuples
         :type flatten: bool
+        :return: one tuple per row, or one value per row when flattened
+        :rtype: list
         """
         return await self.values(
             fields=fields,
@@ -2623,12 +2718,38 @@ class QuerySet(Generic[T]):
         You can also select which fields to update by passing `columns` list
         as a list of string names.
 
-        Bulk operations do not send signals.
+        A model holding only some fields, like a key-only related model,
+        writes only the columns it holds (and its ``onupdate`` fields), as its
+        ``update()`` does; one holding none of them is skipped. Models holding
+        different columns are written by one statement per set of columns, so
+        with the same pk passed twice the statements run in the order of the
+        column sets, not of the list.
+
+        Columns a model was loaded without (``fields()``, ``exclude_fields()``)
+        are not written for it unless assigned since.
+
+        No per-model signals are sent; ``post_bulk_update`` is sent once with
+        all the passed models, the skipped ones included.
+
+        Example::
+
+            albums = await Album.objects.fields(["id", "name"]).all()
+            for album in albums:
+                album.name = album.name.upper()
+            await Album.objects.bulk_update(objects=albums)
+            # writes name of every album, year (not loaded) keeps its value
+
+            await Album.objects.bulk_update(objects=albums, columns=["year"])
+            # ModelPersistenceError: Album was loaded without year, ...
 
         :param objects: list of ormar models
         :type objects: list[Model]
         :param columns: list of columns to update
         :type columns: list[str]
+        :raises ModelPersistenceError: if ``columns`` names a field a model
+            was loaded without
+        :return: None
+        :rtype: None
         """
         self.model.verify_writable()
         if not objects:
@@ -2637,18 +2758,31 @@ class QuerySet(Generic[T]):
         ready_objects = []
         persisted_keys: list[Any] = []
         key = self.model_config.pk
-        if not columns:
-            columns = list(
+        onupdate_fields = self.model._onupdate_fields
+        if columns:
+            # ``on_update`` fields get their value below, like in ``update()``
+            written = [
+                name
+                for name in columns
+                if self.model.get_column_name_from_alias(alias=name)
+                not in onupdate_fields
+            ]
+            for obj in objects:
+                obj.verify_columns_loaded(columns=written)
+        columns = (
+            list(columns)
+            if columns
+            else list(
                 self.model.extract_db_own_fields().union(
                     self.model.extract_related_names()
                 )
             )
+        )
 
         for field in key.fields:
             if field not in columns:
                 columns.append(field)
 
-        onupdate_fields = self.model._onupdate_fields
         for field_name in onupdate_fields:
             if field_name not in columns:
                 columns.append(field_name)
@@ -2678,8 +2812,16 @@ class QuerySet(Generic[T]):
                 }
             )
             new_kwargs = obj.prepare_model_to_update(new_kwargs)
+            # columns of fields the model was loaded without keep their value
+            skipped = self.model.columns_stored_only_by(
+                field_names=obj._unloaded_fields()
+            )
             ready_objects.append(
-                {"new_" + k: v for k, v in new_kwargs.items() if k in columns}
+                {
+                    "new_" + k: v
+                    for k, v in new_kwargs.items()
+                    if k in columns and k not in skipped
+                }
             )
             persisted_keys.append(obj.persisted_key)
             if i % 100 == 99:  # pragma: no cover
@@ -2705,20 +2847,23 @@ class QuerySet(Generic[T]):
                         for alias, part in zip(pk_column_names, parts)
                     }
                 )
-        expr = cached_statement(
-            model_cls=self.model,
-            key=("bulk_update", updated, where_prefix),
-            builder=BulkUpdateWrite.make,
-            model=self.model,
-            columns=updated,
-            where_prefix=where_prefix,
-        )
-        # Multi-row execute_many: run in an explicit transaction so all rows
-        # share a single COMMIT instead of one per row under AUTOCOMMIT.
-        async with self.model_config.database.get_query_executor(
-            transactional=True
-        ) as executor:
-            await executor.execute_many(expr, ready_objects)
+        row_groups = rows_by_columns(rows=ready_objects, columns=updated)
+        if row_groups:
+            # Multi-row execute_many: run in an explicit transaction so all rows
+            # share a single COMMIT instead of one per row under AUTOCOMMIT.
+            async with self.model_config.database.get_query_executor(
+                transactional=True
+            ) as executor:
+                for row_columns, rows in row_groups.items():
+                    expr = cached_statement(
+                        model_cls=self.model,
+                        key=("bulk_update", row_columns, where_prefix),
+                        builder=BulkUpdateWrite.make,
+                        model=self.model,
+                        columns=row_columns,
+                        where_prefix=where_prefix,
+                    )
+                    await executor.execute_many(expr, rows)
 
         for obj in objects:
             obj.set_save_status(True)

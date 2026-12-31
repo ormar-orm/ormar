@@ -1,3 +1,5 @@
+from typing import Optional
+
 import ormar
 from tests.lifespan import init_tests
 from tests.schema_helpers import relation_schema
@@ -17,7 +19,7 @@ class Package(ormar.Model):
     ormar_config = base_ormar_config.copy()
 
     id: int = ormar.Integer(primary_key=True)
-    library: Library = ormar.ForeignKey(Library, related_name="packages")
+    library: Optional[Library] = ormar.ForeignKey(Library, related_name="packages")
     version: str = ormar.String(max_length=100)
 
 
@@ -34,8 +36,8 @@ class TicketPackage(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     status: str = ormar.String(max_length=100)
-    ticket: Ticket = ormar.ForeignKey(Ticket, related_name="packages")
-    package: Package = ormar.ForeignKey(Package, related_name="tickets")
+    ticket: Optional[Ticket] = ormar.ForeignKey(Ticket, related_name="packages")
+    package: Optional[Package] = ormar.ForeignKey(Package, related_name="tickets")
 
 
 create_test_database = init_tests(base_ormar_config)

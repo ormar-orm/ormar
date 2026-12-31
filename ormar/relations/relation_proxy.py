@@ -8,6 +8,7 @@ from typing import (
     Iterable,
     Optional,
     TypeVar,
+    Union,
     cast,
 )
 from weakref import ProxyTypes
@@ -228,6 +229,16 @@ class RelationProxy(Generic[T], list[T]):
 
     def _entries_at(self, index: Any) -> list:
         """
+        Reads the entries an edit by hand at ``index`` removes, before the
+        edit, so they are recorded as removed (see ``_edit``).
+
+        Example::
+
+            # album.tracks lists One, Two
+            album.tracks._entries_at(index=0)  # -> [One]
+            album.tracks._entries_at(index=slice(0, 2))  # -> [One, Two]
+            album.tracks._entries_at(index=5)  # -> []
+
         :param index: position or slice of an edit by hand
         :type index: Any
         :return: the entries listed there, none for a position outside the
@@ -495,6 +506,17 @@ class RelationProxy(Generic[T], list[T]):
         the list are recorded (see ``_note_hand_edit``). The relation's own
         changes use ``_append_entry`` and ``_pop_entry``.
 
+        Example::
+
+            # what ``del album.tracks[0]`` runs, the list listing One, Two
+            album.tracks._edit(
+                change=lambda: list.__delitem__(album.tracks, 0),
+                removed=album.tracks._entries_at(index=0),
+            )
+            album.tracks  # -> [Two]
+            album._orm._relations["tracks"].hand_edits.removed
+            # -> {id(one): HandRemoval(entry=<weakproxy to One>, linked=True, ...)}
+
         :param change: the edit of the list
         :type change: Callable[[], Any]
         :param added: entries the edit puts into the list
@@ -520,6 +542,16 @@ class RelationProxy(Generic[T], list[T]):
 
     def _unlisted_models(self, entries: Iterable[Any]) -> list[tuple[Any, Any]]:
         """
+        Picks the models of ``entries`` the list does not list (any more), so
+        an edit that leaves a model listed, e.g. a duplicate appended, records
+        nothing for it. Dead weak entries are skipped.
+
+        Example::
+
+            # album.tracks lists One
+            album.tracks._unlisted_models(entries=[one, three])
+            # -> [(three, three)], One is listed
+
         :param entries: entries put into or removed from the list
         :type entries: Iterable[Any]
         :return: the live models of the entries that the list does not list,
@@ -539,6 +571,14 @@ class RelationProxy(Generic[T], list[T]):
 
     def live_models(self) -> list["T"]:
         """
+        Returns the models the list holds, without its dead weak entries;
+        ``ManyToManyDescriptor`` reads them before an assignment to tell the
+        models the assignment puts into the list.
+
+        Example::
+
+            album.tracks.live_models()  # -> [One, Two]
+
         :return: the live models the list holds, in its order
         :rtype: list[T]
         """
@@ -553,6 +593,14 @@ class RelationProxy(Generic[T], list[T]):
         Records the models an assignment of the relation (``post.tags =
         [tag]``) put into the list as put there by hand, so ``save_related()``
         links them, without relation signals, as after ``append()``.
+
+        Example::
+
+            listed = post.tags.live_models()  # -> [news]
+            # post.tags = [news, tech] assigns, then calls
+            post.tags.note_assigned(listed_before=listed)
+            post._orm._relations["tags"].hand_edits.added
+            # -> {id(tech): HandAddition(entry=<weakproxy to tech>, parent=None)}
 
         :param listed_before: the live models the list held before the
             assignment
@@ -574,6 +622,13 @@ class RelationProxy(Generic[T], list[T]):
         Records the models a hand edit put into or removed from the list, so
         ``save_related()`` links or unlinks them. Nothing is recorded for a
         list the relation no longer uses, or once the relation is gone.
+
+        Example::
+
+            album.tracks._note_hand_edit(added=[(three, three)], removed=[(one, one)])
+            record = album._orm._relations["tracks"].hand_edits
+            record.added  # -> {id(three): HandAddition(entry=..., parent=None)}
+            record.removed  # -> {id(one): HandRemoval(entry=..., linked=True, ...)}
 
         :param added: models put into the list, with their entries
         :type added: list[tuple[Any, Any]]
@@ -606,6 +661,15 @@ class RelationProxy(Generic[T], list[T]):
 
     def _lists_model(self, model: Any) -> bool:
         """
+        Tells whether the list lists this very instance; another instance
+        of the same row does not count.
+
+        Example::
+
+            # album.tracks lists One (Track id=1)
+            album.tracks._lists_model(model=one)  # -> True
+            album.tracks._lists_model(model=Track(id=1, title="One"))  # -> False
+
         :param model: model to look for
         :type model: Any
         :return: whether the list lists ``model`` itself, in O(1) unless
@@ -621,8 +685,94 @@ class RelationProxy(Generic[T], list[T]):
             and referent(value=list.__getitem__(self, position)) is model
         ) or self._find_by_identity(item=model) is not None
 
+    def _related_model(self, item: Any) -> tuple["T", bool]:
+        """
+        Turns the child given to ``add()`` or ``remove()`` into the child model:
+        a model as it is, a key or a dict holding only the key into the child
+        the list lists under that key, or else into the key-only model built
+        from it, and a dict with more fields into the full model (see
+        ``ForeignKeyField.related_model_of``). Tells also whether the child was
+        given by its key, so only its foreign key is written.
+
+        Example::
+
+            # post.tags lists news (Tag id=1)
+            post.tags._related_model(item={"id": 1})  # (news, True)
+            post.tags._related_model(item=2)  # (key-only Tag(id=2), True)
+            post.tags._related_model(item={"id": 1, "name": "x"})
+            # (Tag(id=1, name="x"), False)
+            post.tags._related_model(item=news)  # (news, False)
+
+        :param item: child model, dict, key or composite key tuple
+        :type item: Any
+        :raises RelationshipInstanceError: for a model of another class or a key
+            of another type
+        :return: the child model, and whether it was given by its key
+        :rtype: tuple[Model, bool]
+        """
+        field = self._owner_field()
+        owner = cast("Model", referent(value=self._owner))
+        model = cast("T", field.related_model_of(value=item, parent=owner))
+        if model is item or not model.__pk_only__:
+            return model, False
+        position = self.position_of(item=model)
+        # a position past the end is left by an edit bypassing the list
+        if position is None or position >= list.__len__(self):
+            return model, True
+        listed = referent(value=list.__getitem__(self, position))
+        return (model if listed is None else cast("T", listed)), True
+
+    def _key_of_dict(self, item: dict) -> Any:
+        """
+        Reads the key of a child given as a dict, converted to the types of the
+        key fields as for a child given to ``add()``.
+
+        Example::
+
+            # album.tracks lists Track models, whose key is id
+            album.tracks._key_of_dict(item={"id": "4", "title": "x"})  # 4
+            album.tracks._key_of_dict(item={"title": "x"})  # None
+
+        :param item: values of the child, other fields than the key are ignored
+        :type item: dict
+        :raises ValidationError: if a value does not fit the type of its field
+        :raises QueryDefinitionError: if the values don't match the key's columns
+        :return: key of the child, ``None`` when the dict lacks a part of it
+        :rtype: Any
+        """
+        child_key = self._to.ormar_config.pk
+        key = child_key.lookup(kwargs=item)
+        if key is None:
+            return None
+        typed = self._owner_field().typed_key_only(value=key)
+        return child_key.value_from(data=vars(typed))
+
+    def _owner_field(self) -> "ForeignKeyField":
+        """
+        Returns the field on the owner's side of the relation, the one this
+        list is the value of.
+
+        Example::
+
+            album.tracks._owner_field()  # -> Album.ormar_config.model_fields["tracks"]
+            post.tags._owner_field()  # -> Post.ormar_config.model_fields["tags"]
+
+        :return: the relation field of the owner
+        :rtype: ForeignKeyField
+        """
+        return cast(
+            "ForeignKeyField", self._owner.ormar_config.model_fields[self.field_name]
+        )
+
     def _child_field(self) -> "ForeignKeyField":
         """
+        Returns the field on the children's side of the relation.
+
+        Example::
+
+            album.tracks._child_field()  # -> Track.ormar_config.model_fields["album"]
+            post.tags._child_field()  # -> Tag.ormar_config.model_fields["posts"]
+
         :return: the foreign key of the children that points at the owner, or
             the field of the children leading back for many to many lists
         :rtype: ForeignKeyField
@@ -634,6 +784,17 @@ class RelationProxy(Generic[T], list[T]):
 
     def _held_parent(self, model: Any) -> Any:
         """
+        Reads the parent a reverse child holds as it is, without restoring a
+        dropped weak parent (see ``_parent_of``), e.g. to record it when the
+        child is put into the list by hand.
+
+        Example::
+
+            album = await Album.objects.select_related(related="tracks").get()
+            album.tracks._held_parent(model=album.tracks[0])
+            # -> <weakproxy to album>
+            album.tracks._held_parent(model=Track(title="new"))  # -> None
+
         :param model: child listed in a reverse foreign key list
         :type model: Any
         :return: the parent the foreign key relation of ``model`` holds, a
@@ -650,6 +811,13 @@ class RelationProxy(Generic[T], list[T]):
         weak parent is read through the relation, which restores it from its
         key.
 
+        Example::
+
+            album.tracks._parent_of(model=one)  # -> album (as a weak proxy)
+            # once the album One held is dropped, its key-only copy:
+            album.tracks._parent_of(model=one)  # -> Album(id=1), key-only
+            album.tracks._parent_of(model=Track(title="new"))  # -> None
+
         :param model: child listed in a reverse foreign key list
         :type model: Any
         :return: the parent the foreign key of ``model`` holds, or None
@@ -662,6 +830,15 @@ class RelationProxy(Generic[T], list[T]):
 
     def _links_owner(self, model: Any) -> bool:
         """
+        Tells whether ``model`` is linked to the owner in memory, so removing
+        it from the list by hand is recorded as an unlink to write.
+
+        Example::
+
+            album.tracks._links_owner(model=one)  # -> True, one.album is album
+            album.tracks._links_owner(model=Track(title="new"))  # -> False
+            post.tags._links_owner(model=news)  # -> True when news.posts lists post
+
         :param model: child of the list
         :type model: Any
         :return: whether ``model`` is linked to the owner: its foreign key
@@ -682,6 +859,18 @@ class RelationProxy(Generic[T], list[T]):
 
     def _points_at_owner(self, model: Any) -> bool:
         """
+        Tells whether the foreign key of a reverse child refers to the owner's
+        row, by instance or by the key values.
+
+        Example::
+
+            # album is Album(id=1)
+            album.tracks._points_at_owner(model=one)  # -> True, holds album
+            track = Track(title="n", album=Album(id=1, name="Blue"))
+            album.tracks._points_at_owner(model=track)  # -> True, same row
+            track = Track(title="n", album=Album(id=2, name="Red"))
+            album.tracks._points_at_owner(model=track)  # -> False
+
         :param model: child of a reverse foreign key list
         :type model: Any
         :return: whether the foreign key of ``model`` holds the owner, or
@@ -1236,7 +1425,7 @@ class RelationProxy(Generic[T], list[T]):
         return queryset
 
     async def remove(  # type: ignore
-        self, item: "T", keep_reversed: bool = True
+        self, item: Union["T", dict[str, Any], Any], keep_reversed: bool = True
     ) -> None:
         """
         Removes the related from relation with parent.
@@ -1251,14 +1440,41 @@ class RelationProxy(Generic[T], list[T]):
         A child removed from the list by hand, and not saved since, is removed
         too.
 
-        :param item: child to remove from relation
-        :type item: Model
+        Example::
+
+            album = await Album.objects.select_related(related="tracks").get()
+            track = album.tracks[0]
+            await album.tracks.remove(item=track)  # track.album is None, row updated
+            await album.tracks.remove(item=track)  # raises NoMatch, not listed
+
+            track = album.tracks.pop(index=0)  # removed by hand
+            await album.tracks.remove(item=track)  # unlinked in the database now
+
+            await post.tags.remove(item=news)  # the through row is deleted
+            await post.tags.remove(item={"id": 2})  # by the key, as a dict
+            await post.tags.remove(item=3)  # or as the key itself
+            await album.tracks.remove(item={"id": 4, "title": "x"})
+            # only the key of a dict is read; only the album column is written
+
+        :param item: child to remove from relation: a model, a dict, its key or
+            a composite key tuple
+        :type item: Union[Model, dict[str, Any], Any]
         :param keep_reversed: flag if the reversed model should be kept or deleted too
         :type keep_reversed: bool
         :raises NoMatch: when the relation does not list ``item``
         :raises ModelPersistenceError: when ``item`` would be kept with its
             required foreign key set to None, before anything changes
+        :raises RelationshipInstanceError: for a model of another class or a key
+            of another type, before anything changes
+        :raises ValidationError: if a part of a composite key does not fit the type
+            of its field
+        :raises QueryDefinitionError: for a composite key dict giving its columns
+            conflicting values or too few values, before anything changes
         """
+        if isinstance(item, dict):
+            # only the key of the dict names the child to remove
+            item = self._key_of_dict(item=item)
+        item, by_key = self._related_model(item=item)
         self._verify_writable(item=item)
         removed_by_hand = item not in self
         if removed_by_hand and not self._is_removed_by_hand(item=item):
@@ -1274,7 +1490,7 @@ class RelationProxy(Generic[T], list[T]):
             child=item,
             relation_name=self.field_name,
         )
-        await self._unlink(item=item, keep_reversed=keep_reversed)
+        await self._unlink(item=item, keep_reversed=keep_reversed, by_key=by_key)
         if removed_by_hand:
             self._forget_hand_removal(item=item)
         await self._owner.signals.post_relation_remove.send(
@@ -1286,6 +1502,16 @@ class RelationProxy(Generic[T], list[T]):
 
     def _verify_unlinkable(self, item: "T") -> None:
         """
+        Checks that a reverse child can be kept unlinked, before ``remove()``
+        changes anything; many to many items and nullable foreign keys pass.
+
+        Example::
+
+            # Book.author = ForeignKey(Album, nullable=False, related_name="books")
+            album.books._verify_unlinkable(item=book)
+            # raises ModelPersistenceError: Cannot unlink book 1 from album: ...
+            album.tracks._verify_unlinkable(item=track)  # -> None, nullable
+
         :param item: child of a reverse foreign key list to keep, unlinked
         :type item: Model
         :raises ModelPersistenceError: when the foreign key of the children
@@ -1301,7 +1527,9 @@ class RelationProxy(Generic[T], list[T]):
                 field_name=self.related_field_name,
             )
 
-    async def _unlink(self, item: "T", keep_reversed: bool) -> None:
+    async def _unlink(
+        self, item: "T", keep_reversed: bool, by_key: bool = False
+    ) -> None:
         """
         Unlinks ``item`` from the owner in the database and in memory, without
         the relation signals (``remove()`` sends them): deletes the through
@@ -1309,11 +1537,23 @@ class RelationProxy(Generic[T], list[T]):
         child to None and updates it, or deletes it with
         ``keep_reversed=False``. The list no longer lists ``item``.
 
+        Example::
+
+            # album.tracks lists track and other
+            await album.tracks._unlink(item=track, keep_reversed=True)
+            album.tracks  # -> [other], track.album -> None
+            await Track.objects.get(id=track.id)  # -> album=None in the row
+            await album.tracks._unlink(item=other, keep_reversed=False)
+            # other is deleted from the database
+
         :param item: child to unlink
         :type item: Model
         :param keep_reversed: keep a reverse child, unlinked, instead of
             deleting it
         :type keep_reversed: bool
+        :param by_key: the child was given by its key, so only its foreign key
+            is written
+        :type by_key: bool
         """
         if self.type_ == ormar.RelationType.MULTIPLE:
             await self.queryset_proxy.delete_through_instance(child_pk=item.pk)
@@ -1323,18 +1563,46 @@ class RelationProxy(Generic[T], list[T]):
         if self.type_ != ormar.RelationType.MULTIPLE:
             if keep_reversed:
                 setattr(item, self.related_field_name, None)
-                # a key-only child holds no other values to write
                 await item.update(
-                    _columns=[self.related_field_name] if item.__pk_only__ else None
+                    _columns=self._written_columns(item=item, by_key=by_key)
                 )
             else:
                 await item.delete()
+
+    def _written_columns(self, item: "T", by_key: bool) -> Optional[list[str]]:
+        """
+        Names the columns a link change of a reverse child writes: only its
+        foreign key when the child holds only its key or was given by its key
+        (its other values may be edits not meant to be saved), else all.
+
+        Example::
+
+            album.tracks._written_columns(item=track, by_key=True)  # ["album"]
+            album.tracks._written_columns(item=track, by_key=False)  # None, all
+
+        :param item: reverse child linked or unlinked
+        :type item: Model
+        :param by_key: the child was given by its key
+        :type by_key: bool
+        :return: the foreign key field, or None for all columns
+        :rtype: Optional[list[str]]
+        """
+        if item.__pk_only__ or by_key:
+            return [self.related_field_name]
+        return None
 
     def _unlink_in_memory(self, item: "T") -> None:
         """
         Unlinks ``item`` from the owner in memory: a many to many item no
         longer lists the owner, and the foreign key of a reverse child no
         longer holds it.
+
+        Example::
+
+            # album.tracks lists only track
+            album.tracks._unlink_in_memory(item=track)
+            album.tracks  # -> [], track.album -> None
+            # the row of track still holds the album
 
         :param item: child to unlink
         :type item: Model
@@ -1349,6 +1617,15 @@ class RelationProxy(Generic[T], list[T]):
 
     def _is_removed_by_hand(self, item: "T") -> bool:
         """
+        Tells whether ``remove()`` may unlink ``item`` that the list no longer
+        lists, because it was taken out by hand and is still linked.
+
+        Example::
+
+            track = album.tracks.pop(index=0)
+            album.tracks._is_removed_by_hand(item=track)  # -> True
+            album.tracks._is_removed_by_hand(item=Track(title="new"))  # -> False
+
         :param item: child the list does not list
         :type item: Model
         :return: whether ``item`` was removed from the list by hand and
@@ -1367,7 +1644,13 @@ class RelationProxy(Generic[T], list[T]):
     def _forget_hand_removal(self, item: "T") -> None:
         """
         Drops the record of ``item``, removed from the list by hand, once it
-        is unlinked.
+        is unlinked; an empty record is dropped.
+
+        Example::
+
+            track = album.tracks.pop(index=0)
+            album.tracks._forget_hand_removal(item=track)
+            album._orm._relations["tracks"].hand_edits  # -> None
 
         :param item: the unlinked child
         :type item: Model
@@ -1385,6 +1668,16 @@ class RelationProxy(Generic[T], list[T]):
         its row is listed again or, for a reverse foreign key, when the model
         was given another parent since; else it unlinks the model, or its row
         by key when the model was dropped.
+
+        Example::
+
+            track = album.tracks.pop(index=0)  # stored, linked to album
+            record = album._orm._relations["tracks"].hand_edits
+            removal = record.removed[id(track)]
+            album.tracks._removal_action(removal=removal)  # -> HandAction.UNLINK
+            album.tracks.append(item=track)  # listed again
+            album.tracks._removal_action(removal=removal)  # -> HandAction.KEEP
+            # once track is dropped, not listed -> HandAction.UNLINK_BY_KEY
 
         :param removal: record of the removed model
         :type removal: HandRemoval
@@ -1422,6 +1715,14 @@ class RelationProxy(Generic[T], list[T]):
         foreign key, when the model holds the owner already or was given
         another parent since; else it links the model.
 
+        Example::
+
+            three = Track(title="Three")
+            album.tracks.append(item=three)
+            record = album._orm._relations["tracks"].hand_edits
+            album.tracks._addition_action(addition=record.added[id(three)])
+            # -> HandAction.LINK; after three.album = other_album -> KEEP
+
         :param addition: record of the added model
         :type addition: HandAddition
         :return: the action
@@ -1442,6 +1743,17 @@ class RelationProxy(Generic[T], list[T]):
         Tells a parent given to ``model`` since it was put into the list by
         hand, which wins over the edit, by the parent instance, not by its
         key: a key changed since is still the same parent.
+
+        Example::
+
+            three = Track(title="Three")
+            album.tracks.append(item=three)
+            addition = album._orm._relations["tracks"].hand_edits.added[id(three)]
+            album.tracks._given_parent_since(model=three, addition=addition)
+            # -> False
+            three.album = other_album
+            album.tracks._given_parent_since(model=three, addition=addition)
+            # -> True
 
         :param model: child put into the list by hand
         :type model: Any
@@ -1466,7 +1778,19 @@ class RelationProxy(Generic[T], list[T]):
     async def plan_hand_edits(self) -> HandEditsPlan:
         """
         Decides, before ``save_related()`` writes anything, what it does with
-        each edit made to the list by hand (see ``save_hand_edits``).
+        each edit made to the list by hand (see ``save_hand_edits``), so a
+        child that cannot be unlinked raises before anything is written.
+
+        Example::
+
+            track = album.tracks.pop(index=0)  # a stored track
+            album.tracks.append(Track(title="Three"))
+            plan = await album.tracks.plan_hand_edits()
+            [(edit.action, edit.added) for edit in plan.edits]
+            # -> [(HandAction.UNLINK, False), (HandAction.LINK, True)]
+
+            book = album.books.pop(index=0)  # Book.author is not nullable
+            await album.books.plan_hand_edits()  # raises ModelPersistenceError
 
         :raises ModelPersistenceError: when a removed child stored in the
             database points at the owner and its foreign key is required
@@ -1503,6 +1827,20 @@ class RelationProxy(Generic[T], list[T]):
 
     async def _verify_planned_unlink(self, edit: PlannedHandEdit) -> None:
         """
+        Checks one planned edit of a list whose children's foreign key is
+        required: unlinking a stored child, or the row of a dropped one that
+        still points at the owner, would set the key to None, so it raises.
+
+        Example::
+
+            book = album.books.pop(index=0)  # Book.author is not nullable
+            edit = PlannedHandEdit(
+                key=id(book), action=HandAction.UNLINK, entry=book, pk=1, added=False
+            )
+            await album.books._verify_planned_unlink(edit=edit)
+            # raises ModelPersistenceError: Cannot unlink book 1 from album: ...
+            # a LINK or KEEP edit -> None
+
         :param edit: planned edit of a list of children with a required key
         :type edit: PlannedHandEdit
         :raises ModelPersistenceError: when the edit unlinks a stored child,
@@ -1536,6 +1874,16 @@ class RelationProxy(Generic[T], list[T]):
         written; the edits made meanwhile wait for the next save. A list
         loaded again since the plan writes nothing.
 
+        Example::
+
+            track = album.tracks.pop(index=0)  # stored Track One
+            album.tracks.append(Track(title="Three"))  # not saved yet
+            plan = await album.tracks.plan_hand_edits()
+            await album.tracks.save_hand_edits(plan=plan, save_all=False)
+            # -> 1: One is unlinked in the database, Three is linked in memory
+            # and saved later by the loop of ``save_related()``
+            album._orm._relations["tracks"].hand_edits  # -> None
+
         :param plan: the plan of the edits
         :type plan: HandEditsPlan
         :param save_all: whether ``save_related()`` saves every child of the
@@ -1562,6 +1910,18 @@ class RelationProxy(Generic[T], list[T]):
 
     async def _apply_hand_removal(self, edit: PlannedHandEdit, model: Any) -> int:
         """
+        Writes one planned removal (see ``HandAction``): unlinks the model in
+        the database and in memory, in memory only, or its row by key.
+
+        Example::
+
+            track = album.tracks.pop(index=0)  # stored, linked to album
+            plan = await album.tracks.plan_hand_edits()  # action UNLINK
+            await album.tracks._apply_hand_removal(edit=plan.edits[0], model=track)
+            # -> 1, track.album -> None in memory and in the database
+            # UNLINK_BY_KEY (track dropped) -> 1 when its row still pointed
+            # at album, else 0; UNLINK_IN_MEMORY and KEEP -> 0
+
         :param edit: planned edit of a model removed from the list by hand
         :type edit: PlannedHandEdit
         :param model: the model, None when it was dropped
@@ -1593,26 +1953,42 @@ class RelationProxy(Generic[T], list[T]):
         Links ``item``, put into the list by hand, without relation signals.
         A many to many item stored in the database and not changed since, or
         a key-only one, gets its through model row, with the through model
-        fields it carries, unless the loop saves it anyway. A key-only
+        fields it carries, unless the loop saves it anyway; a row already
+        holding those values is not written and counts 0. A key-only
         reverse child, which the loop skips, gets its foreign key written.
         Other children are linked in memory, and the loop of
         ``save_related()`` over the list saves them, with their own relations
         first under ``follow=True``.
 
+        Example::
+
+            await post.tags._link_added(item=news, save_all=False)
+            # -> 1, news is saved: its through row is written here
+            await post.tags._link_added(item=news, save_all=False)
+            # -> 0, the row is stored already
+            await post.tags._link_added(item=Tag(name="new"), save_all=False)
+            # -> 0, registered in memory, saved by the loop
+            await album.tracks._link_added(item=Track(title="Three"), save_all=False)
+            # -> 0, track.album -> album, saved by the loop
+
         :param item: child to link
         :type item: Model
         :param save_all: whether the loop saves every child of the list
         :type save_all: bool
-        :return: number of children linked in the database here
+        :return: number of through rows inserted or changed, or of children
+            linked in the database, here
         :rtype: int
         """
         if self.type_ == ormar.RelationType.MULTIPLE:
+            written = False
             if item.__pk_only__ or (item.persisted and item.saved and not save_all):
-                # the loop skips key-only and saved items
-                await self._link(item=item, **self.through_values(item=item))
-                return 1
+                # the loop skips saved items: their row is written here
+                self._check_if_model_saved()
+                written = await self.queryset_proxy.link_through_instance(
+                    child=item, **self.through_values(item=item)
+                )
             self._register_on_owner(item=item)
-            return 0
+            return int(written)
         setattr(item, self.related_field_name, self._owner)
         self._hold(child=item, owner=referent(value=self._owner))
         if not item.__pk_only__:
@@ -1627,6 +2003,13 @@ class RelationProxy(Generic[T], list[T]):
         both sides in memory, so it is not recorded as put into the list by
         hand, as an assignment of the relation is.
 
+        Example::
+
+            post.tags._register_on_owner(item=news)
+            post.tags  # -> [news]
+            news.posts  # -> [post]
+            post._orm._relations["tags"].hand_edits  # -> None
+
         :param item: the linked item
         :type item: Model
         """
@@ -1637,24 +2020,66 @@ class RelationProxy(Generic[T], list[T]):
 
     def through_values(self, item: "T") -> dict[str, Any]:
         """
+        Gives the values of the through model an item of a many to many list
+        carries, used to fill the through row when the item is linked. A
+        generated primary key of the through model and its relations are left
+        out; a natural key is kept. Columns the through model was loaded without
+        are left out too: a stored link keeps their values and a new one gets
+        their defaults.
+
+        Example::
+
+            post = Post(
+                id=1, title="t", tags=[{"id": 1, "posttag": {"sort": 5}}, {"id": 2}]
+            )
+            post.tags.through_values(item=post.tags[0])
+            # -> {"sort": 5}
+
+            post.tags.through_values(item=post.tags[1])
+            # -> {}
+
+            tags = Post.objects.select_related("tags")
+            post = await tags.exclude_fields("posttag__sort").get(id=1)
+            post.tags.through_values(item=post.tags[0])
+            # -> {}
+
         :param item: item of a many to many list
         :type item: Model
         :return: the fields of the through model the item carries, without
-            its primary key and its relations, for the through row
+            its generated primary key, its relations and the columns it was
+            loaded without, for the through row
         :rtype: dict[str, Any]
         """
         through = getattr(item, self.relation.through.get_name(), None)
         if not through:
             return {}
+        # a generated key of the through row is left out, so a link of another
+        # owner dumped with it can't collide with it; a natural key is kept
+        through_key = through.ormar_config.pk
+        through_fields = through.ormar_config.model_fields
         return through.model_dump(
             exclude={
-                *through.ormar_config.pk.fields,
+                *(
+                    name
+                    for name in through_key.fields
+                    if through_key.autoincrement or through_fields[name].has_default()
+                ),
                 *through.extract_related_names(),
+                *through._unloaded_fields(),
             }
         )
 
     def _stored_row(self, pk: Any) -> "QuerySet[T]":
         """
+        Builds the queryset of a dropped child's row, matching only while the
+        row still points at the owner, to check or unlink it by key.
+
+        Example::
+
+            await album.tracks._stored_row(pk=1).count()  # -> 1, Track 1 of album
+            await album.tracks._stored_row(pk=999).count()  # -> 0
+            await album.tracks._stored_row(pk=1).update(each=False, album=None)
+
         :param pk: primary key of a child dropped after it was removed from
             the list by hand
         :type pk: Any
@@ -1665,7 +2090,7 @@ class RelationProxy(Generic[T], list[T]):
             pk=pk, **{self.related_field_name: referent(value=self._owner)}
         )
 
-    async def add(self, item: "T", **kwargs: Any) -> None:
+    async def add(self, item: Union["T", dict[str, Any], Any], **kwargs: Any) -> None:
         """
         Adds child model to relation.
 
@@ -1673,12 +2098,33 @@ class RelationProxy(Generic[T], list[T]):
         adding an already linked child updates the existing through instance.
         For reverse ForeignKey relations child is inserted if it does not exist
         in the database yet (also when its pk is already set), otherwise updated.
+        The child may be given by its key or a dict, as when the relation is
+        assigned; the relation signals get the model built from it. A child
+        given by its key gets only its foreign key written, also when the list
+        lists it. Through model values inside a dict are ignored: pass them as
+        keyword arguments.
+
+        Example::
+
+            await post.tags.add(item=news)  # the through row is written
+            await post.tags.add(item={"id": 2}, pinned=True)  # key-only Tag(id=2)
+            await album.tracks.add(item=5)  # only the album column of track 5
+            await plan.tenants.add(item=(1, "a"))  # a composite key
+            await post.tags.add(item=album)  # raises RelationshipInstanceError
 
         :param kwargs: dict of additional keyword arguments for through instance
         :type kwargs: Any
-        :param item: child to add to relation
-        :type item: Model
+        :param item: child to add to relation: a model, a dict, its key or a
+            composite key tuple
+        :type item: Union[Model, dict[str, Any], Any]
+        :raises RelationshipInstanceError: for a model of another class or a key
+            of another type, before anything changes
+        :raises ValidationError: if a part of a composite key does not fit the type
+            of its field
+        :raises QueryDefinitionError: for a composite key dict giving its columns
+            conflicting values or too few values, before anything changes
         """
+        item, by_key = self._related_model(item=item)
         self._verify_writable(item=item)
         await self._owner.signals.pre_relation_add.send(
             sender=self._owner.__class__,
@@ -1687,7 +2133,7 @@ class RelationProxy(Generic[T], list[T]):
             relation_name=self.field_name,
             passed_kwargs=kwargs,
         )
-        await self._link(item=item, **kwargs)
+        await self._link(item=item, by_key=by_key, through_values=kwargs)
         await self._owner.signals.post_relation_add.send(
             sender=self._owner.__class__,
             instance=self._owner,
@@ -1696,22 +2142,45 @@ class RelationProxy(Generic[T], list[T]):
             passed_kwargs=kwargs,
         )
 
-    async def _link(self, item: "T", **kwargs: Any) -> None:
+    async def _link(
+        self,
+        item: "T",
+        by_key: bool = False,
+        through_values: Optional[dict[str, Any]] = None,
+    ) -> None:
         """
         Links ``item`` to the owner in the database and in memory, without the
         relation signals (``add()`` sends them): upserts the through model of
         a many to many item with ``kwargs``, or sets the foreign key of a
         reverse child and upserts it.
 
+        Example::
+
+            await album.tracks._link(item=track)
+            track.album  # -> album, and the row of track holds the album
+            await album.tracks._link(item=track, by_key=True)
+            # only the album column of the row is written
+            await post.tags._link(item=news, through_values={"pinned": True})
+            # the through row of news is written with pinned=True
+
         :param item: child to link
         :type item: Model
-        :param kwargs: fields of the through model
-        :type kwargs: Any
+        :param by_key: the child was given by its key, so only its foreign key
+            is written
+        :type by_key: bool
+        :param through_values: fields of the through model
+        :type through_values: Optional[dict[str, Any]]
         """
         self._check_if_model_saved()
         if self.type_ == ormar.RelationType.MULTIPLE:
-            await self.queryset_proxy.upsert_through_instance(child=item, **kwargs)
+            await self.queryset_proxy.upsert_through_instance(
+                child=item, **(through_values or {})
+            )
             self._register_on_owner(item=item)
+            record = self.relation.hand_edits
+            if record is not None:
+                # linked now: save_related() would write its row over this one
+                record.forget_addition(model=item)
         else:
             # a saved child is known to exist, so only an unsaved one (i.e. with
             # a preset pk) needs the existence check; read it before setattr
@@ -1719,4 +2188,7 @@ class RelationProxy(Generic[T], list[T]):
             check_exists = not item.saved
             setattr(item, self.related_field_name, self._owner)
             self._hold(child=item, owner=referent(value=self._owner))
-            await item.upsert(__force_save__=check_exists)
+            await item.upsert(
+                __force_save__=check_exists,
+                _columns=self._written_columns(item=item, by_key=by_key),
+            )

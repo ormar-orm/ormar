@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 import ormar.queryset  # noqa I100
 from ormar.exceptions import ModelPersistenceError, NoMatch, QueryDefinitionError
 from ormar.models import NewBaseModel  # noqa I100
-from ormar.models.model_row import ModelRow
+from ormar.models.model_row import ModelRow, build_shared_row_plan
 from ormar.queryset.actions.select_action import resolve_expression
 from ormar.queryset.expressions import Expression, fields_read
 from ormar.queryset.templates import (
@@ -17,6 +17,7 @@ from ormar.queryset.templates import (
     insert_template,
     update_values_params,
 )
+from ormar.queryset.templates.cache import TEMPLATE_CACHES
 from ormar.queryset.utils import subtract_dict, translate_list_to_dict
 from ormar.queryset.write_statements import (
     DeleteWrite,
@@ -24,6 +25,7 @@ from ormar.queryset.write_statements import (
     UpdateWrite,
     row_template,
 )
+from ormar.relations.aliases import prefixed_table
 
 T = TypeVar("T", bound="Model")
 
@@ -44,6 +46,35 @@ class Model(ModelRow):
             if not v.skip_field
         }
         return f"{self.__class__.__name__}({str(_repr)})"
+
+    @classmethod
+    def reset_column_caches(cls) -> None:
+        """
+        Drop the cached column mappings of the model (see ``AliasMixin``), and
+        the statements and row plans of all models: those of a related model
+        select the columns of this one too. Called when a model gets new
+        columns, which only happens while models are defined.
+
+        Example::
+
+            await Role.objects.all()
+            # caches SELECT id, fee FROM roles
+
+
+            class Movie(ormar.Model):  # gives Role its foreign keys
+                actors = ormar.ManyToMany(Actor, through=Role)
+
+
+            await Role.objects.all()
+            # SELECT id, fee, actor, movie FROM roles
+
+        :return: None
+        :rtype: None
+        """
+        super().reset_column_caches()
+        TEMPLATE_CACHES.clear()
+        build_shared_row_plan.cache_clear()
+        prefixed_table.cache_clear()
 
     async def _execute_query(
         self,
@@ -445,7 +476,9 @@ class Model(ModelRow):
                     f"key, or the database stored different values (rounded "
                     f"floats or datetimes)"
                 )
-        self.update_from_dict(self.translate_row_to_fields(row=dict(row)))
+        values = self.translate_row_to_fields(row=dict(row))
+        self.build_multi_column_keys(values=values)
+        self.update_from_dict(values)
         self.set_save_status(True)
         self._reset_change_tracking()
         await self._emit_signal("post_save", instance=self)
@@ -480,6 +513,16 @@ class Model(ModelRow):
         follow them inside. So Model A -> Model B -> Model A -> Model C will save second
         Model A but will never follow into Model C.
         Nested relations of those kind need to be persisted manually.
+
+        Example::
+
+            album = await Album.objects.select_related(related="tracks").get()
+            # tracks in the database: One and Two, both of this album
+            track = album.tracks.pop(index=0)  # One, removed by hand
+            album.tracks.append(Track(title="Three"))  # a new track
+            await album.save_related()  # -> 2
+            await Track.objects.values_list(fields=["title", "album"])
+            # -> [("One", None), ("Two", 1), ("Three", 1)]
 
         :param relation_field: field with relation leading to this model
         :type relation_field: Optional[ForeignKeyField]
@@ -582,7 +625,8 @@ class Model(ModelRow):
         Performs update of Model instance in the database.
         Fields can be updated before or you can pass them as kwargs.
 
-        Which columns are written:
+        Which columns are written (never the ones the model was loaded
+        without, see ``fields()``, unless assigned since):
 
         * ``_columns`` given: only those (and ``onupdate`` fields),
         * nothing changed since the model was loaded or saved: all columns,
@@ -600,12 +644,24 @@ class Model(ModelRow):
 
         Sets model save status to True.
 
+        Example::
+
+            album = await Album.objects.fields(["id", "name"]).get(id=1)
+            album.name = "Jazz"
+            await album.update()  # writes name, not year (not loaded)
+            await Album.objects.get(id=1)  # Album(id=1, name="Jazz", year=1990)
+
+            await album.update(name="Blues", _columns=["name"])  # name only
+            await album.update(_columns=["year"])
+            # ModelPersistenceError: Album was loaded without year, ...
+
         :param _columns: list of columns to update
         :type _columns: Optional[list[str]]
         :param _partial: write only changed fields (``True``) or all columns
             (``False``), ``None`` follows ``partial_updates`` of the config
         :type _partial: Optional[bool]
-        :raises ModelPersistenceError: If the pk column is not set
+        :raises ModelPersistenceError: If the pk column is not set, or
+            ``_columns`` names a field the model was loaded without
 
         :param kwargs: list of fields to update as field=value pairs
         :type kwargs: Any
@@ -628,6 +684,14 @@ class Model(ModelRow):
 
         await self._emit_signal("pre_update", instance=self, passed_args=kwargs)
         self_fields = self._extract_model_db_fields()
+        unloaded = self._unloaded_fields()
+        if unloaded:
+            if _columns:
+                self.verify_columns_loaded(columns=_columns)
+            self_fields = self._select_update_columns(
+                self_fields=self_fields,
+                field_names=self.ormar_config.model_fields.keys() - unloaded,
+            )
         key_fields = {
             value_key
             for field in self.ormar_config.pk.fields
@@ -712,6 +776,44 @@ class Model(ModelRow):
             )
         return self_fields
 
+    def verify_columns_loaded(self, columns: list[str]) -> None:
+        """
+        Checks that the columns named to be written were loaded or assigned:
+        a field the model was loaded without (``fields()``,
+        ``exclude_fields()``) holds ``None``, not the value in the database.
+        Used by ``update(_columns=...)`` and ``bulk_update(columns=...)``
+        before writing.
+
+        Example::
+
+            album = await Album.objects.fields(["id", "name"]).get(id=1)
+            album.verify_columns_loaded(columns=["name"])  # None, loaded
+            album.verify_columns_loaded(columns=["year"])
+            # ModelPersistenceError: Album was loaded without year, so it
+            # holds None instead of the values in the database. ...
+            album.year = 2000
+            album.verify_columns_loaded(columns=["year"])  # None, assigned
+
+        :param columns: field or column names to write
+        :type columns: list[str]
+        :raises ModelPersistenceError: if a named field is not loaded
+        :return: None
+        :rtype: None
+        """
+        unloaded = self._unloaded_fields()
+        if not unloaded:
+            return
+        not_loaded = unloaded.intersection(
+            self.get_column_name_from_alias(alias=name) for name in columns
+        )
+        if not_loaded:
+            raise ModelPersistenceError(
+                f"{self.get_name(lower=False)} was loaded without "
+                f"{', '.join(sorted(not_loaded))}, so it holds None instead of the "
+                "values in the database. Assign them or load() the model before "
+                "writing them."
+            )
+
     def _select_update_columns(
         self, self_fields: builtins.dict[str, Any], field_names: set[str]
     ) -> builtins.dict[str, Any]:
@@ -781,7 +883,12 @@ class Model(ModelRow):
             if name in own_fields and value is not None
         }
         found = await type(self).objects.get(**lookup)
-        return {name: found.__dict__[name] for name in own_fields}
+        values = {
+            name: found.__dict__[name] for name in own_fields & found.__dict__.keys()
+        }
+        for name in self._extract_db_related_names():
+            values[name] = getattr(found, name)
+        return values
 
     async def load(self: T) -> T:
         """
@@ -813,6 +920,20 @@ class Model(ModelRow):
                     "Instance was deleted from database and cannot be refreshed"
                 )
             kwargs = self.translate_row_to_fields(row=dict(row))
+            self.build_multi_column_keys(values=kwargs)
+        if self.trusted_row_construction():
+            own_names = kwargs.keys() - self.extract_related_names()
+            loaded = {name: kwargs.pop(name) for name in own_names}
+        else:
+            # taken as they are, as in ``_construct_with_excluded``
+            loaded = {}
+            for name in self._loaded_json_fields:
+                loaded[name] = kwargs.pop(name)
+            for name in self._not_null_row_fields:
+                if kwargs.get(name, name) is None:
+                    loaded[name] = kwargs.pop(name)
+        if loaded:
+            self._set_loaded_values(values=loaded)
         self.update_from_dict(kwargs)
         self.set_save_status(True)
         self._reset_change_tracking()
@@ -836,6 +957,10 @@ class Model(ModelRow):
 
         Own fields excluded with ``exclude`` are set to None, except the ones
         with nullable=False, which keep their current (also unsaved) values.
+        The model and its related models are marked as saved; when such a
+        field kept its value the model keeps the save status it had.
+        Related models are attached as the query loaded them, so their excluded
+        fields read None.
 
         To not get stuck in an infinite loop as related models also keep a relation
         to parent model visited models set is kept.
@@ -844,6 +969,23 @@ class Model(ModelRow):
         follow them inside. So Model A -> Model B -> Model C -> Model A -> Model X
         will load second Model A but will never follow into Model X.
         Nested relations of those kind need to be loaded manually.
+
+        Example::
+
+            album = await Album.objects.get(name="Rock")
+            album.tracks  # [], not loaded
+            await album.load_all()
+            album.tracks  # [Track(id=1, title="a", length=180, album=album)]
+
+            await album.load_all(exclude=["year", "tracks__length"])
+            album.year, album.tracks[0].length  # (None, None)
+
+            # rank: int = ormar.Integer(default=0), NOT NULL
+            album.rank = 5  # not saved
+            await album.load_all(exclude="rank")
+            album.rank, album.saved  # (5, False), kept and still unsaved
+            await album.load_all()
+            album.rank, album.saved  # (0, True)
 
         :param max_depth: number of relations to follow at most with
             follow=True, forward foreign keys ``DEFAULT_FOLLOW_DEPTH`` (5) deep by
@@ -877,21 +1019,99 @@ class Model(ModelRow):
             queryset = queryset.order_by(order_by)
         instance = await queryset.select_related(relations).get(pk=self.persisted_key)
         self._orm.clear()
-        # excluded own fields hold None without validation, a not nullable one
-        # keeps its current value instead of failing validation on the copy
-        excluded_not_null_fields = (
-            {
+        related_names = self.extract_related_names()
+        skipped_fields = set(related_names)
+        if exclude:
+            # excluded own fields hold None without validation, a not nullable
+            # one keeps its current value instead of failing validation
+            skipped_fields.update(
                 field_name
                 for field_name, field in self.ormar_config.model_fields.items()
                 if not field.is_relation
                 and not field.nullable
                 and field_name not in instance.model_fields_set
+            )
+        kept_own_fields = skipped_fields - related_names
+        # changes of the kept fields are not written yet, update() still has to
+        kept_changes = kept_own_fields & self._changed_fields()
+        was_saved = self.saved
+        self._set_loaded_values(
+            values={
+                name: instance.__dict__[name]
+                for name in self._reloaded_fields() - skipped_fields
             }
-            if exclude
-            else None
         )
-        self.update_from_dict(instance.model_dump(exclude=excluded_not_null_fields))
+        self._take_related_models(loaded=instance)
         # loaded: the lists assigned from the database are no edits by hand
         self._orm.forget_hand_edits()
+        # as loaded, unless an excluded field kept a value of its own: then the
+        # model keeps the status it had
+        self.set_save_status(was_saved or not kept_own_fields)
         self._reset_change_tracking()
+        self.__setattr_fields__.update(kept_changes)
+        if instance.__ormar_unloaded__:
+            object.__setattr__(
+                self,
+                "__ormar_unloaded__",
+                self.__ormar_unloaded__.union(
+                    instance.__ormar_unloaded__.difference(kept_own_fields)
+                ),
+            )
         return self
+
+    @classmethod
+    def _reloaded_fields(cls) -> set[str]:
+        """
+        Gives the fields ``load_all()`` takes from the loaded copy of the model:
+        all but the pydantic fields kept out of dumps, which keep their value.
+
+        Example::
+
+            # columns: id, name; hits: int = pydantic.Field(default=0, exclude=True)
+            Album._reloaded_fields()
+            # -> {"id", "name"}
+
+        :return: names of the fields
+        :rtype: set[str]
+        """
+        columns = cls.ormar_config.model_fields
+        return {
+            name
+            for name, field in cls.model_fields.items()
+            if name in columns or not field.exclude
+        }
+
+    def _take_related_models(self, loaded: "Model") -> None:
+        """
+        Moves the related models of a freshly loaded copy of this model over to
+        it, as the query loaded them: a dump would validate their excluded
+        fields again. Only the related side is unlinked from the copy, which is
+        dropped afterwards. Used by ``load_all()``.
+
+        Example::
+
+            loaded = await Album.objects.select_related("tracks").get(id=album.id)
+            album._take_related_models(loaded=loaded)
+            album.tracks[0].album is album
+            # -> True
+
+            album.tracks[0].saved
+            # -> True
+
+        :param loaded: copy of this model with its related models
+        :type loaded: Model
+        :return: None
+        :rtype: None
+        """
+        for name in self.extract_related_names():
+            related = getattr(loaded, name)
+            models = list(related) if isinstance(related, list) else [related]
+            back_name = self.ormar_config.model_fields[name].get_related_name()
+            statuses = [(model, model.saved) for model in models if model is not None]
+            for model, _ in statuses:
+                model._orm.remove(name=back_name, child=loaded)
+            setattr(self, name, models if isinstance(related, list) else related)
+            # the rows hold this model's key already: moving the loaded models
+            # over from the copy changes no foreign key, so they keep their status
+            for model, saved in statuses:
+                model.set_save_status(saved)
