@@ -48,7 +48,7 @@ class RandomModel(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="random_users")
 
     id: int = ormar.Integer(primary_key=True)
-    password: str = ormar.String(max_length=255, default=gen_pass)
+    password: Optional[str] = ormar.String(max_length=255, default=gen_pass)
     first_name: str = ormar.String(max_length=255, default="John")
     last_name: str = ormar.String(max_length=255)
     created_date: datetime.datetime = ormar.DateTime(

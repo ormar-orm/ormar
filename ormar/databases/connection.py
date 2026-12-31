@@ -95,7 +95,7 @@ class DatabaseConnection:
             (``poolclass=NullPool``, ``StaticPool``, SQLite ``:memory:``) or a
             ``pool`` instance opens nothing up front and has no ``iterate()``
             pool. ``json_serializer`` and ``json_deserializer`` of JSON
-            columns default to orjson.
+            columns default to meteorjson.
         :type options: Any
         """
         self._url = url

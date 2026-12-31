@@ -45,6 +45,9 @@ class Post(ormar.Model):
 post = await Post.objects.create(title="Hello, M2M")
 news = await Category.objects.create(name="News")
 await post.categories.add(news)
+# a saved category can also be given by its key or a dict holding it
+# await post.categories.add(news.id) or await post.categories.add({"id": news.id})
+# through model fields go as keyword arguments, not inside the dict
     
 # now you can query and access from both sides:
 post_check = Post.objects.select_related("categories").get()
@@ -150,6 +153,38 @@ assert categories[0].name == "News"
 assert len(categories) == 1
 ```
 
+
+### Editing the list by hand
+
+As for a [foreign key][editing-the-list-by-hand], editing the list in place is discouraged; use `add()` and `remove()`.
+As a safety net, `save_related()` saves such edits, without relation signals.
+A category removed from `post.categories` loses its through model row, and `category.posts` no longer lists the post.
+A category put into the list gets a through model row, also when it is saved already.
+The row gets the [through fields][through-fields] the category carries, e.g. `category.postcategory = {"sort_order": 1}`.
+A through field the category was loaded without (`exclude_fields("postcategory__sort_order")`) gets its default in a new row, and `save_related(save_all=True)` leaves it as it is in a stored one.
+
+```python
+del post.categories[0]
+post.categories.append(await Category.objects.get(name="News"))
+await post.save_related()
+```
+
+Until `save_related()`, a category removed by hand still lists the post in `category.posts`.
+A new primary key of the post reaches that list as well.
+A category instance the post no longer reaches does not learn the new key, e.g. one that `load_all()` replaced in `post.categories`.
+In its list, `post in category.posts` is then `False` and `category.posts.index(post)` raises.
+
+Assigning the relation puts the categories into the list the same way, on either side.
+The assignment adds: the categories listed before stay in the list and in the database.
+`save_related()` of the model the list was assigned on writes the through model rows.
+A saved category is not saved again, and no relation signals are sent.
+
+```python
+post.categories = [await Category.objects.get(name="News")]
+await post.save_related()  # one through model row, for the post and News
+```
+
+Building a new post with categories (`Post(categories=[news])`) is not an assignment: link them with `add()` once the post is saved.
 
 ## Through Model
 
@@ -314,6 +349,7 @@ await document.tags.add(tag)
 await Tag.objects.prefetch_related("documents").get(name="red")
 await Project.objects.filter(documents__pk=(1, 7)).all()
 Project(documents=[[1, 7]])  # keys as JSON lists, tuples, dicts or models
+Project(documents=[("1", "7")]).documents[0].pk  # (1, 7), converted
 ```
 
 A link table you declare yourself can reference such a model with a foreign key to
@@ -443,6 +479,24 @@ category = await Category.objects.select_related("posts").get()
 assert category.postcategory is None
 assert category.posts[0].postcategory is not None
 ```
+
+A key of a related model, or a dict holding only the key, links the model by its key.
+The through model gets the values the dict gives in its through field, or its defaults.
+The other columns of the related row are not written:
+
+```python
+post = await Post(
+    title="a", categories=[{"id": 1, "postcategory": {"sort_order": 2}}, 2]
+).save()
+await post.save_related()  # -> 2
+# links category 1 with sort_order=2 and category 2 with the defaults,
+# leaves the rows of both categories as they are
+await post.save_related()  # -> 0, both links hold their values already
+```
+
+A key with no row raises `IntegrityError`, and a through model with a required field without a default raises `ValidationError` when the dict does not give it.
+
+A through model dumped with its key, e.g. from `model_dump()` of a loaded post, links a new post without that key, so the link gets a key of its own.
 
 Through field can be used for filtering the data.
 ```python
@@ -609,3 +663,5 @@ To read which methods of QuerySet are available read below [querysetproxy][query
 [fields]: ./queries.md#fields
 [exclude_fields]: ./queries.md#exclude_fields
 [order_by]: ./queries.md#order_by
+[editing-the-list-by-hand]: ./foreign-key.md#editing-the-list-by-hand
+[through-fields]: #through-fields

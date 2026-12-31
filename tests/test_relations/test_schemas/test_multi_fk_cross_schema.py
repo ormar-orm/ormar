@@ -7,6 +7,7 @@ import pytest
 import ormar
 from tests.lifespan import init_tests
 from tests.settings import create_config
+from tests.worker_database import worker_name
 
 from .dialect import requires_schemas
 
@@ -16,14 +17,18 @@ base_ormar_config = create_config()
 
 
 class MFUser(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="users", schema="core")
+    ormar_config = base_ormar_config.copy(
+        tablename="users", schema=worker_name(name="core")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
 
 
 class MFTicket(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="tickets", schema="support")
+    ormar_config = base_ormar_config.copy(
+        tablename="tickets", schema=worker_name(name="support")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=100)

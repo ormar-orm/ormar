@@ -1,5 +1,6 @@
 import gc
 import weakref
+from typing import Optional
 
 import ormar
 from tests.settings import create_config
@@ -21,7 +22,7 @@ class Artist(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
 
-    band: Band = ormar.ForeignKey(Band)
+    band: Optional[Band] = ormar.ForeignKey(Band)
 
 
 create_test_database = init_tests(base_ormar_config)
