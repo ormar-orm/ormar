@@ -5,6 +5,7 @@ Transaction module - provides transaction management with savepoint support.
 from types import TracebackType
 from typing import TYPE_CHECKING, Optional, Type
 
+from sqlalchemy import util
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncTransaction
 
 from ormar.databases.query_executor import cut_stream
@@ -107,7 +108,12 @@ class Transaction:
             connection = await engine.connect().__aenter__()
             try:
                 transaction = await self._database.begin_transaction(connection)
-            except BaseException:
+            except BaseException as error:
+                if util.is_exit_exception(e=error):
+                    # the server may have run the BEGIN the task was cancelled
+                    # in: a transaction left open in the pool would swallow
+                    # the next one, which would commit nothing
+                    await connection.invalidate()
                 # __aexit__ does not run when __aenter__ fails (a dead pooled
                 # connection, a cancelled task): give the connection back
                 # before the task's queries could pick it up
