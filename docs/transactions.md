@@ -46,7 +46,7 @@ class Book(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=255)
-    author: Author = ormar.ForeignKey(Author)
+    author: Optional[Author] = ormar.ForeignKey(Author)
 
 
 # database is accessible from class
@@ -173,7 +173,7 @@ class Book(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=255)
-    author: Author = ormar.ForeignKey(Author)
+    author: Optional[Author] = ormar.ForeignKey(Author)
 
 
 async def create_author_and_books_transactional(author_name: str, book_titles: list[str]):

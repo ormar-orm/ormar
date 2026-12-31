@@ -85,7 +85,7 @@ class Receipt(ormar.Model):
     status: Optional[str] = ormar.String(
         max_length=10, server_default="new", nullable=True
     )
-    order: Order = ormar.ForeignKey(Order, related_name="receipts")
+    order: Optional[Order] = ormar.ForeignKey(Order, related_name="receipts")
 
 
 class Node(ormar.Model):

@@ -22,7 +22,7 @@ class NickName(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100, nullable=False, name="hq_name")
     is_lame: Optional[bool] = ormar.Boolean(nullable=True)
-    level: CringeLevel = ormar.ForeignKey(CringeLevel)
+    level: Optional[CringeLevel] = ormar.ForeignKey(CringeLevel)
 
 
 class NicksHq(ormar.Model):
@@ -46,7 +46,7 @@ class Company(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100, nullable=False, name="company_name")
     founded: Optional[int] = ormar.Integer(nullable=True)
-    hq: HQ = ormar.ForeignKey(HQ, related_name="companies")
+    hq: Optional[HQ] = ormar.ForeignKey(HQ, related_name="companies")
 
 
 create_test_database = init_tests(base_ormar_config)

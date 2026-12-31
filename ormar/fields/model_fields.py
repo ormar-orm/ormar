@@ -8,7 +8,7 @@ from typing import Any, Optional
 import pydantic
 import sqlalchemy
 from sqlalchemy.dialects import mysql
-from sqlalchemy.sql.base import SchemaEventTarget
+from sqlalchemy.sql.naming import conv
 
 import ormar  # noqa I101
 from ormar import ModelDefinitionError  # noqa I101
@@ -86,6 +86,7 @@ class ModelFieldFactory:
         encrypt_custom_backend = kwargs.pop("encrypt_custom_backend", None)
 
         overwrite_pydantic_type = kwargs.pop("overwrite_pydantic_type", None)
+        pydantic_type_explicit = overwrite_pydantic_type is not None
 
         nullable_explicit = nullable is not None
         sql_nullable_explicit = sql_nullable is not None
@@ -119,6 +120,7 @@ class ModelFieldFactory:
             sql_nullable=sql_nullable,
             nullable_explicit=nullable_explicit,
             sql_nullable_explicit=sql_nullable_explicit,
+            pydantic_type_explicit=pydantic_type_explicit,
             index=kwargs.pop("index", False),
             unique=kwargs.pop("unique", False),
             autoincrement=autoincrement,
@@ -209,8 +211,12 @@ class String(ModelFieldFactory, str):
             )
 
 
-# dialects with UNSIGNED integer columns
-UNSIGNED_INTEGER_DIALECTS = ("mysql", "mariadb")
+# MySQL and MariaDB: UNSIGNED integer columns, fractional seconds only when
+# DATETIME / TIME are given a precision
+MYSQL_DIALECTS = ("mysql", "mariadb")
+
+# microseconds, the precision of python datetime and time
+FRACTIONAL_SECONDS_PRECISION = 6
 
 
 def unsigned_on_mysql(column_type: Any, mysql_type: Any, unsigned: bool) -> Any:
@@ -233,9 +239,7 @@ def unsigned_on_mysql(column_type: Any, mysql_type: Any, unsigned: bool) -> Any:
     """
     if not unsigned:
         return column_type
-    return column_type.with_variant(
-        mysql_type(unsigned=True), *UNSIGNED_INTEGER_DIALECTS
-    )
+    return column_type.with_variant(mysql_type(unsigned=True), *MYSQL_DIALECTS)
 
 
 def creates_unsigned_check(ddl: Any, target: Any, bind: Any, **kwargs: Any) -> bool:
@@ -254,7 +258,7 @@ def creates_unsigned_check(ddl: Any, target: Any, bind: Any, **kwargs: Any) -> b
     :return: True on databases without unsigned integers
     :rtype: bool
     """
-    return kwargs["dialect"].name not in UNSIGNED_INTEGER_DIALECTS
+    return kwargs["dialect"].name not in MYSQL_DIALECTS
 
 
 class IntegerField(BaseField):
@@ -267,15 +271,34 @@ class IntegerField(BaseField):
 
     unsigned: bool = False
 
-    def construct_table_constraints(self) -> list:
+    def construct_table_constraints(self, table_name: str) -> list:
         """
-        :return: the ``>= 0`` check of an unsigned column, empty otherwise
+        Adds the ``>= 0`` CHECK of an unsigned integer column to the
+        constraints of the field. The check is created only on databases
+        without unsigned integers (MySQL uses ``INTEGER UNSIGNED`` instead).
+
+        Example::
+
+            # plays: int = ormar.Integer(unsigned=True, default=0)
+            field = Album.ormar_config.model_fields["plays"]
+            field.construct_table_constraints(table_name="albums")
+            # [CheckConstraint "ck_albums_plays_unsigned"], in SQLite DDL:
+            # CONSTRAINT ck_albums_plays_unsigned CHECK (plays >= 0)
+
+        :param table_name: name of the table of the field, used in the names
+        :type table_name: str
+        :return: the constraints of the field plus the ``>= 0`` check of an
+            unsigned column
         :rtype: list
         """
+        constraints = super().construct_table_constraints(table_name=table_name)
         if not self.unsigned:
-            return []
-        check = sqlalchemy.CheckConstraint(sqlalchemy.column(self.get_alias()) >= 0)
-        return [check.ddl_if(callable_=creates_unsigned_check)]
+            return constraints
+        check = sqlalchemy.CheckConstraint(
+            sqlalchemy.column(self.get_alias()) >= 0,
+            name=conv(f"ck_{table_name}_{self.get_alias()}_unsigned"),
+        )
+        return [*constraints, check.ddl_if(callable_=creates_unsigned_check)]
 
 
 class Integer(ModelFieldFactory, int):
@@ -433,6 +456,20 @@ class Boolean(ModelFieldFactory, int):
 class DateTime(ModelFieldFactory, datetime.datetime):
     """
     DateTime field factory that construct Field classes and populated their values.
+    On MySQL and MariaDB the column is ``DATETIME(6)``, so microseconds are kept.
+
+    Example::
+
+        class Event(ormar.Model):
+            ormar_config = base_ormar_config.copy(tablename="events")
+
+            id: int = ormar.Integer(primary_key=True)
+            starts: datetime.datetime = ormar.DateTime(timezone=True)
+
+
+        # MySQL:      starts DATETIME(6) NOT NULL
+        # PostgreSQL: starts TIMESTAMP WITH TIME ZONE NOT NULL
+        # SQLite:     starts DATETIME NOT NULL
     """
 
     _type = datetime.datetime
@@ -462,7 +499,11 @@ class DateTime(ModelFieldFactory, datetime.datetime):
         :return: initialized column with proper options
         :rtype: sqlalchemy Column
         """
-        return sqlalchemy.DateTime(timezone=kwargs.get("timezone", False))
+        timezone = kwargs.get("timezone", False)
+        return sqlalchemy.DateTime(timezone=timezone).with_variant(
+            mysql.DATETIME(timezone=timezone, fsp=FRACTIONAL_SECONDS_PRECISION),
+            *MYSQL_DIALECTS,
+        )
 
 
 class Date(ModelFieldFactory, datetime.date):
@@ -490,6 +531,20 @@ class Date(ModelFieldFactory, datetime.date):
 class Time(ModelFieldFactory, datetime.time):
     """
     Time field factory that construct Field classes and populated their values.
+    On MySQL and MariaDB the column is ``TIME(6)``, so microseconds are kept.
+
+    Example::
+
+        class Event(ormar.Model):
+            ormar_config = base_ormar_config.copy(tablename="events")
+
+            id: int = ormar.Integer(primary_key=True)
+            at: datetime.time = ormar.Time()
+
+
+        # MySQL:      at TIME(6) NOT NULL
+        # PostgreSQL: at TIME WITHOUT TIME ZONE NOT NULL
+        # SQLite:     at TIME NOT NULL
     """
 
     _type = datetime.time
@@ -519,7 +574,11 @@ class Time(ModelFieldFactory, datetime.time):
         :return: initialized column with proper options
         :rtype: sqlalchemy Column
         """
-        return sqlalchemy.Time(timezone=kwargs.get("timezone", False))
+        timezone = kwargs.get("timezone", False)
+        return sqlalchemy.Time(timezone=timezone).with_variant(
+            mysql.TIME(timezone=timezone, fsp=FRACTIONAL_SECONDS_PRECISION),
+            *MYSQL_DIALECTS,
+        )
 
 
 class JSON(ModelFieldFactory, pydantic.Json):
@@ -767,11 +826,39 @@ _SQLALCHEMY_ENUM_KWARGS = frozenset(
 )
 
 
-class IntegerEnum(sqlalchemy.types.TypeDecorator, SchemaEventTarget):
+def stores_integers(enum_class: Any, store_values: bool) -> bool:
+    """
+    Tells if an ``Enum`` field is an ``int`` enum stored by value: its column is
+    an ``IntegerEnum`` with a CHECK of the values.
+
+    Example::
+
+        # class Priority(enum.IntEnum)
+        stores_integers(enum_class=Priority, store_values=True)
+        # -> True
+
+        stores_integers(enum_class=Priority, store_values=False)
+        # -> False
+
+    :param enum_class: enum of the field, not checked yet
+    :type enum_class: Any
+    :param store_values: whether the field stores the values of the members
+    :type store_values: bool
+    :return: whether the column holds the integers of the members
+    :rtype: bool
+    """
+    return (
+        store_values
+        and isinstance(enum_class, EnumMeta)
+        and issubclass(enum_class, int)
+    )
+
+
+class IntegerEnum(sqlalchemy.types.TypeDecorator):
     """
     Integer column of an ``int`` enum: stores the member's value and loads it
-    back as the member, with a CHECK constraint limiting the column to the
-    enum's values::
+    back as the member. The CHECK limiting the column to the enum's values is
+    a constraint of the table (see ``BaseField.construct_table_constraints``)::
 
         country INTEGER CHECK (country IN (1, 2))
     """
@@ -779,22 +866,22 @@ class IntegerEnum(sqlalchemy.types.TypeDecorator, SchemaEventTarget):
     impl = sqlalchemy.Integer
     cache_ok = True
 
-    def __init__(self, enum_class: type[E]) -> None:
+    def __init__(self, enum_class: Optional[type[E]] = None) -> None:
+        """
+        :param enum_class: enum of the column; left out in Alembic migrations,
+            which render the type without it and only need the integer column
+        :type enum_class: Optional[type[E]]
+        """
         super().__init__()
         self.enum_class = enum_class
-
-    def _set_parent(self, parent: Any, **kwargs: Any) -> None:
-        sqlalchemy.event.listen(parent, "after_parent_attach", self._add_check)
-
-    def _add_check(self, column: sqlalchemy.Column, table: sqlalchemy.Table) -> None:
-        values = [int(member) for member in self.enum_class]
-        table.append_constraint(sqlalchemy.CheckConstraint(column.in_(values)))
 
     def process_bind_param(self, value: Any, dialect: Any) -> Optional[int]:
         return None if value is None else int(value)
 
     def process_result_value(self, value: Any, dialect: Any) -> Any:
-        return None if value is None else self.enum_class(value)
+        if value is None or self.enum_class is None:
+            return value
+        return self.enum_class(value)
 
 
 class Enum(ModelFieldFactory):
@@ -806,7 +893,12 @@ class Enum(ModelFieldFactory):
     _sample = None
 
     def __new__(  # type: ignore # noqa CFQ002
-        cls, *, enum_class: type[E], store_values: bool = False, **kwargs: Any
+        cls,
+        *,
+        enum_class: type[E],
+        store_values: bool = False,
+        enum_name: Optional[str] = None,
+        **kwargs: Any,
     ) -> Self:
         kwargs = {
             **kwargs,
@@ -816,6 +908,8 @@ class Enum(ModelFieldFactory):
                 if k not in ["cls", "__class__", "kwargs"]
             },
         }
+        if stores_integers(enum_class=enum_class, store_values=store_values):
+            kwargs["checked_values"] = tuple(int(member) for member in enum_class)
         return super().__new__(cls, **kwargs)
 
     @classmethod
@@ -839,15 +933,44 @@ class Enum(ModelFieldFactory):
         With ``store_values=True`` the column stores member values: an ``int``
         enum gets an ``INTEGER`` column (see ``IntegerEnum``), any other enum
         a ``sqlalchemy.Enum`` of its values as strings.
+
+        ``enum_name`` names the database enum type (PostgreSQL), which is the
+        lowercased enum class name by default.
+
+        Example::
+
+            class Color(enum.Enum):
+                RED = "r"
+                GREEN = "g"
+
+
+            Enum.get_column_type(enum_class=Color)
+            # sqlalchemy Enum("RED", "GREEN", name="color")
+            Enum.get_column_type(enum_class=Color, store_values=True).enums
+            # ["r", "g"]
+            Enum.get_column_type(enum_class=Color, enum_name="paint").name
+            # "paint"
+            Enum.get_column_type(enum_class=Priority, store_values=True)
+            # IntegerEnum(), for class Priority(enum.IntEnum)
+
+        :param kwargs: key, value pairs of the field parameters
+            (``enum_class``, ``store_values``, ``enum_name`` and the forwarded
+            SQLAlchemy Enum options)
+        :type kwargs: Any
+        :return: column type of the enum
+        :rtype: Any
         """
         enum_cls = kwargs.get("enum_class")
-        if kwargs.get("store_values") and issubclass(enum_cls, int):
+        store_values = kwargs.get("store_values", False)
+        if stores_integers(enum_class=enum_cls, store_values=store_values):
             return IntegerEnum(enum_cls)
         enum_kwargs = {
             key: value
             for key, value in kwargs.items()
             if key in _SQLALCHEMY_ENUM_KWARGS
         }
+        if kwargs.get("enum_name"):
+            enum_kwargs["name"] = kwargs["enum_name"]
         if kwargs.get("store_values"):
             enum_kwargs["values_callable"] = lambda enum: [
                 str(member.value) for member in enum
