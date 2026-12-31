@@ -47,7 +47,7 @@ def test_deserialize_json_column_falls_back_for_rejected_text(value):
 
 
 @pytest.mark.asyncio
-async def test_json_codecs_default_to_orjson():
+async def test_json_codecs_default_to_ormar_functions():
     database = DatabaseConnection(url=ASYNC_DATABASE_URL, min_connections=0)
     await database.connect()
     try:

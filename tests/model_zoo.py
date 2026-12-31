@@ -10,6 +10,10 @@ sequences, the round-trip matrix and the memory gates.
 - ``Node``: self-referencing foreign key
 - ``Label`` / ``Sticker``: foreign key to a unique non-pk column (``to_field``)
 - ``Order`` / ``OrderLine``: foreign key to a composite primary key (two columns)
+- ``Account`` / ``Profile`` / ``Comment``: foreign key to a model whose primary key
+  is a foreign key
+- ``Enrollment`` / ``Mark``: foreign key to a model whose primary key is two
+  foreign keys
 
 ``LOADS`` gives the relations to ``select_related`` for each model and an
 order of the rows, so every load is the same on every backend.
@@ -85,6 +89,17 @@ class Enrollment(ormar.Model):
 Course.update_forward_refs()
 
 
+class Mark(ormar.Model):
+    ormar_config = zoo_config.copy(tablename="zoo_marks")
+
+    id: int = ormar.Integer(primary_key=True, autoincrement=False)
+    enrollment: Optional[Enrollment] = ormar.ForeignKey(
+        Enrollment,
+        columns={"student_id": "mark_student", "course_id": "mark_course"},
+        related_name="marks",
+    )
+
+
 class Person(ormar.Model):
     ormar_config = zoo_config.copy(tablename="zoo_people")
 
@@ -147,6 +162,28 @@ class OrderLine(ormar.Model):
     )
 
 
+class Account(ormar.Model):
+    ormar_config = zoo_config.copy(tablename="zoo_accounts")
+
+    id: int = ormar.Integer(primary_key=True, autoincrement=False)
+
+
+class Profile(ormar.Model):
+    ormar_config = zoo_config.copy(tablename="zoo_profiles")
+
+    account: Account = ormar.ForeignKey(
+        Account, primary_key=True, name="account_id", related_name="profiles"
+    )
+    name: str = ormar.String(max_length=50, default="profile")
+
+
+class Comment(ormar.Model):
+    ormar_config = zoo_config.copy(tablename="zoo_comments")
+
+    id: int = ormar.Integer(primary_key=True, autoincrement=False)
+    profile: Optional[Profile] = ormar.ForeignKey(Profile, related_name="comments")
+
+
 ZOO_MODELS: tuple[type[ormar.Model], ...] = (
     Album,
     Track,
@@ -155,6 +192,7 @@ ZOO_MODELS: tuple[type[ormar.Model], ...] = (
     Student,
     Course,
     Enrollment,
+    Mark,
     Person,
     Passport,
     Node,
@@ -162,6 +200,9 @@ ZOO_MODELS: tuple[type[ormar.Model], ...] = (
     Sticker,
     Order,
     OrderLine,
+    Account,
+    Profile,
+    Comment,
 )
 """Every zoo model, parents before the models that point at them."""
 
@@ -179,6 +220,9 @@ LOADS: dict[type[ormar.Model], tuple[list[str], list[str]]] = {
     Sticker: (["label"], ["id"]),
     Order: (["lines"], ["tenant_id", "number", "lines__id"]),
     OrderLine: (["order"], ["id"]),
+    Account: (["profiles__comments"], ["id", "profiles__comments__id"]),
+    Profile: (["comments"], ["comments__id"]),
+    Comment: (["profile"], ["id"]),
 }
 """Relations loaded with ``select_related`` and the order of the rows, by model."""
 

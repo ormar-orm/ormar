@@ -42,7 +42,7 @@ class City(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=128)
-    country: Country = ormar.ForeignKey(
+    country: Optional[Country] = ormar.ForeignKey(
         Country, related_name="cities", skip_reverse=True
     )
 

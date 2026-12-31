@@ -27,7 +27,7 @@ class User(PrimaryKeyMixin, ormar.Model):
 
     mobile: str = ormar.String(unique=True, index=True, max_length=10)
     password: str = ormar.String(max_length=128)
-    level: Level = ormar.Enum(default=Level.STAFF, enum_class=Level)
+    level: Optional[Level] = ormar.Enum(default=Level.STAFF, enum_class=Level)
     email: Optional[str] = ormar.String(max_length=255, nullable=True, default=None)
     avatar: Optional[str] = ormar.String(max_length=255, nullable=True, default=None)
     fullname: Optional[str] = ormar.String(max_length=64, nullable=True, default=None)
@@ -44,7 +44,7 @@ class Task(PrimaryKeyMixin, ormar.Model):
     start_date: Optional[date] = ormar.Date(nullable=True, default=None)
     end_date: Optional[date] = ormar.Date(nullable=True, default=None)
     is_halted: bool = ormar.Boolean(index=True, nullable=False, default=True)
-    user: User = ormar.ForeignKey(to=User)
+    user: Optional[User] = ormar.ForeignKey(to=User)
 
     ormar_config = base_ormar_config.copy(
         order_by=["-end_date", "-start_date"],
