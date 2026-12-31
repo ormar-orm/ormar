@@ -1,6 +1,7 @@
 import base64
 import uuid
 from enum import Enum
+from typing import Optional
 
 import pytest
 from asgi_lifespan import LifespanManager
@@ -33,7 +34,7 @@ class BinaryThing(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="things")
 
     id: uuid.UUID = ormar.UUID(primary_key=True, default=uuid.uuid4)
-    name: str = ormar.Text(default="")
+    name: Optional[str] = ormar.Text(default="")
     bt: str = ormar.LargeBinary(represent_as_base64_str=True, max_length=100)
 
 

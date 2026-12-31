@@ -28,7 +28,7 @@ class Track(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     album: Optional[Album] = ormar.ForeignKey(Album)
     title: str = ormar.String(max_length=100)
-    position: int = ormar.Integer(default=get_position)
+    position: Optional[int] = ormar.Integer(default=get_position)
     play_count: Optional[int] = ormar.Integer(nullable=True, default=0)
 
 

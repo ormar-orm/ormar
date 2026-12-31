@@ -55,7 +55,7 @@ class Player(ormar.Model):
     nick: Optional[str] = ormar.String(max_length=20, nullable=True)
     score: int = ormar.Integer(default=0)
     bonus: int = ormar.Integer(default=0)
-    uid: uuid.UUID = ormar.UUID(default=uuid.uuid4)
+    uid: Optional[uuid.UUID] = ormar.UUID(default=uuid.uuid4)
     team: Optional[Team] = ormar.ForeignKey(Team, nullable=True, related_name="players")
 
 

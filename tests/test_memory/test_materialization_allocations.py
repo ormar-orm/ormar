@@ -6,12 +6,12 @@ alive once the result is dropped and collected.
 
 import gc
 from collections import Counter
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterator
 
 import pytest
 import pytest_asyncio
 
-from tests import cross_check
+from tests import allocation_counters, cross_check
 from tests.allocation_counters import AllocationCounter, frozen_heap
 from tests.lifespan import init_tests
 from tests.model_zoo import Album, Post, Tag, Track, zoo_config
@@ -144,20 +144,34 @@ async def test_nothing_lives_after_dropping_the_result(
     assert counter.live() == Counter()
 
 
+@pytest.fixture
+def outside_frozen_blocks(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """
+    Run the test as if no ``frozen_heap`` block was open, although the whole
+    session is in one, and freeze the heap again for the tests after it.
+    """
+    monkeypatch.setattr(allocation_counters, "FROZEN_BLOCKS", [0])
+    gc.unfreeze()
+    yield
+    gc.collect()
+    gc.freeze()
+
+
+@pytest.mark.usefixtures("outside_frozen_blocks")
 @pytest.mark.parametrize(
     "frozen_before", [False, True], ids=["heap_unfrozen", "heap_frozen_before"]
 )
 def test_nested_frozen_heap_keeps_the_outer_freeze(frozen_before: bool) -> None:
-    gc.unfreeze()
     if frozen_before:
         gc.freeze()
     with frozen_heap():
         frozen = gc.get_freeze_count()
-        made_inside = [object() for _ in range(1000)]
+        made_inside: list[list] = [[] for _ in range(1000)]
         with frozen_heap():
             pass
         inner_left = gc.get_freeze_count()
-    assert (frozen > 0, inner_left == frozen, gc.get_freeze_count()) == (
+    # frozen objects can be freed meanwhile, e.g. by the pytest-xdist threads
+    assert (frozen > 0, 0 < inner_left <= frozen, gc.get_freeze_count()) == (
         True,
         True,
         0,
