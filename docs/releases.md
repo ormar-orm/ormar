@@ -10,7 +10,7 @@
 ### 🐛 Fixes
 
 * `iexact` takes a value with a backslash, which found no rows on PostgreSQL and MySQL, and `None` (`IS NULL`, like `exact`). ([#2206](https://github.com/ormar-orm/ormar/pull/2206))
-* PostgreSQL: `iexact` works on number, boolean, date and native enum columns, which are compared as text, so a `Decimal` has to be given with the scale of the column (`"5.00"`, not `5`). ([#2206](https://github.com/ormar-orm/ormar/pull/2206))
+* PostgreSQL: `iexact` works on number, boolean, date and native enum columns, which are compared as text, so a value of a `Decimal` column has to be a `Decimal` or a text with the scale of the column (`Decimal("5")` or `"5.00"`, not `5`). ([#2206](https://github.com/ormar-orm/ormar/pull/2206))
 
 ## 0.34.0
 
