@@ -6,7 +6,8 @@ Parts of dates, times and timestamps filtered like fields of their own::
 """
 
 import datetime
-from typing import TYPE_CHECKING, Any, Callable, Optional
+import numbers
+from typing import TYPE_CHECKING, Any, Optional
 
 import sqlalchemy
 
@@ -16,54 +17,6 @@ from ormar.queryset.expressions import DialectClause
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar import Model
-
-CALENDAR_PARTS = ("year", "month", "day", "week_day", "iso_week_day")
-CLOCK_PARTS = ("hour", "minute", "second")
-
-
-def date_clause(column: Any) -> Any:
-    """
-    Read the date of a timestamp.
-
-    Example::
-
-        date_clause(column=events.c.at)
-        # PostgreSQL, MySQL: CAST(events.at AS DATE)
-        # SQLite:            date(events.at)
-
-    :param column: filtered column
-    :type column: Any
-    :return: SQL expression of the date
-    :rtype: Any
-    """
-    return DialectClause(
-        default=sqlalchemy.cast(expression=column, type_=sqlalchemy.Date()),
-        sqlite=sqlalchemy.func.date(column, type_=sqlalchemy.Date()),
-    )
-
-
-def second_clause(column: Any) -> Any:
-    """
-    Read the seconds without their fraction, which only PostgreSQL gives.
-
-    Example::
-
-        second_clause(column=events.c.at)
-        # PostgreSQL: floor(EXTRACT(second FROM events.at))
-        # MySQL:      EXTRACT(second FROM events.at)
-        # SQLite:     CAST(STRFTIME('%S', events.at) AS INTEGER)
-
-    :param column: filtered column
-    :type column: Any
-    :return: SQL expression of the seconds
-    :rtype: Any
-    """
-    seconds = sqlalchemy.extract("second", column)
-    return DialectClause(
-        default=sqlalchemy.func.floor(seconds, type_=sqlalchemy.Integer()),
-        sqlite=seconds,
-        mysql=seconds,
-    )
 
 
 def sunday_based_day(column: Any) -> Any:
@@ -89,109 +42,10 @@ def sunday_based_day(column: Any) -> Any:
     )
 
 
-def week_day_clause(column: Any) -> Any:
-    """
-    Read the day of the week from 1 for Sunday to 7 for Saturday.
-
-    Example::
-
-        week_day_clause(column=events.c.at)
-        # PostgreSQL: EXTRACT(dow FROM events.at) + 1
-        # MySQL:      dayofweek(events.at)
-
-    :param column: filtered column
-    :type column: Any
-    :return: SQL expression of the day
-    :rtype: Any
-    """
-    return DialectClause(
-        default=sunday_based_day(column=column) + 1,
-        mysql=sqlalchemy.func.dayofweek(column, type_=sqlalchemy.Integer()),
-    )
-
-
-def iso_week_day_clause(column: Any) -> Any:
-    """
-    Read the day of the week from 1 for Monday to 7 for Sunday (ISO 8601).
-
-    Example::
-
-        iso_week_day_clause(column=events.c.at)
-        # PostgreSQL: EXTRACT(isodow FROM events.at)
-        # MySQL:      weekday(events.at) + 1
-        # SQLite:     (<0 for Sunday to 6> + 6) % 7 + 1
-
-    :param column: filtered column
-    :type column: Any
-    :return: SQL expression of the day
-    :rtype: Any
-    """
-    return DialectClause(
-        default=sqlalchemy.extract("isodow", column),
-        sqlite=(sunday_based_day(column=column) + 6) % 7 + 1,
-        mysql=sqlalchemy.func.weekday(column, type_=sqlalchemy.Integer()) + 1,
-    )
-
-
-# parts the databases do not read by the same ``EXTRACT(<part> FROM column)``
-PART_CLAUSES: dict[str, Callable[..., Any]] = {
-    "date": date_clause,
-    "second": second_clause,
-    "week_day": week_day_clause,
-    "iso_week_day": iso_week_day_clause,
-}
-
-
-def year_bounds(value: Any) -> Optional[tuple[datetime.date, datetime.date]]:
-    """
-    Return the first day of a year and of the next one.
-
-    Example::
-
-        year_bounds(value=2020)  # -> (date(2020, 1, 1), date(2021, 1, 1))
-        year_bounds(value=9999)  # -> None, there is no date in the year 10000
-
-    :param value: compared value
-    :type value: Any
-    :return: the days, None for a value that is no year of the calendar
-    :rtype: Optional[tuple[datetime.date, datetime.date]]
-    """
-    if type(value) is not int or not datetime.MINYEAR <= value < datetime.MAXYEAR:
-        return None
-    return datetime.date(value, 1, 1), datetime.date(value + 1, 1, 1)
-
-
-def day_bounds(value: Any) -> Optional[tuple[datetime.date, datetime.date]]:
-    """
-    Return a day and the next one.
-
-    Example::
-
-        day_bounds(value=date(2020, 5, 3))  # -> (date(2020, 5, 3), date(2020, 5, 4))
-        day_bounds(value=date(9999, 12, 31))  # -> None, the last day there is
-
-    :param value: compared value
-    :type value: Any
-    :return: the days, None for the last day and a value that is no date
-    :rtype: Optional[tuple[datetime.date, datetime.date]]
-    """
-    if not isinstance(value, datetime.date) or value == datetime.date.max:
-        return None
-    return value, value + datetime.timedelta(days=1)
-
-
-# filters written as bounds of the bare column, so an index on it can be used:
-# the days a part covers and the operators comparing the column with them
-PART_BOUNDS: dict[str, Callable[..., Any]] = {"year": year_bounds, "date": day_bounds}
-BOUNDED_OPERATORS = {
-    "year": ("exact", "gt", "gte", "lt", "lte"),
-    "date": ("exact",),
-}
-
-
 class DatePart(BaseField):  # type: ignore[misc]
     """
-    Part of a date, time or timestamp field, filtered like a field of its own.
+    Part of a date, time or timestamp field, filtered like an integer field of
+    its own.
 
     Example::
 
@@ -200,6 +54,13 @@ class DatePart(BaseField):  # type: ignore[misc]
         # DatePart "hour" of a datetime field -> EXTRACT(hour FROM events.at)
     """
 
+    # python and SQL type of the part, and the values it is compared with
+    part_type: type = int
+    sql_type: Any = sqlalchemy.Integer()
+    compared_with: tuple[type, str] = (numbers.Number, "numbers")
+    # comparisons written as bounds of the bare column, so an index on it is used
+    bounded_operators: tuple[str, ...] = ()
+
     def __init__(self, name: str, field_type: type) -> None:
         """
         :param name: name of the part, e.g. ``year``
@@ -207,55 +68,61 @@ class DatePart(BaseField):  # type: ignore[misc]
         :param field_type: python type of the fields it is read from
         :type field_type: type
         """
-        super().__init__(
-            name=name,
-            __type__=datetime.date if name == "date" else int,
-            column_type=(sqlalchemy.Date() if name == "date" else sqlalchemy.Integer()),
-        )
+        super().__init__(name=name, __type__=self.part_type, column_type=self.sql_type)
         self.field_type = field_type
 
     def filter_value(self, value: Any) -> Any:
         """
-        Convert a value the part is compared with: a datetime compared with a
-        date means its day, other values are bound as given.
+        Check a value the part is compared with. Databases disagree on a text
+        or a bool compared with a number.
 
         Example::
 
-            # part "date"
-            part.filter_value(value=datetime(2020, 5, 3, 22, 0))  # -> date(2020, 5, 3)
             # part "year"
             part.filter_value(value=2020)  # -> 2020
+            part.filter_value(value="2020")  # QueryDefinitionError
 
         :param value: compared value
         :type value: Any
+        :raises QueryDefinitionError: if the part has no such value
         :return: value to bind
         :rtype: Any
         """
-        if self.name == "date" and isinstance(value, datetime.datetime):
-            return value.date()
-        return super().filter_value(value=value)
+        python_type, name = self.compared_with
+        if value is None or (
+            isinstance(value, python_type) and not isinstance(value, bool)
+        ):
+            return value
+        raise QueryDefinitionError(
+            f"'{self.name}' of a {self.field_type.__name__} field is compared with "
+            f"{name}, got {value!r}"
+        )
 
-    def filter_values(self, values: list) -> list:
+    def converted_values(self, values: list, value_types: set[type]) -> list:
         """
-        Convert the values of an ``in`` filter, each like ``filter_value``.
+        Convert the values of a list, each like ``filter_value``.
 
         Example::
 
             # part "date"
-            part.filter_values(values=[datetime(2020, 5, 3, 22, 0), None])
+            part.converted_values(
+                values=[datetime(2020, 5, 3, 22, 0)], value_types={datetime}
+            )
             # -> [date(2020, 5, 3)]
 
         :param values: compared values
         :type values: list
+        :param value_types: types of the values
+        :type value_types: set[type]
         :return: values to bind
         :rtype: list
         """
-        listed = super().filter_values(values=values)
-        return [self.filter_value(value=value) for value in listed]
+        converted = [self.filter_value(value=value) for value in values]
+        return super().converted_values(values=converted, value_types=value_types)
 
     def clause(self, column: Any) -> Any:
         """
-        Read the part of a column, as an integer, ``date`` as a date.
+        Read the part of a column.
 
         Example::
 
@@ -269,22 +136,26 @@ class DatePart(BaseField):  # type: ignore[misc]
         :return: SQL expression of the part
         :rtype: Any
         """
-        if self.name in PART_CLAUSES:
-            return PART_CLAUSES[self.name](column=column)
         return sqlalchemy.extract(self.name, column)
 
-    def bounds_type(self) -> Any:
+    def days(self, value: Any) -> Optional[tuple[datetime.date, datetime.date]]:
         """
-        Return the type the bounds of the column are bound with. It has no time
-        zone: PostgreSQL reads the bounds in the time zone of the session, like
-        the parts, while asyncpg would read them in the one of the client.
+        Return the first day with a value of the part and the first one after it,
+        for the parts with ``bounded_operators``.
 
-        :return: SQL type of the bounds
-        :rtype: Any
+        Example::
+
+            # part "year"
+            part.days(value=2020)  # -> (date(2020, 1, 1), date(2021, 1, 1))
+            part.days(value=9999)  # -> None, there is no date in the year 10000
+
+        :param value: compared value
+        :type value: Any
+        :return: the days, None for the other parts and when the calendar has no
+            such days
+        :rtype: Optional[tuple[datetime.date, datetime.date]]
         """
-        if self.field_type is datetime.datetime:
-            return sqlalchemy.DateTime()
-        return sqlalchemy.Date()
+        return None
 
     def column_bounds(self, operator: str, value: Any) -> Optional[dict[str, Any]]:
         """
@@ -310,15 +181,13 @@ class DatePart(BaseField):  # type: ignore[misc]
         :return: bounds by operator, None when the part itself is compared
         :rtype: Optional[dict[str, Any]]
         """
-        if operator not in BOUNDED_OPERATORS.get(self.name, ()):
+        days = self.days(value=value)
+        if days is None or operator not in self.bounded_operators:
             return None
-        days = PART_BOUNDS[self.name](value=value)
-        if days is None:
-            return None
-        if self.field_type is datetime.datetime:
-            midnight = datetime.time.min
-            days = [datetime.datetime.combine(day, midnight) for day in days]
         first, following = days
+        if self.field_type is datetime.datetime:
+            first = datetime.datetime.combine(first, datetime.time.min)
+            following = datetime.datetime.combine(following, datetime.time.min)
         return {
             "exact": {"gte": first, "lt": following},
             "gt": {"gte": following},
@@ -328,12 +197,185 @@ class DatePart(BaseField):  # type: ignore[misc]
         }[operator]
 
 
+class YearPart(DatePart):  # type: ignore[misc]
+    """
+    Year, compared by bounds of the column: ``day >= 2020-01-01 AND day <
+    2021-01-01``.
+    """
+
+    bounded_operators = ("exact", "gt", "gte", "lt", "lte")
+
+    def days(self, value: Any) -> Optional[tuple[datetime.date, datetime.date]]:
+        """
+        :param value: compared value
+        :type value: Any
+        :return: the first days of the year and of the next one, None for a
+            value that is no year of the calendar
+        :rtype: Optional[tuple[datetime.date, datetime.date]]
+        """
+        if type(value) is not int or not datetime.MINYEAR <= value < datetime.MAXYEAR:
+            return None
+        return datetime.date(value, 1, 1), datetime.date(value + 1, 1, 1)
+
+
+class DayPart(DatePart):  # type: ignore[misc]
+    """
+    Date of a timestamp, filtered like a date field. A datetime it is compared
+    with means its day.
+    """
+
+    part_type = datetime.date
+    sql_type = sqlalchemy.Date()
+    compared_with = (datetime.date, "dates")
+    bounded_operators = ("exact",)
+
+    def filter_value(self, value: Any) -> Any:
+        """
+        Convert a value the date is compared with.
+
+        Example::
+
+            part.filter_value(value=datetime(2020, 5, 3, 22, 0))  # -> date(2020, 5, 3)
+
+        :param value: compared value
+        :type value: Any
+        :raises QueryDefinitionError: if the value is no date
+        :return: date to bind
+        :rtype: Any
+        """
+        day = value.date() if isinstance(value, datetime.datetime) else value
+        return super().filter_value(value=day)
+
+    def clause(self, column: Any) -> Any:
+        """
+        Read the date.
+
+        Example::
+
+            part.clause(column=events.c.at)
+            # PostgreSQL, MySQL: CAST(events.at AS DATE)
+            # SQLite:            date(events.at)
+
+        :param column: filtered column
+        :type column: Any
+        :return: SQL expression of the date
+        :rtype: Any
+        """
+        return DialectClause(
+            default=sqlalchemy.cast(expression=column, type_=sqlalchemy.Date()),
+            sqlite=sqlalchemy.func.date(column, type_=sqlalchemy.Date()),
+        )
+
+    def days(self, value: Any) -> Optional[tuple[datetime.date, datetime.date]]:
+        """
+        :param value: compared value
+        :type value: Any
+        :return: the day and the next one, None for the last day and for None
+        :rtype: Optional[tuple[datetime.date, datetime.date]]
+        """
+        if not isinstance(value, datetime.date) or value == datetime.date.max:
+            return None
+        return value, value + datetime.timedelta(days=1)
+
+
+class SecondPart(DatePart):  # type: ignore[misc]
+    """Seconds without their fraction, which only PostgreSQL gives."""
+
+    def clause(self, column: Any) -> Any:
+        """
+        Read the seconds.
+
+        Example::
+
+            part.clause(column=events.c.at)
+            # PostgreSQL: floor(EXTRACT(second FROM events.at))
+            # MySQL:      EXTRACT(second FROM events.at)
+            # SQLite:     CAST(STRFTIME('%S', events.at) AS INTEGER)
+
+        :param column: filtered column
+        :type column: Any
+        :return: SQL expression of the seconds
+        :rtype: Any
+        """
+        seconds = super().clause(column=column)
+        return DialectClause(
+            default=sqlalchemy.func.floor(seconds, type_=sqlalchemy.Integer()),
+            sqlite=seconds,
+            mysql=seconds,
+        )
+
+
+class WeekDayPart(DatePart):  # type: ignore[misc]
+    """Day of the week from 1 for Sunday to 7 for Saturday."""
+
+    def clause(self, column: Any) -> Any:
+        """
+        Read the day of the week.
+
+        Example::
+
+            part.clause(column=events.c.at)
+            # PostgreSQL: EXTRACT(dow FROM events.at) + 1
+            # MySQL:      dayofweek(events.at)
+
+        :param column: filtered column
+        :type column: Any
+        :return: SQL expression of the day
+        :rtype: Any
+        """
+        return DialectClause(
+            default=sunday_based_day(column=column) + 1,
+            mysql=sqlalchemy.func.dayofweek(column, type_=sqlalchemy.Integer()),
+        )
+
+
+class IsoWeekDayPart(DatePart):  # type: ignore[misc]
+    """Day of the week from 1 for Monday to 7 for Sunday (ISO 8601)."""
+
+    def clause(self, column: Any) -> Any:
+        """
+        Read the day of the week.
+
+        Example::
+
+            part.clause(column=events.c.at)
+            # PostgreSQL: EXTRACT(isodow FROM events.at)
+            # MySQL:      weekday(events.at) + 1
+            # SQLite:     (<0 for Sunday to 6> + 6) % 7 + 1
+
+        :param column: filtered column
+        :type column: Any
+        :return: SQL expression of the day
+        :rtype: Any
+        """
+        return DialectClause(
+            default=sqlalchemy.extract("isodow", column),
+            sqlite=(sunday_based_day(column=column) + 6) % 7 + 1,
+            mysql=sqlalchemy.func.weekday(column, type_=sqlalchemy.Integer()) + 1,
+        )
+
+
+CALENDAR_PARTS: dict[str, type[DatePart]] = {
+    "year": YearPart,
+    "month": DatePart,
+    "day": DatePart,
+    "week_day": WeekDayPart,
+    "iso_week_day": IsoWeekDayPart,
+}
+CLOCK_PARTS: dict[str, type[DatePart]] = {
+    "hour": DatePart,
+    "minute": DatePart,
+    "second": SecondPart,
+}
 # parts by the python type of the field and the name
 DATE_PARTS: dict[type, dict[str, DatePart]] = {
-    field_type: {name: DatePart(name=name, field_type=field_type) for name in names}
-    for field_type, names in (
+    field_type: {
+        name: part_class(name=name, field_type=field_type)
+        for name, part_class in parts.items()
+    }
+    for field_type, parts in (
         (datetime.date, CALENDAR_PARTS),
-        (datetime.datetime, (*CALENDAR_PARTS, *CLOCK_PARTS, "date")),
+        (datetime.datetime, {**CALENDAR_PARTS, **CLOCK_PARTS, "date": DayPart}),
         (datetime.time, CLOCK_PARTS),
     )
 }
@@ -342,8 +384,9 @@ DATE_PART_NAMES = frozenset(name for parts in DATE_PARTS.values() for name in pa
 
 def date_part_of(model: type["Model"], path: list[str]) -> Optional[DatePart]:
     """
-    Return the date part a filter path ends in, if its last part names one and
-    the parts before it a date, time or timestamp field. A field named like a
+    Return the date part a filter path, whose last part is the name of one (see
+    ``DATE_PART_NAMES``), ends in, if the parts before it lead to a date, time or
+    timestamp field. A field named like a
     part (``year``) is not taken for one.
 
     Example::
@@ -359,12 +402,11 @@ def date_part_of(model: type["Model"], path: list[str]) -> Optional[DatePart]:
     :type model: type[Model]
     :param path: field path of the filter key
     :type path: list[str]
-    :raises QueryDefinitionError: if the field has other parts only
+    :raises QueryDefinitionError: if the field has other parts only or is
+        encrypted
     :return: the part, None when the path names a field
     :rtype: Optional[DatePart]
     """
-    if len(path) < 2 or path[-1] not in DATE_PART_NAMES:
-        return None
     *relations, field_name, part = path
     target = model
     for relation in relations:
@@ -382,5 +424,9 @@ def date_part_of(model: type["Model"], path: list[str]) -> Optional[DatePart]:
         raise QueryDefinitionError(
             f"'{part}' is no part of the {field.__type__.__name__} field "
             f"'{field_name}', it has {', '.join(parts)}"
+        )
+    if field.encrypt_secret:
+        raise QueryDefinitionError(
+            f"'{field_name}' is encrypted, the database cannot read its '{part}'"
         )
     return parts[part]

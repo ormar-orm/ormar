@@ -2,6 +2,7 @@ import datetime
 import enum
 import time
 import uuid
+from decimal import Decimal
 from typing import Optional
 
 import pytest
@@ -10,6 +11,7 @@ import pytest_asyncio
 import ormar
 from ormar import F
 from ormar.exceptions import QueryDefinitionError
+from ormar.fields.base import values_of_one_type
 from ormar.queryset.actions.date_parts import date_part_of
 from ormar.queryset.templates import template_cache_for
 from tests.lifespan import init_tests
@@ -32,6 +34,17 @@ class Venue(ormar.Model):
     range: Optional[int] = ormar.Integer(nullable=True)
 
 
+class Price(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="lk_prices")
+
+    id: int = ormar.Integer(primary_key=True)
+    ratio: Optional[float] = ormar.Float(nullable=True)
+    cost: Optional[Decimal] = ormar.Decimal(
+        nullable=True, max_digits=8, decimal_places=2
+    )
+    count: Optional[int] = ormar.Integer(nullable=True)
+
+
 class Event(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="lk_events")
 
@@ -45,6 +58,17 @@ class Event(ormar.Model):
     code: Optional[uuid.UUID] = ormar.UUID(nullable=True)
     kind: Optional[LookupKind] = ormar.Enum(enum_class=LookupKind, nullable=True)
     venue: Optional[Venue] = ormar.ForeignKey(Venue)
+    secret_day: Optional[datetime.date] = ormar.Date(
+        nullable=True,
+        encrypt_secret="secret",
+        encrypt_backend=ormar.EncryptBackends.FERNET,
+    )
+    secret_name: Optional[str] = ormar.String(
+        max_length=100,
+        nullable=True,
+        encrypt_secret="secret",
+        encrypt_backend=ormar.EncryptBackends.FERNET,
+    )
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -101,14 +125,12 @@ async def names(queryset):
         ({"name__regex": "_[0-9]$"}, ["Gamma_1"]),
         ({"name__iregex": "^(a|B)"}, ["Alpha", "beta"]),
         ({"score__in": [1, None]}, ["Alpha"]),
-        ({"score__not_in": [1, None]}, ["Gamma_1", "beta"]),
         ({"score__in": [None]}, []),
         ({"day__not_in": []}, ["Alpha", "Gamma_1", "beta"]),
-        ({"day__not_in": [None]}, ["Alpha", "Gamma_1", "beta"]),
         ({"score__range": (5, 1)}, []),
         ({"venue__name__iregex": "^h"}, ["Alpha"]),
         ({"kind__not_in": ["gig"]}, ["beta"]),
-        ({"kind__not_in": ["TALK", None]}, ["Alpha"]),
+        ({"kind__not_in": ["TALK"]}, ["Alpha"]),
         ({"code__regex": "^ab0+$"}, ["Alpha"]),
         ({"venue__range__exact": 70}, ["Alpha"]),
         ({"venue__range__range": (70, 80)}, ["Alpha"]),
@@ -193,9 +215,10 @@ async def test_lookups_exclude_and_python_style(events):
 @pytest.mark.parametrize(
     "kwargs, expected",
     [
-        ({"score__in": [1, None]}, ["Gamma_1", "beta"]),
-        ({"score__in": [None]}, ["Alpha", "Gamma_1", "beta"]),
-        ({"kind__in": ["GIG", None]}, ["beta"]),
+        ({"score__in": [1, None]}, []),
+        ({"score__in": [None]}, []),
+        ({"score__in": []}, ["Alpha", "Gamma_1", "beta"]),
+        ({"kind__in": ["GIG", None]}, []),
         ({"score__not_in": [1]}, ["Alpha"]),
         ({"score__range": (1, 5)}, ["Gamma_1"]),
         ({"name__regex": "^[A-Z]"}, ["beta"]),
@@ -211,16 +234,92 @@ async def test_lookups_on_a_relation(events):
     club = await Venue.objects.create(name="Club")
     await Event.objects.create(name="delta", venue=club)
     assert await names(queryset=Event.objects.filter(venue__not_in=[hall])) == ["delta"]
-    assert await names(queryset=Event.objects.filter(venue__range=(hall, hall))) == [
-        "Alpha"
-    ]
+    assert await names(
+        queryset=Event.objects.filter(venue__pk__range=(hall, hall))
+    ) == ["Alpha"]
     assert await names(queryset=Event.objects.filter(venue__pk__not_in=[club])) == [
         "Alpha"
     ]
-    unsaved = Venue(name="new")
-    assert await names(
-        queryset=Event.objects.filter(venue__not_in=[hall, unsaved])
-    ) == ["delta"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operator, value",
+    [
+        ("not_in", lambda venue: [venue, Venue(name="new")]),
+        ("not_in", lambda venue: [Venue(name="new")]),
+        ("pk__range", lambda venue: (venue, Venue(name="new"))),
+    ],
+)
+async def test_models_without_a_key_raise(events, operator, value):
+    hall = await Venue.objects.get(name="Hall")
+    with pytest.raises(QueryDefinitionError, match="takes no None and no model"):
+        await Event.objects.filter(**{f"venue__{operator}": value(hall)}).delete()
+    assert await Event.objects.count() == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, kwargs, left",
+    [
+        ("exclude", {"score__in": [None]}, 3),
+        ("exclude", {"score__in": [1, None]}, 3),
+        ("exclude", {"venue__in": [Venue(name="new")]}, 3),
+        ("exclude", {"score__in": []}, 0),
+        ("filter", {"score__not_in": []}, 0),
+        ("filter", {"score__not_in": [1]}, 1),
+        ("filter", {"score__not_in": [1.5, 1]}, 1),
+    ],
+)
+async def test_delete_by_lists(events, method, kwargs, left):
+    await getattr(Event.objects, method)(**kwargs).delete()
+    assert await Event.objects.count() == left
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "values, found",
+    [
+        ([2, 1.5], [1.5, 2]),
+        ([Decimal("1.5"), 2], [1.5, 2]),
+        ([2, Decimal("0.25")], [0.25, 2]),
+        ([Decimal("2"), 1.5], [1.5, 2]),
+        ([2, 0.25], [0.25, 2]),
+        ([True, 2], [1, 2]),
+        ([1, 1.25, Decimal("1.5"), None], [1, 1.5]),
+        ([None, 1.5], [1.5]),
+    ],
+)
+@pytest.mark.parametrize("field", ["ratio", "cost", "count"])
+async def test_lists_of_mixed_numbers(events, field, values, found):
+    stored = [0.25, 1, 1.5, 2, 3]
+    if field == "count":
+        stored, found = [1, 2, 3], [number for number in found if number % 1 == 0]
+    for number in stored:
+        await Price.objects.create(**{field: number})
+    for listed in (values, values[::-1]):
+        matched = Price.objects.filter(**{f"{field}__in": listed})
+        assert [
+            float(row)
+            for row in await matched.order_by(field).values_list(field, flatten=True)
+        ] == found
+        present = [number for number in listed if number is not None]
+        others = Price.objects.filter(**{f"{field}__not_in": present})
+        assert [
+            float(row)
+            for row in await others.order_by(field).values_list(field, flatten=True)
+        ] == [number for number in stored if number not in found]
+
+
+def test_numbers_of_one_type_keep_their_decimal_digits():
+    numbers = [2, 0.1, Decimal("1.50"), None]
+    types = {int, float, Decimal, type(None)}
+    assert values_of_one_type(values=numbers, value_types=types) == [
+        Decimal("2"),
+        Decimal("0.1"),
+        Decimal("1.50"),
+        None,
+    ]
 
 
 @pytest.mark.asyncio
@@ -296,6 +395,22 @@ async def test_lookups_share_statements_by_shape(events):
         ({"name__iregex": 5}, "as a string, got 5"),
         ({"name__regex": F("name")}, "regex and iregex a string"),
         ({"range": 5}, "range__exact"),
+        ({"score__not_in": [1, None]}, "takes no None"),
+        ({"venue__range": 5}, "venue__range__exact"),
+        ({"venue__range": (1, 2)}, "venue__pk__range"),
+        ({"score__regex": "1"}, "compares text"),
+        ({"kind__iregex": "g"}, "compares text"),
+        ({"venue__regex": "1"}, "compares text"),
+        ({"name__regex": "a", "day__year__regex": "2"}, "compares text"),
+        ({"day__year__contains": "20"}, "compares text"),
+        ({"starts__date__iexact": "20"}, "compares text"),
+        ({"day__year": "2020"}, "compared with numbers, got '2020'"),
+        ({"day__year": True}, "compared with numbers"),
+        ({"day__month__in": [1, "2"]}, "compared with numbers"),
+        ({"day__month__range": (1, "2")}, "compared with numbers"),
+        ({"starts__date": "2021-12-31"}, "compared with dates"),
+        ({"secret_day__year": 2020}, "encrypted"),
+        ({"secret_name__regex": "a"}, "compares text"),
         ({"day__hour": 1}, "no part of the date field"),
         ({"doors__year": 1}, "no part of the time field"),
         ({"day__date": datetime.date(2020, 1, 1)}, "no part of the date field"),
@@ -309,7 +424,6 @@ def test_lookup_errors(kwargs, message):
 @pytest.mark.parametrize(
     "path",
     [
-        ["day"],
         ["name", "year"],
         ["venue", "year"],
         ["missing", "year"],
@@ -376,7 +490,6 @@ async def test_year_and_date_compare_the_bare_column(events, kwargs, sql, params
         {"day__year": 0},
         {"day__year__lte": 9999},
         {"starts__date": datetime.date(9999, 12, 31)},
-        {"starts__date": "2021-12-31"},
         {"day__year": 2024.5},
     ],
 )

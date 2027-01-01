@@ -58,7 +58,7 @@ def value_cache_key(action: "FilterAction") -> Any:
     if action.operator == "isnull":
         return ("isnull", bool(value))
     if action.operator in LIST_OPERATORS:
-        return (action.operator, type(next(iter(value), None)))
+        return (action.operator, type(value[0] if value else None))
     if action.operator == "range":
         return ("range", *(type(item) for item in value))
     if not action.binds_slot():

@@ -8,7 +8,7 @@
 
 * `gt`, `gte`, `lt` and `lte` filters on an `ormar.Enum` field given a raw value, e.g. `size__gt=1`, compare with what the column stores for that member, like for the member itself. That is its name, or its value as text with `store_values=True`, and PostgreSQL follows the order of the members; only an `int` enum with `store_values=True` is stored and compared as numbers. MySQL compared the position of the member, SQLite returned every row for `gt` and `gte` and none for `lt` and `lte`, PostgreSQL raised an error. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 
-* `not_in`, `range`, `regex` and `iregex` at the end of a filter key are operators now. A field with such a name is filtered with an explicit operator: `filter(range__exact=5)`, `filter(sensor__range__exact=5)`. `Model.relation.range` is the method, so such a field of a related model is not reached through the accessor; a field of the model itself, `Model.range`, still is. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
+* `not_in`, `range`, `regex` and `iregex` at the end of a filter key are operators now. A field with such a name is filtered with an explicit operator: `filter(range__exact=5)`, `filter(sensor__range__exact=5)`, also in `get_or_create(range__exact=5)`. Without it the filter raises `QueryDefinitionError`. `Model.relation.range` is the method, so such a field of a related model is not reached through the accessor; a field of the model itself, `Model.range`, still is. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
 
 ### 🆕 Features
 
@@ -16,7 +16,7 @@
 
 * Subqueries in filters: `__in` takes a queryset (`filter(author__in=Author.objects.filter(name__startswith="A"))`, `filter(title__in=Author.objects.fields("name"))`), and `ormar.Exists(queryset)` with `ormar.OuterRef("field")` filters by a correlated `EXISTS`, negated by `exclude()` or `~`; a reverse relation of an instance (`author.books.filter(...)`) is taken as a queryset too. See [subqueries](queries/filter-and-sort.md#subqueries). ([#2135](https://github.com/ormar-orm/ormar/pull/2135))
 
-* New lookups `not_in` (`score__not_in=[1, 2]`, also with a queryset), `range` (`score__range=(1, 5)`, SQL `BETWEEN`), `regex` and `iregex`, also as methods of the field accessors: `Model.score.not_in([1, 2])`, `Model.score.range(1, 5)`, `Model.name.regex("^The")`. Expressions have `not_in()`: `F("score").not_in([1, 2])`. See [regular expressions](queries/filter-and-sort.md#regular-expressions). ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
+* New lookups `not_in` (`score__not_in=[1, 2]`, also with a queryset), `range` (`score__range=(1, 5)`, both ends included), `regex` and `iregex`, also as methods of the field accessors: `Model.score.not_in([1, 2])`, `Model.score.range(1, 5)`, `Model.name.regex("^The")`. Expressions have `not_in()`: `F("score").not_in([1, 2])`. See [regular expressions](queries/filter-and-sort.md#regular-expressions). ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
 
 * Filters read parts of date, time and datetime fields: `year`, `month`, `day`, `week_day` (1 is Sunday), `iso_week_day` (1 is Monday), `hour`, `minute`, `second` and `date`, alone or with an operator: `released__year=1990`, `released__month__in=[6, 7]`. `=`, `gt`, `gte`, `lt` and `lte` of `year` and `=` of `date` compare the column itself, so its index can be used. See [date parts](queries/filter-and-sort.md#date-parts). ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
 
@@ -24,9 +24,9 @@
 
 * `filter(author__in=[ann, bob])`, also in `exclude()`, `Model.field.in_()` and `When()` conditions, binds the keys the relation stores; it raised a driver error, and on MySQL found no rows. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 * `in` takes a generator, a set and a dictionary view; they could raise `TypeError: 'generator' object is not subscriptable`. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
+* `update_or_create()`, `load()`, the relation methods and `pk=` work for models whose key field, or the field they are looked up by, is named like an operator, e.g. `gt` or `in`. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
 * A queryset given as a filter value, e.g. `filter(author__in=Author.objects.filter(...))`, hung forever: querysets were iterable through their slicing. `list(queryset)` and `x in queryset` now raise `TypeError`. ([#2135](https://github.com/ormar-orm/ormar/pull/2135))
-* `exclude(score__in=[1, None])` leaves out the rows with the score 1; it found no rows, as `x NOT IN (1, NULL)` is never true. `None` and unsaved models in an `in` list are left out. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
-* PostgreSQL: `filter(score__in=[1.5])` on an `Integer` field, run after the same filter with a list of integers, compared with 1 and found the wrong rows. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
+* The values of an `in` list were all bound with the type of the first one, and the statement kept for a list of one type was used for lists of every type. On PostgreSQL `filter(price__in=[2, 1.5])` missed 1.5, and `filter(score__in=[2, 1.5])` or `[1.5]` after `[2]` on an integer field found the rows with 1; SQLite raised an error for `[2, Decimal("1.5")]`. Mixed numbers are now bound with the widest of their types, and the order of the list does not matter. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
 
 ## 0.34.0
 

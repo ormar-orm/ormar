@@ -18,7 +18,11 @@ from ormar.queryset.templates import (
     update_values_params,
 )
 from ormar.queryset.templates.cache import TEMPLATE_CACHES
-from ormar.queryset.utils import subtract_dict, translate_list_to_dict
+from ormar.queryset.utils import (
+    exact_filters,
+    subtract_dict,
+    translate_list_to_dict,
+)
 from ormar.queryset.write_statements import (
     DeleteWrite,
     RowSelectWrite,
@@ -882,7 +886,7 @@ class Model(ModelRow):
             for name, value in self.__dict__.items()
             if name in own_fields and value is not None
         }
-        found = await type(self).objects.get(**lookup)
+        found = await type(self).objects.get(**exact_filters(values=lookup))
         values = {
             name: found.__dict__[name] for name in own_fields & found.__dict__.keys()
         }

@@ -156,8 +156,8 @@ class QuerysetProxy(Generic[T]):
 
     def _get_through_link_kwargs(self, child_pk: Any) -> dict[str, Any]:
         """
-        Returns filter kwargs matching the through model rows linking the owner
-        with the child of given primary key.
+        Returns the values of the through model row linking the owner with the
+        child of given primary key.
 
         Example::
 
@@ -171,6 +171,25 @@ class QuerysetProxy(Generic[T]):
         """
         owner_column, child_column = self._get_through_columns()
         return {owner_column: self._owner.pk, child_column: child_pk}
+
+    def _get_through_link_filters(self, child_pk: Any) -> dict[str, Any]:
+        """
+        Returns the filters matching the through model rows linking the owner
+        with the child of given primary key.
+
+        Example::
+
+            post.tags.queryset_proxy._get_through_link_filters(child_pk=2)
+            # -> {"post__exact": 1, "tag__exact": 2}, post.pk == 1
+
+        :param child_pk: primary key of the child
+        :type child_pk: Any
+        :return: filters by the through columns
+        :rtype: dict[str, Any]
+        """
+        return ormar.queryset.utils.exact_filters(
+            values=self._get_through_link_kwargs(child_pk=child_pk)
+        )
 
     async def create_through_instance(self, child: "T", **kwargs: Any) -> None:
         """
@@ -203,7 +222,7 @@ class QuerysetProxy(Generic[T]):
         """
         model_cls = self.relation.through
         through_model = await model_cls.objects.get(
-            **self._get_through_link_kwargs(child_pk=child.pk)
+            **self._get_through_link_filters(child_pk=child.pk)
         )
         if kwargs:
             await through_model.update(_partial=True, **kwargs)
@@ -248,7 +267,7 @@ class QuerysetProxy(Generic[T]):
         """
         try:
             through_model = await self.relation.through.objects.get(
-                **self._get_through_link_kwargs(child_pk=child.pk)
+                **self._get_through_link_filters(child_pk=child.pk)
             )
         except NoMatch:
             await self.create_through_instance(child=child, **kwargs)
@@ -281,7 +300,7 @@ class QuerysetProxy(Generic[T]):
         """
         model_cls = self.relation.through
         links = await model_cls.objects.filter(
-            **self._get_through_link_kwargs(child_pk=child_pk)
+            **self._get_through_link_filters(child_pk=child_pk)
         ).all()
         for link_instance in links:
             await link_instance.delete()
@@ -1001,11 +1020,14 @@ class QuerysetProxy(Generic[T]):
         :return: model instance and a boolean
         :rtype: tuple("T", bool)
         """
-        _defaults = _defaults or {}
         return await ormar.queryset.utils.get_or_create_with_retry(
             database=self.queryset.model_config.database,
             get=lambda: self.get(*args, **kwargs),
-            create=lambda: self.create(**{**kwargs, **_defaults}),
+            create=lambda: self.create(
+                **ormar.queryset.utils.created_values(
+                    filters=kwargs, defaults=_defaults
+                )
+            ),
         )
 
     async def update_or_create(self, **kwargs: Any) -> "T":
@@ -1034,7 +1056,9 @@ class QuerysetProxy(Generic[T]):
         if lookup is None:
             return await self.create(**kwargs)
         try:
-            model = await self.queryset.get(**lookup)
+            model = await self.queryset.get(
+                **ormar.queryset.utils.exact_filters(values=lookup)
+            )
         except NoMatch:
             return await self.create(**kwargs)
         return await model.update(_partial=True, **kwargs)
@@ -1054,7 +1078,7 @@ class QuerysetProxy(Generic[T]):
         *  icontains - like `album__name__icontains='mal'` (sql like case insensitive)
         *  in - like `album__name__in=['Malibu', 'Barclay']` (sql in)
         *  not_in - like `album__name__not_in=['Malibu']` (sql not in)
-        *  range - like `position__range=(1, 3)` (sql between)
+        *  range - like `position__range=(1, 3)` (both ends included)
         *  regex, iregex - like `album__name__regex='^Mal'` (regular expression)
         *  year, month, day, week_day, iso_week_day, hour, minute, second,
            date - parts of dates, like `released__year__gte=1990`

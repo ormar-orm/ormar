@@ -52,6 +52,60 @@ def is_model_type(value_type: type) -> bool:
     return value_type in weakref.ProxyTypes or issubclass(value_type, BaseModel)
 
 
+# types of numbers, each holding the values of the ones before it
+NUMBER_TYPES: tuple[type, ...] = (bool, int, float, decimal.Decimal)
+
+
+def number_of_type(value: Any, number_type: type) -> Any:
+    """
+    Convert a number, a float to the decimal it is written as.
+
+    Example::
+
+        number_of_type(value=2, number_type=float)  # -> 2.0
+        number_of_type(value=0.1, number_type=Decimal)  # -> Decimal("0.1")
+
+    :param value: number
+    :type value: Any
+    :param number_type: one of ``NUMBER_TYPES``, not before the type of the value
+    :type number_type: type
+    :return: number of the type
+    :rtype: Any
+    """
+    from_float = isinstance(value, float) and number_type is decimal.Decimal
+    return number_type(repr(value) if from_float else value)
+
+
+def values_of_one_type(values: list, value_types: set[type]) -> list:
+    """
+    Prepare a list of values of several types for ``IN``, which binds all of
+    them with the type of the first one. Mixed numbers get the widest of their
+    types and ``None``, which has no type, goes last.
+
+    Example::
+
+        values_of_one_type(values=[2, 1.5], value_types={int, float})
+        # -> [2.0, 1.5], PostgreSQL would read 1.5 as the integer 1
+        values_of_one_type(values=[None, 1], value_types={NoneType, int})
+        # -> [1, None]
+        values_of_one_type(values=["a", 1], value_types={str, int})  # -> ["a", 1]
+
+    :param values: values to bind
+    :type values: list
+    :param value_types: types of the values
+    :type value_types: set[type]
+    :return: values to bind, the first one of the type of all numbers
+    :rtype: list
+    """
+    missing = [None] if NoneType in value_types else []
+    known = [value for value in values if value is not None]
+    known_types = value_types - {NoneType}
+    if len(known_types) > 1 and known_types.issubset(NUMBER_TYPES):
+        widest = max(known_types, key=NUMBER_TYPES.index)
+        known = [number_of_type(value=value, number_type=widest) for value in known]
+    return [*known, *missing]
+
+
 def holds_model(values: Collection[Any]) -> bool:
     """
     Tells if one of the values is a model, checking each distinct type once, so
@@ -630,16 +684,14 @@ class BaseField(FieldInfo):  # type: ignore[misc]
     def filter_values(self, values: list) -> list:
         """
         Convert the values of an ``in`` or ``not_in`` filter, each like
-        ``filter_value``. ``None``, also as the key of an unsaved model, is left
-        out: it matches no row in ``IN`` and makes ``NOT IN`` match none. A list
-        with nothing to change is returned as it is, checked by the types of its
-        items, so a long list of keys costs one pass.
+        ``filter_value``. The values are checked by their types, so a long list
+        of keys costs one pass.
 
         Example::
 
             author = Book.ormar_config.model_fields["author"]
             author.filter_values(values=[1, 2])  # -> the same list
-            author.filter_values(values=[Author(id=1), 2, None])  # -> [1, 2]
+            author.filter_values(values=[Author(id=1), 2])  # -> [1, 2]
 
         :param values: compared values
         :type values: list
@@ -647,10 +699,36 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         :rtype: list
         """
         value_types = ormar.queryset.expressions.bindable_types(values=values)
-        if NoneType not in value_types and not any(map(is_model_type, value_types)):
+        return self.converted_values(values=values, value_types=value_types)
+
+    def converted_values(self, values: list, value_types: set[type]) -> list:
+        """
+        Convert the values of a list. One without models whose values have one
+        type is returned as it is (see ``values_of_one_type``).
+        A boolean field keeps the numbers, as it does not compare with them on
+        PostgreSQL.
+
+        Example::
+
+            score = Book.ormar_config.model_fields["score"]
+            score.converted_values(values=[1, 2], value_types={int})
+            # -> the same list
+            score.converted_values(values=[1, 2.5], value_types={int, float})
+            # -> [1.0, 2.5]
+
+        :param values: compared values
+        :type values: list
+        :param value_types: types of the values
+        :type value_types: set[type]
+        :return: values to bind
+        :rtype: list
+        """
+        if any(map(is_model_type, value_types)):
+            values = [self.filter_value(value=value) for value in values]
+            value_types = set(map(type, values))
+        if len(value_types) < 2 or self.__type__ is bool:
             return values
-        converted = (self.filter_value(value=value) for value in values)
-        return [value for value in converted if value is not None]
+        return values_of_one_type(values=values, value_types=value_types)
 
     def construct_table_constraints(self, table_name: str) -> list:
         """

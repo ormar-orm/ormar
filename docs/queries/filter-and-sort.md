@@ -80,16 +80,19 @@ A trailing operator name is always the operator, filter a field named like one
        * can be written as`album__name__icontains='mal'`
 *  **in** - sql ` column IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__in=['Malibu', 'Barclay']`
-       * `None` and unsaved models in the list are left out, as they match no row; filter `NULL` with `isnull`
+       * `None` in the list matches no row, filter `NULL` with `isnull`; `exclude()` with a `None` in the list finds no rows, as `x NOT IN (1, NULL)` is never true
+       * numbers of several types, `[2, 1.5]`, are compared as the widest of them
        * or with a queryset, `album__in=Album.objects.filter(year=1990)`, see [subqueries](#subqueries)
 *  **not_in** - sql ` column NOT IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__not_in=['Malibu', 'Barclay']`, or with a queryset
        * rows with `NULL` in the column never match, like with `ne`
-       * `None` and unsaved models in the list are left out, as with `in`; an empty list matches every row, `NULL` ones too
+       * `None` or an unsaved model in the list raises `QueryDefinitionError`, filter `NULL` with `isnull`
+       * an empty list matches every row, `NULL` ones too, like `exclude(album__name__in=[])`; check the list first when you `delete()` with it
+       * a composite key takes no `not_in`, use `exclude(pk__in=[(1, 7)])`
        * a subquery that selects a `NULL` makes `NOT IN` match no row at all, filter the `NULL`s out of the queryset
-*  **range** - sql `column BETWEEN <LOW> AND <HIGH>`, both ends included
+*  **range** - sql `column >= <LOW> AND column <= <HIGH>`, both ends included, like `BETWEEN`
        * can be written as`position__range=(1, 3)`
-       * reversed ends, `(3, 1)`, match nothing
+       * reversed ends, `(3, 1)`, match nothing; `None` or an unsaved model as an end raises `QueryDefinitionError`
        * on a datetime field date ends stop at midnight of the last day, use `played_at__date__range=(start, end)` for whole days
 *  **regex** - the column matches a regular expression, sql `column ~ <PATTERN>`
        * can be written as`album__name__regex=r'^Mal'`, see [regular expressions](#regular-expressions)
@@ -185,7 +188,7 @@ Product.objects.filter(
        * can be written as `Track.album.name.in_(['Malibu', 'Barclay'])`
 *  **not_in** - sql ` column NOT IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as `Track.album.name.not_in(['Malibu', 'Barclay'])`
-*  **range** - sql `column BETWEEN <LOW> AND <HIGH>`
+*  **range** - sql `column >= <LOW> AND column <= <HIGH>`
        * can be written as `Track.position.range(1, 3)`
 *  **regex** / **iregex** - the column matches a regular expression
        * can be written as `Track.album.name.regex(r'^Mal')` or `.iregex(r'^mal')`
@@ -481,7 +484,7 @@ only: it cannot be the target of `update()`, which writes whole columns.
 
 ### Date parts
 
-A filter on a date, time or datetime field can read a part of it, compared with any operator:
+A filter on a date, time or datetime field can read a part of it, compared with `=`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `range` or `isnull`:
 
 ```python
 # WHERE albums.released >= '1990-01-01' AND albums.released < '1991-01-01'
@@ -496,7 +499,7 @@ await Track.objects.filter(album__released__week_day=1).all()
 await Play.objects.filter(played_at__date=datetime.date(2024, 5, 1)).all()
 ```
 
-The parts are integers, `date` is a date:
+The parts are integers and compared with numbers, `date` is a date and compared with dates; a text like `"1990"` raises `QueryDefinitionError`:
 
 * a date field has `year`, `month`, `day`, `week_day` and `iso_week_day`;
 * a time field has `hour`, `minute` and `second`;
@@ -507,6 +510,10 @@ The parts are integers, `date` is a date:
 `second` drops the fraction of a second.
 PostgreSQL reads the parts of a datetime with a time zone in the time zone of the session.
 SQLite and MySQL store the wall-clock time without its offset, so the parts are those of the stored time.
+The parts of an encrypted field cannot be read, filtering them raises `QueryDefinitionError`.
+
+PostgreSQL stores the last and the first day there are, 9999-12-31 and 0001-01-01, as `infinity` and `-infinity`, which have no parts: `released__year=9999` does not find them.
+Some time zones put the clocks back at midnight, so one midnight comes twice. There `date` compared with `=` on a PostgreSQL column with a time zone may miss the first of the two hours after midnight; `date__in=[day]` reads the date itself and finds them.
 
 `year` compared with `=`, `gt`, `gte`, `lt` or `lte`, and `date` compared with `=`, are written as bounds of the column itself, so an index on the column serves them.
 The other parts and operators read the part with a function, which an index on the column cannot serve; index the expression when such a filter has to be fast.
@@ -529,12 +536,19 @@ Simple expressions read the same on all three, these do not:
 | `[[:upper:]]` class | yes | yes | no, `[A-Z]` |
 | word boundary | `\y` (`\b` is a backspace) | `\b` | `\b` |
 | `.` matches a newline | yes | no | no |
+| `$` matches before a last newline | no | yes | yes |
+| `\Z` | the very end | the end or before a last newline (`\z` is the very end) | the very end |
+| empty pattern | matches every text | error | matches every text |
 | invalid pattern | error | error | error ("user-defined function raised exception") |
 
 On SQLite the `regexp()` function comes from SQLAlchemy, which registers it on every connection.
 MySQL needs version 8 (`REGEXP_LIKE`); MariaDB is not supported for these lookups.
+The fields are `String`, `Text` and `UUID` ones, which are matched as they are stored; a filter on another or an encrypted field raises `QueryDefinitionError`.
 The pattern is a string, anything else, like `None` or an expression, raises `QueryDefinitionError`.
 Filter missing values with `isnull`.
+
+!!!warning
+    Do not pass patterns written by your users. On SQLite they run in Python's `re`, where a pattern like `^(a+)+$` can take seconds or hours, and no other task of the event loop runs meanwhile.
 
 | | PostgreSQL | MySQL | SQLite |
 |---|---|---|---|

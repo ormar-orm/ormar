@@ -989,26 +989,29 @@ class EnumField(BaseField):
             return member
         return value if isinstance(self.column_type, IntegerEnum) else str(value)
 
-    def filter_values(self, values: list) -> list:
+    def converted_values(self, values: list, value_types: set[type]) -> list:
         """
-        Convert the values of an ``in`` filter, each like ``filter_value``. A
-        list of members only is returned as it is, ``None`` is left out.
+        Convert the values of a list, each like ``filter_value``. A list of
+        members only is returned as it is.
 
         Example::
 
             size = Book.ormar_config.model_fields["size"]
-            size.filter_values(values=[Size.SMALL])  # -> the same list
-            size.filter_values(values=[1, "LARGE"])  # -> [Size.SMALL, Size.LARGE]
+            size.converted_values(values=[Size.SMALL], value_types={Size})
+            # -> the same list
+            size.converted_values(values=[1, "LARGE"], value_types={int, str})
+            # -> [Size.SMALL, Size.LARGE]
 
         :param values: compared values
         :type values: list
+        :param value_types: types of the values
+        :type value_types: set[type]
         :return: values to bind
         :rtype: list
         """
-        value_types = ormar.queryset.expressions.bindable_types(values=values)
         if value_types == {self.__type__}:
             return values
-        return [self.filter_value(value=value) for value in values if value is not None]
+        return [self.filter_value(value=value) for value in values]
 
 
 class Enum(ModelFieldFactory):

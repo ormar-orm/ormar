@@ -443,7 +443,9 @@ def pk_filter_actions(
         (part,) = key_parts_of(key=key, value=value)
         return [
             FilterAction(
-                filter_str=f"{prefix}{key.fields[0]}", value=part, model_cls=model_cls
+                filter_str=f"{prefix}{key.fields[0]}__exact",
+                value=part,
+                model_cls=model_cls,
             )
         ]
     if not key.is_composite:

@@ -232,7 +232,7 @@ class FieldAccessor(Expression):
             await Track.objects.filter(Track.album.name.not_in(["Barclay"])).all()
             # -> tracks of every album but "Barclay"
 
-        :param other: values, or a queryset read as a subquery
+        :param other: values without None, or a queryset read as a subquery
         :type other: Any
         :return: FilterGroup for operator
         :rtype: ormar.queryset.clause.FilterGroup
@@ -242,7 +242,7 @@ class FieldAccessor(Expression):
     def range(self, low: Any, high: Any) -> FilterGroup:  # noqa: A003
         """
         Keep rows whose value lies between two ends, both included, as SQL
-        ``column BETWEEN <LOW> AND <HIGH>``, the same as
+        ``column >= <LOW> AND column <= <HIGH>``, the same as
         ``filter(<field>__range=(low, high))``.
 
         Example::
