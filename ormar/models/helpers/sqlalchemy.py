@@ -1,11 +1,18 @@
+import itertools
 import logging
 import re
-from typing import TYPE_CHECKING, Any, ForwardRef, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, ForwardRef, Optional, TypeGuard, Union, cast
 
 import sqlalchemy
+from sqlalchemy.sql.schema import DEFAULT_NAMING_CONVENTION
 
 import ormar  # noqa: I100, I202
 from ormar.databases.dialects import rules_for
+from ormar.fields.constraints import (
+    INDEX_METHOD_KWARGS,
+    IndexColumns,
+    UniqueColumns,
+)
 from ormar.fields.link import qualified_fk_reference
 from ormar.models.descriptors import PkDescriptor, RelationDescriptor
 from ormar.models.helpers.pydantic import set_relation_pydantic_field
@@ -13,6 +20,9 @@ from ormar.models.helpers.related_names_validation import (
     validate_related_names_in_relations,
 )
 from ormar.models.primary_key import build_primary_key
+
+# metadata.info key of the database enum types of the tables in the metadata
+ENUM_TYPES_KEY = "ormar_enum_types"
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import BaseField, ForeignKeyField, ManyToManyField, Model
@@ -201,7 +211,7 @@ def append_multi_column_m2m_fk(
     for column in through_field.get_columns():
         through.ormar_config.columns.append(column)
         table.append_column(column, replace_existing=True)
-    for constraint in through_field.construct_table_constraints():
+    for constraint in through_field.construct_table_constraints(table_name=table.name):
         table.append_constraint(constraint)
 
 
@@ -546,7 +556,10 @@ def populate_config_sqlalchemy_table_if_required(config: "OrmarConfig") -> None:
     if config.table is None and check_for_null_type_columns_from_forward_refs(
         config=config
     ):
+        validate_index_options(config=config)
         set_constraint_names(config=config)
+        if not config.view:
+            register_enum_types(config=config)
         # a view gets its own metadata so create_all and Alembic leave it alone
         table = sqlalchemy.Table(
             config.tablename,
@@ -563,12 +576,99 @@ def populate_config_sqlalchemy_table_if_required(config: "OrmarConfig") -> None:
             *(
                 constraint
                 for field in config.model_fields.values()
-                for constraint in field.construct_table_constraints()
+                for constraint in field.construct_table_constraints(
+                    table_name=config.tablename
+                )
             ),
             schema=config.schema,
             comment=config.comment,
         )
         config.table = table
+
+
+def inherits_schema(enum_type: sqlalchemy.Enum) -> bool:
+    """
+    Reads whether an enum type takes the schema of its table, without the
+    ``inherit_schema`` property SQLAlchemy 2.1 deprecates (2.0 keeps the
+    flag as ``inherit_schema``, 2.1 as ``_inherit_schema``). Used by
+    ``register_enum_types`` to find the schema the type is created in.
+
+    Example::
+
+        inherits_schema(enum_type=sqlalchemy.Enum(Color))  # False
+        inherits_schema(enum_type=sqlalchemy.Enum(Color, schema="other"))  # False
+        inherits_schema(enum_type=sqlalchemy.Enum(Color, inherit_schema=True))
+        # True
+
+    :param enum_type: column type of an enum column
+    :type enum_type: sqlalchemy.Enum
+    :return: whether the type takes the table's schema
+    :rtype: bool
+    """
+    attributes = vars(enum_type)
+    return bool(
+        attributes.get("_inherit_schema", attributes.get("inherit_schema", False))
+    )
+
+
+def register_enum_types(config: "OrmarConfig") -> None:
+    """
+    Registers the database enum types of the model's columns in its metadata
+    and checks that columns sharing a type name share its values. On
+    PostgreSQL such columns share one type, so the values of the column
+    created first would reject the values of the other one, e.g. one enum
+    class stored by member names in one column and by values in another.
+    Runs before the table is built and registers nothing when a type clashes,
+    so a failed model leaves no trace.
+
+    Example::
+
+        class Car(ormar.Model):
+            ormar_config = base_ormar_config.copy(tablename="cars")
+
+            id: int = ormar.Integer(primary_key=True)
+            color: Color = ormar.Enum(enum_class=Color)  # type "color", names
+
+
+        # metadata.info["ormar_enum_types"]
+        # {(None, "color"): (("RED", "GREEN"), "cars.color")}
+        # a model of the same metadata with
+        # color: Color = ormar.Enum(enum_class=Color, store_values=True)
+        # raises ModelDefinitionError: Columns cars.color and bikes.color use
+        # the database enum type 'color' with different values (['RED',
+        # 'GREEN'] and ['r', 'g']). Pass enum_name= to ormar.Enum ...
+
+    :raises ModelDefinitionError: if a type name is taken with other values
+    :param config: OrmarConfig of the model whose table is about to be built
+    :type config: OrmarConfig
+    :return: None
+    :rtype: None
+    """
+    registered = config.metadata.info.setdefault(ENUM_TYPES_KEY, {})
+    table_schema = config.schema or config.metadata.schema
+    found: dict[tuple[Optional[str], str], tuple[tuple[str, ...], str]] = {}
+    for column in config.columns:
+        column_type = column.type
+        if not isinstance(column_type, sqlalchemy.Enum) or not column_type.native_enum:
+            continue
+        schema = (
+            table_schema
+            if inherits_schema(enum_type=column_type)
+            else column_type.schema
+        )
+        key = (schema, cast(str, column_type.name))
+        labels = tuple(column_type.enums)
+        owner = f"{config.tablename}.{column.name}"
+        taken = registered.get(key) or found.setdefault(key, (labels, owner))
+        if taken[0] != labels:
+            raise ormar.ModelDefinitionError(
+                f"Columns {taken[1]} and {owner} use the database enum type "
+                f"{column_type.name!r} with different values ({list(taken[0])} "
+                f"and {list(labels)}). Pass enum_name= to ormar.Enum to give "
+                "one of them its own type."
+            )
+    for key, entry in found.items():
+        registered.setdefault(key, entry)
 
 
 def index_name_fragment(expression: Any) -> str:
@@ -585,9 +685,223 @@ def index_name_fragment(expression: Any) -> str:
     return re.sub(r"[^0-9a-zA-Z]+", "_", str(expression)).strip("_")
 
 
+def is_unique_partial_index(constraint: Any) -> TypeGuard[IndexColumns]:
+    """
+    Tell whether a constraint is a unique ``IndexColumns(where=)``. Used by
+    ``validate_index_options``.
+
+    Example::
+
+        is_unique_partial_index(
+            constraint=IndexColumns("code", unique=True, where="used_at IS NULL")
+        )
+        # -> True
+
+        is_unique_partial_index(constraint=IndexColumns("code", unique=True))
+        # -> False
+
+    :param constraint: constraint of a model
+    :type constraint: Any
+    :return: the constraint is a unique partial index
+    :rtype: TypeGuard[IndexColumns]
+    """
+    return (
+        isinstance(constraint, IndexColumns)
+        and constraint.where is not None
+        and bool(constraint.unique)
+    )
+
+
+def has_nulls_not_distinct(constraint: Any) -> bool:
+    """
+    Tell whether a constraint is a unique key with ``nulls_not_distinct=True``.
+    Used by ``validate_index_options``.
+
+    Example::
+
+        has_nulls_not_distinct(
+            constraint=UniqueColumns("email", nulls_not_distinct=True)
+        )
+        # -> True
+
+        has_nulls_not_distinct(constraint=CheckColumns("a > 1"))
+        # -> False
+
+    :param constraint: constraint of a model
+    :type constraint: Any
+    :return: the constraint treats NULLs as equal
+    :rtype: bool
+    """
+    return (
+        isinstance(constraint, (IndexColumns, UniqueColumns))
+        and constraint.nulls_not_distinct
+    )
+
+
+def validate_index_options(config: "OrmarConfig") -> None:
+    """
+    Rejects index options the backend cannot build: an index method it does
+    not have, a unique ``IndexColumns(where=)`` without partial indexes (MySQL),
+    which would be unique over all rows, and ``nulls_not_distinct`` without
+    ``NULLS NOT DISTINCT`` (SQLite, MySQL), which would let NULLs repeat. A plain
+    partial index becomes a full index there, with the same results.
+    Called while the model's table is built.
+
+    Example::
+
+        # database on MySQL
+        config = base_ormar_config.copy(
+            tablename="codes",
+            constraints=[
+                IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+            ],
+        )
+        validate_index_options(config=config)
+        # ModelDefinitionError: mysql has no partial indexes: the unique index
+        # of codes with where='used_at IS NULL' would be unique over all rows
+        # IndexColumns("code_hash", where="used_at IS NULL") passes: None
+
+        # database on SQLite
+        config = base_ormar_config.copy(
+            tablename="codes",
+            constraints=[UniqueColumns("code_hash", nulls_not_distinct=True)],
+        )
+        validate_index_options(config=config)
+        # ModelDefinitionError: sqlite has no NULLS NOT DISTINCT: the unique
+        # key of codes with nulls_not_distinct=True would allow repeated NULLs
+        # IndexColumns("created", method="brin") on SQLite raises too, see
+        # validate_index_method
+
+    :raises ModelDefinitionError: for such option on the backend
+    :param config: OrmarConfig of the Model without sqlalchemy table constructed
+    :type config: Model class OrmarConfig
+    :return: None
+    :rtype: None
+    """
+    rules = config.database.rules
+    for constraint in config.constraints:
+        if isinstance(constraint, IndexColumns):
+            validate_index_method(index=constraint, config=config)
+        if not rules.partial_indexes and is_unique_partial_index(constraint=constraint):
+            raise ormar.ModelDefinitionError(
+                f"{rules.backend_name} has no partial indexes: "
+                f"the unique index of {config.tablename} with where="
+                f"{constraint.where!r} would be unique over all rows"
+            )
+        if not rules.nulls_not_distinct and has_nulls_not_distinct(
+            constraint=constraint
+        ):
+            raise ormar.ModelDefinitionError(
+                f"{rules.backend_name} has no NULLS NOT DISTINCT: the unique key "
+                f"of {config.tablename} with nulls_not_distinct=True would "
+                "allow repeated NULLs"
+            )
+
+
+def validate_index_method(index: IndexColumns, config: "OrmarConfig") -> None:
+    """
+    Rejects an ``IndexColumns(method=)`` the backend of the model cannot build,
+    pointing to the dialect keywords that build it on its own backend only.
+    Called by ``validate_index_options``.
+
+    Example::
+
+        # database on MySQL
+        config = base_ormar_config.copy(
+            tablename="events",
+            constraints=[IndexColumns("created", method="brin")],
+        )
+        validate_index_method(index=config.constraints[0], config=config)
+        # ModelDefinitionError: mysql has no brin indexes: the index of events
+        # with method='brin' cannot be built; pass postgresql_using='brin'
+        # instead to build it where the backend has it and a plain index
+        # elsewhere
+        # IndexColumns("body", method="fulltext") passes on MySQL: None
+
+    :raises ModelDefinitionError: if the backend has no such index method
+    :param index: index of the model
+    :type index: IndexColumns
+    :param config: OrmarConfig of the Model without sqlalchemy table constructed
+    :type config: Model class OrmarConfig
+    :return: None
+    :rtype: None
+    """
+    rules = config.database.rules
+    if index.method is None or index.method in rules.index_methods:
+        return
+    dialect_kwargs = ", ".join(
+        f"{key}={value!r}" for key, value in INDEX_METHOD_KWARGS[index.method].items()
+    )
+    raise ormar.ModelDefinitionError(
+        f"{rules.backend_name} has no {index.method} indexes: the index of "
+        f"{config.tablename} with method={index.method!r} cannot be built; "
+        f"pass {dialect_kwargs} instead to build it where the backend has it "
+        "and a plain index elsewhere"
+    )
+
+
+def taken_index_names(config: "OrmarConfig") -> set[str]:
+    """
+    Return the names a generated index name can clash with: those of the
+    constraints of the model and of the indexes sqlalchemy names itself for
+    fields with ``index=True``. Used by ``set_constraint_names``.
+
+    Example::
+
+        # table codes, constraints=[IndexColumns("title", name="ix_title")],
+        # code: str = ormar.String(max_length=50, index=True)
+        taken_index_names(config=Code.ormar_config)
+        # -> {"ix_title", "ix_codes_code"}
+
+    :param config: OrmarConfig of the Model without sqlalchemy table constructed
+    :type config: Model class OrmarConfig
+    :return: names in use
+    :rtype: set[str]
+    """
+    taken = {str(constraint.name) for constraint in config.constraints}
+    # with a schema or an own naming convention sqlalchemy names them differently
+    has_schema = bool(config.schema or config.metadata.schema)
+    if (
+        not has_schema
+        and config.metadata.naming_convention == DEFAULT_NAMING_CONVENTION
+    ):
+        taken.update(
+            f"ix_{config.tablename}_{column.name}"
+            for column in config.columns
+            if column.index
+        )
+    return taken
+
+
+def free_index_name(*, name: str, taken: set[str]) -> str:
+    """
+    Return the generated name of an index, with a number added when it is in
+    use. Used by ``set_constraint_names`` for a full and a partial index on the
+    same columns.
+
+    Example::
+
+        free_index_name(name="ix_codes_code", taken=set())
+        # -> "ix_codes_code"
+
+        free_index_name(name="ix_codes_code", taken={"ix_codes_code"})
+        # -> "ix_codes_code_2"
+
+    :param name: generated name
+    :type name: str
+    :param taken: names in use
+    :type taken: set[str]
+    :return: name not in use
+    :rtype: str
+    """
+    numbered = (f"{name}_{number}" for number in itertools.count(start=2))
+    return next(free for free in itertools.chain([name], numbered) if free not in taken)
+
+
 def set_constraint_names(config: "OrmarConfig") -> None:
     """
     Populates the names on IndexColumns and UniqueColumns and CheckColumns constraints.
+    A second index on the same columns gets a number, e.g. ``ix_codes_code_2``.
 
     :param config: OrmarConfig of the Model without sqlalchemy table constructed
     :type config: Model class OrmarConfig
@@ -606,7 +920,11 @@ def set_constraint_names(config: "OrmarConfig") -> None:
                 index_name_fragment(expression) for expression in constraint.expressions
             )
             constraint.name = sqlalchemy.quoted_name(
-                f"ix_{config.tablename}_{'_'.join(fragments)}", quote=None
+                free_index_name(
+                    name=f"ix_{config.tablename}_{'_'.join(fragments)}",
+                    taken=taken_index_names(config=config),
+                ),
+                quote=None,
             )
         elif isinstance(constraint, sqlalchemy.CheckConstraint) and not constraint.name:
             sql_condition: str = str(constraint.sqltext).replace(" ", "_")

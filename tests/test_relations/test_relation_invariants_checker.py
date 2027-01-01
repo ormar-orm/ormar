@@ -92,7 +92,7 @@ def test_vanished_exempt_link_is_reported() -> None:
 
 def test_lost_foreign_key_is_reported() -> None:
     # a key of the wrong type cannot build a key-only parent
-    parent = Node.model_construct(id="1", children=[Node(id=2)])
+    parent = Node.model_construct(id="x", children=[Node(id=2)])
     child = parent.children[0]
     del parent
     gc.collect()
@@ -140,13 +140,16 @@ def test_stale_cache_is_reported() -> None:
 
 
 def test_dead_entry_is_reported() -> None:
+    # appended past the relation, so neither reading the list nor the views of
+    # the album drop it
     album, tracks = linked_album()
     gone = Track(id=3)
     list.append(album.tracks, weakref.proxy(gone))
     del gone
     gc.collect()
     assert check_relations(models=[album]) == RelationReport(
-        dead_entries={Slot(owner=ALBUM, field_name="tracks")}
+        dead_entries={Slot(owner=ALBUM, field_name="tracks")},
+        dead_in_views={Slot(owner=ALBUM, field_name="tracks")},
     )
 
 
@@ -164,6 +167,21 @@ def test_unsynced_list_slot_is_reported() -> None:
     assert check_relations(models=[album]) == RelationReport(
         unsynced_slots={Slot(owner=ALBUM, field_name="tracks")}
     )
+
+
+def test_stale_parent_key_is_reported() -> None:
+    album = Album(id=1, tracks=[Track(id=1)])
+    foreign_key = Track.ormar_config.model_fields["album"]
+    album._orm.key_cell(field=foreign_key).value = 9
+    assert check_relations(models=[album]) == RelationReport(
+        stale_parent_keys={Slot(owner=ALBUM, field_name="album"): (9, 1)}
+    )
+
+
+def test_stale_hash_is_reported() -> None:
+    album = Album(id=1)
+    object.__setattr__(album, "__cached_hash__", hash((2, Album)))
+    assert check_relations(models=[album]) == RelationReport(stale_hashes={ALBUM})
 
 
 def track_held_both_ways() -> tuple[Album, Track]:

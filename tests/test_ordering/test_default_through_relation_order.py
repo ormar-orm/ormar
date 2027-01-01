@@ -22,7 +22,7 @@ class Animal(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="animals")
 
     id: UUID = ormar.UUID(primary_key=True, default=uuid4)
-    name: str = ormar.Text(default="")
+    name: Optional[str] = ormar.Text(default="")
     # favoriteHumans
 
 
@@ -38,7 +38,7 @@ class Human(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="humans")
 
     id: UUID = ormar.UUID(primary_key=True, default=uuid4)
-    name: str = ormar.Text(default="")
+    name: Optional[str] = ormar.Text(default="")
     favoriteAnimals: list[Animal] = ormar.ManyToMany(
         Animal,
         through=Link,
@@ -52,7 +52,7 @@ class Human2(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="humans2")
 
     id: UUID = ormar.UUID(primary_key=True, default=uuid4)
-    name: str = ormar.Text(default="")
+    name: Optional[str] = ormar.Text(default="")
     favoriteAnimals: list[Animal] = ormar.ManyToMany(
         Animal, related_name="favoriteHumans2", orders_by=["link__animal_order__fail"]
     )

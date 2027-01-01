@@ -1,20 +1,23 @@
 import copy
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Generator, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Generator, Iterator, Optional, Union, cast
 
 import sqlalchemy
+from pydantic import BaseModel
 from sqlalchemy import ColumnElement
 
 import ormar  # noqa I100
 from ormar.exceptions import QueryDefinitionError
+from ormar.fields.base import holds_model
 from ormar.queryset.actions.filter_action import (
     ExpressionFilterAction,
     FilterAction,
     KeyInFilterAction,
     KeyNullFilterAction,
+    listed_values,
     split_filter_key,
 )
-from ormar.queryset.expressions import ExpressionFilter, Subquery
+from ormar.queryset.expressions import Expression, ExpressionFilter, Subquery
 from ormar.relations.querysetproxy import QuerysetProxy
 
 if TYPE_CHECKING:  # pragma no cover
@@ -55,7 +58,9 @@ class FilterGroup:
         self._nested_groups: list["FilterGroup"] = list(args)
         self._resolved = False
         self.is_source_model_filter = False
-        self._kwargs_dict = kwargs
+        self._kwargs_dict = {
+            name: reusable_value(value=value) for name, value in kwargs.items()
+        }
         self._expression_filters = _expression_filters or []
         self.actions: list[FilterAction] = []
 
@@ -121,7 +126,7 @@ class FilterGroup:
             action = ExpressionFilterAction(
                 lhs=expression_filter.lhs,
                 operator=expression_filter.operator,
-                value=expression_filter.value,
+                value=compared_value(value=expression_filter.value),
                 model_cls=model_cls,
                 upsert=upsert,
             )
@@ -239,26 +244,24 @@ class Exists(FilterGroup):
             # raises QueryDefinitionError: Exists() takes a queryset, ...
 
         :param queryset: the queryset whose rows are looked for (also of a
-            relation, ``author.books``); its filters
-            read related models through foreign keys only, it takes no limit
-            or offset
+            relation, ``author.books.filter(...)``); its filters read related
+            models through foreign keys only, it takes no limit or offset
         :type queryset: QuerySet
         :raises QueryDefinitionError: if the argument is not a queryset
         """
-        if isinstance(queryset, QuerysetProxy):
-            queryset = queryset.queryset
-        if not isinstance(queryset, ormar.QuerySet):
+        subquery = compared_value(value=queryset)
+        if not isinstance(subquery, Subquery):
             raise QueryDefinitionError(
                 f"Exists() takes a queryset, e.g. Model.objects.filter(...), got "
                 f"{type(queryset).__name__}"
             )
+        # any column will do, the first of the primary key
+        key = subquery._queryset.model.ormar_config.pk
         super().__init__(
             _expression_filters=[
                 ExpressionFilter(
-                    # any column will do, the first of the primary key
                     lhs=Subquery(
-                        queryset=queryset,
-                        column=queryset.model.ormar_config.pk.column_aliases()[0],
+                        queryset=subquery._queryset, column=key.column_aliases()[0]
                     ),
                     operator="exists",
                     value=True,
@@ -352,7 +355,8 @@ class QueryClause:
         own_filter_clauses = []
         select_related = list(self._select_related)
 
-        for key, value in kwargs.items():
+        for key, given_value in kwargs.items():
+            value = compared_value(value=given_value)
             actions = (
                 pk_filter_actions(model_cls=self.model_cls, name=key, value=value)
                 or multi_column_filter_actions(
@@ -389,6 +393,8 @@ def pk_filter_actions(
         pk__gt=4         -> id__gt=4
         pk=(1, 7)        -> (tenant_id, number) IN ((1, 7))  (composite key)
         pk__in=[(1, 7)]  -> (tenant_id, number) IN ((1, 7))  (composite key)
+        pk=order         -> (tenant_id, number) IN ((1, 7))  (order.pk == (1, 7))
+        pk__in=[album]   -> id IN (1)                        (album.pk == 1)
 
     :raises QueryDefinitionError: for operators other than ``in`` on a
         composite key, values not matching the key, or ``pk`` after a field
@@ -418,7 +424,7 @@ def pk_filter_actions(
             )
         target = field.to
     key = target.ormar_config.pk
-    if key.is_composite and isinstance(value, ormar.QuerySet):
+    if key.is_composite and isinstance(value, Subquery):
         raise QueryDefinitionError(
             f"{name} compares the composite primary key of {target.__name__} with "
             f"a queryset: subqueries select one column, compare its parts"
@@ -436,6 +442,16 @@ def pk_filter_actions(
             )
         ]
     if not key.is_composite:
+        if operator == "in" and not isinstance(value, Expression):
+            value = listed_values(name=name, value=value)
+            # only models need converting; the key field converts other keys
+            if holds_model(values=value):
+                value = [
+                    key_parts_of(key=key, value=item)[0]
+                    if isinstance(item, BaseModel)
+                    else item
+                    for item in value
+                ]
         return [
             FilterAction(
                 filter_str=f"{prefix}{key.fields[0]}__{operator}",
@@ -448,7 +464,10 @@ def pk_filter_actions(
             f"Only pk=... and pk__in=... lookups are supported on the composite "
             f"primary key of {target.__name__}, got {name}."
         )
-    values = [key_parts_of(key=key, value=item) for item in value]
+    values = [
+        key_parts_of(key=key, value=item)
+        for item in listed_values(name=name, value=value)
+    ]
     return [KeyInFilterAction(prefix=prefix, values=values, model_cls=model_cls)]
 
 
@@ -501,12 +520,12 @@ def multi_column_filter_actions(
                 columns=relation_field.link.source_columns(),
             )
         ]
-    if operator not in ("exact", "in") or isinstance(value, ormar.QuerySet):
+    if operator not in ("exact", "in") or isinstance(value, Subquery):
         raise QueryDefinitionError(
             f"Only =, __in and __isnull lookups with values are supported on "
             f"{'__'.join(path)}, a foreign key stored in several columns."
         )
-    items = [value] if operator == "exact" else list(value)
+    items = [value] if operator == "exact" else listed_values(name=name, value=value)
     values = [
         tuple(relation_field.link.values_for(related=item).values()) for item in items
     ]
@@ -524,6 +543,46 @@ def multi_column_filter_actions(
             columns=relation_field.link.source_columns(),
         )
     ]
+
+
+def reusable_value(value: Any) -> Any:
+    """
+    Read a generator or another iterator into a list, as a filter group is
+    resolved by every query it is given to.
+
+    Example::
+
+        reusable_value(value=(key for key in (1, 2)))  # -> [1, 2]
+        reusable_value(value="ann")  # -> "ann"
+
+    :param value: value of a filter
+    :type value: Any
+    :return: list of the values of an iterator, other values as given
+    :rtype: Any
+    """
+    return list(value) if isinstance(value, Iterator) else value
+
+
+def compared_value(value: Any) -> Any:
+    """
+    Wrap a queryset given as a filter value, also one of a relation, in the
+    ``Subquery`` reading it. The actions of every kind of filter take it as
+    an expression.
+
+    Example::
+
+        compared_value(value=Author.objects.filter(name="Ann"))  # -> Subquery
+        compared_value(value=ann.books.filter(score=5))  # -> Subquery
+        compared_value(value="ann")  # -> "ann"
+
+    :param value: value of a filter
+    :type value: Any
+    :return: subquery of a queryset, other values as given
+    :rtype: Any
+    """
+    if isinstance(value, QuerysetProxy):
+        value = value.queryset
+    return Subquery(queryset=value) if isinstance(value, ormar.QuerySet) else value
 
 
 def key_parts_of(key: "PrimaryKey", value: Any) -> tuple[Any, ...]:

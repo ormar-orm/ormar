@@ -1,4 +1,5 @@
-from typing import Optional
+import enum
+from typing import ForwardRef, Optional
 
 import pytest
 import pytest_asyncio
@@ -51,6 +52,49 @@ class Line(ormar.Model):
     order: Optional[Order] = ormar.ForeignKey(Order)
 
 
+class Level(enum.IntEnum):
+    LOW = 1
+    HIGH = 2
+
+
+class Country(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="sq_countries")
+
+    id: int = ormar.Integer(primary_key=True)
+    iso: str = ormar.String(max_length=2, unique=True)
+
+
+class Rank(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="sq_ranks")
+
+    level: Level = ormar.Enum(enum_class=Level, primary_key=True)
+    label: str = ormar.String(max_length=10)
+
+
+class Member(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="sq_members")
+
+    id: int = ormar.Integer(primary_key=True, name="member_id")
+    name: str = ormar.String(max_length=10, name="member_name")
+    country: Optional[Country] = ormar.ForeignKey(
+        Country, to_field="iso", name="country_iso"
+    )
+    rank: Optional[Rank] = ormar.ForeignKey(Rank)
+    boss: Optional[ForwardRef("Member")] = ormar.ForeignKey(  # type: ignore # noqa: F821
+        ForwardRef("Member"), related_name="minions"
+    )
+
+
+Member.update_forward_refs()
+
+
+class Badge(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="sq_badges")
+
+    member: Member = ormar.OneToOne(Member, primary_key=True, related_name="badge")
+    color: str = ormar.String(max_length=10)
+
+
 create_test_database = init_tests(base_ormar_config)
 
 
@@ -70,6 +114,22 @@ async def library():
                 ("Bob", None, 0),
             ]:
                 await Book.objects.create(title=title, author=author, score=score)
+            yield
+
+
+@pytest_asyncio.fixture()
+async def members():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            await Country.objects.create(id=7, iso="DE")
+            poland = await Country.objects.create(id=8, iso="PL")
+            low = await Rank.objects.create(level=Level.LOW, label="low")
+            high = await Rank.objects.create(level=Level.HIGH, label="high")
+            ann = await Member.objects.create(name="Ann", country=poland, rank=high)
+            bob = await Member.objects.create(name="Bob", boss=ann, rank=low)
+            await Member.objects.create(name="Cid", boss=bob, rank=low)
+            await Badge.objects.create(member=ann, color="red")
+            await Badge.objects.create(member=bob, color="blue")
             yield
 
 
@@ -257,6 +317,117 @@ async def test_exists_filters_by_a_correlated_queryset(library, queryset, expect
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "queryset, expected",
+    [
+        (
+            Member.objects.filter(country__in=Country.objects.filter(id=8)),
+            ["Ann"],
+        ),
+        (
+            Member.objects.filter(rank__in=Rank.objects.filter(level=2)),
+            ["Ann"],
+        ),
+        (
+            Member.objects.filter(rank__pk__in=Rank.objects.filter(level="LOW")),
+            ["Bob", "Cid"],
+        ),
+        (
+            Member.objects.filter(pk__in=Member.objects.filter(boss__name="Ann")),
+            ["Bob"],
+        ),
+        (
+            Member.objects.filter(
+                pk__in=Badge.objects.filter(pk__in=Badge.objects.filter(color="red"))
+            ),
+            ["Ann"],
+        ),
+        (
+            Member.objects.filter(
+                pk__in=Badge.objects.filter(pk__in=Member.objects.filter(name="Bob"))
+            ),
+            ["Bob"],
+        ),
+    ],
+    ids=[
+        "to_field",
+        "enum key",
+        "enum pk",
+        "renamed key",
+        "foreign key as the key",
+        "foreign key as the key, of the related model",
+    ],
+)
+async def test_subquery_selects_the_key_the_field_stores(members, queryset, expected):
+    assert await names(queryset=queryset) == expected
+
+
+@pytest.mark.asyncio
+async def test_outer_ref_reads_a_relation_joined_in_both_queries(members):
+    same_name_as_boss = Member.objects.filter(
+        name=OuterRef("boss__name"), boss__name=OuterRef("boss__boss__name")
+    )
+    assert await names(queryset=Member.objects.filter(Exists(same_name_as_boss))) == [
+        "Cid"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_subqueries_in_an_aggregate_filter_of_a_subquery(library):
+    books_of_ann = Count("books").filter(
+        Exists(Author.objects.filter(id=OuterRef("author"), publisher__name="North"))
+    )
+    publishers = Publisher.objects.filter(
+        Exists(Author.objects.filter(books_of_ann == 2, publisher=OuterRef("id")))
+    )
+    assert await names(queryset=publishers) == ["North"]
+
+
+@pytest.mark.asyncio
+async def test_delete_reads_the_written_table_in_a_nested_subquery(library):
+    low_scored = Book.objects.filter(author=OuterRef("id"), score=1)
+    deleted = await Book.objects.filter(
+        Exists(Author.objects.filter(Exists(low_scored), id=OuterRef("author")))
+    ).delete()
+    assert deleted == 2
+    assert await names(queryset=Book.objects) == ["Bob", "b1"]
+
+
+@pytest.mark.asyncio
+async def test_composite_key_is_compared_by_its_parts(library):
+    await Order.objects.create(tenant_id=1, number=2)
+    await Order.objects.create(tenant_id=3, number=4)
+    orders = Order.objects.filter(tenant_id__in=Order.objects.fields("tenant_id"))
+    assert await orders.count() == 2
+    by_number = Order.objects.filter(number=4).fields("number")
+    assert (await orders.get(number__in=by_number)).tenant_id == 3
+
+
+@pytest.mark.asyncio
+async def test_conditions_with_subqueries_are_reused(library):
+    scored = ormar.and_(Exists(books_by(score__gt=4)))
+    ranked = Case(When(scored, then=1), default=0)
+    by_ann = ormar.or_(author__in=Author.objects.filter(name="Ann"))
+    for _ in range(2):
+        assert await names(queryset=Author.objects.filter(scored)) == ["Ann"]
+        assert await names(queryset=Author.objects.exclude(scored)) == ["Bob", "Cid"]
+        assert await names(queryset=Author.objects.filter(scored, ranked == 1)) == [
+            "Ann"
+        ]
+        assert await names(queryset=Book.objects.filter(by_ann)) == ["a1", "a2"]
+        assert await names(queryset=Book.objects.filter(~by_ann)) == ["b1"]
+
+
+@pytest.mark.asyncio
+async def test_lists_of_a_subquery_take_any_length(library):
+    counts = []
+    for listed in ([], ["Ann"], ["Ann", "Bob"]):
+        authors = Author.objects.filter(name__in=listed)
+        counts.append(await Book.objects.filter(author__in=authors).count())
+    assert counts == [0, 2, 3]
+
+
+@pytest.mark.asyncio
 async def test_exists_in_counts_deletes_and_updates(library):
     with_books = Author.objects.filter(Exists(books_by()))
     assert await with_books.count() == 2
@@ -359,11 +530,23 @@ def test_subquery_definition_errors(build, message):
             lambda: Publisher.objects.filter(
                 id__in=Publisher.objects.fields("authors")
             ),
-            "relation 'authors'",
+            "fields\\('authors'\\) has to name",
+        ),
+        (
+            lambda: Book.objects.filter(title__in=Author.objects.fields("nope")),
+            "fields\\('nope'\\) has to name",
+        ),
+        (
+            lambda: Book.objects.filter(title__in=Book.objects.fields("author__name")),
+            "column of its own model Book",
+        ),
+        (
+            lambda: Book.objects.filter(title__in=Book.objects.exclude_fields("title")),
+            r"got \['author', 'score'\]",
         ),
         (
             lambda: Book.objects.filter(title__in=Order.objects),
-            "primary key of Order has several",
+            r"selects one column, got \['number', 'tenant_id'\] of Order",
         ),
         (
             lambda: Publisher.objects.filter(
@@ -401,6 +584,9 @@ async def test_subqueries_are_not_allowed_in_update_values(library):
     value = Case(When(Exists(books_by()), then=1), default=0)
     with pytest.raises(QueryDefinitionError, match="no subqueries"):
         await Author.objects.update(each=True, publisher=None, name=value)
+    nested = Case(When(ormar.F("id") < value, then="x"), default="y")
+    with pytest.raises(QueryDefinitionError, match="no subqueries"):
+        await Author.objects.update(each=True, name=nested)
     with pytest.raises(QueryDefinitionError, match="upsert"):
         await Book.objects.create(
             id=1,
@@ -417,10 +603,13 @@ async def test_outer_ref_outside_a_subquery_raises(library):
 
 
 @pytest.mark.asyncio
-async def test_awaited_values_list_is_no_filter_value(library):
-    coroutine = Author.objects.values_list("id", flatten=True)
-    with pytest.raises(QueryDefinitionError, match="fields"):
-        Book.objects.filter(author__in=coroutine)
+@pytest.mark.parametrize(
+    "model, name",
+    [(Book, "author__in"), (Book, "pk__in"), (Order, "pk__in"), (Line, "order__in")],
+)
+async def test_coroutine_of_values_list_is_no_filter_value(library, model, name):
+    with pytest.raises(QueryDefinitionError, match="narrowed by fields"):
+        model.objects.filter(**{name: Author.objects.values_list("id", flatten=True)})
 
 
 def test_querysets_are_not_iterable():

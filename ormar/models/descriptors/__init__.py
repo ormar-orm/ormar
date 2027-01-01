@@ -5,6 +5,7 @@ from ormar.models.descriptors.descriptors import (
     PydanticDescriptor,
     RelationDescriptor,
 )
+from ormar.models.descriptors.relation_list import relation_descriptor
 
 __all__ = [
     "PydanticDescriptor",
@@ -12,4 +13,5 @@ __all__ = [
     "PkDescriptor",
     "JsonDescriptor",
     "BytesDescriptor",
+    "relation_descriptor",
 ]

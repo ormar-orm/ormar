@@ -48,7 +48,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     name: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python
@@ -72,11 +72,8 @@ A trailing operator name is always the operator, filter a field named like one
        * can be written as`album__name__ne='Malibu'`
        * rows with `NULL` in the column never match, include them with
          `ormar.or_(x__ne=v, x__isnull=True)`
-*  **iexact** - exact match ignoring case, sql `lower(column) = lower(<VALUE>)`
+*  **iexact** - exact match sql `column = <VALUE>` (case insensitive)
       * can be written as`album__name__iexact='malibu'`
-      * `%` and `_` match themselves, and an index on `lower(column)` can serve it
-      * on MySQL it follows the column's collation, e.g. `STRASSE` matches `straße`
-      * `None` reads `column IS NULL`
 *  **contains** - sql `column LIKE '%<VALUE>%'`
        * can be written as`album__name__contains='Mal'`
 *  **icontains** - sql `column LIKE '%<VALUE>%'` (case insensitive)
@@ -121,6 +118,19 @@ await Album.objects.filter(genre=1).all()
 await Album.objects.filter(genre__in=["ROCK", 2]).all()
 ```
 
+A name or a value no member has matches no row, or raises an error where the column
+cannot be compared with it: an enum type of PostgreSQL, an integer column of an `int`
+enum given a text, a field with `validate_strings=True`.
+
+`gt`, `lt` and the other comparisons of an enum column compare what it stores: the
+names, or with `store_values=True` the values as text. PostgreSQL uses the order of
+the members. Only an `int` enum with `store_values=True` is compared as numbers, so
+use one for an enum you filter by range.
+
+`in` takes a list, a tuple, a set or a generator, and keeps the values it was given.
+A single value, e.g. `name__in="Malibu"` or `name__in=None`, raises
+`QueryDefinitionError`.
+
 Some samples:
 
 ```python
@@ -145,7 +155,7 @@ Product.objects.filter(
       * can be written as `Track.album.name != 'Malibu'`
       * rows with `NULL` in the column never match, include them with
         `ormar.or_(Track.album.name != 'Malibu', Track.album.name.isnull(True))`
-*  **iexact** - exact match ignoring case, sql `lower(column) = lower(<VALUE>)`
+*  **iexact** - exact match sql `column = <VALUE>` (case insensitive)
       * can be written as `Track.album.name.iexact('malibu')`
 *  **contains** - sql `column LIKE '%<VALUE>%'`
        * can be written as `Track.album.name % 'Mal')`
@@ -488,7 +498,8 @@ await Album.objects.filter(
 ```
 
 `OuterRef` names a field or a foreign key of the enclosing query's model, also of a related model (`OuterRef("band__name")`), which is joined there; `pk` names the primary key (`OuterRef("pk")`).
-A relation of an instance is a queryset too: `Exists(album.tracks.filter(length__gt=300))`.
+A reverse relation of an instance is a queryset too once it is filtered: `Exists(album.tracks.filter(length__gt=300))`.
+A many to many relation of an instance is not, as it is read through another table.
 A subquery nested in a subquery reads the query one level up.
 Subqueries work in `filter()`, `exclude()`, `get()`, `count()`, `exists()`, `delete()`, the filters of `update()` and in `When()` conditions and aggregate filters of reads.
 
@@ -496,7 +507,7 @@ Some limits keep the SQL portable:
 
 * the queryset's filters read related models through foreign keys only; for a reverse or many to many relation, nest another `Exists()`;
 * the queryset takes no `limit()` or `offset()`, and its ordering is not used;
-* a subquery selects one column, so a composite primary key is compared part by part;
+* a subquery selects one column of the queryset's own model, so a composite primary key is compared part by part, e.g. `tenant_id__in=Order.objects.fields("tenant_id")`;
 * `update()` values and upserts take no subqueries in their `When()` conditions; filter the updated rows instead.
 
 On MySQL a subquery reads the enclosing query's table from a derived table, as MySQL rejects a `delete()` or `update()` reading the table it writes (error 1093).
@@ -539,7 +550,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     name: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python
@@ -587,7 +598,7 @@ class Book(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     author: Optional[Author] = ormar.ForeignKey(Author)
     title: str = ormar.String(max_length=100)
-    year: int = ormar.Integer(nullable=True)
+    year: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 Let's create some sample data:

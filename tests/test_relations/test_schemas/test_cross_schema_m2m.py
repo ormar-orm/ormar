@@ -7,6 +7,7 @@ import pytest
 import ormar
 from tests.lifespan import init_tests
 from tests.settings import create_config
+from tests.worker_database import worker_name
 
 from .dialect import requires_schemas
 
@@ -16,14 +17,18 @@ base_ormar_config = create_config()
 
 
 class M2MAuthor(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="authors", schema="people")
+    ormar_config = base_ormar_config.copy(
+        tablename="authors", schema=worker_name(name="people")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
 
 
 class M2MBook(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="books", schema="library")
+    ormar_config = base_ormar_config.copy(
+        tablename="books", schema=worker_name(name="library")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=200)
@@ -36,8 +41,8 @@ create_test_database = init_tests(base_ormar_config)
 def test_auto_through_model_inherits_owner_schema():  # pragma: no cover
     book_field = M2MBook.ormar_config.model_fields["authors"]
     through = book_field.through
-    assert through.ormar_config.schema == "library"
-    assert through.ormar_config.table.schema == "library"
+    assert through.ormar_config.schema == worker_name(name="library")
+    assert through.ormar_config.table.schema == worker_name(name="library")
 
 
 @pytest.mark.asyncio

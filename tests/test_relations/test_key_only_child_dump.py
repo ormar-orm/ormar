@@ -8,7 +8,7 @@ placeholders of its other required relations are left out.
 import json
 import pickle
 from collections.abc import Callable
-from typing import Any, NamedTuple, Optional
+from typing import Any, Literal, NamedTuple, Optional, cast
 
 import pytest
 from fastapi import FastAPI
@@ -220,27 +220,23 @@ def test_key_only_child_leaves_out_placeholder(
 
 
 @pytest.mark.parametrize(argnames="mode", argvalues=["python", "json"])
-@pytest.mark.parametrize(
-    argnames="dump",
-    argvalues=[
-        pytest.param(
-            lambda case, mode: TypeAdapter(Book).dump_python(case.child, mode=mode),
-            id="child",
-        ),
-        pytest.param(
-            lambda case, mode: TypeAdapter(Author).dump_python(case.parent, mode=mode)[
-                "books"
-            ][0],
-            id="parent-list",
-        ),
-    ],
-)
-def test_type_adapter_dumps_placeholder_as_none(
-    dump: Callable[[KeyOnlyChild, str], dict], mode: str
-):
-    dumped = dump(required_child(), mode)
+def test_type_adapter_dumps_placeholder_as_none(mode: Literal["python", "json"]):
+    book = cast(Book, required_child().child)
+    dumped = TypeAdapter(Book).dump_python(book, mode=mode)
 
     assert (dumped["category"], dumped["author"]["id"]) == (None, 1)
+
+
+@pytest.mark.parametrize(argnames="mode", argvalues=["python", "json"])
+@pytest.mark.parametrize(argnames="build", argvalues=BUILDERS)
+def test_type_adapter_dumps_key_only_children_of_a_parent_by_their_key(
+    build: Callable[[], KeyOnlyChild], mode: Literal["python", "json"]
+):
+    parent = build().parent
+
+    dumped = TypeAdapter(type(parent)).dump_python(parent, mode=mode)
+
+    assert dumped == parent.model_dump(mode=mode)
 
 
 def unlinked_child() -> ormar.Model:

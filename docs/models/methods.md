@@ -22,6 +22,8 @@ To read more check [pydantic][pydantic] documentation
 `model_construct` is a raw equivalent of `__init__` method used for construction of new instances.
 
 The difference is that `model_construct` skips validations, so it should be used when you know that data is correct and can be trusted.
+
+Only the keys given for relations are checked, as the related models are built from them: `Line.model_construct(id=1, order=("1", 7))` converts the composite key to `(1, 7)`, and `order=("x", 7)` raises `ValidationError`.
 The benefit of using construct is the speed of execution due to skipped validation.
 
 !!!note 
@@ -178,7 +180,7 @@ class Category(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="categories")
 
     id: int = ormar.Integer(primary_key=True)
-    name: str = ormar.String(max_length=100, default="Test", nullable=True)
+    name: Optional[str] = ormar.String(max_length=100, default="Test", nullable=True)
     visibility: bool = ormar.Boolean(default=True)
 
 
@@ -572,7 +574,18 @@ await chapter.load_all(follow=True, max_depth=2)  # book and its author
 Method accepts also optional exclude parameter that works exactly the same as exclude_fields method in `QuerySet`.
 That way you can remove fields from related models being refreshed or skip whole related models.
 
+The related models are attached as the query loaded them, so an excluded field of a related model reads `None`, as with `exclude_fields()`, also when it is not nullable.
+
+```python
+await author.load_all(exclude="books__pages")
+author.books[0].pages  # None
+```
+
 Method performs one database query so it's more efficient than nested calls to `load()` and `all()` on related models.
+
+After `load_all()` the model and its related models are marked as saved, as after `load()`, so `save_related()` right after it writes nothing.
+An excluded own field with `nullable=False` keeps its current value instead, and then the model keeps its save status.
+A value you assigned to such a field is still written by the next `update()`.
 
 !!!tip
     To read more about `exclude` read [exclude_fields][exclude_fields]
@@ -699,13 +712,81 @@ assert terminator.year == 1984
 !!!warning
     Note that `update()` does not refresh the instance of the Model, so if you change more columns than you pass in `_columns` list your Model instance will have different values than the database!
 
+### Models loaded with selected columns
+
+A model loaded with [`fields()` or `exclude_fields()`](../queries/select-columns.md)
+holds `None` in the columns the query did not read.
+`update()` never writes those columns, whichever of the rules above applies.
+A column you assign after loading is written again.
+
+```python
+book = await Book.objects.fields(["id", "title"]).get(id=1)
+book.title = "New title"
+# UPDATE books SET title=... WHERE id = 1 - year and author keep their values
+await book.update()
+
+book.year = 1999
+await book.update()  # writes title and year
+```
+
+Naming a column that was not loaded and not assigned in `_columns` raises
+`ModelPersistenceError`, as its `None` is not the value in the database.
+`load()` reads all columns, after it every column is written again.
+`upsert()`, `save_related()` and `QuerySet.bulk_update()` follow the same rule, also
+for related models loaded with `select_related()` or `prefetch_related()`.
+
+`save()` always inserts the values the model holds, also `None` of the columns it
+was loaded without.
+
+Copies and pickled models remember the columns they were loaded without.
+So do the related models nested in a pickled model and the ones reloaded by `load_all(exclude="relation__field")`.
+
+A model is pickled with the related models `model_dump()` gives.
+Relations flattened by the [`flatten_fields()`](../queries/select-columns.md#flatten_fields) of its query are pickled as models too, not as their keys.
+To break cycles, `model_dump()` leaves out a related model of a class already nested above it.
+Pickle keeps the key of such a foreign key, so `update()` does not erase it.
+It loads back as a key-only model, also when the original was loaded with all its columns:
+
+```python
+author = await Author.objects.select_related("books__reviews__author").get(id=1)
+restored = pickle.loads(pickle.dumps(author))
+
+review = restored.books[0].reviews[0]
+review.author.pk    # 1
+review.author.name  # None, only the key was pickled
+await review.author.load()
+review.author.name  # "Ann"
+```
+
+Lists that `model_dump()` leaves out are not pickled.
+After `Category.objects.select_related("children__children")` the unpickled `category.children[0].children` is empty.
+The same applies to the reverse side of a one-to-one relation, which is `None` after unpickling.
+Both can be read from the database again, as the foreign key is on the other side.
+
+A foreign key with `to_field` may refer to a model loaded without that field, so there is no key to pickle.
+It is `None` after unpickling and counts as not loaded: `update()` skips its column, or raises `ModelPersistenceError` when the foreign key is required.
+
+If a list holds the same row twice (e.g. appended twice), unpickling keeps the first of the two models.
+
+If two models hold the same related model, e.g. two books one author, each gets its own copy of it after unpickling.
+A foreign key left out to break a cycle is `None` when its related model was not saved yet and has no key.
+
+Related models are restored with the values they were pickled with, like the model itself.
+The values are not converted or refused, so a value given to `model_construct()` stays as it is.
+Their validators do not run again, `model_post_init()` does.
+A related model is still built and validated when its dump may differ from its values.
+That is a model with a custom `__init__()`, `model_dump()`, field serializer, computed field or `extra="allow"`, or with a field that is not an ormar field, is shown as a base64 string or has its own pydantic type (`overwrite_pydantic_type`), or with both validators and private attributes.
+Its validators get the loaded columns only.
+
 ## upsert()
 
 `upsert(**kwargs) -> self`
 
 It's a proxy to either `save()` or `update(**kwargs)` methods described above:
 
-* a model loaded from the database or already saved -> `update(**kwargs)`,
+* a model loaded from the database or already saved -> `update(**kwargs)` (columns
+  it was loaded without are not written, see
+  [selected columns](#models-loaded-with-selected-columns)),
 * a model without a primary key -> `save()`,
 * a model never saved but with its key set (uuid default, natural or composite key)
   is looked up by key first -> `update(**kwargs)` if the row exists, `save()`
@@ -750,6 +831,32 @@ But you can specify the `follow=True` parameter to traverse through nested model
 By default save_related saves only model that has not `saved` status, meaning that they were modified in current scope.
 
 If you want to force saving all of the related methods use `save_all=True` flag, which will upsert all related models, regardless of their save status.
+
+A related model given only by its key (e.g. `Post(categories=[1])` or `Track(album={"id": 1})`) is never written, so its row stays as it is.
+A many to many one is linked: `save_related()` writes its through model row.
+
+`save_related()` returns the number of models it saved, plus the through model rows it inserted or whose through values it changed.
+A link counts once per call, also when an edit by hand and the save of the list both reach it.
+A through row that already holds the given values is not written again and counts 0, so the through model's `pre_update` and `post_update` signals are not sent for it (`add()` still writes the through values it is given):
+
+```python
+post = await Post(title="a", categories=[{"id": 1, "postcategory": {"sort_order": 7}}]).save()
+await post.save_related()  # -> 1, the through row is inserted
+await post.save_related()  # -> 0, the row holds sort_order=7 already
+```
+
+Edits made by hand to the lists of reverse and many to many relations it visits are saved too, as a safety net.
+A child removed from such a list is unlinked, and a child put into it is linked, without relation signals.
+Prefer `add()` and `remove()` of the relation over editing the list by hand.
+
+```python
+del department.courses[0]  # the course keeps its department for now
+department.courses.append(Course(course_name="new", completed=False))
+await department.save_related()
+# the first course is unlinked, the new one is inserted with the department
+```
+
+Read more in [editing the list by hand][editing the list by hand].
 
 If you want to skip saving some of the relations you can pass `exclude` parameter. 
 
@@ -854,3 +961,4 @@ assert department_check.model_dump(exclude=to_exclude) == to_save
 [save status]:  index.md#model-save-status
 [Internals]:  #internals
 [exclude_fields]: ../queries/select-columns.md#exclude_fields
+[editing the list by hand]: ../relations/foreign-key.md#editing-the-list-by-hand
