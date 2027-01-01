@@ -19,7 +19,7 @@ from typing import (
 )
 
 from sqlalchemy import event
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -40,6 +40,7 @@ from ormar.databases.native.adapters.base import (
 )
 from ormar.databases.native.backend import NativeBackend
 from ormar.databases.native.compiler import NativeCompiler
+from ormar.databases.pooled_executor import PooledQueryExecutor
 from ormar.databases.query_executor import QueryExecutor
 from ormar.databases.transaction import Transaction, ensure_usable
 from ormar.fields.parsers import deserialize_json_column, serialize_json_column
@@ -47,6 +48,10 @@ from ormar.fields.parsers import deserialize_json_column, serialize_json_column
 _transaction_connection: ContextVar[Optional[AsyncConnection]] = ContextVar(
     "_transaction_connection", default=None
 )
+
+# events of every ``Connection``: listeners added to the class itself, which an
+# engine's ``dispatch`` does not know of
+CONNECTION_EVENTS = object.__new__(Connection).dispatch
 
 logger = logging.getLogger(__name__)
 
@@ -247,7 +252,8 @@ class DatabaseConnection:
         self.native_backend = build_native_backend(
             dialect=self._engine.dialect,
             enabled=self._native_execution,
-            autocommit=self._engine_in_autocommit,
+            idle_autocommit=self._engine_in_autocommit
+            and self._lazy_reset_adapter is not None,
         )
 
         # Set up SQLite foreign keys pragma if using SQLite
@@ -752,49 +758,77 @@ class DatabaseConnection:
         if trans_conn is not None:
             # Inside a transaction - reuse the transaction's connection
             ensure_usable(connection=trans_conn)
-            yield QueryExecutor(
-                connection=trans_conn,
-                native=self.native_backend,
-                unbuffered_streams=self.rules.unbuffered_streams,
-            )
+            yield self._executor_on(connection=trans_conn)
         elif transactional:
             async with self.transaction():
                 conn = self.get_transaction_connection()
                 assert conn is not None
-                yield QueryExecutor(
-                    connection=conn,
-                    native=self.native_backend,
-                    unbuffered_streams=self.rules.unbuffered_streams,
-                )
+                yield self._executor_on(connection=conn)
         else:
             # Outside transaction: use AUTOCOMMIT view so each statement
             # commits at the driver level with no extra BEGIN/COMMIT
             # round-trip.
             assert self._autocommit_engine is not None
             native = self.native_backend
-            # engine_connect listeners (e.g. SET search_path per tenant) run
-            # only on an SQLAlchemy connection, so they keep getting one
             if (
                 native is not None
                 and native.pooled_queries
-                and not self.engine.sync_engine.dispatch.engine_connect
+                and not self._has_connection_listeners()
             ):
-                executor = await QueryExecutor.checkout(
+                async with PooledQueryExecutor(
                     engine=self._autocommit_engine,
                     native=native,
                     unbuffered_streams=self.rules.unbuffered_streams,
-                )
-                try:
+                ) as executor:
                     yield executor
-                finally:
-                    await executor.release()
                 return
             async with self._autocommit_engine.connect() as conn:
-                yield QueryExecutor(
-                    connection=conn,
-                    native=self.native_backend,
-                    unbuffered_streams=self.rules.unbuffered_streams,
-                )
+                yield self._executor_on(connection=conn)
+
+    def _executor_on(self, connection: AsyncConnection) -> QueryExecutor:
+        """
+        Return an executor of this database on an SQLAlchemy connection.
+
+        :param connection: connection the statements run on
+        :type connection: AsyncConnection
+        :return: executor
+        :rtype: QueryExecutor
+        """
+        return QueryExecutor(
+            connection=connection,
+            native=self.native_backend,
+            unbuffered_streams=self.rules.unbuffered_streams,
+        )
+
+    def _has_connection_listeners(self) -> bool:
+        """
+        Tell if event listeners need queries to open an SQLAlchemy connection:
+        ``engine_connect`` ones run only on it, and ``reset`` ones may wait for
+        the server while the connection goes back to the pool, which
+        SQLAlchemy's connection protects from a cancellation. Asked per query,
+        as listeners may be added at any time.
+
+        Example::
+
+            database._has_connection_listeners()  # False
+
+
+            @event.listens_for(database.engine.sync_engine, "engine_connect")
+            def set_tenant(connection): ...
+
+
+            database._has_connection_listeners()  # True
+
+        :return: queries have to open an SQLAlchemy connection
+        :rtype: bool
+        """
+        engine = self.engine.sync_engine
+        own_reset_listeners = 0 if self._lazy_reset_adapter is None else 1
+        return (
+            bool(engine.dispatch.engine_connect)
+            or bool(CONNECTION_EVENTS.engine_connect)
+            or len(engine.pool.dispatch.reset) > own_reset_listeners
+        )
 
     async def iterate(
         self, query: Executable, params: Optional[Mapping[str, Any]] = None
@@ -831,11 +865,7 @@ class DatabaseConnection:
                 connection = transaction.connection
             else:
                 ensure_usable(connection=connection)
-            executor = QueryExecutor(
-                connection=connection,
-                native=self.native_backend,
-                unbuffered_streams=self.rules.unbuffered_streams,
-            )
+            executor = self._executor_on(connection=connection)
             # closed before its transaction ends, not later by the garbage
             # collector on a connection back in the pool
             stream = await stack.enter_async_context(
@@ -921,38 +951,41 @@ async def dispose_engines(engines: List[AsyncEngine]) -> None:
 
 
 def build_native_backend(
-    dialect: Dialect, enabled: bool, autocommit: bool
+    dialect: Dialect, enabled: bool, idle_autocommit: bool
 ) -> Optional[NativeBackend]:
     """
     Build the native backend for the dialect's driver.
 
     Queries outside of a transaction check pool connections out on their own
-    when their native statements commit on their own: on asyncpg always,
-    with other drivers when the pool runs in AUTOCOMMIT (the default of
-    SQLite and MySQL, not with an isolation level of the user's).
+    when native statements commit on their own and leave nothing to roll back
+    when the connection is returned: on asyncpg always, on asyncmy when the
+    pool runs in AUTOCOMMIT and skips the rollback of idle connections (the
+    default). aiosqlite waits for a rollback on every return.
 
     Example::
 
-        build_native_backend(dialect=engine.dialect, enabled=False, autocommit=True)
-        # None
-        # aiosqlite
         build_native_backend(
-            dialect=engine.dialect, enabled=True, autocommit=True
+            dialect=mysql_engine.dialect, enabled=False, idle_autocommit=True
+        )
+        # None
+        build_native_backend(
+            dialect=mysql_engine.dialect, enabled=True, idle_autocommit=True
         ).pooled_queries  # True
         build_native_backend(
-            dialect=engine.dialect, enabled=True, autocommit=False
+            dialect=mysql_engine.dialect, enabled=True, idle_autocommit=False
         ).pooled_queries  # False
         # asyncpg commits on its own outside a transaction
         build_native_backend(
-            dialect=pg_engine.dialect, enabled=True, autocommit=False
+            dialect=pg_engine.dialect, enabled=True, idle_autocommit=False
         ).pooled_queries  # True
 
     :param dialect: dialect of the connected database
     :type dialect: Dialect
     :param enabled: whether native execution is enabled
     :type enabled: bool
-    :param autocommit: the engine's connections run in AUTOCOMMIT
-    :type autocommit: bool
+    :param idle_autocommit: the pool's connections run in AUTOCOMMIT and
+        idle ones are returned without a rollback
+    :type idle_autocommit: bool
     :return: native backend, or None when disabled or the driver has no adapter
     :rtype: Optional[NativeBackend]
     """
@@ -963,5 +996,5 @@ def build_native_backend(
         dialect=dialect,
         adapter=adapter,
         compiler=NativeCompiler(dialect=dialect),
-        pooled_queries=autocommit or adapter.autocommits_outside_transaction,
+        pooled_queries=idle_autocommit or adapter.autocommits_outside_transaction,
     )

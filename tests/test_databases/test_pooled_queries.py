@@ -5,14 +5,17 @@ around it only when a statement needs it.
 """
 
 import asyncio
+import contextlib
+import dataclasses
 from typing import Any, AsyncIterator, Dict, cast
 
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from sqlalchemy import event, exc
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.pool import QueuePool
+from sqlalchemy.util import await_only
 
 import ormar
 from ormar.databases.connection import DatabaseConnection
@@ -23,10 +26,9 @@ from tests.settings import ASYNC_DATABASE_URL, DATABASE_URL, create_config
 base_ormar_config = create_config()
 database = base_ormar_config.database
 IS_POSTGRES = DATABASE_URL.startswith("postgresql")
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
 # a level other than AUTOCOMMIT the backend accepts
-ISOLATION_LEVEL = (
-    "SERIALIZABLE" if DATABASE_URL.startswith("sqlite") else "READ COMMITTED"
-)
+ISOLATION_LEVEL = "SERIALIZABLE" if IS_SQLITE else "READ COMMITTED"
 
 
 class Gadget(ormar.Model):
@@ -43,9 +45,18 @@ def pool() -> QueuePool:
     return cast(QueuePool, database.engine.sync_engine.pool)
 
 
+def pool_queries(configured: DatabaseConnection) -> None:
+    # off by default on SQLite only, where it works the same
+    assert configured.native_backend is not None
+    configured.native_backend = dataclasses.replace(
+        configured.native_backend, pooled_queries=True
+    )
+
+
 @pytest_asyncio.fixture
 async def gadgets() -> AsyncIterator[None]:
     async with database:
+        pool_queries(configured=database)
         await Gadget.objects.delete(each=True)
         await Gadget.objects.create(id=1, name="first")
         yield
@@ -111,6 +122,7 @@ async def test_failed_checkout_raises_sqlalchemy_error(
 ) -> None:
     failing = DatabaseConnection(ASYNC_DATABASE_URL, min_connections=0)
     async with failing:
+        pool_queries(configured=failing)
         dialect = failing.engine.dialect
 
         def refuse(*args: Any, **kwargs: Any) -> None:
@@ -124,15 +136,19 @@ async def test_failed_checkout_raises_sqlalchemy_error(
 @pytest.mark.parametrize(
     "options, pooled",
     [
-        ({}, True),
+        # SQLite waits for the rollback of every returned connection
+        ({}, not IS_SQLITE),
         ({"native_execution": False}, False),
+        # MySQL then waits for it too
+        ({"pool_reset_on_return": "rollback"}, IS_POSTGRES),
         ({"isolation_level": ISOLATION_LEVEL}, IS_POSTGRES),
-        ({"isolation_level": "AUTOCOMMIT"}, True),
+        ({"isolation_level": "AUTOCOMMIT"}, not IS_SQLITE),
         ({"execution_options": {"isolation_level": ISOLATION_LEVEL}}, IS_POSTGRES),
     ],
     ids=[
         "default",
         "sqlalchemy-path",
+        "pool-rollback",
         "isolation-level",
         "autocommit",
         "isolation-level-execution-option",
@@ -180,7 +196,7 @@ def connected(calls: list) -> Any:
     return on_engine_connect
 
 
-async def query_with_listener(target: Any, before_connect: bool) -> list:
+async def query_with_listener(target: Any, before_connect: bool) -> None:
     calls: list = []
     listener = connected(calls=calls)
     configured = DatabaseConnection(ASYNC_DATABASE_URL, min_connections=0)
@@ -191,24 +207,131 @@ async def query_with_listener(target: Any, before_connect: bool) -> list:
             if not before_connect:
                 target = target or configured.engine.sync_engine
                 event.listen(target, "engine_connect", listener)
+            pool_queries(configured=configured)
             async with configured.get_query_executor() as executor:
                 await executor.fetch_val(query=sa.select(sa.literal(1)))
                 assert executor._connection is not None
+                assert calls[-1] is executor._connection.sync_connection
     finally:
         event.remove(target, "engine_connect", listener)
-    return calls
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "target, before_connect",
-    [(None, False), (Engine, True), (Engine, False)],
-    ids=["engine-after-connect", "class-before-connect", "class-after-connect"],
+    [
+        (None, False),
+        (Engine, True),
+        (Engine, False),
+        (Connection, True),
+        (Connection, False),
+    ],
+    ids=[
+        "engine-after-connect",
+        "class-before-connect",
+        "class-after-connect",
+        "connection-class-before-connect",
+        "connection-class-after-connect",
+    ],
 )
 async def test_engine_connect_listener_keeps_the_sqlalchemy_connection(
     target: Any, before_connect: bool
 ) -> None:
-    assert (
-        len(await query_with_listener(target=target, before_connect=before_connect))
-        == 1
+    await query_with_listener(target=target, before_connect=before_connect)
+
+
+@pytest.mark.usefixtures("gadgets")
+@pytest.mark.asyncio
+async def test_reset_listener_keeps_the_sqlalchemy_connection() -> None:
+    def on_reset(*args: Any) -> None:
+        """May query the server, e.g. to close the cursors of the session."""
+
+    event.listen(database.engine.sync_engine, "reset", on_reset)
+    async with database.get_query_executor() as executor:
+        assert executor._connection is not None
+
+
+@pytest.mark.usefixtures("gadgets")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False], ids=["native", "text"])
+async def test_iterate_outside_a_transaction(native: bool) -> None:
+    table = Gadget.ormar_config.table
+    query = table.select() if native else sa.text("SELECT id, name FROM pooled_gadgets")
+
+    async def names() -> list:
+        async with database.get_query_executor() as executor:
+            return [row["name"] async for row in executor.iterate(query=query)]
+
+    cursor_needs_a_transaction: Any = (
+        pytest.raises(exc.DBAPIError, match="outside of a transaction")
+        if IS_POSTGRES
+        else contextlib.nullcontext()
     )
+    with cursor_needs_a_transaction:
+        assert await names() == ["first"]
+
+
+@pytest.mark.usefixtures("gadgets")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [True, False], ids=["interrupted", "text"])
+async def test_cancelled_release_gives_the_connection_back(interrupted: bool) -> None:
+    releasing = asyncio.Event()
+
+    def slow(close: Any) -> Any:
+        def slow_close() -> None:
+            releasing.set()
+            await_only(asyncio.sleep(0.05))
+            close()
+
+        return slow_close
+
+    async def query() -> None:
+        async with database.get_query_executor() as executor:
+            if interrupted:
+                await executor._invalidate()
+                closed: Any = executor._raw
+            else:
+                await executor.fetch_val(query=sa.text("SELECT 1"))
+                assert executor._connection is not None
+                closed = executor._connection.sync_connection
+            closed.close = slow(close=closed.close)
+
+    task = asyncio.create_task(query())
+    await asyncio.wait_for(releasing.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.2)
+    assert pool().checkedout() == 0
+
+
+@pytest.mark.usefixtures("gadgets")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False], ids=["native", "text"])
+async def test_executor_used_after_its_block_is_closed(native: bool) -> None:
+    async with database.get_query_executor() as executor:
+        pass
+    query = sa.select(sa.literal(1)) if native else sa.text("SELECT 1")
+    with pytest.raises(exc.ResourceClosedError):
+        await executor.fetch_val(query=query)
+
+
+@pytest.mark.usefixtures("gadgets")
+@pytest.mark.asyncio
+async def test_concurrent_statements_open_one_sqlalchemy_connection() -> None:
+    async with database.get_query_executor() as executor:
+        connections = await asyncio.gather(
+            *(executor._sa_connection() for _ in range(5))
+        )
+    assert len(set(map(id, connections))) == 1
+
+
+@pytest.mark.usefixtures("gadgets")
+@pytest.mark.asyncio
+async def test_interrupted_after_a_statement_through_sqlalchemy() -> None:
+    async with database.get_query_executor() as executor:
+        await executor.fetch_val(query=sa.text("SELECT 1"))
+        await executor._invalidate()
+        assert executor._connection is not None
+        assert executor._connection.invalidated
+    assert await Gadget.objects.count() == 1

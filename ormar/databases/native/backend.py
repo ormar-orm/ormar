@@ -20,15 +20,15 @@ class NativeBackend:
 
     ``pooled_queries``: queries outside of a transaction check a pool
     connection out without an SQLAlchemy connection (see
-    ``QueryExecutor.checkout``), as the statements they run natively commit
-    on their own.
+    ``PooledQueryExecutor``), as the statements they run natively commit on
+    their own and the connection is returned without waiting for the server.
 
     Example::
 
-        database = DatabaseConnection("sqlite+aiosqlite:///db.sqlite")
+        database = DatabaseConnection("postgresql+asyncpg://u:p@localhost/db")
         await database.connect()
-        database.native_backend.adapter  # AiosqliteAdapter
-        database.native_backend.pooled_queries  # True, SQLite runs in AUTOCOMMIT
+        database.native_backend.adapter  # AsyncpgAdapter
+        database.native_backend.pooled_queries  # True
     """
 
     dialect: Dialect
