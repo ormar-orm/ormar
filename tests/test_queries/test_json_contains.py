@@ -8,7 +8,11 @@ import pytest_asyncio
 import ormar
 from ormar import Case, Count, Exists, F, OuterRef, Prefetch, When
 from ormar.databases.dialects import DialectRules, SqliteRules
-from ormar.databases.json_containment import json_contains
+from ormar.databases.json_containment import (
+    KEPT_TEXT_LENGTH,
+    json_contains,
+    kept_text,
+)
 from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.templates import template_cache_for
 from tests.lifespan import init_tests
@@ -217,6 +221,8 @@ async def test_values_of_a_shared_statement(shelf):
         (Note, {"meta__contains": {"a": {1, 2}}}, "meta__contains takes a JSON value"),
         (Note, {"meta__contains": {"a": [float("nan")]}}, "takes a JSON value"),
         (Note, {"meta__contained_by": [float("inf")]}, "takes a JSON value"),
+        (Note, {"meta__contains": iter([1])}, "can be read only once"),
+        (Note, {"meta__contains": {"a": iter([1])}}, "can be read only once"),
         (Setting, {"secret__contains": {"a": 1}}, "encrypted"),
         (Setting, {"secret__contained_by": {"a": 1}}, "encrypted"),
     ],
@@ -363,3 +369,11 @@ async def test_only_mysql_searches_nested_arrays(shelf, stored, candidate):
     note = await Note.objects.create(name="probe", meta=stored)
     found = await Note.objects.filter(id=note.id, meta__contains=candidate).exists()
     assert found is (base_ormar_config.database.rules.backend_name == "mysql")
+
+
+def test_long_documents_are_compared_but_not_kept():
+    document = json.dumps({"text": "x" * KEPT_TEXT_LENGTH, "n": 1})
+    kept = kept_text.cache_info().misses
+    assert json_contains(target=document, candidate=document) is True
+    assert kept_text.cache_info().misses == kept
+    assert json_contains(target=document, candidate='{"n": 1}') is True

@@ -114,15 +114,17 @@ def json_value_contains(target: Any, candidate: Any) -> bool:
 
 # decodes JSON with exact numbers, as Python compares them with integers exactly
 DECODER = json.JSONDecoder(parse_float=Decimal)
+# longest text kept decoded, so that stored documents do not fill the memory
+KEPT_TEXT_LENGTH = 65536
+kept_text = lru_cache(maxsize=16)(DECODER.decode)
 
 
-@lru_cache(maxsize=4)
 def decoded_text(text: str) -> Any:
     """
     Decode JSON text, keeping numbers with a fraction or an exponent as decimals,
     so they are compared digit by digit, like ``numeric`` of PostgreSQL. The value
-    of a filter is the same for every row, so it is decoded once; the cache is
-    small, as it also holds the last rows.
+    of a filter is the same for every row, so it is decoded once, unless it is
+    longer than ``KEPT_TEXT_LENGTH``.
 
     Example::
 
@@ -133,7 +135,9 @@ def decoded_text(text: str) -> Any:
     :return: decoded value, shared by the calls: it must not be changed
     :rtype: Any
     """
-    return DECODER.decode(text)
+    if len(text) > KEPT_TEXT_LENGTH:
+        return DECODER.decode(text)
+    return kept_text(text)
 
 
 # decoders by the type SQLite gives a stored value with: it keeps a number in a

@@ -2,7 +2,15 @@ import itertools
 import json
 import uuid
 from types import NoneType
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Optional,
+    cast,
+)
 
 import sqlalchemy
 from pydantic import BaseModel, Json
@@ -155,10 +163,30 @@ CHECKED_OPERATORS = REGEX_OPERATORS | {"not_in", "range", "contained_by"}
 JSON_OPERATORS = {"contains": "json_contains", "contained_by": "json_contained_by"}
 # operators whose value is a whole JSON document
 DOCUMENT_OPERATORS = frozenset(JSON_OPERATORS.values())
+
+
+def reject_iterator(value: Any) -> None:
+    """
+    Refuse an iterator in a JSON document, which a ``json_serializer`` may take:
+    it can be read once, and the document is written by each query.
+
+    Example::
+
+        reject_iterator(value=iter([1]))  # raises TypeError
+        reject_iterator(value={1, 2})  # -> None, left to the serializer
+
+    :param value: value in the document the standard encoder does not know
+    :type value: Any
+    :raises TypeError: if the value is an iterator
+    """
+    if isinstance(value, Iterator):
+        raise TypeError(f"{type(value).__name__} can be read only once")
+
+
 # refuses NaN and infinity, which JSON has no numbers for; what only the serializer
 # of the database takes is left to it
 FINITE_ENCODER = json.JSONEncoder(
-    allow_nan=False, skipkeys=True, default=lambda value: None
+    allow_nan=False, skipkeys=True, default=reject_iterator
 )
 # stands for the field of a filtered expression, which is no field of a model
 PLAIN_FIELD = BaseField()
