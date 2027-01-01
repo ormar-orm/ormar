@@ -1,6 +1,6 @@
 """
 Resolves the options of a ``DatabaseConnection`` into what its engines are
-created with, in one place, when it connects.
+created with, in one place.
 """
 
 from dataclasses import dataclass
@@ -145,15 +145,9 @@ class EngineSettings:
         engine_in_autocommit = autocommit_by_default or (
             isinstance(isolation_level, str) and isolation_level.upper() == "AUTOCOMMIT"
         )
-        adapter_cls = ADAPTERS.get(make_url(url).get_driver_name())
         lazy_reset_adapter = (
-            adapter_cls
+            lazy_reset_adapter_of(url=url, options=engine_options)
             if native_execution
-            and adapter_cls is not None
-            and adapter_cls.lazy_pool_reset
-            and "pool_reset_on_return" not in engine_options
-            # the reset of a pool instance is its own
-            and "pool" not in engine_options
             else None
         )
         if autocommit_by_default:
@@ -191,6 +185,39 @@ class EngineSettings:
         )
 
 
+def lazy_reset_adapter_of(
+    url: str, options: Mapping[str, Any]
+) -> Optional[Type[DriverAdapter]]:
+    """
+    Return the native adapter of the URL's driver when it replaces the pool's
+    rollback of every returned connection (see
+    ``DriverAdapter.reset_returned_connection``). A reset the user set, or
+    the one of their own ``pool`` instance, stays as it is.
+
+    Example::
+
+        mysql_url = "mysql+asyncmy://u:p@localhost/db"
+        lazy_reset_adapter_of(url=mysql_url, options={})  # AsyncmyAdapter
+        lazy_reset_adapter_of(url=mysql_url, options={"pool": my_pool})  # None
+        lazy_reset_adapter_of(
+            url=mysql_url, options={"pool_reset_on_return": "rollback"}
+        )
+        # None
+        lazy_reset_adapter_of(url="sqlite+aiosqlite:///db.sqlite", options={})  # None
+
+    :param url: database URL
+    :type url: str
+    :param options: engine options
+    :type options: Mapping[str, Any]
+    :return: the adapter, or None when the pool resets its connections itself
+    :rtype: Optional[Type[DriverAdapter]]
+    """
+    if "pool_reset_on_return" in options or options.get("pool") is not None:
+        return None
+    adapter_cls = ADAPTERS.get(make_url(url).get_driver_name())
+    return adapter_cls if adapter_cls and adapter_cls.lazy_pool_reset else None
+
+
 def has_pool_size(url: str, options: Mapping[str, Any]) -> bool:
     """
     Tell if the engine's pool has a size: the ``poolclass`` given, or else
@@ -216,7 +243,7 @@ def has_pool_size(url: str, options: Mapping[str, Any]) -> bool:
     :return: the pool takes ``pool_size`` and ``max_overflow``
     :rtype: bool
     """
-    if "pool" in options:
+    if options.get("pool") is not None:
         return False
     pool_class = options.get("poolclass")
     if pool_class is None:

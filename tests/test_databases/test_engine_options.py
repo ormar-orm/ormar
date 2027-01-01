@@ -44,6 +44,8 @@ async def select_one(database: DatabaseConnection) -> Optional[Any]:
         (POSTGRES, {"poolclass": StaticPool}, False),
         (POSTGRES, {"poolclass": AsyncAdaptedQueuePool}, True),
         (POSTGRES, {"pool": object()}, False),
+        # as in SQLAlchemy, None is no pool
+        (POSTGRES, {"pool": None}, True),
         ("postgresql+nosuchdriver://user:pass@localhost/db", {}, True),
     ],
 )
@@ -149,6 +151,30 @@ def test_pool_instance_keeps_its_own_reset() -> None:
     )
     assert database._settings.lazy_reset_adapter is None
     assert "pool_reset_on_return" not in database._settings.engine_options
+
+
+def test_pool_none_keeps_the_lazy_reset() -> None:
+    database = DatabaseConnection("mysql+asyncmy://user:pass@localhost/db", pool=None)
+    assert database._settings.lazy_reset_adapter is not None
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"native_execution": False, "max_overflow": 1, "min_connections": "3"},
+        {"unset": ["pool_size"], "poolclass": "NullPool"},
+        {"pool_size": 7, "url": POSTGRES},
+    ],
+    ids=["min-connections", "poolclass", "url"],
+)
+def test_configure_that_fails_changes_nothing(options: Dict[str, Any]) -> None:
+    database = DatabaseConnection(POSTGRES, pool_size=3)
+    settings = database._settings
+    with pytest.raises(TypeError):
+        database.configure(**options)
+    assert database._options == {"pool_size": 3}
+    assert database._native_execution is True
+    assert database._settings is settings
 
 
 @pytest.mark.asyncio

@@ -270,8 +270,13 @@ A pool without a size takes no `pool_size`: `poolclass=NullPool` (a new connecti
 per checkout, e.g. behind PgBouncer), `poolclass=StaticPool`, a `pool` instance of your
 own, and the `StaticPool` SQLAlchemy uses for SQLite `:memory:` URLs. ormar then adds
 no pool size, opens nothing up front and `iterate()` reads on the main engine.
+
 A `StaticPool` holds one connection that every query and transaction shares, so use
-it only for SQLite `:memory:` or code that runs one task at a time:
+it only for SQLite `:memory:` in tests. A query of one task joins an open transaction
+of another and is rolled back with it, and the in-memory database is lost with its
+connection: on `disconnect()`, and when a running query is cancelled.
+
+Connections that are closed after every checkout:
 
 ```python
 from sqlalchemy.pool import NullPool

@@ -27,7 +27,6 @@ from sqlalchemy.ext.asyncio import (
     AsyncTransaction,
     create_async_engine,
 )
-from sqlalchemy.pool import PoolResetState
 from sqlalchemy.sql import Executable
 from sqlalchemy.util import greenlet_spawn
 
@@ -112,7 +111,9 @@ class DatabaseConnection:
         self._creation: Optional["asyncio.Future[None]"] = None
         self._native_execution = native_execution
         self.native_backend: Optional[NativeBackend] = None
-        self._settings = self._resolve_settings()
+        self._settings = self._resolve_settings(
+            options=options, native_execution=native_execution
+        )
 
     def configure(self, *, unset: Iterable[str] = (), **options: Any) -> None:
         """
@@ -147,7 +148,7 @@ class DatabaseConnection:
             ``native_execution``
         :type options: Any
         :raises RuntimeError: when the database is connected
-        :raises TypeError: when ``unset`` is a string
+        :raises TypeError: when ``unset`` is a string or ``url`` is given
         :raises ValueError: when ``unset`` names an option that is not set
         :return: None
         :rtype: None
@@ -157,6 +158,11 @@ class DatabaseConnection:
                 "configure() takes effect when the engine is created: call it "
                 "before connect(), or disconnect() first"
             )
+        if "url" in options:
+            raise TypeError(
+                "configure() takes options of the engine, the url is set in "
+                "DatabaseConnection(url)"
+            )
         if isinstance(unset, str):
             raise TypeError(
                 f"unset takes option names, e.g. unset=[{unset!r}], not a string"
@@ -165,32 +171,45 @@ class DatabaseConnection:
         unknown = unset - set(self._options) - {"native_execution"}
         if unknown:
             raise ValueError(f"unset names options that are not set: {sorted(unknown)}")
-        if "native_execution" in unset:
-            self._native_execution = True
-        if "native_execution" in options:
-            self._native_execution = options.pop("native_execution")
-        for name in unset - {"native_execution"}:
-            del self._options[name]
-        self._options.update(options)
-        self._settings = self._resolve_settings()
+        native_execution = options.pop(
+            "native_execution",
+            "native_execution" in unset or self._native_execution,
+        )
+        kept = {key: val for key, val in self._options.items() if key not in unset}
+        merged = {**kept, **options}
+        # resolved before anything is set, so options it rejects change nothing
+        self._settings = self._resolve_settings(
+            options=merged, native_execution=native_execution
+        )
+        self._options = merged
+        self._native_execution = native_execution
 
-    def _resolve_settings(self) -> EngineSettings:
+    def _resolve_settings(
+        self, options: Mapping[str, Any], native_execution: bool
+    ) -> EngineSettings:
         """
-        Resolve the current options for the engines, see
+        Resolve options for the engines of this database, see
         ``EngineSettings.resolve``.
 
         Example::
 
             database = DatabaseConnection("sqlite+aiosqlite:///db.sqlite")
-            database._resolve_settings().min_connections  # 10
+            settings = database._resolve_settings(
+                options={"pool_size": 3}, native_execution=True
+            )
+            settings.min_connections  # 3
 
+        :param options: options of the ``DatabaseConnection``
+        :type options: Mapping[str, Any]
+        :param native_execution: statements run natively on the driver
+        :type native_execution: bool
         :return: resolved settings
         :rtype: EngineSettings
         """
         return EngineSettings.resolve(
             url=self._url,
-            options=self._options,
-            native_execution=self._native_execution,
+            options=options,
+            native_execution=native_execution,
             rules=self.rules,
         )
 
@@ -291,7 +310,9 @@ class DatabaseConnection:
         :rtype: None
         """
         # options edited since (``_options``) apply too
-        settings = self._settings = self._resolve_settings()
+        settings = self._settings = self._resolve_settings(
+            options=self._options, native_execution=self._native_execution
+        )
         self._engine = create_async_engine(self._url, **settings.engine_options)
         if settings.iterate_options is not None:
             self._iterate_engine = create_async_engine(
@@ -300,7 +321,9 @@ class DatabaseConnection:
         if settings.lazy_reset_adapter is not None:
             for engine in filter(None, (self._engine, self._iterate_engine)):
                 event.listen(
-                    engine.sync_engine, "reset", self._reset_returned_connection
+                    engine.sync_engine,
+                    "reset",
+                    settings.lazy_reset_adapter.reset_returned_connection,
                 )
         # Engine (or a view of the same engine/pool) in AUTOCOMMIT mode.
         # Standalone queries use this to avoid a BEGIN/COMMIT round-trip
@@ -341,37 +364,6 @@ class DatabaseConnection:
                 cursor.close()
 
         await self._open_min_connections()
-
-    def _reset_returned_connection(
-        self,
-        dbapi_connection: Any,
-        connection_record: Any,
-        reset_state: PoolResetState,
-    ) -> None:
-        """
-        Pool ``reset`` listener that replaces the pool's rollback on return
-        when the native adapter has ``lazy_pool_reset``. It rolls back the
-        same connections the pool would, except the ones the adapter knows
-        are idle::
-
-            await Album.objects.get(id=1)  # asyncmy: no ROLLBACK after the SELECT
-
-        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
-        :type dbapi_connection: Any
-        :param connection_record: pool record of the connection
-        :type connection_record: Any
-        :param reset_state: why and how the connection is reset
-        :type reset_state: PoolResetState
-        """
-        # Same conditions as the pool's own rollback: a connection that cannot
-        # be used from here is terminated instead, and one whose transaction
-        # SQLAlchemy just closed needs no second rollback.
-        if not reset_state.asyncio_safe or reset_state.transaction_was_reset:
-            return
-        adapter = self._settings.lazy_reset_adapter
-        assert adapter is not None
-        if adapter.needs_rollback_on_return(dbapi_connection):
-            dbapi_connection.rollback()
 
     async def _open_min_connections(self) -> None:
         """
@@ -776,7 +768,7 @@ class DatabaseConnection:
         SQLAlchemy, which would begin a transaction for it and end that one
         with a ``ROLLBACK``. The reply refreshes asyncmy's status flags, so
         the pool reset sees the connection idle (see
-        ``_reset_returned_connection``).
+        ``DriverAdapter.reset_returned_connection``).
 
         :param connection: valid connection the transaction ran on
         :type connection: AsyncConnection
