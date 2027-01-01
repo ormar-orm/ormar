@@ -37,6 +37,9 @@ class AsyncpgAdapter(DriverAdapter):
     """
 
     atomic_execute_many = True
+    # asyncpg runs every statement outside of a transaction block in
+    # autocommit; SQLAlchemy's isolation level only applies to its own BEGIN
+    autocommits_outside_transaction = True
 
     def __init__(self, dialect: Dialect) -> None:
         """

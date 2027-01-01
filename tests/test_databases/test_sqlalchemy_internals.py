@@ -1,5 +1,6 @@
 """Guards the SQLAlchemy internals that native execution relies on."""
 
+import inspect
 from datetime import datetime
 
 import pytest
@@ -69,3 +70,10 @@ def test_asyncpg_adapter_internals_exist():
 def test_sqlalchemy_version_in_pinned_range():
     version = tuple(int(part) for part in sa.__version__.split(".")[:3])
     assert (2, 0, 50) <= version < (2, 2)
+
+
+def test_connection_error_wrapper_used_by_pooled_queries_exists():
+    parameters = inspect.signature(
+        sa.engine.Connection._handle_dbapi_exception_noconnection
+    ).parameters
+    assert {"e", "dialect", "engine"} <= set(parameters)

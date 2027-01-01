@@ -65,22 +65,56 @@ class QueryExecutor:
 
     def __init__(
         self,
-        connection: AsyncConnection,
+        connection: Optional[AsyncConnection],
         native: Optional[NativeBackend] = None,
         unbuffered_streams: bool = False,
     ) -> None:
         """
         Initialize query executor.
 
-        :param connection: SQLAlchemy async connection
+        Example::
+
+            async with database.engine.connect() as conn:
+                executor = QueryExecutor(
+                    connection=conn, native=database.native_backend
+                )
+                await executor.fetch_all(query=text("SELECT 1 AS one"))
+                # [{"one": 1}]
+
+        :param connection: SQLAlchemy async connection, or None when it is
+            opened on first use (see ``PooledQueryExecutor``)
+        :type connection: Optional[AsyncConnection]
         :param native: native backend of the database, if the driver has one
+        :type native: Optional[NativeBackend]
         :param unbuffered_streams: other statements on the connection drop the
             unread rows of an ``iterate()`` result (MySQL)
+        :type unbuffered_streams: bool
         """
         self._connection = connection
         self._native = native
         self._unbuffered_streams = unbuffered_streams
         self._raw: Any = None
+
+    async def _sa_connection(self) -> AsyncConnection:
+        """
+        Return the SQLAlchemy connection statements run on.
+
+        :return: SQLAlchemy connection
+        :rtype: AsyncConnection
+        """
+        assert self._connection is not None
+        return self._connection
+
+    async def _invalidate(self) -> None:
+        """
+        Invalidate the connection, so it is closed instead of going back to
+        the pool.
+
+        :return: None
+        :rtype: None
+        """
+        connection = await self._sa_connection()
+        await connection.invalidate()
 
     async def fetch_all(
         self,
@@ -250,15 +284,14 @@ class QueryExecutor:
         """
         bound = self._bind(query=query, params=params)
         token = object()
+        connection = await self._sa_connection()
         if self._unbuffered_streams:
             # held before the statement runs, so a statement that runs after
             # it on another task always cuts it
-            OPEN_STREAMS[self._connection] = token
+            OPEN_STREAMS[connection] = token
         try:
             if bound is None:
-                result = await self._connection.stream(
-                    statement=query, parameters=params
-                )
+                result = await connection.stream(statement=query, parameters=params)
                 # used as a context manager, SQLAlchemy's stream closes the
                 # result only when the loop reads it to the end; after a break
                 # or an error the open cursor would keep a SQLite read lock,
@@ -345,6 +378,7 @@ class QueryExecutor:
 
     def _raise_if_cut(self, token: object) -> None:
         """Raise when a statement cut the stream of the token."""
+        assert self._connection is not None
         if OPEN_STREAMS.get(self._connection) is not token:
             raise IterateInterruptedError(
                 "Another statement ran on this MySQL connection while iterate() "
@@ -355,6 +389,7 @@ class QueryExecutor:
 
     def _release_stream(self, token: object) -> None:
         """Forget the stream of the token, if the connection still holds it."""
+        assert self._connection is not None
         if OPEN_STREAMS.get(self._connection) is token:
             del OPEN_STREAMS[self._connection]
 
@@ -362,10 +397,9 @@ class QueryExecutor:
         self, statement: Executable, parameters: Any
     ) -> CursorResult[Any]:
         """Run a statement through SQLAlchemy."""
-        cut_stream(connection=self._connection)
-        return await self._connection.execute(
-            statement=statement, parameters=parameters
-        )
+        connection = await self._sa_connection()
+        cut_stream(connection=connection)
+        return await connection.execute(statement=statement, parameters=parameters)
 
     async def _fetch_native(
         self, bound: BoundStatement, as_tuples: bool = False
@@ -409,11 +443,12 @@ class QueryExecutor:
         :return: pooled raw connection
         """
         if self._raw is None:
+            connection = await self._sa_connection()
             # only a lazy, not yet connected connection needs SQLAlchemy's
             # greenlet
-            raw = established_raw_connection(connection=self._connection)
+            raw = established_raw_connection(connection=connection)
             if raw is None:
-                raw = await self._connection.get_raw_connection()
+                raw = await connection.get_raw_connection()
             self._raw = raw
         return self._raw
 
@@ -433,7 +468,8 @@ class QueryExecutor:
         """
         assert self._native is not None
         raw = await self._raw_connection()
-        cut_stream(connection=self._connection)
+        if self._connection is not None:
+            cut_stream(connection=self._connection)
         try:
             return await method(raw, payload)
         except self._native.adapter.driver_errors as error:
@@ -461,8 +497,8 @@ class QueryExecutor:
         :param error: exception raised during the call
         """
         if util.is_exit_exception(e=error):
-            await self._connection.invalidate()
-        elif self._connection.closed:
+            await self._invalidate()
+        elif self._connection is not None and self._connection.closed:
             raise exc.ResourceClosedError("This Connection is closed") from error
         raise error
 
@@ -485,7 +521,7 @@ class QueryExecutor:
         await raise_translated(
             error=error,
             backend=self._native,
-            sa_connection=self._connection,
+            sa_connection=await self._sa_connection(),
             sql=sql,
             args=args,
             ismulti=ismulti,

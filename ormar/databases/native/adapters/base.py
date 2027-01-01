@@ -69,6 +69,9 @@ class DriverAdapter(abc.ABC):
     # True when a connection returned to the pool is rolled back only if
     # ``needs_rollback_on_return`` says so, instead of on every return
     lazy_pool_reset = False
+    # True when statements run on the driver outside of a transaction commit
+    # on their own whatever the isolation level of the pool's connections
+    autocommits_outside_transaction = False
 
     def __init__(self, dialect: Dialect) -> None:
         """
