@@ -607,18 +607,28 @@ class DialectRules:
         """
         Return a selected column the database can compare for equality, for
         ``DISTINCT`` and ``GROUP BY``. Most databases compare every column
-        type, so the base rules return the column unchanged.
+        type, so the base rules return the column unchanged. Values of a
+        ``FERNET`` encrypted field differ in every row, also equal ones.
 
         Example::
 
             column = Author.ormar_config.table.c.extra.label("extra")
             rules.comparable_column(column=column) is column  # -> True
 
+        :raises QueryDefinitionError: if the column is encrypted with a
+            backend storing equal values differently
         :param column: labelled column of a select
         :type column: Any
         :return: the column itself
         :rtype: Any
         """
+        backend = getattr(column.type, "backend", None)
+        if backend is not None and not backend.deterministic:
+            raise QueryDefinitionError(
+                f"Values of '{column.key}' are encrypted with "
+                f"{type(backend).__name__}, which stores equal values differently, "
+                f"so the database cannot compare them"
+            )
         return column
 
     def nulls_order(
@@ -722,7 +732,7 @@ class PostgresRules(DialectRules):
         if not isinstance(column.type, sqlalchemy.JSON) or isinstance(
             column.type, postgresql.JSONB
         ):
-            return column
+            return super().comparable_column(column=column)
         return sqlalchemy.cast(expression=column, type_=postgresql.JSONB).label(
             name=column.key
         )
@@ -745,6 +755,33 @@ class MysqlRules(DialectRules):
     unbuffered_streams = True
     partial_indexes = False
     index_methods = frozenset({"fulltext"})
+
+    def comparable_column(self, *, column: Any) -> Any:
+        """
+        Return a column MySQL can compare for equality and sort by. It cannot
+        sort ``json`` objects and lists, so equal values come apart in a window
+        or ``GROUP BY``: a ``JSON`` column is compared by its text, in binary
+        as the default collation ignores case.
+
+        Example::
+
+            rules = MysqlRules(backend_name="mysql")
+            rules.comparable_column(
+                column=Author.ormar_config.table.c.extra.label("extra")
+            )
+            # -> CAST(authors.extra AS BINARY) AS extra, read as JSON
+
+        :param column: labelled column of a select
+        :type column: Any
+        :return: the column, cast to its text if it is ``json``
+        :rtype: Any
+        """
+        if not isinstance(column.type, sqlalchemy.JSON):
+            return super().comparable_column(column=column)
+        text = sqlalchemy.cast(expression=column, type_=mysql.BINARY)
+        return sqlalchemy.type_coerce(expression=text, type_=column.type).label(
+            name=column.key
+        )
 
     def conflict_insert(
         self,

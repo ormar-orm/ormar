@@ -1,12 +1,12 @@
 """
 Shape of a queryset's select beyond its columns, filters and orders: which
-rows it keeps (``distinct()``, ``distinct(on=...)``) and, for ``values()``,
-which columns it returns. ``Query.build_select_expression`` is the one place
+rows it keeps (``distinct()``, ``distinct(on=...)``), and what one
+``values()`` call on it returns. ``Query.build_select_expression`` is the one place
 turning a shape into SQL.
 """
 
 from dataclasses import dataclass, replace
-from typing import Iterable, Optional, Union
+from typing import Any, Iterable, Optional
 
 import ormar
 from ormar.exceptions import QueryDefinitionError
@@ -20,11 +20,10 @@ from ormar.queryset.templates.cache_keys import order_cache_key
 
 
 @dataclass(frozen=True)
-class ValuesRequest:
+class ValuesProjection:
     """
-    What ``values()`` returns, for a select projected to the returned columns
-    (see ``Query._project_values``). ``values()`` of a ``distinct()``
-    queryset stores it in the ``SelectShape``.
+    What one ``values()`` call on a queryset with a ``SelectShape`` returns and
+    joins. It is a part of the key of the cached statement.
 
     Example::
 
@@ -33,7 +32,7 @@ class ValuesRequest:
             .distinct()
             .values(["name", "book_count"])
         )
-        # -> ValuesRequest(
+        # -> ValuesProjection(
         #        exclude_through=False,
         #        annotation_names=("book_count",),
         #        model_columns=True,
@@ -44,19 +43,22 @@ class ValuesRequest:
     :ivar annotation_names: returned annotations, in order
     :ivar model_columns: fields of the models are returned, not only
         annotations
+    :ivar joins: relations joined after the filters picked the rows, so the
+        ones only filters read do not repeat them; None to join all
     """
 
     exclude_through: bool
     annotation_names: tuple[str, ...]
     model_columns: bool
+    joins: Optional[tuple[str, ...]] = None
 
 
 @dataclass(frozen=True)
 class SelectShape:
     """
-    Rows and columns a select keeps, beyond its filters: ``distinct()``,
-    ``distinct(on=...)`` and the columns ``values()`` of a distinct queryset
-    returns. A queryset keeps it immutable and replaces it on each call.
+    Rows a select keeps, beyond its filters: ``distinct()`` and
+    ``distinct(on=...)``. A queryset keeps it immutable and replaces it on each
+    call.
 
     Example::
 
@@ -68,17 +70,10 @@ class SelectShape:
     :ivar distinct: ``values()`` returns each combination of values once
     :ivar distinct_on: fields whose combination keeps one row, the first in
         the order of ``order_by()``
-    :ivar values: what ``values()`` returns, set by it on a distinct
-        queryset only
-    :ivar values_joins: relations ``values()`` of a ``distinct(on=...)``
-        queryset joins, the ones its fields and orders read; None to join
-        all of them
     """
 
     distinct: bool = False
     distinct_on: tuple[OrderAction, ...] = ()
-    values: Optional[ValuesRequest] = None
-    values_joins: Optional[tuple[str, ...]] = None
 
     def __bool__(self) -> bool:
         """
@@ -95,24 +90,6 @@ class SelectShape:
         """
         return self.distinct or bool(self.distinct_on)
 
-    @property
-    def projects_values(self) -> bool:
-        """
-        Tell whether the select returns only the columns ``values()``
-        returns, which is the case for ``values()`` of a ``distinct()``
-        queryset.
-
-        Example::
-
-            shape = SelectShape(distinct=True)
-            shape.projects_values  # -> False
-            shape.with_values(request=request).projects_values  # -> True
-
-        :return: the select returns only the columns ``values()`` returns
-        :rtype: bool
-        """
-        return self.values is not None
-
     def cache_key(self, order_bys: Iterable[OrderAction] = ()) -> tuple:
         """
         Return the part of the select's cache key (see
@@ -122,7 +99,7 @@ class SelectShape:
 
             shape = SelectShape().with_distinct(model_cls=Book, on="author")
             shape.cache_key(order_bys=Book.objects.order_by("-year").order_bys)
-            # -> (False, ("author",), None, None, (("-year", "desc", "", None),))
+            # -> (False, ("author",), (("-year", "desc", "", None),))
 
         :param order_bys: orders ``distinct(on=...)`` picks the kept rows by
         :type order_bys: Iterable[OrderAction]
@@ -132,14 +109,10 @@ class SelectShape:
         return (
             self.distinct,
             tuple(action.query_str for action in self.distinct_on),
-            self.values,
-            self.values_joins,
             order_cache_key(order_bys=order_bys) if self.distinct_on else (),
         )
 
-    def with_distinct(
-        self, model_cls: type["ormar.Model"], on: Union[str, Iterable[str], None]
-    ) -> "SelectShape":
+    def with_distinct(self, model_cls: type["ormar.Model"], on: Any) -> "SelectShape":
         """
         Return the shape of ``distinct()`` (no ``on``) or of
         ``distinct(on=...)``. Calling it again is allowed only with the same
@@ -159,14 +132,14 @@ class SelectShape:
         :type model_cls: type[Model]
         :param on: fields keeping one row per combination of their values,
             None for distinct values
-        :type on: Union[str, Iterable[str], None]
+        :type on: Union[str, list[str], None]
         :raises QueryDefinitionError: if a field is not a field of the model
             or of a model reached through foreign keys, there are none, or the
             queryset keeps distinct rows another way already
         :return: the shape keeping distinct rows
         :rtype: SelectShape
         """
-        names = [on] if isinstance(on, str) else list(on or ())
+        names = [] if on is None else as_names(names=on)
         if on is not None and not names:
             raise QueryDefinitionError(
                 "distinct(on=...) takes at least one field, call distinct() "
@@ -185,52 +158,24 @@ class SelectShape:
             )
         return shape
 
-    def with_values(self, request: ValuesRequest) -> "SelectShape":
-        """
-        Return the shape projecting the select to the columns ``values()``
-        returns, so ``DISTINCT`` compares only them. Only ``distinct()``
-        needs it; other shapes return whole rows and stay as they are.
 
-        Example::
+def as_names(names: Any) -> list[Any]:
+    """
+    Return the names given to a queryset method as a list. Anything else than
+    a list, tuple or set is one name, rejected later if it is not a string.
 
-            request = ValuesRequest(
-                exclude_through=False, annotation_names=(), model_columns=True
-            )
-            SelectShape(distinct=True).with_values(request=request)
-            # -> SelectShape(distinct=True, values=request)
-            plain = SelectShape()
-            plain.with_values(request=request) is plain  # -> True
+    Example::
 
-        :param request: what ``values()`` returns
-        :type request: ValuesRequest
-        :return: the shape projecting the select to the returned columns,
-            this shape if it keeps all columns
-        :rtype: SelectShape
-        """
-        return replace(self, values=request) if self.distinct else self
+        as_names(names="author")  # -> ["author"]
+        as_names(names=("author", "year"))  # -> ["author", "year"]
+        as_names(names=5)  # -> [5]
 
-    def with_values_joins(self, read_paths: Iterable[str]) -> "SelectShape":
-        """
-        Return the shape with the relations ``values()`` of a
-        ``distinct(on=...)`` queryset joins: only the ones the returned
-        fields and orders read, so relations joined only by filters do not
-        repeat the kept rows.
-
-        Example::
-
-            shape = SelectShape().with_distinct(model_cls=Book, on="author")
-            shape.with_values_joins(read_paths={"author"})
-            # -> SelectShape(distinct_on=(...), values_joins=("author",))
-
-        :param read_paths: relations the returned fields and orders read
-        :type read_paths: Iterable[str]
-        :return: for ``distinct(on=...)`` the shape joining in ``values()``
-            only the relations read, else this shape
-        :rtype: SelectShape
-        """
-        if not self.distinct_on:
-            return self
-        return replace(self, values_joins=tuple(sorted(read_paths)))
+    :param names: one name or several
+    :type names: Any
+    :return: list of them
+    :rtype: list[Any]
+    """
+    return list(names) if isinstance(names, (list, tuple, set)) else [names]
 
 
 def distinct_on_actions(model_cls: type["ormar.Model"], name: str) -> list[OrderAction]:

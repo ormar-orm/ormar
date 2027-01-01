@@ -3,11 +3,11 @@ from typing import Any, Optional
 import pytest
 import pytest_asyncio
 import sqlalchemy
-from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects import mysql, postgresql
 
 import ormar
-from ormar import Count
-from ormar.databases.dialects import DialectRules, PostgresRules
+from ormar import Count, F
+from ormar.databases.dialects import MysqlRules, PostgresRules
 from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.actions.order_action import OrderAction
 from tests.lifespan import init_tests
@@ -28,6 +28,29 @@ class Tag(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=20)
+    secret: Optional[str] = ormar.String(
+        max_length=200,
+        nullable=True,
+        encrypt_secret="secret",
+        encrypt_backend=ormar.EncryptBackends.FERNET,
+    )
+
+
+class AuthorTag(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="dst_author_tags")
+
+    id: int = ormar.Integer(primary_key=True)
+    weight: int = ormar.Integer(default=0)
+
+
+class Loan(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        tablename="dst_loans", order_by=["-days", "id"]
+    )
+
+    id: int = ormar.Integer(primary_key=True)
+    reader: str = ormar.String(max_length=10)
+    days: int = ormar.Integer()
 
 
 class Author(ormar.Model):
@@ -40,7 +63,9 @@ class Author(ormar.Model):
     country: Optional[Country] = ormar.ForeignKey(
         Country, nullable=True, related_name="authors"
     )
-    tags: Optional[list[Tag]] = ormar.ManyToMany(Tag, related_name="authors")
+    tags: Optional[list[Tag]] = ormar.ManyToMany(
+        Tag, through=AuthorTag, related_name="authors"
+    )
 
 
 class Book(ormar.Model):
@@ -361,6 +386,21 @@ async def test_distinct_on_keeps_the_same_rows_read_in_another_order(library) ->
 
 
 @pytest.mark.asyncio
+async def test_distinct_on_ties_of_rows_created_in_another_order(library) -> None:
+    for code in ("Z", "C", "M"):
+        await Shelf.objects.create(code=code, number=1, room="west", size=7)
+    west = Shelf.objects.filter(room="west").distinct(on="room").order_by("size")
+    assert await west.values_list("code", flatten=True) == ["C"]
+
+
+@pytest.mark.asyncio
+async def test_distinct_on_values_return_the_through_model_alone(library) -> None:
+    tagged = Author.objects.filter(tags__name="red").exclude_fields("tags")
+    kept = await tagged.distinct(on="id").values()
+    assert kept == await tagged.values()
+
+
+@pytest.mark.asyncio
 async def test_distinct_on_ties_go_to_the_lowest_primary_key(library) -> None:
     ann = await Author.objects.get(name="Ann")
     await Book.objects.create(title="a3", year=1990, author=ann)
@@ -452,6 +492,167 @@ async def test_distinct_on_select_for_update(library) -> None:
     assert [book.title for book in books] == ["a2", "b1", "c1"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build, expected",
+    [
+        pytest.param(
+            lambda: (
+                Author.objects.filter(tags__name="red")
+                .distinct(on="id")
+                .order_by("name")
+                .values_list(["name", "tags__name"], exclude_through=True)
+            ),
+            [("Ann", "red"), ("Bob", "red")],
+            id="returned_many_to_many_field",
+        ),
+        pytest.param(
+            lambda: (
+                Author.objects.filter(books__year__gte=2005)
+                .distinct(on="id")
+                .order_by("books__title")
+                .values_list("name", flatten=True)
+            ),
+            ["Ann", "Bob", "Bob"],
+            id="reverse_order",
+        ),
+        pytest.param(
+            lambda: (
+                Author.objects.filter(tags__name__in=["red", "blue"])
+                .distinct(on="id")
+                .order_by("name")
+                .fields("name")
+                .values_list(flatten=True)
+            ),
+            ["Ann", "Bob"],
+            id="fields_call",
+        ),
+        pytest.param(
+            lambda: (
+                Author.objects.filter(tags__name__in=["red", "blue"])
+                .distinct(on="id")
+                .order_by("name")
+                .limit(1)
+                .offset(1)
+                .values_list("name", flatten=True)
+            ),
+            ["Bob"],
+            id="limited",
+        ),
+        pytest.param(
+            lambda: (
+                Author.objects.filter(tags__name__in=["red", "blue"])
+                .annotate(code=F("country__code"))
+                .distinct(on="id")
+                .order_by("name")
+                .values_list(["name", "code"])
+            ),
+            [("Ann", "pl"), ("Bob", "de")],
+            id="annotation_of_related_field",
+        ),
+    ],
+)
+async def test_distinct_on_values_of_filtered_relations(
+    library, build: Any, expected: list
+) -> None:
+    assert await build() == expected
+
+
+@pytest.mark.asyncio
+async def test_distinct_on_values_return_a_whole_filtered_relation(library) -> None:
+    rows = await (
+        Author.objects.filter(tags__name="red")
+        .distinct(on="id")
+        .values(["name", "tags"], exclude_through=True)
+    )
+    assert [(row["name"], row["tags__name"]) for row in rows] == [
+        ("Ann", "red"),
+        ("Bob", "red"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_distinct_on_proxy_ordered_by_through_model(library) -> None:
+    ann: Any = await Author.objects.get(name="Ann")
+    bob: Any = await Author.objects.get(name="Bob")
+    for tag, weight in zip(await Tag.objects.order_by("name").all(), (1, 2)):
+        await ann.tags.filter(pk=tag.pk).update(authortag={"weight": weight})
+    await bob.tags.filter(name="red").update(authortag={"weight": 9})
+    tags = ann.tags.distinct(on="name").order_by("-authortag__weight")
+    assert await tags.values_list("name", flatten=True, exclude_through=True) == [
+        "red",
+        "blue",
+    ]
+    assert [tag.name for tag in await tags.all()] == ["red", "blue"]
+
+
+@pytest.mark.asyncio
+async def test_distinct_on_proxy_update_changes_the_kept_rows(library) -> None:
+    ann = await Author.objects.get(name="Ann")
+    kept = ann.books.distinct(on="author").order_by("-year")
+    assert await kept.update(each=True, title="new") == 1
+    assert await Book.objects.filter(title="new").values_list("year") == [(2010,)]
+
+
+@pytest.mark.asyncio
+async def test_distinct_json_values_repeated_in_turn(library) -> None:
+    extras: list[Any] = [{"k": "x"}, [1, 2], {"k": "X"}]
+    for number in range(6):
+        author = await Author.objects.create(
+            name=f"j{number}", extra=extras[number % 3]
+        )
+        await Book.objects.create(title=f"j{number}", year=number, author=author)
+    made = Author.objects.filter(name__startswith="j")
+    kept = made.distinct(on="extra").order_by("name")
+    assert await kept.values_list("extra", flatten=True) == extras
+    books = Book.objects.filter(title__startswith="j").distinct(on="author__extra")
+    assert await books.order_by("-year").values_list("year", flatten=True) == [5, 4, 3]
+    values = await made.distinct().values_list("extra", flatten=True)
+    assert sorted(values, key=str) == sorted(extras, key=str)
+
+
+@pytest.mark.asyncio
+async def test_distinct_on_model_default_order(library) -> None:
+    loans = [
+        await Loan.objects.create(reader=reader, days=days)
+        for reader, days in (("a", 1), ("a", 3), ("b", 2), ("a", 3))
+    ]
+    kept = await Loan.objects.distinct(on="reader").values_list("id", flatten=True)
+    assert kept == [loans[1].pk, loans[2].pk]
+
+
+@pytest.mark.asyncio
+async def test_distinct_on_same_read_order_with_other_kept_rows(library) -> None:
+    def german() -> Any:
+        return (
+            Book.objects.select_related("author")
+            .filter(author__country__code="de")
+            .distinct(on="author__country")
+        )
+
+    by_primary_key = await german().order_by(["id", "-author__name"]).limit(1).all()
+    assert [book.title for book in by_primary_key] == ["b1"]
+    assert (await german().order_by("-author__name").first()).title == "c1"
+
+
+@pytest.mark.asyncio
+async def test_distinct_values_with_and_without_through_model(library) -> None:
+    tagged = Author.objects.filter(tags__name="red").distinct()
+    with_through = await tagged.fields("tags__name").values()
+    assert len(with_through) == 2
+    assert await tagged.fields("tags__name").values(exclude_through=True) == [
+        {"tags__name": "red"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_distinct_of_fernet_encrypted_field_raises(library) -> None:
+    with pytest.raises(QueryDefinitionError, match="stores equal values differently"):
+        await Tag.objects.distinct().values("secret")
+    with pytest.raises(QueryDefinitionError, match="stores equal values differently"):
+        await Tag.objects.distinct(on="secret").all()
+
+
 @pytest.mark.parametrize(
     "on, message",
     [
@@ -460,6 +661,8 @@ async def test_distinct_on_select_for_update(library) -> None:
         pytest.param("", "takes field names", id="empty_name"),
         pytest.param([], "at least one field", id="no_fields"),
         pytest.param(["year", 3], "takes field names", id="not_a_string"),
+        pytest.param(5, "takes field names", id="a_number"),
+        pytest.param(F("year"), "takes field names", id="an_expression"),
         pytest.param("nope", "has no field 'nope'", id="unknown_field"),
         pytest.param("nope__name", "follows no relation", id="unknown_relation"),
         pytest.param("author__books__year", "reverse or many to many", id="reverse"),
@@ -600,6 +803,12 @@ async def test_distinct_on_values_return_each_kept_row_once(
     assert await build() == expected
 
 
-def test_other_databases_compare_json_as_it_is() -> None:
+def test_mysql_compares_json_by_its_text() -> None:
+    rules = MysqlRules(backend_name="mysql")
     column = sqlalchemy.column("extra", type_=sqlalchemy.JSON()).label("extra")
-    assert DialectRules(backend_name="mysql").comparable_column(column=column) is column
+    compared = rules.comparable_column(column=column)
+    assert compared.key == "extra"
+    assert isinstance(compared.type, sqlalchemy.JSON)
+    assert str(compared.compile(dialect=mysql.dialect())) == "CAST(extra AS BINARY)"
+    name = sqlalchemy.column("name", type_=sqlalchemy.String()).label("name")
+    assert rules.comparable_column(column=name) is name

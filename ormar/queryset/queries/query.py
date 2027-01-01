@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
 import sqlalchemy
@@ -15,7 +16,7 @@ from ormar.queryset.queries import FilterQuery, LimitQuery, OffsetQuery, OrderQu
 from ormar.queryset.queries.select_shape import (
     PLAIN_SHAPE,
     SelectShape,
-    ValuesRequest,
+    ValuesProjection,
 )
 from ormar.queryset.values_columns import values_column_map
 from ormar.relations.aliases import prefixed_columns
@@ -43,7 +44,10 @@ class Query:
     ``shape`` (see ``SelectShape``) keeps distinct rows: one row per
     combination of the ``distinct(on=...)`` fields, the first in the order of
     ``kept_order_bys``, or for ``values()`` of a ``distinct()`` queryset only
-    the returned columns, each combination once.
+    the columns of the ``projection``, each combination once.
+
+    ``row_condition`` keeps rows picked by another query (see
+    ``_narrowed_query``).
     """
 
     def __init__(  # noqa CFQ002
@@ -60,7 +64,9 @@ class Query:
         binder: Optional["SlotBinder"] = None,
         annotations: Optional["Annotations"] = None,
         shape: SelectShape = PLAIN_SHAPE,
+        projection: Optional[ValuesProjection] = None,
         kept_order_bys: Optional[list["OrderAction"]] = None,
+        row_condition: Optional[Any] = None,
     ) -> None:
         self.query_offset = offset
         self.limit_count = limit_count
@@ -84,8 +90,9 @@ class Query:
         self.binder = binder
         self.annotations = annotations or NO_ANNOTATIONS
         self.shape = shape
+        self.projection = projection
         self.kept_order_bys = kept_order_bys or []
-        self.row_condition: Optional[Any] = None
+        self.row_condition = row_condition
 
     def _init_sorted_orders(self) -> None:
         """
@@ -132,8 +139,25 @@ class Query:
             (self.limit_count or self.query_offset)
             and not self.limit_raw_sql
             and self._select_related
-            and not self.shape.projects_values
+            and not self._projects_values()
         )
+
+    def _projects_values(self) -> bool:
+        """
+        Tell whether the select returns only the columns of the projection
+        (see ``_project_values``), which ``distinct()`` compares.
+
+        Example::
+
+            # Book.objects.distinct().values("year")
+            self._projects_values()  # -> True
+            # Book.objects.distinct(on="year").values("year")
+            self._projects_values()  # -> False, whole rows are selected
+
+        :return: only the columns of the projection are selected
+        :rtype: bool
+        """
+        return self.projection is not None and self.shape.distinct
 
     def build_select_expression(self) -> sqlalchemy.sql.Select:
         """
@@ -151,10 +175,12 @@ class Query:
         self._join_related_models()
         if self.shape.distinct_on:
             self.row_condition = self._distinct_on_condition()
-            if self.shape.values_joins is not None:
-                self._join_values_relations(paths=self.shape.values_joins)
+        if self.projection is not None and self.projection.joins is not None:
+            return self._narrowed_query(
+                projection=self.projection, joins=self.projection.joins
+            ).build_select_expression()
         columns = [*self.columns, *self.annotations.columns()]
-        if self.shape.projects_values:
+        if self._projects_values():
             expr = self._project_values(columns=columns)
             self._reset_query_parameters()
             return expr
@@ -238,32 +264,48 @@ class Query:
             expr = expr.where(self.row_condition)
         return expr
 
-    def _join_values_relations(self, paths: tuple[str, ...]) -> None:
+    def _narrowed_query(
+        self, projection: ValuesProjection, joins: tuple[str, ...]
+    ) -> "Query":
         """
-        Join again only the relations ``values()`` of a ``distinct(on=...)``
-        queryset reads. The window of ``_distinct_on_condition`` applied the
-        filters already, so relations joined only by filters, e.g. reverse
-        ones repeating the kept rows, are left out with the filters.
+        Return the query of ``values()`` reading the rows ``row_condition``
+        keeps, joined only with the relations it reads. The condition applied
+        the filters already, so relations joined only by filters, e.g. reverse
+        ones repeating the rows, are left out with the filters.
 
         Example::
 
             # Book.objects.filter(author__tags__name="red")
             #     .distinct(on="author").values(["title", "author__name"])
-            self._join_values_relations(paths=("author",))
-            # the select joins authors only, not authors_tags and tags:
+            self._narrowed_query(projection=projection, joins=("author",))
+            # selects from books and authors only, not authors_tags and tags:
             # FROM books LEFT OUTER JOIN authors AS t1feedee6f3_authors
             #     ON t1feedee6f3_authors.id=books.author
+            # WHERE books.id IN (<kept rows>)
 
-        :param paths: relation paths the returned fields and orders read
-        :type paths: tuple[str, ...]
+        :param projection: what ``values()`` returns
+        :type projection: ValuesProjection
+        :param joins: relations it reads
+        :type joins: tuple[str, ...]
+        :return: query of the kept rows
+        :rtype: Query
         """
-        self._select_related = list(paths)
-        self.filter_clauses = []
-        self.exclude_clauses = []
-        self.used_aliases = []
-        self.sorted_orders = {}
-        self._init_sorted_orders()
-        self._join_related_models()
+        return Query(
+            model_cls=self.model_cls,
+            filter_clauses=[],
+            exclude_clauses=[],
+            select_related=list(joins),
+            limit_count=self.limit_count,
+            offset=self.query_offset,
+            excludable=self.excludable,
+            order_bys=self.order_columns,
+            limit_raw_sql=self.limit_raw_sql,
+            binder=self.binder,
+            annotations=self.annotations,
+            shape=replace(self.shape, distinct_on=()),
+            projection=replace(projection, joins=None),
+            row_condition=self.row_condition,
+        )
 
     def _distinct_on_condition(self) -> Any:
         """
@@ -368,25 +410,27 @@ class Query:
         :return: projected select
         :rtype: sqlalchemy.sql.selectable.Select
         """
-        request = cast(ValuesRequest, self.shape.values)
+        projection = cast(ValuesProjection, self.projection)
         returned = values_column_map(
             model_cls=self.model_cls,
             select_related=self._select_related,
             excludable=self.excludable,
-            exclude_through=request.exclude_through,
+            exclude_through=projection.exclude_through,
             column_names=(
-                [column.key for column in self.columns] if request.model_columns else []
+                [column.key for column in self.columns]
+                if projection.model_columns
+                else []
             ),
-            annotation_names=request.annotation_names,
+            annotation_names=projection.annotation_names,
         )
         labels = dict.fromkeys(label for label, _ in returned.names)
         if not labels:
             raise QueryDefinitionError("distinct() values() returns no field")
         rules = self.model_cls.ormar_config.database.rules
-        by_label = {
-            column.key: rules.comparable_column(column=column) for column in columns
-        }
-        inner = sqlalchemy.sql.select(*(by_label[label] for label in labels))
+        by_label = {column.key: column for column in columns}
+        inner = sqlalchemy.sql.select(
+            *(rules.comparable_column(column=by_label[label]) for label in labels)
+        )
         inner = self._apply_row_filters(
             inner.select_from(cast("FromClauseRole", self.select_from))
         )
@@ -400,8 +444,8 @@ class Query:
             if missing:
                 raise QueryDefinitionError(
                     f"distinct() values are ordered by the returned fields only, "
-                    f"order_by('{order.query_str}') orders by a field values() "
-                    f"does not return"
+                    f"not by '{order.query_str}' (without order_by() a negative "
+                    f"slice is ordered by the default order of the model)"
                 )
             expr = expr.order_by(order.projected_clause(source=source))
         expr = LimitQuery(limit_count=self.limit_count, binder=self.binder).apply(
@@ -542,7 +586,6 @@ class Query:
         self.select_from = []
         self.columns = []
         self.used_aliases = []
-        self.row_condition = None
 
 
 def matched_rows_clause(
