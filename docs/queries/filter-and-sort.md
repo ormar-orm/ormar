@@ -81,7 +81,6 @@ A trailing operator name is always the operator, filter a field named like one
 *  **in** - sql ` column IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__in=['Malibu', 'Barclay']`
        * `None` in the list matches no row, filter `NULL` with `isnull`; `exclude()` with a `None` in the list finds no rows, as `x NOT IN (1, NULL)` is never true
-       * numbers of several types, `[2, 1.5]`, are compared as the widest of them
        * or with a queryset, `album__in=Album.objects.filter(year=1990)`, see [subqueries](#subqueries)
 *  **not_in** - sql ` column NOT IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__not_in=['Malibu', 'Barclay']`, or with a queryset

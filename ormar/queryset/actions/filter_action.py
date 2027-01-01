@@ -852,7 +852,6 @@ class FilterAction(QueryAction):
             # ann = Author(id=1), bob = Author(id=2), Kind.ONE = 1
             Book.objects.filter(author=ann)  # binds 1
             Book.objects.filter(author__in=[ann, bob])  # binds [1, 2]
-            Book.objects.filter(score__in=[1, 2.5])  # binds [1.0, 2.5]
             Book.objects.filter(score__range=(1, 5))  # binds (1, 5)
             Book.objects.filter(kind=1)  # binds Kind.ONE
             Book.objects.filter(kind__in=[1, "TWO"])  # binds [Kind.ONE, Kind.TWO]
@@ -1266,18 +1265,25 @@ class ExpressionFilterAction(FilterAction):
     def cache_key(self) -> tuple[Any, ...]:
         """
         :return: the shape of the filtered expression (see ``expression_key``)
+            and, for a ``Case`` whose values are all None compared with a list,
+            the type of the first listed value that is not None, which it is
+            cast to (see ``null_case_type``)
         :rtype: tuple[Any, ...]
         """
-        return ("lhs", expression_key(node=self.lhs))
+        key = ("lhs", expression_key(node=self.lhs))
+        if is_null_case(node=self.lhs) and self.operator in LIST_OPERATORS:
+            return (*key, type(self.first_compared_value()))
+        return key
 
     def first_compared_value(self) -> Any:
         """
-        :return: the compared literal, for a list the first one, None for an
-            empty list
+        :return: the compared literal, for a list the first listed one that is
+            not None, None if there is none
         :rtype: Any
         """
         value = self.bound_value()
-        return next(iter(value), None) if self.operator in LIST_OPERATORS else value
+        listed = value if self.operator in LIST_OPERATORS else [value]
+        return next((item for item in listed if item is not None), None)
 
     def value_type(self, lhs_type: Any) -> Any:
         """

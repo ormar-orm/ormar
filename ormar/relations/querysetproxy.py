@@ -508,11 +508,11 @@ class QuerysetProxy(Generic[T]):
         else:
             queryset = ormar.QuerySet(model_cls=self.relation.to)  # type: ignore
             owner_column = self.related_field_name
-        kwargs = {owner_column: self._owner}
+        filters = ormar.queryset.utils.exact_filters(values={owner_column: self._owner})
         if keep_reversed and self.type_ == ormar.RelationType.REVERSE:
             if (
                 not self.related_field.nullable
-                and await queryset.filter(_exclude=False, **kwargs).exists()
+                and await queryset.filter(_exclude=False, **filters).exists()
             ):
                 raise required_key_error(
                     children=f"the {self.to.get_name()} rows",
@@ -520,11 +520,11 @@ class QuerysetProxy(Generic[T]):
                     field_name=owner_column,
                 )
             update_kwrgs = {f"{owner_column}": None}
-            result = await queryset.filter(_exclude=False, **kwargs).update(
+            result = await queryset.filter(_exclude=False, **filters).update(
                 each=False, **update_kwrgs
             )
         else:
-            result = await queryset.delete(**kwargs)  # type: ignore
+            result = await queryset.delete(**filters)  # type: ignore
         self._unlink_cleared(keep_reversed=keep_reversed)
         return result
 

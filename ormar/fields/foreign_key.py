@@ -17,7 +17,7 @@ from pydantic import BaseModel, ValidationError
 
 import ormar  # noqa I101
 from ormar.exceptions import ModelDefinitionError, RelationshipInstanceError
-from ormar.fields.base import BaseField, is_model_type
+from ormar.fields.base import BaseField, holds_model
 from ormar.fields.key_only import (
     KeyTypes,
     key_dict_type,
@@ -2024,32 +2024,26 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             return self.target_value_of(related=value)
         return self.target_field().filter_value(value=value)
 
-    def converted_values(self, values: list, value_types: set[type]) -> list:
+    def filter_values(self, values: list) -> list:
         """
-        Convert the values of a list, one without models like values of the
-        referenced field.
+        Convert the values of an ``in`` filter, each like ``filter_value``. A
+        list without models is converted by the referenced field at once.
 
         Example::
 
             # Book.author = ormar.ForeignKey(Author)
             author = Book.ormar_config.model_fields["author"]
-            author.converted_values(values=[1, 2], value_types={int})
-            # -> the same list
-            author.converted_values(values=[Author(id=1), 2], value_types={Author, int})
-            # -> [1, 2]
+            author.filter_values(values=[1, 2])  # -> the same list
+            author.filter_values(values=[Author(id=1), 2])  # -> [1, 2]
 
         :param values: compared values
         :type values: list
-        :param value_types: types of the values
-        :type value_types: set[type]
         :return: values to bind
         :rtype: list
         """
-        if any(map(is_model_type, value_types)):
-            return super().converted_values(values=values, value_types=value_types)
-        return self.target_field().converted_values(
-            values=values, value_types=value_types
-        )
+        if holds_model(values=values):
+            return super().filter_values(values=values)
+        return self.target_field().filter_values(values=values)
 
     def parent_key(self, parent: Any) -> Any:
         """

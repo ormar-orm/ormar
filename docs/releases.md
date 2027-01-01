@@ -26,7 +26,6 @@
 * `in` takes a generator, a set and a dictionary view; they could raise `TypeError: 'generator' object is not subscriptable`. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 * `update_or_create()`, `load()`, the relation methods and `pk=` work for models whose key field, or the field they are looked up by, is named like an operator, e.g. `gt` or `in`. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
 * A queryset given as a filter value, e.g. `filter(author__in=Author.objects.filter(...))`, hung forever: querysets were iterable through their slicing. `list(queryset)` and `x in queryset` now raise `TypeError`. ([#2135](https://github.com/ormar-orm/ormar/pull/2135))
-* The values of an `in` list were all bound with the type of the first one, and the statement kept for a list of one type was used for lists of every type. On PostgreSQL `filter(price__in=[2, 1.5])` missed 1.5, and `filter(score__in=[2, 1.5])` or `[1.5]` after `[2]` on an integer field found the rows with 1; SQLite raised an error for `[2, Decimal("1.5")]`. Mixed numbers are now bound with the widest of their types, and the order of the list does not matter. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
 
 ## 0.34.0
 
