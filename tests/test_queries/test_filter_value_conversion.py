@@ -444,3 +444,39 @@ async def test_a_filter_group_with_a_generator_can_be_used_again(library):
 def test_in_takes_a_list_of_values(kwargs, message):
     with pytest.raises(QueryDefinitionError, match=message):
         Book.objects.filter(**kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "condition",
+    [
+        lambda author: ormar.or_(author=author),
+        lambda author: Book.author == author,
+        lambda author: F("id").in_([author]) | ormar.and_(author=author),
+        lambda author: ormar.or_(author__in=[author]),
+    ],
+    ids=["or_", "field", "F", "list"],
+)
+async def test_filter_groups_take_a_weakly_held_model(library, condition):
+    author = weakref.proxy(library["ann"])
+    found = await titles(queryset=Book.objects.filter(condition(author)))
+    assert "a" in found
+    assert found == await titles(
+        queryset=Book.objects.filter(condition(library["ann"]))
+    )
+
+
+@pytest.mark.asyncio
+async def test_expressions_take_a_weakly_held_model(library):
+    author = weakref.proxy(library["ann"])
+    found = await Author.objects.filter(F("id") == author).all()
+    assert [author.name for author in found] == ["Ann"]
+
+
+@pytest.mark.asyncio
+async def test_a_group_with_a_dictionary_view_filters_a_prefetch(library):
+    queryset = Book.objects.filter(ormar.or_(title__in={"a": 1}.keys()))
+    author = await Author.objects.prefetch_related(
+        ormar.Prefetch("books", queryset=queryset)
+    ).get(name="Ann")
+    assert [book.title for book in author.books] == ["a"]

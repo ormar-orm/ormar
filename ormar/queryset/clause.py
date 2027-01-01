@@ -1,6 +1,7 @@
 import copy
+from collections.abc import Iterator, Set, ValuesView
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Generator, Iterator, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Generator, Optional, Union, cast
 
 import sqlalchemy
 from pydantic import BaseModel
@@ -18,6 +19,7 @@ from ormar.queryset.actions.filter_action import (
     split_filter_key,
 )
 from ormar.queryset.expressions import Expression
+from ormar.relations.utils import is_proxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import ForeignKeyField, Model
@@ -476,8 +478,8 @@ def multi_column_filter_actions(
 
 def reusable_value(value: Any) -> Any:
     """
-    Read a generator or another iterator into a list, as a filter group is
-    resolved by every query it is given to.
+    Read a generator, a set or a dictionary view into a list, as a filter group
+    is resolved by every query it is given to, and copied by a ``Prefetch``.
 
     Example::
 
@@ -486,10 +488,13 @@ def reusable_value(value: Any) -> Any:
 
     :param value: value of a filter
     :type value: Any
-    :return: list of the values of an iterator, other values as given
+    :return: list of the values, other values as given
     :rtype: Any
     """
-    return list(value) if isinstance(value, Iterator) else value
+    # a weak proxy to a model passes for an iterator
+    if is_proxy(value=value) or not isinstance(value, (Iterator, Set, ValuesView)):
+        return value
+    return list(value)
 
 
 def key_parts_of(key: "PrimaryKey", value: Any) -> tuple[Any, ...]:
