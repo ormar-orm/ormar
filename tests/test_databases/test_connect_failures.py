@@ -68,13 +68,20 @@ async def connect_with(failure: ConnectFailure, database: DatabaseConnection) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode, error",
-    [("raise", ConnectionError), ("stall", TimeoutError)],
+    "mode, error, message",
+    [
+        ("raise", ConnectionError, "rejected SSL upgrade"),
+        ("stall", TimeoutError, "^$"),
+    ],
     ids=["failing-connection", "cancelled-while-a-connection-stalls"],
 )
 @pytest.mark.parametrize("failing_call", [1, 2, POOL_SIZE])
 async def test_failed_connect_leaves_nothing_open(
-    monkeypatch: pytest.MonkeyPatch, mode: str, error: type, failing_call: int
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    error: type,
+    message: str,
+    failing_call: int,
 ) -> None:
     failure = ConnectFailure(mode=mode, failing_call=failing_call)
     failure.patch(monkeypatch=monkeypatch)
@@ -88,7 +95,7 @@ async def test_failed_connect_leaves_nothing_open(
     monkeypatch.setattr(
         connection_module, "create_async_engine", recording_create_async_engine
     )
-    with pytest.raises(error):
+    with pytest.raises(error, match=message):
         await connect_with(failure=failure, database=database)
     assert not database.is_connected
     assert database.native_backend is None
@@ -206,3 +213,55 @@ async def test_disconnect_stops_a_connect_that_stalls(
     monkeypatch.undo()
     async with database:
         assert database.is_connected
+
+
+@pytest.mark.asyncio
+async def test_second_disconnect_stops_a_connect_that_ignored_the_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stalled = asyncio.Event()
+
+    async def ignores_one_cancellation() -> None:
+        stalled.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.Event().wait()
+
+    database = DatabaseConnection(ASYNC_DATABASE_URL, pool_size=POOL_SIZE)
+    monkeypatch.setattr(database, "_open_min_connections", ignores_one_cancellation)
+    connecting = asyncio.create_task(database.connect())
+    await stalled.wait()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(database.disconnect(), timeout=0.2)
+    await asyncio.wait_for(database.disconnect(), timeout=5)
+    with pytest.raises(ConnectionError, match="disconnect\\(\\) stopped connect"):
+        await connecting
+    assert not database.is_connected
+
+
+@pytest.mark.asyncio
+async def test_stopped_connect_of_a_task_cancelled_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stalled = asyncio.Event()
+
+    async def stall() -> None:
+        stalled.set()
+        await asyncio.Event().wait()
+
+    database = DatabaseConnection(ASYNC_DATABASE_URL, pool_size=POOL_SIZE)
+    monkeypatch.setattr(database, "_open_min_connections", stall)
+
+    async def connect_after_a_handled_cancellation() -> None:
+        # as a TaskGroup that failed leaves its task up to Python 3.12
+        asyncio.current_task().cancel()  # type: ignore[union-attr]
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.sleep(0)
+        await database.connect()
+
+    connecting = asyncio.create_task(connect_after_a_handled_cancellation())
+    await stalled.wait()
+    await asyncio.wait_for(database.disconnect(), timeout=5)
+    with pytest.raises(ConnectionError, match="disconnect\\(\\) stopped connect"):
+        await connecting
