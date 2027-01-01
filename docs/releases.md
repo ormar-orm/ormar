@@ -9,15 +9,15 @@
     The check covers the names you set and the ones generated from the model name (`<model>s`). These relations raise now:
 
     * The name of a column. It raised `AttributeError` before.
-    * The name of a pydantic field, private attribute, computed field, method, property or other attribute of the related model, also one of ormar like `save` or `signals`. The reverse relation replaced it without a warning before. A model named `Signal` with a foreign key to `Author` generates `signals`, and adding to any relation of such an author failed.
+    * The name of a pydantic field of plain data (e.g. `Optional[str]`, `list[int]`), private attribute, computed field, method, property or other attribute of the related model, also one of ormar like `save` or `signals`. The reverse relation replaced it without a warning before. A model named `Signal` with a foreign key to `Author` generates `signals`, and adding to any relation of such an author failed.
     * A `ManyToMany` named like a relation declared on the related model, e.g. two `ManyToMany` naming each other. Queries failed before, e.g. with `KeyError`.
     * Two relations of one model with the same name on the related model. The second one got no reverse relation before.
 
-    Set another `related_name`, or rename the attribute. If you do not need the reverse relation, `skip_reverse=True` keeps an attribute that is not a field.
+    Set another `related_name`, or rename the attribute. If you do not need the reverse relation, `skip_reverse=True` keeps an attribute that is not a field. It does not free the name of a plain data field: loading the relation failed once that field had a value.
 
-    Still allowed are foreign keys naming each other, a pydantic field that annotates the reverse relation (`books: Optional[list["Book"]] = None`), attributes set to `None` and the deprecated methods of pydantic (e.g. `json`, `schema`). See [names that are taken](relations/foreign-key.md#names-that-are-taken).
+    Still allowed are foreign keys naming each other, a pydantic field with any other annotation (e.g. `books: Optional[list["Book"]] = None` for type checkers), empty class attributes (e.g. `None`) and the deprecated methods of pydantic (e.g. `json`, `schema`). A foreign key leading back is taken as the other side of the relation, so give the two distinct names if they mean different things. See [names that are taken](relations/foreign-key.md#names-that-are-taken).
 
-    A model refused when it is defined registers nothing, so you can correct it and define it again, e.g. in a notebook. This does not apply to a relation refused by `update_forward_refs()`.
+    A model refused when it is defined registers nothing, so you can correct it and define it again, e.g. in a notebook. A relation refused by `update_forward_refs()` stays unresolved, and the next call raises again.
 
 ## 0.34.0
 

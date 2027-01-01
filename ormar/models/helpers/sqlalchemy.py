@@ -253,8 +253,35 @@ def sqlalchemy_columns_from_model_fields(
     validate_related_names_in_relations(model_fields, new_model)
     for field in model_fields.values():
         field.owner = new_model
-    verify_related_names(model_fields=model_fields)
+    try:
+        verify_related_names(model_fields=model_fields)
+    except ormar.ModelDefinitionError:
+        remove_copied_link_tables(model_fields=model_fields)
+        raise
     return _process_fields(model_fields=model_fields, new_model=new_model)
+
+
+def remove_copied_link_tables(model_fields: dict[str, "BaseField"]) -> None:
+    """
+    Remove from the metadata the link tables copied for the many-to-many relations a
+    model inherits. They are registered before the model is built, so a refused model
+    would leave them behind.
+
+    Example::
+
+        # Post inherits tags = ManyToMany(Tag) from an abstract model
+        remove_copied_link_tables(model_fields=Post.ormar_config.model_fields)
+        "posts_tags_posts" in metadata.tables  # -> False
+
+    :param model_fields: fields of the refused model by name
+    :type model_fields: dict[str, BaseField]
+    :return: None
+    :rtype: None
+    """
+    for field in model_fields.values():
+        if field.is_multi and cast("ManyToManyField", field).copied_through:
+            config = field.through.ormar_config
+            config.metadata.remove(config.table)
 
 
 def _process_fields(

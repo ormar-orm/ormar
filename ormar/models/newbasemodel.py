@@ -30,6 +30,7 @@ from pydantic_core import CoreSchema, PydanticUndefined, to_jsonable_python
 
 import ormar  # noqa I100
 from ormar.exceptions import (
+    ModelDefinitionError,
     ModelError,
     ModelPersistenceError,
     QueryDefinitionError,
@@ -2185,10 +2186,16 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         for field in fields_to_check.values():
             if field.has_unresolved_forward_refs():
                 field = cast(ForeignKeyField, field)
-                field.evaluate_forward_ref(globalns=globalns, localns=localns)
-                field.set_self_reference_flag()
-                verify_related_name(model_field=field)
-                verify_deferred_related_names(model_field=field)
+                unresolved = dict(field.__dict__)
+                try:
+                    field.evaluate_forward_ref(globalns=globalns, localns=localns)
+                    field.set_self_reference_flag()
+                    verify_related_name(model_field=field)
+                    verify_deferred_related_names(model_field=field)
+                except ModelDefinitionError:
+                    # the next call has to refuse the relation again
+                    field.__dict__ = unresolved
+                    raise
                 if field.is_multi and not field.through:
                     field = cast(ormar.ManyToManyField, field)
                     field.create_default_through_model()

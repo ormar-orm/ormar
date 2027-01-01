@@ -516,6 +516,7 @@ def copy_and_replace_m2m_through_model(  # noqa: CFQ002
     new_config.columns = columns
     populate_config_sqlalchemy_table_if_required(config=new_config)
     copy_field.through = copy_through
+    copy_field.copied_through = True  # type: ignore
 
     parent_fields[field_name] = copy_field
 

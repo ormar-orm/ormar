@@ -1,14 +1,19 @@
-import re
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from types import NoneType, UnionType
 from typing import (
     TYPE_CHECKING,
     Any,
     ForwardRef,
     Iterator,
+    Literal,
     Optional,
+    Union,
     cast,
     get_args,
     get_origin,
 )
+from uuid import UUID
 
 import ormar  # noqa: I100
 from ormar.exceptions import ModelDefinitionError
@@ -18,44 +23,17 @@ if TYPE_CHECKING:  # pragma no cover
     from ormar import Model
     from ormar.fields import BaseField, ForeignKeyField
 
+PLAIN_TYPES = (
+    *(str, int, float, bool, bytes, Decimal, UUID),
+    *(date, datetime, time, timedelta),
+)
+"""Types of plain data, a pydantic field of them never stands for a relation."""
+
 PYDANTIC_V1_METHODS = frozenset(
-    {
-        "construct",
-        "copy",
-        "dict",
-        "from_orm",
-        "json",
-        "parse_file",
-        "parse_obj",
-        "parse_raw",
-        "schema",
-        "schema_json",
-        "validate",
-    }
+    "construct copy dict from_orm json parse_file parse_obj parse_raw schema "
+    "schema_json validate".split()
 )
 """Deprecated methods of pydantic that ormar does not use, a relation may hide them."""
-
-ANY_MODELS_ANNOTATIONS = frozenset(
-    {
-        "Any",
-        "List",
-        "None",
-        "NoneType",
-        "Optional",
-        "QuerysetProxy",
-        "RelationProxy",
-        "Sequence",
-        "Union",
-        "UnionType",
-        "list",
-    }
-)
-"""Names that alone annotate a list of any models, e.g. Optional[list]."""
-
-OTHER_ANNOTATIONS = frozenset(
-    {"Callable", "Dict", "Literal", "Mapping", "MutableMapping", "Type", "dict", "type"}
-)
-"""Names of annotations that never describe the reverse side of a relation."""
 
 
 def validate_related_names_in_relations(  # noqa CCR001
@@ -140,19 +118,18 @@ def verify_related_names(model_fields: dict[str, "BaseField"]) -> None:
     :return: None
     :rtype: None
     """
-    claimed = set()
+    claimed: dict[tuple[int, str], "ForeignKeyField"] = {}
     for field in resolved_relations(model_fields=model_fields):
         verify_related_name(model_field=field)
-        related_name = field.get_related_name()
         # a proxy model shares the fields of its parent
-        claim = (id(field.to.ormar_config.model_fields), related_name)
-        if claim in claimed:
-            owner = field.owner.get_name(lower=False)
+        claim = (id(field.to.ormar_config.model_fields), field.get_related_name())
+        first = claimed.setdefault(claim, field)
+        if first is not field and not (
+            first.skip_reverse and may_share_reverse(model_field=field)
+        ):
             raise related_name_taken(
-                model_field=field,
-                taken_by=f"reverse relation '{related_name}' to model {owner}",
+                model_field=field, taken_by=f"reverse relation of '{first.name}'"
             )
-        claimed.add(claim)
 
 
 def verify_related_name(model_field: "ForeignKeyField") -> None:
@@ -194,8 +171,11 @@ def verify_deferred_related_names(model_field: "ForeignKeyField") -> None:
     :return: None
     :rtype: None
     """
-    while model_field.deferred_related_name_checks:
-        verify_related_name(model_field=model_field.deferred_related_name_checks.pop())
+    deferred = model_field.deferred_related_name_checks
+    while deferred:
+        # a refused one stays, so the next update of the references checks it again
+        verify_related_name(model_field=deferred[-1])
+        deferred.pop()
 
 
 def related_name_taken(
@@ -251,15 +231,13 @@ def related_name_holder(model_field: "ForeignKeyField") -> Optional[str]:
     existing = target.ormar_config.model_fields.get(name)
     if existing is not None:
         return field_taking_name(existing=existing, model_field=model_field)
-    pydantic_field = target.model_fields.get(name)
-    if pydantic_field is not None:
-        annotates = annotates_reverse_side(
-            annotation=pydantic_field.annotation, model=model_field.owner
-        )
-        return None if annotates else f"field '{name}'"
+    if name in target.model_fields:
+        plain = is_plain_data(annotation=target.model_fields[name].annotation)
+        return f"field '{name}'" if plain else None
     if model_field.skip_reverse and name != "pk":
         return None
-    return attribute_taking_name(model=target, name=name)
+    taken = is_attribute_taken(model=target, name=name)
+    return f"attribute '{name}'" if taken else None
 
 
 def field_taking_name(
@@ -328,128 +306,76 @@ def may_be_other_side(
     """
     if existing.has_unresolved_forward_refs():
         return not model_field.is_multi
-    if not leads_to_owner(existing=existing, model_field=model_field):
+    # a copy of a model that pydantic makes shares the config of the model
+    if existing.to.ormar_config != model_field.owner.ormar_config:
         return False
     if existing.virtual or model_field.virtual:
-        return existing.get_related_name() == model_field.name
+        return existing.get_related_name() == model_field.name or (
+            existing.skip_field and may_share_reverse(model_field=model_field)
+        )
     return not model_field.is_multi
 
 
-def leads_to_owner(existing: "ForeignKeyField", model_field: "ForeignKeyField") -> bool:
+def may_share_reverse(model_field: "ForeignKeyField") -> bool:
     """
-    Check if a relation leads to the model that owns another one. A copy of a model
-    that pydantic makes shares the config of the model.
+    Check if a relation may have the related_name of an earlier relation of its model
+    that skips the reverse side, as neither sets it on the related model then. A
+    many-to-many relation needs its own reverse side on the link table.
 
     Example::
 
-        # Track.album = ForeignKey(Album, related_name="tracks")
-        leads_to_owner(existing=album_tracks, model_field=track_album)  # -> True
+        # Book.editor = ForeignKey(Author, related_name="books", skip_reverse=True)
+        may_share_reverse(model_field=editor)  # -> True
 
-    :param existing: relation of the related model
-    :type existing: ForeignKeyField
     :param model_field: relation field
     :type model_field: ForeignKeyField
     :return: result of the check
     :rtype: bool
     """
-    return (
-        existing.to == model_field.owner
-        or existing.to.ormar_config == model_field.owner.ormar_config
-    )
+    return model_field.skip_reverse and not model_field.is_multi
 
 
-def annotates_reverse_side(annotation: Any, model: type["Model"]) -> bool:
+def is_plain_data(annotation: Any) -> bool:
     """
-    Check if a pydantic field of the related model only annotates the reverse side
-    of a relation for editors and type checkers, so the relation may replace it. It
-    names the model owning the relation, or is a list of anything.
+    Check if an annotation of a pydantic field consists of plain data only. Any other
+    one may describe the reverse side of a relation for editors and type checkers,
+    also by a name that is not known here, so the relation may replace the field.
 
     Example::
 
-        annotates_reverse_side(annotation=list["Track"], model=Track)  # -> True
-        annotates_reverse_side(annotation=Optional[Any], model=Track)  # -> True
-        annotates_reverse_side(annotation=list[str], model=Track)  # -> False
-        annotates_reverse_side(annotation=dict[str, Track], model=Track)  # -> False
+        is_plain_data(annotation=Optional[list[str]])  # -> True
+        is_plain_data(annotation=Literal["new", "old"])  # -> True
+        is_plain_data(annotation=list["Track"])  # -> False
+        is_plain_data(annotation=list)  # -> False
 
     :param annotation: annotation of the pydantic field
     :type annotation: Any
-    :param model: model owning the relation
-    :type model: type[Model]
     :return: result of the check
     :rtype: bool
     """
-    names = annotation_names(annotation=annotation)
-    if names & OTHER_ANNOTATIONS:
-        return False
-    return model.__name__ in names or names <= ANY_MODELS_ANNOTATIONS
+    origin = get_origin(annotation)
+    arguments = [part for part in get_args(annotation) if part not in (None, NoneType)]
+    if origin is Literal:
+        return all(type(value) in PLAIN_TYPES for value in arguments)
+    if origin in (Union, UnionType, list):
+        return bool(arguments) and all(
+            is_plain_data(annotation=part) for part in arguments
+        )
+    return annotation in PLAIN_TYPES
 
 
-def annotation_names(annotation: Any) -> set[str]:
+def is_attribute_taken(model: type["Model"], name: str) -> bool:
     """
-    Collect the names of all types an annotation consists of, without the modules. A
-    string is only split into names, as the types in it may not be defined yet.
+    Check if a model that has no field of a name holds an attribute there that a
+    relation may not replace. It may replace an empty placeholder, a relation
+    inherited from a parent model and a deprecated pydantic method that the model
+    does not define on its own.
 
     Example::
 
-        annotation_names(annotation=Optional[list["Track"]])
-        # -> {"Optional" or "Union", "NoneType", "list", "Track"}
-        annotation_names(annotation="typing.List[models.Track]")
-        # -> {"List", "Track"}
-
-    :param annotation: annotation, a ForwardRef or a string
-    :type annotation: Any
-    :return: names of the types
-    :rtype: set[str]
-    """
-    if isinstance(annotation, ForwardRef):
-        annotation = annotation.__forward_arg__
-    if isinstance(annotation, str):
-        return set(re.findall(r"(?:\w+\.)*(\w+)", annotation))
-    origin = get_origin(annotation) or annotation
-    names = {getattr(origin, "__name__", str(origin))}
-    return names.union(
-        *(annotation_names(annotation=argument) for argument in get_args(annotation))
-    )
-
-
-def attribute_taking_name(model: type["Model"], name: str) -> Optional[str]:
-    """
-    Describe what takes a name on a model that has no field of that name.
-
-    Example::
-
-        attribute_taking_name(model=Album, name="save")  # -> "attribute 'save'"
-        attribute_taking_name(model=Album, name="json")  # -> None, deprecated
-        attribute_taking_name(model=Album, name="tracks")  # -> None, free
-
-    :param model: related model
-    :type model: type[Model]
-    :param name: related_name of a relation
-    :type name: str
-    :return: description of the holder, None when the name is free
-    :rtype: Optional[str]
-    """
-    if name in model.__private_attributes__:
-        return f"private attribute '{name}'"
-    if name in model.__pydantic_decorators__.computed_fields:
-        return f"computed field '{name}'"
-    # ``objects`` is a property of the metaclass, so no class holds it
-    if name == "objects" or not is_free_attribute(model=model, name=name):
-        return f"attribute '{name}'"
-    return None
-
-
-def is_free_attribute(model: type["Model"], name: str) -> bool:
-    """
-    Check if a relation may replace what the classes of a model hold under a name:
-    nothing, a ``None`` placeholder, a relation inherited from a parent model or a
-    deprecated pydantic method that the model does not define on its own.
-
-    Example::
-
-        is_free_attribute(model=Album, name="tracks")  # -> True
-        is_free_attribute(model=Album, name="schema")  # -> True
-        is_free_attribute(model=Album, name="save")  # -> False
+        is_attribute_taken(model=Album, name="save")  # -> True
+        is_attribute_taken(model=Album, name="schema")  # -> False, deprecated
+        is_attribute_taken(model=Album, name="tracks")  # -> False, free
 
     :param model: related model
     :type model: type[Model]
@@ -458,11 +384,33 @@ def is_free_attribute(model: type["Model"], name: str) -> bool:
     :return: result of the check
     :rtype: bool
     """
-    holder = next((base for base in model.__mro__ if name in vars(base)), None)
-    if holder is None:
+    if name in model.__private_attributes__ or name == "objects":
+        # ``objects`` is a property of the metaclass, so no class holds it
         return True
-    value = vars(holder)[name]
-    if any(name in vars(base) for base in ormar.Model.__mro__):
-        # None is a cache of ormar there, not a placeholder
-        return name in PYDANTIC_V1_METHODS and holder in ormar.Model.__mro__
-    return value is None or isinstance(value, RelationDescriptor)
+    holder = next((base for base in model.__mro__ if name in vars(base)), None)
+    if holder is None or is_empty_placeholder(value=vars(holder)[name]):
+        # ormar keeps caches that start as None on every model
+        return hasattr(ormar.Model, name) and name.startswith("_")
+    return holder not in ormar.Model.__mro__ or name not in PYDANTIC_V1_METHODS
+
+
+def is_empty_placeholder(value: Any) -> bool:
+    """
+    Check if a class attribute only keeps a place for the reverse side of a relation.
+
+    Example::
+
+        is_empty_placeholder(value=None)  # -> True
+        is_empty_placeholder(value=[])  # -> True
+        is_empty_placeholder(value=["draft"])  # -> False
+
+    :param value: value of the attribute
+    :type value: Any
+    :return: whether it is empty or a relation inherited from a parent model
+    :rtype: bool
+    """
+    if isinstance(value, (list, tuple, dict, set, frozenset)):
+        return not value
+    return isinstance(value, RelationDescriptor) or any(
+        value is placeholder for placeholder in (None, ..., ormar.Undefined)
+    )

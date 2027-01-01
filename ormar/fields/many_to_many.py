@@ -178,6 +178,9 @@ class ManyToManyField(  # type: ignore
     Actual class returned from ManyToMany function call and stored in model_fields.
     """
 
+    # set when an inherited relation gets its own copy of the through model
+    copied_through: bool = False
+
     def __init__(self, **kwargs: Any) -> None:
         if TYPE_CHECKING:  # pragma: no cover
             self.__type__: type

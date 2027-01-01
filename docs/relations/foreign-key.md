@@ -367,17 +367,18 @@ class Book(ormar.Model):
 # with the field 'name' on model Author, set another related_name.
 ```
 
-A name is taken by a column, a pydantic field, another relation, a method, a property or any other attribute of the
-related model, also one that comes from ormar, like `save` or `signals`.
+A name is taken by a column, a pydantic field of plain data, another relation, a method, a property or any other
+attribute of the related model, also one that comes from ormar, like `save` or `signals`.
 
 These do not take a name:
 
-* an attribute set to `None`
+* an empty class attribute, like `None` or `[]`
 * a deprecated method of pydantic, like `json`, `dict`, `copy` or `schema`, unless the model defines its own
+* a pydantic field, unless its annotation is plain data, like `str`, `Optional[int]` or `list[str]`
 * with `skip_reverse=True`, any attribute that is not a field, as the reverse relation is not set on the model
 
-You can annotate the reverse relation on the related model, so that editors and type checkers know it.
-The annotation has to name the model with the relation, or be `Any` or a plain `list`.
+So you can annotate the reverse relation on the related model for editors and type checkers.
+The reverse relation replaces such a field.
 
 ```python
 class Author(ormar.Model):
@@ -390,9 +391,9 @@ class Book(ormar.Model):
     author = ormar.ForeignKey(Author, related_name="books")
 ```
 
-Two foreign keys can name each other.
-Each one is stored in its own column, and setting one sets the other on the related instance.
-So use it only for two sides of the same link; otherwise give each foreign key its own `related_name`.
+A foreign key declared on the related model that leads back is taken as the other side of the relation.
+Each foreign key is stored in its own column, but setting one also sets the other on the related instance.
+If the two foreign keys mean different things, give each one a distinct `related_name`.
 
 ```python
 class User(ormar.Model):
