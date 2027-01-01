@@ -3,6 +3,7 @@ from typing import Optional
 import pytest
 
 import ormar
+from ormar import F
 from ormar.exceptions import QueryDefinitionError
 from tests.settings import create_config
 
@@ -44,6 +45,15 @@ class Book(ormar.Model):
         (lambda: Book.objects.filter(title__year=1), "'title' of Book is no relation"),
         (lambda: Book.objects.order_by("title__x"), "'title' of Book is no relation"),
         (lambda: Book.objects.fields("title__x"), "'title' of Book is no relation"),
+        (
+            lambda: Book.objects.exclude_fields("title__x"),
+            "'title' of Book is no relation",
+        ),
+        (
+            lambda: Book.objects.filter(title__containz="x"),
+            "filter 'title__containz': 'title' of Book is no relation",
+        ),
+        (lambda: Book.objects.filter(F(1) == 1), "has to name a non-relation field"),  # type: ignore[arg-type]
         (lambda: Book.objects.filter(tags=1), "the relation 'tags' has no column"),
         (lambda: Author.objects.filter(books=1), "e.g. books__pk"),
     ],
@@ -55,6 +65,9 @@ class Book(ormar.Model):
         "after a field",
         "order_by",
         "fields",
+        "exclude_fields",
+        "unknown operator",
+        "F of a number",
         "many to many",
         "reverse relation",
     ],
@@ -62,6 +75,21 @@ class Book(ormar.Model):
 def test_a_wrong_path_names_the_field(build, message):
     with pytest.raises(QueryDefinitionError, match=message):
         build()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda: Book.objects.values("title__x"),
+        lambda: Book.objects.values_list("title__x"),
+        lambda: Book.objects.max("title__x"),
+    ],
+    ids=["values", "values_list", "max"],
+)
+async def test_a_wrong_path_of_returned_values_names_the_field(query):
+    with pytest.raises(QueryDefinitionError, match="'title' of Book is no relation"):
+        await query()
 
 
 @pytest.mark.parametrize(
