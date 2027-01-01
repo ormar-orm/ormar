@@ -417,7 +417,14 @@ class QuerySet(Generic[T]):
         self, groups: Any
     ) -> tuple[list[FilterGroup], list[str]]:
         """
-        Resolves filter groups to populate FilterAction params in group tree.
+        Resolves copies of filter groups for the model of the queryset, so a
+        group can be given to several queries.
+
+        Example::
+
+            named = ormar.or_(name="a", name__startswith="b")
+            tracks = Track.objects.filter(named)
+            albums = Album.objects.filter(named)  # tracks still filters tracks
 
         :param groups: tuple of FilterGroups
         :type groups: Any
@@ -436,6 +443,9 @@ class QuerySet(Generic[T]):
                         "other values need to be passed by"
                         "keyword arguments"
                     )
+                # the query keeps its own copy: the group can be given to other
+                # queries, also of another model
+                group = group.copy_tree()
                 _, select_related = group.resolve(
                     model_cls=self.model,
                     select_related=select_related,
