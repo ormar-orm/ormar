@@ -1,19 +1,39 @@
+import os
 from typing import Any, Optional
 
 import pytest
 import pytest_asyncio
 import sqlalchemy
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy.dialects import mysql, postgresql
 
 import ormar
 from ormar import Count, F
 from ormar.databases.dialects import MysqlRules, PostgresRules
 from ormar.exceptions import QueryDefinitionError
+from ormar.fields.sqlalchemy_encrypted import EncryptBackend
 from ormar.queryset.actions.order_action import OrderAction
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
 base_ormar_config = create_config()
+
+
+class AesGcmBackend(EncryptBackend):
+    """AES with a new nonce for each value, as in the docs."""
+
+    deterministic = False
+
+    def _initialize_backend(self, secret_key: bytes) -> None:
+        self.cipher = AESGCM(secret_key)
+
+    def encrypt(self, value: Any) -> str:
+        nonce = os.urandom(12)
+        return (nonce + self.cipher.encrypt(nonce, value.encode(), None)).hex()
+
+    def decrypt(self, value: Any) -> str:
+        raw = bytes.fromhex(value)
+        return self.cipher.decrypt(raw[:12], raw[12:], None).decode()
 
 
 class Country(ormar.Model):
@@ -33,6 +53,13 @@ class Tag(ormar.Model):
         nullable=True,
         encrypt_secret="secret",
         encrypt_backend=ormar.EncryptBackends.FERNET,
+    )
+    sealed: Optional[str] = ormar.String(
+        max_length=200,
+        nullable=True,
+        encrypt_secret="secret",
+        encrypt_backend=ormar.EncryptBackends.CUSTOM,
+        encrypt_custom_backend=AesGcmBackend,
     )
 
 
@@ -646,11 +673,23 @@ async def test_distinct_values_with_and_without_through_model(library) -> None:
 
 
 @pytest.mark.asyncio
-async def test_distinct_of_fernet_encrypted_field_raises(library) -> None:
+@pytest.mark.parametrize("field", ["secret", "sealed"])
+async def test_distinct_of_differently_encrypted_values_raises(library, field) -> None:
     with pytest.raises(QueryDefinitionError, match="stores equal values differently"):
-        await Tag.objects.distinct().values("secret")
+        await Tag.objects.distinct().values(field)
     with pytest.raises(QueryDefinitionError, match="stores equal values differently"):
-        await Tag.objects.distinct(on="secret").all()
+        await Tag.objects.distinct(on=field).all()
+    with pytest.raises(QueryDefinitionError, match="stores equal values differently"):
+        await Author.objects.distinct().values(["id", f"tags__{field}"])
+
+
+@pytest.mark.asyncio
+async def test_distinct_of_encrypted_values_with_the_primary_key(library) -> None:
+    await Tag.objects.filter(name="red").update(secret="s", sealed="s")
+    red = Tag.objects.filter(authors__name__in=["Ann", "Bob"], name="red")
+    rows = await red.fields(["id", "secret", "sealed"]).distinct().values()
+    assert [(row["secret"], row["sealed"]) for row in rows] == [("s", "s")]
+    assert await Tag.objects.distinct(on=["id", "secret"]).count() == 2
 
 
 @pytest.mark.parametrize(

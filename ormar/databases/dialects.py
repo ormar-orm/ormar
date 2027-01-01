@@ -607,29 +607,59 @@ class DialectRules:
         """
         Return a selected column the database can compare for equality, for
         ``DISTINCT`` and ``GROUP BY``. Most databases compare every column
-        type, so the base rules return the column unchanged. Values of a
-        ``FERNET`` encrypted field differ in every row, also equal ones.
+        type, so the base rules return the column unchanged.
 
         Example::
 
             column = Author.ormar_config.table.c.extra.label("extra")
             rules.comparable_column(column=column) is column  # -> True
 
-        :raises QueryDefinitionError: if the column is encrypted with a
-            backend storing equal values differently
         :param column: labelled column of a select
         :type column: Any
         :return: the column itself
         :rtype: Any
         """
-        backend = getattr(column.type, "backend", None)
-        if backend is not None and not backend.deterministic:
-            raise QueryDefinitionError(
-                f"Values of '{column.key}' are encrypted with "
-                f"{type(backend).__name__}, which stores equal values differently, "
-                f"so the database cannot compare them"
-            )
         return column
+
+    def comparable_columns(self, *, columns: Sequence[Any]) -> List[Any]:
+        """
+        Return selected columns the database can compare together for equality
+        (see ``comparable_column``), for ``DISTINCT`` and the window of
+        ``distinct(on=...)``.
+
+        A field encrypted with a backend storing equal values differently, like
+        ``FERNET``, is compared only together with the primary key of its
+        model: then rows differ by the key anyway.
+
+        Example::
+
+            secret, key = Tag.ormar_config.table.c.secret, Tag.ormar_config.table.c.id
+            rules.comparable_columns(columns=[secret, key])  # -> [secret, key]
+            rules.comparable_columns(columns=[secret])  # raises QueryDefinitionError
+
+        :raises QueryDefinitionError: if equal encrypted values would be taken
+            for different ones
+        :param columns: columns of a select, labelled or not
+        :type columns: Sequence[Any]
+        :return: the columns in a comparable form
+        :rtype: List[Any]
+        """
+        elements = {
+            column.element if isinstance(column, sqlalchemy.Label) else column
+            for column in columns
+        }
+        for element in elements:
+            backend = getattr(element.type, "backend", None)
+            if backend is None or backend.deterministic:
+                continue
+            table = getattr(element, "table", None)
+            if table is None or not elements.issuperset(table.primary_key):
+                raise QueryDefinitionError(
+                    f"'{element.name}' is encrypted with {type(backend).__name__}, "
+                    f"which stores equal values differently, so they cannot be "
+                    f"compared without the primary key of the row"
+                )
+        return [self.comparable_column(column=column) for column in columns]
 
     def nulls_order(
         self, *, full_column: str, ordered: str, nulls_ordering: str

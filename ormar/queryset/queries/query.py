@@ -335,11 +335,13 @@ class Query:
         ]
         rules = self.model_cls.ormar_config.database.rules
         row_number = sqlalchemy.func.row_number().over(
-            partition_by=[
-                rules.comparable_column(column=action.aliased_table.c[alias])
-                for action in self.shape.distinct_on
-                for alias in action.field_aliases
-            ],
+            partition_by=rules.comparable_columns(
+                columns=[
+                    action.aliased_table.c[alias]
+                    for action in self.shape.distinct_on
+                    for alias in action.field_aliases
+                ]
+            ),
             order_by=[*self._kept_row_order(), *pk_columns],
         )
         numbered = self._apply_filters(
@@ -429,7 +431,7 @@ class Query:
         rules = self.model_cls.ormar_config.database.rules
         by_label = {column.key: column for column in columns}
         inner = sqlalchemy.sql.select(
-            *(rules.comparable_column(column=by_label[label]) for label in labels)
+            *rules.comparable_columns(columns=[by_label[label] for label in labels])
         )
         inner = self._apply_row_filters(
             inner.select_from(cast("FromClauseRole", self.select_from))
