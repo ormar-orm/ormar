@@ -8,22 +8,51 @@ primary key field name, so the same code serves single-column keys and
 """
 
 import abc
+import functools
 import operator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, cast
 
+import pydantic
 import sqlalchemy
 from pydantic import BaseModel
 
 from ormar.exceptions import QueryDefinitionError
-from ormar.fields.link import column_value, key_value
+from ormar.fields.link import (
+    NOT_SCALAR,
+    ColumnReader,
+    column_python_type,
+    column_value,
+    field_reader,
+    key_value,
+)
 from ormar.queryset.templates.slots import PK_SLOT
+from ormar.relations.utils import is_dead_proxy
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.fields import ForeignKeyField
     from ormar.models import Model, NewBaseModel
+    from ormar.relations import Relation
 
-NOT_SCALAR = (tuple, list, dict, BaseModel)
+
+@functools.lru_cache(maxsize=None)
+def type_adapter(python_type: Any) -> pydantic.TypeAdapter:
+    """
+    Give the pydantic ``TypeAdapter`` of a python type, built once per type
+    and cached, as building one is slow.
+
+    Example::
+
+        adapter = type_adapter(python_type=int)  # TypeAdapter(int)
+        adapter.validate_python("1")  # 1
+        type_adapter(python_type=int) is adapter  # True
+
+    :param python_type: python type of values
+    :type python_type: Any
+    :return: pydantic adapter validating values of the type, built once
+    :rtype: pydantic.TypeAdapter
+    """
+    return pydantic.TypeAdapter(python_type)
 
 
 @dataclass(frozen=True)
@@ -31,6 +60,20 @@ class KeyLayout:
     """
     The columns of a primary key, resolved once (and again after the owner's
     column caches are reset, e.g. when forward references resolve).
+    Used to split key values into column values and bind them.
+
+    Example::
+
+        # Membership: tenant_id, member -> Member stored in
+        # (tenant_id, member_login), team -> Team
+        layout = Membership.ormar_config.pk.layout()
+        layout.column_aliases  # ("tenant_id", "member_login", "team")
+        layout.column_fields  # ("tenant_id", "member", "team")
+        layout.simple  # False
+        layout.bind_slots  # ("ormar_pk_0", "ormar_pk_1", "ormar_pk_2")
+        layout.multi_column_positions  # (1,)
+        layout.shared_column_readers
+        # (("tenant_id", (<read tenant_id>, <read member.tenant_id>)),)
 
     :ivar key: primary key the layout belongs to
     :ivar column_aliases: database column names in key order
@@ -39,6 +82,10 @@ class KeyLayout:
         own (no foreign key of several columns, no shared column), so the
         key value has one part per key field
     :ivar bind_slots: names of the bind parameters of the key columns
+    :ivar multi_column_positions: positions of the key fields stored in
+        several columns (foreign keys to several columns)
+    :ivar shared_column_readers: per column several key fields share, the
+        column and the readers of the column out of each of those fields
     """
 
     key: "PrimaryKey"
@@ -46,6 +93,22 @@ class KeyLayout:
     column_fields: tuple[str, ...]
     simple: bool
     bind_slots: tuple[str, ...]
+    multi_column_positions: tuple[int, ...]
+    shared_column_readers: tuple[tuple[str, tuple[ColumnReader, ...]], ...]
+
+    @functools.cached_property
+    def value_readers(self) -> tuple[ColumnReader, ...]:
+        """
+        :return: reader of each part of the key value out of the values of a
+            model by field name, built on the first read of a key value
+        :rtype: tuple[ColumnReader, ...]
+        """
+        key = self.key
+        if self.simple:
+            return tuple(key.part_reader(field=field) for field in key.fields)
+        return tuple(
+            key.owner.column_reader(column=column) for column in self.column_aliases
+        )
 
 
 def not_scalar(parts: tuple[Any, ...]) -> bool:
@@ -109,9 +172,7 @@ class PrimaryKey(abc.ABC):
         relation_field = self.relation_parts.get(field)
         if relation_field is None or not isinstance(value, BaseModel):
             return value
-        return column_value(
-            model=self.owner, data={field: value}, column=relation_field.get_alias()
-        )
+        return relation_field.parent_key(parent=value)
 
     def part_type(self, field: str) -> Any:
         """
@@ -162,10 +223,13 @@ class PrimaryKey(abc.ABC):
         """
         model_fields = self.owner.ormar_config.model_fields
         field_columns = [model_fields[field].column_aliases() for field in self.fields]
-        column_fields: dict[str, str] = {}
+        fields_of_columns: dict[str, list[str]] = {}
         for field, columns in zip(self.fields, field_columns):
             for column in columns:
-                column_fields.setdefault(column, field)
+                fields_of_columns.setdefault(column, []).append(field)
+        column_fields = {
+            column: fields[0] for column, fields in fields_of_columns.items()
+        }
         column_aliases = tuple(column_fields)
         return KeyLayout(
             key=self,
@@ -174,7 +238,62 @@ class PrimaryKey(abc.ABC):
             simple=len(column_aliases) == len(self.fields)
             and all(len(columns) == 1 for columns in field_columns),
             bind_slots=self.slot_names(count=len(column_aliases)),
+            multi_column_positions=tuple(
+                position
+                for position, columns in enumerate(field_columns)
+                if len(columns) > 1
+            ),
+            shared_column_readers=tuple(
+                (
+                    column,
+                    tuple(
+                        field_reader(
+                            name=field, field=model_fields[field], column=column
+                        )
+                        for field in fields
+                    ),
+                )
+                for column, fields in fields_of_columns.items()
+                if len(fields) > 1
+            ),
         )
+
+    def part_reader(self, field: str) -> ColumnReader:
+        """
+        Builds the reader of a key field stored in one column: ``part_value``
+        for every read of ``pk``, with the reader of the related model's key
+        (see ``ForeignKeyField.parent_key``) resolved once.
+
+        Example::
+
+            # Ledger key: (user -> User, year)
+            read_user = Ledger.ormar_config.pk.part_reader(field="user")
+            read_user({"user": User(id=1), "year": 7})
+            # -> 1
+
+            read_user({"user": 1})
+            # -> 1
+
+        :param field: key field name
+        :type field: str
+        :return: callable reading the key part out of the values of a model
+        :rtype: ColumnReader
+        """
+        relation_field = self.relation_parts.get(field)
+        if relation_field is None:
+            return operator.methodcaller("get", field)
+        # built on first use: the related model may still be a forward reference
+        key_readers: list[ColumnReader] = []
+
+        def read_related(data: Any) -> Any:
+            value = data.get(field)
+            if not isinstance(value, BaseModel):
+                return value
+            if not key_readers:
+                key_readers.append(relation_field.parent_key_reader())
+            return key_readers[0](value)
+
+        return read_related
 
     def slot_names(self, count: int) -> tuple[str, ...]:
         """
@@ -338,6 +457,34 @@ class PrimaryKey(abc.ABC):
         :rtype: Any
         """
 
+    def value_with_freed(self, instance: "NewBaseModel") -> Any:
+        """
+        Reads a key of an instance whose related model in the key was freed: a
+        freed part is the key its relation remembers (see
+        ``Relation.stored_key``), without building a key-only model of it.
+
+        Example::
+
+            # Ledger key: (user -> User, year)
+            user = await User.objects.select_related(related="ledgers").get(id=1)
+            ledger = user.ledgers[0]
+            del user
+            Ledger.ormar_config.pk.value_with_freed(instance=ledger)
+            # -> (1, 7)
+
+        :param instance: model instance
+        :type instance: NewBaseModel
+        :return: key value of the instance, ``None`` when any part is not set
+        :rtype: Any
+        """
+        values = instance.__dict__
+        stored_keys = {
+            name: cast("Relation", instance._orm._get(name)).stored_key(field=field)
+            for name, field in self.relation_parts.items()
+            if is_dead_proxy(value=values.get(name))
+        }
+        return self.value_from(data={**values, **stored_keys})
+
     @abc.abstractmethod
     def to_dict(self, value: Any) -> dict[str, Any]:
         """
@@ -435,10 +582,12 @@ class SingleColumnKey(PrimaryKey):
         :return: value of the key field, ``None`` if not set
         :rtype: Any
         """
-        value = instance.__dict__.get(self.field)
-        if self.relation_parts:
-            return self.part_value(field=self.field, value=value)
-        return value
+        if not self.relation_parts:
+            return instance.__dict__.get(self.field)
+        try:
+            return self.value_from(data=instance.__dict__)
+        except ReferenceError:
+            return self.value_with_freed(instance=instance)
 
     def to_dict(self, value: Any) -> dict[str, Any]:
         """
@@ -465,18 +614,31 @@ class SingleColumnKey(PrimaryKey):
         :return: value of the key field, ``None`` when not set
         :rtype: Any
         """
-        value = data.get(self.field)
-        if self.relation_parts:
-            return self.part_value(field=self.field, value=value)
-        return value
+        if not self.relation_parts:
+            return data.get(self.field)
+        return self.layout().value_readers[0](data)
 
     def flat_parts(self, value: Any) -> tuple[Any, ...]:
         """
+        Turns a key value into the one-item tuple of its column value. An
+        instance of the key's own model gives its key, a related model in a
+        key that is a foreign key the value its foreign key stores.
+
+        Example::
+
+            # Profile.user = ormar.ForeignKey(User, primary_key=True)
+            key = Profile.ormar_config.pk
+            key.flat_parts(value=1)  # -> (1,)
+            key.flat_parts(value=User(id=1))  # -> (1,)
+            key.flat_parts(value=Profile(user=User(id=1)))  # -> (1,)
+
         :param value: key value
         :type value: Any
-        :return: ``(value,)``, a related model replaced by its raw value
+        :return: ``(value,)``, a model replaced by its raw value
         :rtype: tuple[Any, ...]
         """
+        if isinstance(value, self.owner):
+            return (self.value(instance=value),)
         return (self.part_value(field=self.field, value=value),)
 
     def bind_params(self, value: Any) -> dict[str, Any]:
@@ -553,7 +715,10 @@ class CompositeKey(PrimaryKey):
         :return: tuple of the key parts, ``None`` when any part is not set
         :rtype: Any
         """
-        return self.value_from(data=instance.__dict__)
+        try:
+            return self.value_from(data=instance.__dict__)
+        except ReferenceError:
+            return self.value_with_freed(instance=instance)
 
     def value_from(self, data: Mapping[str, Any]) -> Any:
         """
@@ -562,13 +727,7 @@ class CompositeKey(PrimaryKey):
         :return: tuple of the key parts, ``None`` when any part is not set
         :rtype: Any
         """
-        if self.layout().simple:
-            parts = tuple(
-                self.part_value(field=field, value=data.get(field))
-                for field in self.fields
-            )
-        else:
-            parts = self.column_parts(data=data)
+        parts = tuple([read(data) for read in self.layout().value_readers])
         return None if None in parts else parts
 
     def flat_parts(self, value: Any) -> tuple[Any, ...]:
@@ -576,7 +735,25 @@ class CompositeKey(PrimaryKey):
         Turn a key value given as a tuple/list of the key columns or as a dict
         of exactly the key fields into the raw value of each key column
         (related models in relation parts replaced by the values they are
-        referenced by).
+        referenced by). A tuple/list with one item per key field, where each
+        foreign key stored in several columns is given as its own key, a dict
+        or a model, is read as that dict.
+
+        Example::
+
+            # Membership key (tenant_id, member -> Member, team)
+            key = Membership.ormar_config.pk
+            key.flat_parts(value=(1, "alice", 2))  # (1, "alice", 2)
+            key.flat_parts(value=(1, (1, "alice"), 2))  # (1, "alice", 2)
+            key.flat_parts(value=(1, Member(tenant_id=1, login="alice"), 2))
+            # (1, "alice", 2)
+            key.flat_parts(
+                value={"tenant_id": 1, "member": (1, "alice"), "team": 2}
+            )  # (1, "alice", 2)
+            key.flat_parts(
+                value={"tenant_id": 1, "member": (2, "alice"), "team": 2}
+            )  # QueryDefinitionError, tenant_id column gets 1 and 2
+            key.flat_parts(value=(1, "alice"))  # QueryDefinitionError
 
         :raises QueryDefinitionError: if the value does not match the key or a
             column gets a tuple, list, dict or model instead of a single value
@@ -585,15 +762,58 @@ class CompositeKey(PrimaryKey):
         :return: the value of each key column, in key order
         :rtype: tuple[Any, ...]
         """
+        if self.is_field_tuple(value=value):
+            value = dict(zip(self.fields, value))
         parts = self.split_value(value=value)
         if not_scalar(parts=parts):
             raise self.mismatch_error(value=value)
         return parts
 
+    def is_field_tuple(self, value: Any) -> bool:
+        """
+        Tells if a key value is a tuple/list given per key field rather than
+        per key column: the key has a foreign key stored in several columns
+        and the value gives it as its own key, a dict or a model.
+
+        Example::
+
+            # Membership key (tenant_id, member -> Member, team)
+            key = Membership.ormar_config.pk
+            key.is_field_tuple(value=(1, (1, "alice"), 2))  # True
+            key.is_field_tuple(value=(1, {"tenant_id": 1, "login": "alice"}, 2))  # True
+            key.is_field_tuple(value=(1, "alice", 2))  # False, per column
+            # Member key (tenant_id, login) has no such foreign key
+            Member.ormar_config.pk.is_field_tuple(value=(1, "alice"))  # False
+
+        :param value: key value
+        :type value: Any
+        :return: whether the value is a tuple/list with one item per key
+            field, each foreign key stored in several columns given as its own
+            key, a dict or a model (not as the column it adds to the key)
+        :rtype: bool
+        """
+        positions = self.layout().multi_column_positions
+        return (
+            bool(positions)
+            and isinstance(value, (tuple, list))
+            and len(value) == len(self.fields)
+            and all(isinstance(value[position], NOT_SCALAR) for position in positions)
+        )
+
     def split_value(self, value: Any) -> tuple[Any, ...]:
         """
         ``flat_parts`` without checking that each column gets a single value,
-        for key values ormar built itself (e.g. a model's ``pk``).
+        for key values ormar built itself (e.g. a model's ``pk``). An instance
+        of the key's own model gives its key.
+
+        Example::
+
+            # Membership pk is (user, group), two foreign keys
+            key = Membership.ormar_config.pk
+            key.split_value(value=(1, 2))  # -> (1, 2)
+            key.split_value(value={"user": User(id=1), "group": 2})  # -> (1, 2)
+            key.split_value(value=Membership(user=User(id=1), group=Group(id=2)))
+            # -> (1, 2)
 
         :raises QueryDefinitionError: if the value does not match the key
         :param value: key value
@@ -601,12 +821,10 @@ class CompositeKey(PrimaryKey):
         :return: the value of each key column, in key order
         :rtype: tuple[Any, ...]
         """
+        if isinstance(value, self.owner):
+            return self.column_parts(data=value)
         if isinstance(value, dict) and set(value) == set(self.fields):
-            for field, part in value.items():
-                if isinstance(part, (tuple, list)) and len(part) != len(
-                    self.owner.ormar_config.model_fields[field].column_aliases()
-                ):
-                    raise self.mismatch_error(value=value)
+            self.check_field_values(value=value)
             return self.column_parts(data=value)
         layout = self.layout()
         if isinstance(value, (tuple, list)) and len(value) == len(layout.column_fields):
@@ -618,6 +836,113 @@ class CompositeKey(PrimaryKey):
                 for field, part in zip(layout.column_fields, value)
             )
         raise self.mismatch_error(value=value)
+
+    def check_field_values(self, value: dict[str, Any]) -> None:
+        """
+        Checks that a dict with a value for each key field gives every key
+        column one value: a foreign key stored in several columns a value for
+        each of them, and fields that share a column the same value.
+
+        Example::
+
+            # Membership key (tenant_id, member -> Member, team), member is
+            # stored in tenant_id and member_login
+            key = Membership.ormar_config.pk
+            key.check_field_values(
+                value={"tenant_id": 1, "member": (1, "alice"), "team": 2}
+            )  # None
+            key.check_field_values(
+                value={"tenant_id": 1, "member": (3, "alice"), "team": 2}
+            )  # QueryDefinitionError, tenant_id column gets 1 and 3
+
+        :param value: value of each key field
+        :type value: dict[str, Any]
+        :raises QueryDefinitionError: if a field has a wrong number of values or a
+            shared column gets different ones
+        """
+        model_fields = self.owner.ormar_config.model_fields
+        for field, part in value.items():
+            if not self.fits_columns(
+                part=part, size=len(model_fields[field].column_aliases())
+            ):
+                raise self.mismatch_error(value=value)
+        for column, readers in self.layout().shared_column_readers:
+            given = [
+                self.column_python_value(column=column, value=part)
+                for part in (read(value) for read in readers)
+                if part is not None
+            ]
+            differing = [part for part in given[1:] if part != given[0]]
+            if differing:
+                raise QueryDefinitionError(
+                    f"{self.owner.__name__} primary key column {column} gets "
+                    f"{given[0]!r} and {differing[0]!r} in {value!r}; give one "
+                    "value per column"
+                )
+
+    @staticmethod
+    def fits_columns(part: Any, size: int) -> bool:
+        """
+        Tells if the value given for a key field can fill that field's columns.
+        A field stored in one column takes any value here; its type is checked
+        later. A field stored in several columns (a foreign key to a composite
+        key) takes a tuple or list with one value per column, a dict or a
+        model, but not a single value such as ``"1a"``, which would be split
+        into characters.
+
+        Example::
+
+            CompositeKey.fits_columns(part=(1, "alice"), size=2)  # True
+            CompositeKey.fits_columns(part={"login": "alice"}, size=2)  # True
+            CompositeKey.fits_columns(part=(1,), size=2)  # False
+            CompositeKey.fits_columns(part="1a", size=2)  # False
+            CompositeKey.fits_columns(part="1a", size=1)  # True
+
+        :param part: value given for the key field
+        :type part: Any
+        :param size: number of columns of the key field
+        :type size: int
+        :return: whether the value can fill the columns
+        :rtype: bool
+        """
+        if size == 1:
+            return True
+        if isinstance(part, (tuple, list)):
+            return len(part) == size
+        return part is None or isinstance(part, (dict, BaseModel))
+
+    def column_python_value(self, column: str, value: Any) -> Any:
+        """
+        Converts a value given for a key column to the python type of the
+        field storing the column, so values that bind the same (``"1"`` and
+        ``1``, a UUID and its string) compare equal. A value the type does not
+        take is returned as given.
+
+        Example::
+
+            key = Membership.ormar_config.pk
+            key.column_python_value(column="tenant_id", value="1")  # 1
+            key.column_python_value(column="tenant_id", value="x")  # "x"
+            # UuidMember: tenant_id = ormar.UUID(primary_key=True),
+            #             login = ormar.String(max_length=20, primary_key=True)
+            UuidMember.ormar_config.pk.column_python_value(
+                column="tenant_id", value="12345678-1234-5678-1234-567812345678"
+            )  # UUID("12345678-1234-5678-1234-567812345678")
+
+        :param column: database column of the key
+        :type column: str
+        :param value: value given for the column
+        :type value: Any
+        :return: the value as the field's python type
+        :rtype: Any
+        """
+        adapter = type_adapter(
+            python_type=column_python_type(model=self.owner, column=column)
+        )
+        try:
+            return adapter.validate_python(value)
+        except pydantic.ValidationError:
+            return value
 
     def mismatch_error(self, value: Any) -> QueryDefinitionError:
         """

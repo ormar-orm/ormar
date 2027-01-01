@@ -23,7 +23,7 @@ class Post(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=500)
-    link: PageLink = ormar.ForeignKey(
+    link: Optional[PageLink] = ormar.ForeignKey(
         PageLink, related_name="posts", ondelete="CASCADE"
     )
 

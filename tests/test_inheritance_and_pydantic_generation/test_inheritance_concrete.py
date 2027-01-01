@@ -34,8 +34,12 @@ class DateFieldsModelNoSubclass(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="test_date_models")
 
     date_id: int = ormar.Integer(primary_key=True)
-    created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
-    updated_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+    created_date: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.now
+    )
+    updated_date: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.now
+    )
 
 
 class DateFieldsModel(ormar.Model):
@@ -52,10 +56,10 @@ class DateFieldsModel(ormar.Model):
         ],
     )
 
-    created_date: datetime.datetime = ormar.DateTime(
+    created_date: Optional[datetime.datetime] = ormar.DateTime(
         default=datetime.datetime.now, name="creation_date"
     )
-    updated_date: datetime.datetime = ormar.DateTime(
+    updated_date: Optional[datetime.datetime] = ormar.DateTime(
         default=datetime.datetime.now, name="modification_date"
     )
 
@@ -99,9 +103,11 @@ class Car(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=50)
-    owner: Person = ormar.ForeignKey(Person)
-    co_owner: Person = ormar.ForeignKey(Person, related_name="coowned")
-    created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+    owner: Person = ormar.ForeignKey(Person, nullable=False)
+    co_owner: Person = ormar.ForeignKey(Person, related_name="coowned", nullable=False)
+    created_date: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.now
+    )
 
 
 class Truck(Car):
@@ -113,7 +119,7 @@ class Truck(Car):
 class Bus(Car):
     ormar_config = base_ormar_config.copy(tablename="buses")
 
-    owner: Person = ormar.ForeignKey(Person, related_name="buses")
+    owner: Person = ormar.ForeignKey(Person, related_name="buses", nullable=False)
     max_persons: int = ormar.Integer()
 
 
@@ -122,9 +128,11 @@ class Car2(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=50)
-    owner: Person = ormar.ForeignKey(Person, related_name="owned")
+    owner: Person = ormar.ForeignKey(Person, related_name="owned", nullable=False)
     co_owners: RelationProxy[Person] = ormar.ManyToMany(Person, related_name="coowned")
-    created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+    created_date: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.now
+    )
 
 
 class Truck2(Car2):
@@ -157,7 +165,9 @@ def test_duplicated_related_name_on_different_model() -> None:
         class Bus3(Car2):  # pragma: no cover
             ormar_config = ormar.OrmarConfig(tablename="buses3")
 
-            owner: Person = ormar.ForeignKey(Person, related_name="buses")
+            owner: Person = ormar.ForeignKey(
+                Person, related_name="buses", nullable=False
+            )
             max_persons: int = ormar.Integer()
 
 
@@ -211,14 +221,6 @@ def test_params_are_inherited() -> None:
     assert constraints[ormar.fields.constraints.UniqueColumns] == 2
     assert constraints[ormar.fields.constraints.IndexColumns] == 0
     assert constraints[ormar.fields.constraints.CheckColumns] == 1
-
-
-def round_date_to_seconds(
-    date: datetime.datetime,
-) -> datetime.datetime:  # pragma: no cover
-    if date.microsecond >= 500000:
-        date = date + datetime.timedelta(seconds=1)
-    return date.replace(microsecond=0)
 
 
 @pytest.mark.asyncio
@@ -278,14 +280,10 @@ async def test_fields_inherited_from_mixin() -> None:
                 .exclude_fields("updated_date")
                 .get()
             )
-            assert round_date_to_seconds(sub2.created_date) == round_date_to_seconds(
-                sub.created_date
-            )
+            assert sub2.created_date == sub.created_date
             assert sub2.category is not None
             assert sub2.category.updated_date is not None
-            assert round_date_to_seconds(
-                sub2.category.created_date
-            ) == round_date_to_seconds(cat.created_date)
+            assert sub2.category.created_date == cat.created_date
             assert sub2.updated_date is None
             assert sub2.category.created_by == "Sam"
             assert sub2.category.updated_by == cat.updated_by
@@ -296,13 +294,10 @@ async def test_fields_inherited_from_mixin() -> None:
                 .exclude_fields({"updated_date": ..., "category": {"updated_date"}})
                 .get()
             )
-            assert round_date_to_seconds(sub3.created_date) == round_date_to_seconds(
-                sub.created_date
-            )
+            assert sub3.created_date == sub.created_date
+            assert sub3.category is not None
             assert sub3.category.updated_date is None
-            assert round_date_to_seconds(
-                sub3.category.created_date
-            ) == round_date_to_seconds(cat.created_date)
+            assert sub3.category.created_date == cat.created_date
             assert sub3.updated_date is None
             assert sub3.category.created_by == "Sam"
             assert sub3.category.updated_by == cat.updated_by

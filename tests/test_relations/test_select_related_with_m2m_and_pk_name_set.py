@@ -35,8 +35,10 @@ class User(ormar.Model):
     ormar_config = base_ormar_config.copy()
 
     registrationnumber: str = ormar.String(primary_key=True, max_length=768)
-    company: Company = ormar.ForeignKey(Company)
-    company2: Company = ormar.ForeignKey(Company, related_name="secondary_users")
+    company: Optional[Company] = ormar.ForeignKey(Company)
+    company2: Optional[Company] = ormar.ForeignKey(
+        Company, related_name="secondary_users"
+    )
     name: str = ormar.Text()
     role: Optional[Role] = ormar.ForeignKey(Role)
     roleforcompanies: Optional[Union[Company, list[Company]]] = ormar.ManyToMany(
@@ -55,8 +57,8 @@ def test_wrong_model():
             ormar_config = base_ormar_config.copy()
 
             registrationnumber: str = ormar.Text(primary_key=True)
-            company: Company = ormar.ForeignKey(Company)
-            company2: Company = ormar.ForeignKey(Company)
+            company: Optional[Company] = ormar.ForeignKey(Company)
+            company2: Optional[Company] = ormar.ForeignKey(Company)
 
 
 @pytest.mark.asyncio
