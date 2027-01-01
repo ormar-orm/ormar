@@ -151,6 +151,9 @@ use one for an enum you filter by range.
 A single value, e.g. `name__in="Malibu"` or `name__in=None`, raises
 `QueryDefinitionError`.
 
+Give `in` and `not_in` numbers of one type: PostgreSQL reads the whole list as the type
+of its first value, so `price__in=[2, 1.5]` looks for 2 and 1, `[2.0, 1.5]` for 2 and 1.5.
+
 Some samples:
 
 ```python
