@@ -40,7 +40,7 @@ class Item(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=20, unique=True)
     score: int = ormar.Integer(default=0)
-    token: uuid.UUID = ormar.UUID(default=uuid.uuid4)
+    token: Optional[uuid.UUID] = ormar.UUID(default=uuid.uuid4)
     released: Optional[datetime.date] = ormar.Date(nullable=True)
     extra: Optional[dict] = ormar.JSON(nullable=True)
     owner: Optional[Owner] = ormar.ForeignKey(Owner, related_name="items")

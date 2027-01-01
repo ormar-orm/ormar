@@ -278,6 +278,17 @@ async for album in Album.objects.iterate():
 
 ```
 
+An iterator kept in a variable stays open after a `break`. In a transaction close it before the transaction ends, as on SQLite an open one keeps other connections from writing.
+
+```python
+from contextlib import aclosing
+
+async with database.transaction():
+    async with aclosing(Album.objects.iterate()) as albums:
+        async for album in albums:
+            break
+```
+
 Outside a transaction `iterate()` reads its rows on a connection of its own.
 Queries in the loop body run on other connections and commit at once, like any query outside a transaction.
 

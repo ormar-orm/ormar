@@ -58,7 +58,7 @@ Ormar is built with:
 
 * [`sqlalchemy core`][sqlalchemy-core] for query building, column types and connection pooling.
 * [`pydantic`][pydantic] for data validation.
-* [`orjson`][orjson] for fast JSON handling.
+* [`meteorjson`][meteorjson] for fast JSON handling.
 * async database drivers: [`asyncpg`][asyncpg] (PostgreSQL), [`asyncmy`][asyncmy] or
   [`aiomysql`][aiomysql] (MySQL) and [`aiosqlite`][aiosqlite] (SQLite). With `asyncpg`,
   `asyncmy` and `aiosqlite` ormar runs queries directly on the driver connection;
@@ -200,7 +200,7 @@ class Book(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     author: Optional[Author] = ormar.ForeignKey(Author)
     title: str = ormar.String(max_length=100)
-    year: int = ormar.Integer(nullable=True)
+    year: Optional[int] = ormar.Integer(nullable=True)
 
 
 # note - normally import should be at the beginning of the file
@@ -699,7 +699,7 @@ Signals allow to trigger your function for a given event on a given Model.
 [sqlalchemy-core]: https://docs.sqlalchemy.org/en/latest/core/
 [sqlalchemy-async]: https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html
 [pydantic]: https://pydantic-docs.helpmanual.io/
-[orjson]: https://github.com/ijl/orjson
+[meteorjson]: https://github.com/trailofbits/meteorjson
 [asyncpg]: https://github.com/MagicStack/asyncpg
 [asyncmy]: https://github.com/long2ice/asyncmy
 [aiomysql]: https://github.com/aio-libs/aiomysql

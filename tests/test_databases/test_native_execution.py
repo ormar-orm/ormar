@@ -21,6 +21,7 @@ from tests.settings import ASYNC_DATABASE_URL, DATABASE_URL, MYSQL_DRIVER, creat
 
 base_ormar_config = create_config()
 IS_SQLITE = DATABASE_URL.startswith("sqlite")
+IS_POSTGRESQL = base_ormar_config.engine.dialect.name == "postgresql"
 HAS_NATIVE = not (DATABASE_URL.startswith("mysql") and MYSQL_DRIVER != "asyncmy")
 EXPECTED_ADAPTERS = {
     "aiosqlite": AiosqliteAdapter,
@@ -43,17 +44,17 @@ class Everything(ormar.Model):
     ratio: float = ormar.Float(default=1.5)
     amount: decimal.Decimal = ormar.Decimal(max_digits=10, decimal_places=2)
     name: str = ormar.String(max_length=100, unique=True)
-    body: str = ormar.Text(default="")
+    body: Optional[str] = ormar.Text(default="")
     flag: bool = ormar.Boolean(default=True)
     day: datetime.date = ormar.Date()
     moment: datetime.time = ormar.Time()
     stamp: datetime.datetime = ormar.DateTime()
     stamp_tz: datetime.datetime = ormar.DateTime(timezone=True)
-    payload: dict = ormar.JSON(default={})
+    payload: Optional[dict] = ormar.JSON(default={})
     blob: bytes = ormar.LargeBinary(max_length=100)
     blob64: str = ormar.LargeBinary(max_length=100, represent_as_base64_str=True)
-    uid_hex: uuid.UUID = ormar.UUID(uuid_format="hex", default=uuid.uuid4)
-    uid_str: uuid.UUID = ormar.UUID(uuid_format="string", default=uuid.uuid4)
+    uid_hex: Optional[uuid.UUID] = ormar.UUID(uuid_format="hex", default=uuid.uuid4)
+    uid_str: Optional[uuid.UUID] = ormar.UUID(uuid_format="string", default=uuid.uuid4)
     color: Color = ormar.Enum(enum_class=Color)
     secret: str = ormar.String(
         max_length=200,
@@ -360,7 +361,7 @@ async def test_query_inside_iterate_loop_matches_sqlalchemy():
 @pytest.mark.skipif(IS_SQLITE, reason="SQLite has no server-side sleep to cancel")
 async def test_cancelled_query_does_not_poison_pool():  # pragma: no cover
     database = base_ormar_config.database
-    sleep = "SELECT pg_sleep(5)" if "postgresql" in DATABASE_URL else "SELECT SLEEP(5)"
+    sleep = "SELECT pg_sleep(5)" if IS_POSTGRESQL else "SELECT SLEEP(5)"
     async with database:
         with pytest.raises(asyncio.TimeoutError):
             async with database.get_query_executor() as executor:
@@ -374,9 +375,7 @@ async def test_cancelled_query_does_not_poison_pool():  # pragma: no cover
 async def test_cancelled_query_invalidates_connection():  # pragma: no cover
     database = base_ormar_config.database
     sleep = (
-        sa.select(sa.func.pg_sleep(5))
-        if "postgresql" in DATABASE_URL
-        else sa.select(sa.func.sleep(5))
+        sa.select(sa.func.pg_sleep(5)) if IS_POSTGRESQL else sa.select(sa.func.sleep(5))
     )
     async with database:
         for backend in (database.native_backend, None):

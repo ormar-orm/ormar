@@ -5,7 +5,8 @@ Maps prefixed columns of a raw query to the relation string keys returned by
 
 from dataclasses import dataclass
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, cast
 
 from ormar.relations.aliases import alias_for
 
@@ -210,6 +211,61 @@ def joined_table_columns(
     return tables
 
 
+def field_positions(groups: Sequence[Sequence[str]]) -> dict[str, int]:
+    """
+    Position of each path named in the fields of ``values()`` or
+    ``fields()``, by the group naming it first (see ``requested_groups``);
+    the names of a set share one position.
+
+    Example::
+
+        field_positions(groups=[("title",), ("author__name", "author__age")])
+        # {"title": 0, "author__name": 1, "author__age": 1}
+        field_positions(groups=[("title",), ("title", "pages")])
+        # {"title": 0, "pages": 1}, the first group naming a path wins
+        field_positions(groups=[])  # {}
+
+    :param groups: groups of dunder paths, in the order they were named
+    :type groups: Sequence[Sequence[str]]
+    :return: position by dunder path, empty when no fields are named
+    :rtype: dict[str, int]
+    """
+    positions: dict[str, int] = dict()
+    for position, group in enumerate(groups):
+        for path in group:
+            positions.setdefault(path, position)
+    return positions
+
+
+def returned_position(name: str, field_order: Mapping[str, int]) -> int:
+    """
+    Sort key of a returned name in ``values()``: the position of the longest
+    named path it starts with, so the fields of a named relation keep its
+    place; names not named go last.
+
+    Example::
+
+        field_order = {"title": 0, "author": 1}
+        returned_position(name="title", field_order=field_order)  # 0
+        returned_position(name="author__name", field_order=field_order)  # 1
+        returned_position(name="pages", field_order=field_order)  # 2, not named
+
+    :param name: returned name, a dunder path
+    :type name: str
+    :param field_order: position of each path named in ``fields``
+    :type field_order: Mapping[str, int]
+    :return: position of the longest named path the name starts with, after
+        all named paths when none
+    :rtype: int
+    """
+    parts = name.split("__")
+    for end in range(len(parts), 0, -1):
+        position = field_order.get("__".join(parts[:end]))
+        if position is not None:
+            return position
+    return len(field_order)
+
+
 def values_column_map(
     model_cls: type["Model"],
     select_related: list[str],
@@ -217,13 +273,37 @@ def values_column_map(
     exclude_through: bool,
     column_names: list[str],
     annotation_names: Sequence[str] = (),
+    field_order: Mapping[str, int] = MappingProxyType({}),
 ) -> ValuesColumns:
     """
     Maps prefixed columns of a raw query to relation strings
     (relation names connected with dunders), skipping excluded columns,
     followed by the returned annotations, labelled with their names.
 
+    With ``field_order`` the names come in the order of the ``fields`` they
+    were named by, the ones not named (columns of through models, fields
+    selected by an earlier ``fields()``) after them in query order.
+
     Sample: translates: "t1a2b3c_name" -> into: "posts__user__name"
+
+    Example::
+
+        queryset = Book.objects.select_related(related="author").fields(
+            columns=["title", "author__name"]
+        )
+        # column_names of its query: ["id", "title", "t1feedee6f3_id",
+        # "t1feedee6f3_name"], t1feedee6f3 being the alias of the author join
+        values_column_map(
+            model_cls=Book,
+            select_related=queryset._select_related,
+            excludable=queryset._excludable,
+            exclude_through=False,
+            column_names=column_names,
+            field_order={"author__name": 0, "title": 1},
+        ).names
+        # (("t1feedee6f3_name", "author__name"), ("title", "title"))
+        # without field_order: (("title", "title"),
+        #                       ("t1feedee6f3_name", "author__name"))
 
     :param model_cls: main model of the query
     :type model_cls: type["Model"]
@@ -237,6 +317,9 @@ def values_column_map(
     :type column_names: list[str]
     :param annotation_names: returned annotations, in order
     :type annotation_names: Sequence[str]
+    :param field_order: position of each path named in ``fields`` (see
+        ``field_positions``), empty to keep the query order
+    :type field_order: Mapping[str, int]
     :return: query columns and the names they are returned under
     :rtype: ValuesColumns
     """
@@ -275,6 +358,10 @@ def values_column_map(
             if table is not None and table.is_through:
                 through_names.add(entry[1])
     names.extend((name, name) for name in annotation_names)
+    if field_order:
+        names.sort(
+            key=lambda entry: returned_position(name=entry[1], field_order=field_order)
+        )
     return ValuesColumns(
         names=tuple(names),
         key_parts=key_parts,

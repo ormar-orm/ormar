@@ -36,6 +36,7 @@ from ormar.decorators import (  # noqa: I100
     pre_save,
     pre_update,
 )
+from ormar.warnings import OrmarAnnotationNullabilityWarning  # noqa: I100
 from ormar.exceptions import (  # noqa: I100
     ModelDefinitionError,
     MultipleMatches,
@@ -121,6 +122,7 @@ Undefined = UndefinedType()
 
 __version__ = version("ormar")
 __all__ = [
+    "OrmarAnnotationNullabilityWarning",
     "Integer",
     "BigInteger",
     "SmallInteger",

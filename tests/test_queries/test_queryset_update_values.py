@@ -31,8 +31,8 @@ class Node(ormar.Model):
         NodeRef, nullable=True, related_name="children"
     )
     data: Optional[dict] = ormar.JSON(nullable=True)
-    raw: bytes = ormar.LargeBinary(max_length=100, default=b"")
-    encoded: str = ormar.LargeBinary(
+    raw: Optional[bytes] = ormar.LargeBinary(max_length=100, default=b"")
+    encoded: Optional[str] = ormar.LargeBinary(
         max_length=100, represent_as_base64_str=True, default=b""
     )
 
