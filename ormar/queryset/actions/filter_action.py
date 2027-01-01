@@ -404,6 +404,36 @@ class FilterAction(QueryAction):
         self.field_name = path[-1]
         self.related_parts = path[:-1]
 
+    def _determine_filter_target_table(self) -> None:
+        """
+        Resolve the relation path and check that it ends with a field or a
+        column of the target model that a value can be compared with.
+
+        Example::
+
+            filter(author__name="Ann")  # a field of Author
+            filter(bogus=1)  # QueryDefinitionError, no field of Book
+            filter(tags=tag)  # QueryDefinitionError, a many to many relation
+            filter(tags__pk=tag.pk)  # the key of the related model
+
+        :raises QueryDefinitionError: if the path names no field, or a relation
+            stored in another table
+        """
+        super()._determine_filter_target_table()
+        field = self.target_model.ormar_config.model_fields.get(self.field_name)
+        model_name = self.target_model.__name__
+        if field is None and self.field_name not in self.table.columns:
+            raise QueryDefinitionError(
+                f"filter '{self.query_str}': '{self.field_name}' is no field of "
+                f"{model_name}"
+            )
+        if field is not None and field.is_relation and not field.kind.holds_columns:
+            raise QueryDefinitionError(
+                f"filter '{self.query_str}': the relation '{self.field_name}' has "
+                f"no column in the table of {model_name}, filter by a field of the "
+                f"related model, e.g. {self.field_name}__pk"
+            )
+
     def _escape_characters_in_clause(self) -> None:
         """
         Escapes the special characters ["%", "_"] if needed.

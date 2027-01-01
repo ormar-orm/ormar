@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.35.0
+
+### ✨ Breaking changes
+
+* `order_by("title__x")`, a path going on after a field that is no relation, raises `QueryDefinitionError`; the ordering was ignored.
+
+### 🐛 Fixes
+
+* A filter naming no field (`filter(bogus=1)`, `filter(author__bogus=1)`), a path going on after a field that is no relation (`filter(title__year=1)`, also in `fields()`, `values()` and aggregates) and a filter on a reverse or many to many relation itself (`filter(tags=tag)`) raise `QueryDefinitionError` naming the field; they raised `KeyError` or `AttributeError`.
+
 ## 0.34.0
 
 ### ✨ Breaking changes
