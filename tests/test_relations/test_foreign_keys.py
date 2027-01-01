@@ -455,7 +455,7 @@ async def move_by_constructor(track, album):
 
 
 async def move_by_construct(track, album):
-    return Album.construct(name="Built", tracks=[track])
+    return Album.model_construct(name="Built", tracks=[track])
 
 
 @pytest.mark.asyncio

@@ -19,6 +19,8 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Iterator, NamedTuple, Optional
 
+import sqlalchemy
+
 import ormar
 from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.actions.query_action import QueryAction
@@ -30,10 +32,10 @@ from ormar.queryset.actions.select_action import (
 )
 from ormar.queryset.expressions import (
     Expression,
+    expression_aggregates,
     expression_clause,
     expression_key,
     expression_params,
-    group_aggregates,
 )
 from ormar.queryset.utils import is_model_name
 
@@ -73,10 +75,18 @@ class Annotation(NamedTuple):
     def paths(self) -> list[QueryAction]:
         """
         :return: the relation paths the expression joins (see
-            ``expression_paths``)
+            ``expression_paths``), the ones of the fields its aggregates read
+            from the rows of each group included
         :rtype: list[QueryAction]
         """
-        return expression_paths(node=self.node, columns=self.columns)
+        return [
+            *expression_paths(node=self.node, columns=self.columns),
+            *(
+                aggregate.group_target
+                for aggregate, _ in expression_aggregates(node=self.node)
+                if aggregate.group_target is not None
+            ),
+        ]
 
     def value(self, value: Any) -> Any:
         """
@@ -124,30 +134,27 @@ def resolve_annotation(
     expression: Any,
     model: type["ormar.Model"],
     index: int,
-    grouped: bool = False,
+    group_paths: Optional[list[str]] = None,
 ) -> Annotation:
     """
     Resolve an expression of ``annotate()`` from the queried model. Its
     fields and the conditions of its ``When`` branches read related models
     only through foreign keys, so each row keeps one value. On a grouped
-    queryset its aggregates aggregate the rows of each group (see
-    ``GroupAggregate``).
+    queryset its aggregates aggregate the rows of each group.
 
     Example::
 
-        annotation = resolve_annotation(
-            name="book_count", expression=Count("books"), model=Author, index=0
-        )
-        annotation.slot  # -> "ormar_a0"
-        annotation.clause()
+        resolve_annotation(
+            name="books", expression=Count("books"), model=Author, index=0
+        ).clause()
         # -> coalesce((SELECT count(*) AS count_1 FROM books AS books_1,
         #    authors WHERE books_1.author = authors.id), 0)
         resolve_annotation(
-            name="year", expression=F("books__year"), model=Author, index=0
-        )
-        # raises QueryDefinitionError, books is a reverse relation
-        resolve_annotation(
-            name="books", expression=Count("id"), model=Book, index=0, grouped=True
+            name="books",
+            expression=Count("id"),
+            model=Book,
+            index=0,
+            group_paths=["author"],
         ).clause()
         # -> count(books.id)
 
@@ -159,10 +166,13 @@ def resolve_annotation(
     :type model: type[Model]
     :param index: position of the annotation on the queryset
     :type index: int
-    :param grouped: the queryset is grouped with ``group_by()``
-    :type grouped: bool
+    :param group_paths: names given to ``group_by()``, None if the queryset
+        is not grouped
+    :type group_paths: Optional[list[str]]
     :raises QueryDefinitionError: if the value is not an expression or reads
-        a related model through a reverse or many to many relation
+        a related model through a reverse or many to many relation, or on a
+        grouped queryset has more than one value in a group (see
+        ``check_group_value``)
     :return: resolved annotation
     :rtype: Annotation
     """
@@ -171,21 +181,20 @@ def resolve_annotation(
             f"annotate({name}=...) takes an expression (Count(), F(), Func(), "
             f"Case()...), not {type(expression).__name__}"
         )
-    node = expression._node()
-    if grouped:
-        node = group_aggregates(node=node, model=model)
-    node, columns = resolve_expression(node=node, model=model)
+    node, columns = resolve_expression(
+        node=expression._node(), model=model, grouped=group_paths is not None
+    )
     for path, column in columns.items():
         check_condition_path(
             model=column.source_model,
             path=column.related_parts,
             upsert=False,
             owner=f"annotate({name}=...) expressions",
-            hint=(
-                "; group the queryset of the related model instead"
-                if grouped
-                else f"; aggregate F('{path}') with Count(), Sum()..."
-            ),
+            hint=f"; aggregate F('{path}') with Count(), Sum()...",
+        )
+    if group_paths is not None:
+        check_group_value(
+            name=name, node=node, columns=columns, group_paths=group_paths
         )
     slot = f"{ANNOTATION_SLOT_PREFIX}{index}"
     return Annotation(
@@ -197,6 +206,56 @@ def resolve_annotation(
         params=expression_params(value=node, slot=slot),
         convert=node._result_type(),
     )
+
+
+def check_group_value(
+    name: str, node: Any, columns: dict[str, SelectAction], group_paths: list[str]
+) -> None:
+    """
+    Reject an annotation of a grouped queryset that has no single value in a
+    group: SQLite and MySQL would return the one of any row.
+
+    Example::
+
+        # Book.objects.group_by("author")
+        annotate(newest=Max("year"))  # one value per author
+        annotate(next=F("year") + 1)  # raises QueryDefinitionError
+
+    :param name: name of the annotation
+    :type name: str
+    :param node: resolved expression
+    :type node: Any
+    :param columns: fields the expression reads outside of its aggregates
+    :type columns: dict[str, SelectAction]
+    :param group_paths: names given to ``group_by()``
+    :type group_paths: list[str]
+    :raises QueryDefinitionError: if a field read outside of the aggregates is
+        not grouped or is a ``JSON`` field, or a ``When``
+        condition has an aggregate
+    """
+    if any(
+        aggregate.group_target is None
+        for aggregate, _ in expression_aggregates(node=node)
+    ):
+        raise QueryDefinitionError(
+            f"annotate({name}=...) after group_by() cannot use aggregates in "
+            f"When() conditions, filter the groups with having()"
+        )
+    reads = {
+        "__".join([*action.related_parts, action.field_name]): action.column.type
+        for action in expression_paths(node=node, columns=columns)
+    }
+    ungrouped = [
+        path
+        for path, column_type in reads.items()
+        if path not in group_paths or isinstance(column_type, sqlalchemy.JSON)
+    ]
+    if ungrouped:
+        raise QueryDefinitionError(
+            f"annotate({name}=...) after group_by() reads {', '.join(ungrouped)} "
+            f"outside of an aggregate, where it takes only group_by() fields, and "
+            f"no JSON ones: annotate() them before group_by()"
+        )
 
 
 class Annotations(Mapping[str, Annotation]):
@@ -234,32 +293,16 @@ class Annotations(Mapping[str, Annotation]):
         self,
         model: type["ormar.Model"],
         expressions: Mapping[str, Any],
-        grouped: bool = False,
+        group_paths: Optional[list[str]] = None,
     ) -> "Annotations":
         """
-        Return new annotations with the expressions resolved and added after
-        the current ones. This instance does not change, so each queryset
-        keeps its own annotations.
-
-        Example::
-
-            annotations = NO_ANNOTATIONS.add(
-                model=Author,
-                expressions={
-                    "book_count": Count("books"),
-                    "newest": Max("books__year"),
-                },
-            )
-            list(annotations)  # -> ["book_count", "newest"]
-            annotations.add(model=Author, expressions={"name": Count("books")})
-            # raises QueryDefinitionError, name is a field of Author
-
         :param model: queried model
         :type model: type[Model]
         :param expressions: expressions by annotation name
         :type expressions: Mapping[str, Any]
-        :param grouped: the queryset is grouped with ``group_by()``
-        :type grouped: bool
+        :param group_paths: names given to ``group_by()``, None if the
+            queryset is not grouped
+        :type group_paths: Optional[list[str]]
         :raises QueryDefinitionError: if a name is taken (see
             ``check_annotation_name``) or an expression is not allowed (see
             ``resolve_annotation``)
@@ -274,7 +317,7 @@ class Annotations(Mapping[str, Annotation]):
                 expression=expression,
                 model=model,
                 index=len(items),
-                grouped=grouped,
+                group_paths=group_paths,
             )
         return Annotations(items=items.values())
 

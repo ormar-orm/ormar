@@ -37,9 +37,26 @@ class Book(ormar.Model):
     year: int = ormar.Integer()
     price: Optional[int] = ormar.Integer(nullable=True)
     extra: Optional[dict] = ormar.JSON(nullable=True)
+    signed: bool = ormar.Boolean(default=False)
+    cost: decimal.Decimal = ormar.Decimal(
+        max_digits=6, decimal_places=2, default=decimal.Decimal("1.50")
+    )
+    code: Optional[int] = ormar.Integer(
+        nullable=True,
+        encrypt_secret="secret",
+        encrypt_backend=ormar.EncryptBackends.FERNET,
+    )
     author: Optional[Author] = ormar.ForeignKey(
         Author, nullable=True, related_name="books"
     )
+
+
+class Ticket(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="grp_tickets")
+
+    row: int = ormar.Integer(primary_key=True)
+    seat: int = ormar.Integer(primary_key=True)
+    hall: str = ormar.String(max_length=5)
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -196,29 +213,101 @@ def per_author() -> Any:
         ),
         pytest.param(
             lambda: (
-                Book.objects.group_by("author__name")
-                .distinct()
-                .order_by("author__name")
-                .values_list("author__name", flatten=True)
+                Author.objects.filter(books__year__gte=2000)
+                .group_by("country__code")
+                .annotate(authors=Count("id"), fees=Sum("fee"))
+                .order_by("country__code")
+                .values_list()
             ),
-            ["Ann", "Bob", "Cid"],
-            id="with_distinct",
+            [("de", 1, 20), ("pl", 1, 10)],
+            id="rows_matching_several_related_rows_once",
         ),
         pytest.param(
             lambda: (
-                Book.objects.distinct(on="author")
-                .order_by("-year")
-                .group_by("year")
-                .annotate(books=Count("id"))
-                .values_list(["year", "books"])
+                Author.objects.select_related("books")
+                .group_by("country__code")
+                .annotate(fees=Sum("fee"))
+                .order_by("-fees")
+                .values_list("fees", flatten=True)
             ),
-            [(2010, 1), (2005, 1), (1991, 1)],
-            id="grouping_kept_rows",
+            [50, 10],
+            id="reverse_select_related_once",
+        ),
+        pytest.param(
+            lambda: (
+                Author.objects.annotate(written=Count("books"))
+                .group_by(["written", "country__code"])
+                .annotate(authors=Count("id"))
+                .order_by(["written", "country__code"])
+                .values_list()
+            ),
+            [(1, "de", 1), (2, "de", 1), (2, "pl", 1)],
+            id="grouped_by_aggregate_in_given_order",
+        ),
+        pytest.param(
+            lambda: (
+                Book.objects.group_by(["author", "author__name"])
+                .order_by("author__name")
+                .values("author__name")
+            ),
+            [{"author__name": "Ann"}, {"author__name": "Bob"}, {"author__name": "Cid"}],
+            id="only_named_fields",
+        ),
+        pytest.param(
+            lambda: (
+                Book.objects.exclude_fields("signed")
+                .group_by([Book.signed])
+                .annotate(books=Count("pk"))
+                .values()
+            ),
+            [{"signed": False, "books": 5}],
+            id="excluded_field_and_accessor",
+        ),
+        pytest.param(
+            lambda: (
+                Book.objects.group_by("signed")
+                .annotate(mean=Avg("cost"), total=Sum("cost"))
+                .having(mean__gt=decimal.Decimal("1"), total__lt=decimal.Decimal("8"))
+                .values_list(["mean", "total"])
+            ),
+            [(decimal.Decimal("1.5"), decimal.Decimal("7.5"))],
+            id="decimals",
+        ),
+        pytest.param(
+            lambda: (
+                Book.objects.group_by("signed")
+                .annotate(extras=Count("extra", distinct=True))
+                .values_list("extras", flatten=True)
+            ),
+            [1],
+            id="distinct_json_values",
         ),
     ],
 )
 async def test_group_by_values(library, build: Any, expected: list) -> None:
     assert await build() == expected
+
+
+@pytest.mark.asyncio
+async def test_group_by_composite_primary_key(library) -> None:
+    await Ticket.objects.create(row=1, seat=2, hall="a")
+    grouped = Ticket.objects.group_by("pk").annotate(tickets=Count("pk"))
+    assert await grouped.values() == [{"row": 1, "seat": 2, "tickets": 1}]
+
+
+@pytest.mark.asyncio
+async def test_having_json_field_isnull(library) -> None:
+    grouped = Book.objects.group_by("extra")
+    assert await grouped.having(extra__isnull=False).count() == 1
+    assert await grouped.having(extra=None).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_distinct_and_groups_of_fernet_encrypted_field_raise(library) -> None:
+    with pytest.raises(QueryDefinitionError, match="stores equal values differently"):
+        await Book.objects.distinct().values("code")
+    with pytest.raises(QueryDefinitionError, match="stores equal values differently"):
+        await Book.objects.group_by("code").values()
 
 
 @pytest.mark.asyncio
@@ -254,7 +343,7 @@ async def test_group_by_aggregate_types(library) -> None:
     assert [row["total"] for row in rows] == [4010, 4010, 1991]
     assert all(isinstance(row["total"], int) for row in rows)
     assert [row["average"] for row in rows] == [2005, 2005, 1991]
-    assert all(isinstance(row["average"], decimal.Decimal) for row in rows)
+    assert all(isinstance(row["average"], float) for row in rows)
 
 
 @pytest.mark.asyncio
@@ -325,7 +414,7 @@ async def test_group_by_rejects(library, read: Any) -> None:
             lambda: Author.objects.group_by("name").annotate(
                 written=Count("books__id")
             ),
-            "group the queryset of the related model",
+            "only through foreign keys",
             id="reverse_relation",
         ),
         pytest.param(
@@ -365,6 +454,69 @@ async def test_group_by_rejects(library, read: Any) -> None:
             ),
             "outside of an aggregate",
             id="ungrouped_field_in_condition",
+        ),
+        pytest.param(
+            lambda: Book.objects.group_by("signed").annotate(
+                same=Case(When(signed=F("year"), then=Count("id")), default=0)
+            ),
+            "reads year outside of an aggregate",
+            id="ungrouped_field_in_condition_value",
+        ),
+        pytest.param(
+            lambda: Author.objects.group_by("name").annotate(
+                many=Case(When(Count("books") > 1, then=1), default=0)
+            ),
+            "aggregates in When",
+            id="aggregate_in_condition",
+        ),
+        pytest.param(
+            lambda: Book.objects.group_by("extra").annotate(
+                part=F("extra")["y"].as_integer()
+            ),
+            "no JSON ones",
+            id="part_of_json_field",
+        ),
+        pytest.param(
+            lambda: Book.objects.group_by("year").annotate(total=Sum("title")),
+            "takes a field holding numbers",
+            id="sum_of_text",
+        ),
+        pytest.param(
+            lambda: Book.objects.group_by("year").annotate(any=Max("signed")),
+            "values have an order",
+            id="max_of_boolean",
+        ),
+        pytest.param(
+            lambda: Book.objects.group_by("year").annotate(total=Sum("code")),
+            "encrypted field",
+            id="sum_of_encrypted",
+        ),
+        pytest.param(
+            lambda: Ticket.objects.group_by("hall").annotate(
+                seats=Count("pk", distinct=True)
+            ),
+            "primary key of several columns",
+            id="distinct_composite_key",
+        ),
+        pytest.param(
+            lambda: per_author().having(books__gt=F("year")),
+            "not with an expression",
+            id="having_expression",
+        ),
+        pytest.param(
+            lambda: Book.objects.group_by("extra").having(extra={"y": 1}),
+            "only be tested with extra__isnull",
+            id="having_json_value",
+        ),
+        pytest.param(
+            lambda: Book.objects.group_by("year").distinct(),
+            "cannot be combined",
+            id="grouped_distinct",
+        ),
+        pytest.param(
+            lambda: Book.objects.distinct(on="author").group_by("year"),
+            "cannot be combined",
+            id="distinct_grouped",
         ),
     ],
 )

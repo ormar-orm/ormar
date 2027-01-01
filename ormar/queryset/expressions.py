@@ -55,6 +55,7 @@ lookup methods of its own instead of ``Comparable``.
 """
 
 import copy
+import decimal
 import itertools
 import operator
 import re
@@ -81,7 +82,7 @@ from sqlalchemy.sql.functions import Function as SQLFunction
 from sqlalchemy.sql.functions import GenericFunction, ReturnTypeFromArgs, coalesce
 from sqlalchemy.sql.selectable import Alias, Subquery
 from sqlalchemy.sql.visitors import InternalTraversal, replacement_traverse
-from sqlalchemy.types import JSON, Float, Integer, NullType, Numeric, TypeEngine
+from sqlalchemy.types import JSON, Float, Integer, NullType, TypeEngine
 from sqlalchemy.types import to_instance as type_instance
 
 import ormar  # noqa: I100, I202
@@ -116,14 +117,19 @@ class Expression:
         """
         return self
 
-    def _result_type(self) -> Optional[type]:
+    def _result_type(self) -> Optional[Callable[[Any], Any]]:
         """
-        Python type a value of the resolved expression is converted to where
-        database drivers return different types (see ``Sum``), None to keep
-        the value the driver returns.
+        Converts a value of the resolved expression where database drivers
+        return different types (see ``Sum``), None to keep the value the
+        driver returns. ``annotate()`` stores it to convert the values it reads.
 
-        :return: the type or None
-        :rtype: Optional[type]
+        Example::
+
+            F("items")._result_type()  # None
+            (F("items") + 1)._result_type()  # None
+
+        :return: the conversion or None
+        :rtype: Optional[Callable[[Any], Any]]
         """
         return None
 
@@ -741,6 +747,9 @@ class Aggregate(Comparable, Expression):
         self.number = 0
         self.actions: list["FilterAction"] = []
         self.source: Optional[AggregateSource] = None
+        # field read from the rows of each group by an aggregate resolved
+        # after ``group_by()``, which has no ``source``
+        self.group_target: Optional["QueryAction"] = None
 
     def filter(  # noqa: A003
         self: AggregateT, *args: "FilterGroup", **kwargs: Any
@@ -844,7 +853,70 @@ class Aggregate(Comparable, Expression):
         :return: SQL aggregate function of the column
         :rtype: Any
         """
-        return getattr(sqlalchemy.func, self._sql_name)(column)
+        return self._measure_column(column=column)
+
+    @classmethod
+    def _measure_column(cls, column: Any) -> Any:
+        """
+        Build the SQL aggregate function of the class (``_sql_name``) over a
+        column. A class method, so ``QuerySet.sum()``, ``avg()``, ``min()``
+        and ``max()`` use it without an aggregate instance.
+
+        Example::
+
+            Sum._measure_column(column=sales.c["items"])  # sum(sales.items)
+            Max._measure_column(column=sales.c["items"])  # max(sales.items)
+
+        :param column: aggregated column
+        :type column: Any
+        :return: SQL aggregate function of the column, also used by
+            ``QuerySet.sum()``, ``avg()``, ``min()`` and ``max()``
+        :rtype: Any
+        """
+        return getattr(sqlalchemy.func, cls._sql_name)(column)
+
+    def _result_type(self) -> Optional[Callable[[Any], Any]]:
+        """
+        Conversion of the value of a resolved aggregate annotation, taken from
+        the type of the field it aggregates.
+
+        Example::
+
+            queryset = Shop.objects.annotate(
+                total=Sum("sales__items"), sold=Count("sales")
+            )
+            queryset._annotations["total"].node._result_type()  # int
+            queryset._annotations["sold"].node._result_type()  # None, counts rows
+
+        :return: the conversion of the aggregated field of the resolved
+            aggregate (see ``_field_result_type``), None when it counts rows
+        :rtype: Optional[Callable[[Any], Any]]
+        """
+        target = self.group_target or cast(AggregateSource, self.source).target
+        if target is None:
+            return None
+        return self._field_result_type(
+            field_type=cast("SelectAction", target).get_target_field_type()
+        )
+
+    @classmethod
+    def _field_result_type(cls, field_type: Any) -> Optional[Callable[[Any], Any]]:
+        """
+        Converts the aggregate of a field of ``field_type`` where database
+        drivers return different types, None to keep the value read with the
+        type of the aggregate's column.
+
+        Example::
+
+            Max._field_result_type(field_type=int)  # None
+            Sum._field_result_type(field_type=int)  # int
+
+        :param field_type: Python type of the aggregated field
+        :type field_type: Any
+        :return: the conversion or None
+        :rtype: Optional[Callable[[Any], Any]]
+        """
+        return None
 
 
 class Count(Aggregate):
@@ -887,36 +959,109 @@ class Sum(Aggregate):
 
     _sql_name = "sum"
 
-    def _result_type(self) -> Optional[type]:
+    @classmethod
+    def _field_result_type(cls, field_type: Any) -> Optional[Callable[[Any], Any]]:
         """
         A sum of an integer field is an ``int``: MySQL returns it as a
-        ``DECIMAL``, other drivers as an ``int``. ``Count`` is an ``int``,
-        ``Avg`` a ``Decimal`` and ``Min`` / ``Max`` take the field's type on
-        every dialect already.
+        ``DECIMAL``, PostgreSQL a sum of a big integer too, SQLite an
+        ``int``. ``Count`` is an ``int``, ``Avg`` follows its own rule and
+        ``Min`` / ``Max`` take the field's type on every dialect already.
 
-        :return: ``int`` for a resolved sum of an integer field, else None
-        :rtype: Optional[type]
+        Example::
+
+            Sum._field_result_type(field_type=int)  # int
+            Sum._field_result_type(field_type=decimal.Decimal)  # None
+            Sum._field_result_type(field_type=float)  # None
+
+        :param field_type: Python type of the summed field
+        :type field_type: Any
+        :return: ``int`` for an integer field, else None
+        :rtype: Optional[Callable[[Any], Any]]
         """
-        target = cast("SelectAction", cast(AggregateSource, self.source).target)
-        return int if target.get_target_field_type() is int else None
+        return int if field_type is int else None
 
 
 class Avg(Aggregate):
     """
-    Average of a field of the related rows as a decimal, ``NULL`` when there
-    are none.
+    Average of a field of the related rows, ``NULL`` when there are none: a
+    ``float`` for an integer or float field, a ``Decimal`` for a decimal one.
+
+    Example::
+
+        shops = await Shop.objects.annotate(mean=Avg("sales__price")).all()
+        ormar.annotations_of(shops[0])["mean"]  # Decimal("1.75")
+        ormar.annotations_of(shops[1])["mean"]  # None, a shop without sales
     """
 
     _sql_name = "avg"
 
-    def _measure(self, column: Any) -> Any:
+    @classmethod
+    def _measure_column(cls, column: Any) -> Any:
         """
+        Build SQL ``avg`` of a column, typed as a float for an integer or
+        float column, so an expression on it (``Avg(...) * 2``) reads a float.
+
+        Example::
+
+            Avg._measure_column(column=sales.c["items"])  # avg(sales.items)
+            Avg._measure_column(column=sales.c["items"]).type  # Float()
+            Avg._measure_column(column=sales.c["price"]).type  # NullType()
+
         :param column: averaged column
         :type column: Any
-        :return: SQL ``avg`` typed as a decimal
+        :return: SQL ``avg``, typed as a float for an integer or float
+            column, so expressions built on it read a float on every
+            database (PostgreSQL and MySQL return a ``DECIMAL`` for integers)
         :rtype: Any
         """
-        return sqlalchemy.func.avg(column, type_=Numeric())
+        if isinstance(column.type, (Integer, Float)):
+            return sqlalchemy.func.avg(column, type_=Float())
+        return sqlalchemy.func.avg(column)
+
+    @classmethod
+    def _field_result_type(cls, field_type: Any) -> Optional[Callable[[Any], Any]]:
+        """
+        The average of an integer or float field is a ``float``: PostgreSQL
+        and MySQL return a ``DECIMAL`` for an integer field. The average of a
+        decimal field is a ``Decimal`` with the precision the database
+        computes it with: SQLite returns a ``float``.
+
+        Example::
+
+            Avg._field_result_type(field_type=int)  # float
+            Avg._field_result_type(field_type=float)  # float
+            Avg._field_result_type(field_type=decimal.Decimal)  # to_decimal
+            Avg._field_result_type(field_type=str)  # None
+
+        :param field_type: Python type of the averaged field
+        :type field_type: Any
+        :return: ``float``, a conversion to ``Decimal`` or None for other
+            fields
+        :rtype: Optional[Callable[[Any], Any]]
+        """
+        if field_type in (int, float):
+            return float
+        return to_decimal if field_type is decimal.Decimal else None
+
+
+def to_decimal(value: Any) -> decimal.Decimal:
+    """
+    Turn the average of a decimal field into a ``Decimal``: SQLite returns a
+    ``float``, the other databases a ``Decimal`` already.
+
+    Example::
+
+        to_decimal(value=2.5)  # Decimal("2.5")
+        to_decimal(value=0.1)  # Decimal("0.1"), not 0.1000000000000000055...
+        to_decimal(value=Decimal("1.75"))  # Decimal("1.75"), unchanged
+
+    :param value: a ``Decimal`` or a ``float``
+    :type value: Any
+    :return: the value as a ``Decimal``, a float by its shortest repr
+        (``2.5`` -> ``Decimal("2.5")``)
+    :rtype: decimal.Decimal
+    """
+    return value if isinstance(value, decimal.Decimal) else decimal.Decimal(str(value))
 
 
 class Min(Aggregate):
@@ -931,183 +1076,46 @@ class Max(Aggregate):
     _sql_name = "max"
 
 
-class GroupAggregate(Function):
+#: aggregate expressions of ``QuerySet.sum()``, ``avg()``, ``min()`` and
+#: ``max()`` by function name
+AGGREGATE_FUNCTIONS: dict[str, type[Aggregate]] = {
+    "sum": Sum,
+    "avg": Avg,
+    "min": Min,
+    "max": Max,
+}
+
+
+def aggregated_value(aggregate: type[Aggregate], field_type: Any, value: Any) -> Any:
     """
-    Aggregate of the rows of each group of a grouped queryset (see
-    ``QuerySet.group_by``), made of an ``Aggregate`` given to ``annotate()``
-    after ``group_by()``. Its path names a field of the queried model or of a
-    model reached through foreign keys, read like ``F``.
+    Value of ``QuerySet.sum()``, ``avg()``, ``min()`` or ``max()`` of a field
+    as read from the database, converted where drivers differ (see
+    ``Aggregate._field_result_type``). A sum of no rows, ``NULL`` in SQL, is
+    the zero of the field's type.
 
     Example::
 
-        Book.objects.group_by("author").annotate(
-            books=Count("id"),
-            total=Sum("year"),
-            authors=Count("author__id", distinct=True),
-        )
-        # books   -> count(books.id)
-        # total   -> sum(books.year)
-        # authors -> count(DISTINCT t1feedee6f3_authors.id)
-    """
+        aggregated_value(aggregate=Sum, field_type=int, value=None)  # 0
+        aggregated_value(aggregate=Sum, field_type=Decimal, value=None)
+        # Decimal("0")
+        aggregated_value(aggregate=Max, field_type=int, value=None)  # None
+        aggregated_value(aggregate=Sum, field_type=int, value=Decimal("3"))  # 3
+        aggregated_value(aggregate=Avg, field_type=Decimal, value=1.75)
+        # Decimal("1.75")
 
-    def __init__(self, aggregate: Aggregate, model: type["Model"]) -> None:
-        """
-        Wrap an aggregate given to ``annotate()`` after ``group_by()``. The
-        aggregate's path becomes an ``F`` argument, so it is resolved and
-        joined like any other field.
-
-        Example::
-
-            GroupAggregate(aggregate=Count("author__id", distinct=True), model=Book)
-            # -> count(DISTINCT t1feedee6f3_authors.id) once resolved
-            GroupAggregate(aggregate=Count("id").filter(year__gt=2000), model=Book)
-            # raises QueryDefinitionError, filter the queryset instead
-
-        :param aggregate: aggregate as given
-        :type aggregate: Aggregate
-        :param model: queried model
-        :type model: type[Model]
-        :raises QueryDefinitionError: if the aggregate has ``filter()`` or
-            ``exclude()`` conditions
-        """
-        name = type(aggregate).__name__
-        if aggregate.condition is not None:
-            raise QueryDefinitionError(
-                f"{name}('{aggregate._path}') after group_by() aggregates the rows "
-                f"of each group, filter the queryset instead of the aggregate"
-            )
-        self._aggregate = aggregate
-        self._model = model
-        distinct = " distinct" if aggregate._distinct else ""
-        self._sql_name = f"{aggregate._sql_name}{distinct}"
-        self._arguments = (F(path=aggregate._path),)
-
-    def _result_type(self) -> Optional[type]:
-        """
-        Return the type the database value is converted to, so a sum of an
-        integer field is an ``int`` on every backend (MySQL returns it as a
-        ``DECIMAL``).
-
-        Example::
-
-            GroupAggregate(aggregate=Sum("year"), model=Book)._result_type()
-            # -> int
-            GroupAggregate(aggregate=Count("id"), model=Book)._result_type()
-            # -> None
-
-        :return: ``int`` for a sum of an integer field, else None
-        :rtype: Optional[type]
-        """
-        if not isinstance(self._aggregate, Sum):
-            return None
-        target = ormar.queryset.actions.select_action.SelectAction(
-            select_str=self._aggregate._path, model_cls=self._model
-        )
-        return int if target.get_target_field_type() is int else None
-
-    def measure(self, column: Any) -> Any:
-        """
-        Return the SQL aggregate of the resolved column, built by the wrapped
-        aggregate (see ``function_clause``).
-
-        Example::
-
-            aggregate = GroupAggregate(aggregate=Max("year"), model=Book)
-            aggregate.measure(column=books_table.c.year)  # -> max(books.year)
-
-        :param column: aggregated column
-        :type column: Any
-        :return: SQL aggregate function of the column
-        :rtype: Any
-        """
-        return self._aggregate._measure(column=column)
-
-
-def group_aggregates(node: Any, model: type["Model"]) -> Any:
-    """
-    Copy an expression given to ``annotate()`` after ``group_by()`` with its
-    aggregates made aggregates of the group's rows (see ``GroupAggregate``).
-    Without it an aggregate would count related rows in a subquery per row.
-
-    Example::
-
-        node = group_aggregates(node=(Count("id") + 1)._node(), model=Book)
-        type(node._left).__name__  # -> "GroupAggregate"
-        node._right  # -> 1
-        group_aggregates(node=5, model=Book)  # -> 5
-
-    :param node: expression node or a literal
-    :type node: Any
-    :param model: queried model
-    :type model: type[Model]
-    :return: the copied node
+    :param aggregate: aggregate expression class of the function
+    :type aggregate: type[Aggregate]
+    :param field_type: Python type of the aggregated field
+    :type field_type: Any
+    :param value: value read from the database
+    :type value: Any
+    :return: the value of the aggregate
     :rtype: Any
     """
-    if isinstance(node, Aggregate):
-        return GroupAggregate(aggregate=node, model=model)
-    if isinstance(node, Combined):
-        combined = copy.copy(node)
-        combined._left = group_aggregates(node=node._left, model=model)
-        combined._right = group_aggregates(node=node._right, model=model)
-        return combined
-    if isinstance(node, Function):
-        function = copy.copy(node)
-        function._arguments = tuple(
-            group_aggregates(node=argument, model=model) for argument in node._arguments
-        )
-        return function
-    if isinstance(node, Case):
-        case = copy.copy(node)
-        case._whens = [copy.copy(when) for when in node._whens]
-        for when in case._whens:
-            when.then = group_aggregates(node=when.then, model=model)
-        case._default = group_aggregates(node=node._default, model=model)
-        return case
-    return node
-
-
-def ungrouped_fields(node: Any) -> list[str]:
-    """
-    Return the fields an annotation of a grouped queryset reads outside of
-    its aggregates. Each must be a ``group_by()`` field, or the group would
-    have more than one value for it.
-
-    Example::
-
-        # Book.objects.group_by("author"), resolved annotation nodes
-        ungrouped_fields(node=node_of(F("year") + Count("id")))  # -> ["year"]
-        ungrouped_fields(node=node_of(Max("year")))  # -> []
-
-    :param node: resolved expression node or a literal
-    :type node: Any
-    :return: paths of the fields the expression and the conditions of its
-        ``When`` branches read outside of the aggregates of a grouped queryset
-    :rtype: list[str]
-    """
-    if isinstance(node, GroupAggregate):
-        return []
-    if isinstance(node, Combined):
-        return [*ungrouped_fields(node=node._left), *ungrouped_fields(node=node._right)]
-    if isinstance(node, Function):
-        return [
-            path
-            for argument in node._arguments
-            for path in ungrouped_fields(node=argument)
-        ]
-    if isinstance(node, Case):
-        return [
-            *(
-                "__".join([*action.related_parts, action.field_name])
-                for when in node._whens
-                for action in when.actions
-            ),
-            *(
-                path
-                for value in node._values()
-                for path in ungrouped_fields(node=value)
-            ),
-        ]
-    return [node._path] if isinstance(node, (F, JsonPath)) else []
+    if value is None:
+        return field_type(0) if issubclass(aggregate, Sum) else None
+    result_type = aggregate._field_result_type(field_type=field_type)
+    return value if result_type is None else result_type(value)
 
 
 def is_null_case(node: Any) -> bool:
@@ -1793,8 +1801,6 @@ def function_clause(
         )
         for position, argument in enumerate(node._arguments)
     ]
-    if isinstance(node, GroupAggregate):
-        return node.measure(column=arguments[0])
     dialect_function = SQL_FUNCTIONS.get(node._sql_name.lower())
     if dialect_function is not None:
         if node._type is None:
@@ -1945,6 +1951,12 @@ def aggregate_clause(node: Aggregate, slot: Optional[str]) -> Any:
     relation correlates the subquery with the queried row. ``Count`` is
     wrapped in ``coalesce(..., 0)``.
 
+    An aggregate of the rows of each group reads the queried tables, without
+    a subquery::
+
+        Book.objects.group_by("author").annotate(total=Sum("year"))
+        # -> sum(books.year)
+
     :param node: resolved aggregate
     :type node: Aggregate
     :param slot: slot name of a statement template, if built for one
@@ -1952,6 +1964,8 @@ def aggregate_clause(node: Aggregate, slot: Optional[str]) -> Any:
     :return: SQL scalar subquery
     :rtype: Any
     """
+    if node.group_target is not None:
+        return grouped_clause(node=node, target=node.group_target)
     source = cast(AggregateSource, node.source)
     root_table = source.root.ormar_config.table
     parent_table = source.parent.ormar_config.table
@@ -1987,6 +2001,31 @@ def aggregate_clause(node: Aggregate, slot: Optional[str]) -> Any:
     if isinstance(node, Count):
         return coalesce(subquery, sqlalchemy.literal_column(text="0", type_=Integer()))
     return subquery
+
+
+def grouped_clause(node: Aggregate, target: "QueryAction") -> Any:
+    """
+    Build an aggregate of the rows of each group, of a comparable column for a
+    distinct count (see ``DialectRules.comparable_column``).
+
+    Example::
+
+        # Book.objects.group_by("year").annotate(fees=Sum("author__fee"))
+        grouped_clause(node=fees, target=fees.group_target)
+        # -> sum(t1feedee6f3_authors.fee)
+
+    :param node: resolved aggregate of a grouped queryset
+    :type node: Aggregate
+    :param target: field it aggregates
+    :type target: QueryAction
+    :return: SQL aggregate function
+    :rtype: Any
+    """
+    column = target.aliased_column
+    if node._distinct:
+        rules = target.source_model.ormar_config.database.rules
+        column = rules.comparable_column(column=column)
+    return node._measure(column=column)
 
 
 class AggregateTables:

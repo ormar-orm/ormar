@@ -1,5 +1,6 @@
 import datetime
 import uuid
+from typing import Optional
 
 import pytest
 
@@ -16,8 +17,12 @@ class BaseModel(ormar.Model):
     id: uuid.UUID = ormar.UUID(
         primary_key=True, default=uuid.uuid4, uuid_format="string"
     )
-    created_at: datetime.datetime = ormar.DateTime(default=datetime.datetime.utcnow())
-    updated_at: datetime.datetime = ormar.DateTime(default=datetime.datetime.utcnow())
+    created_at: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.utcnow()
+    )
+    updated_at: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.utcnow()
+    )
 
 
 class Member(BaseModel):
