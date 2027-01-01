@@ -961,10 +961,11 @@ class EnumField(BaseField):
 
     def filter_value(self, value: Any) -> Any:
         """
-        Replace the name, the value or the stored form of a member by the
-        member. A value no member has is bound as text, as the column stores
-        text, so it matches no row (PostgreSQL reports it, as it does for any
-        value its enum type lacks).
+        Replace a model by its key, then the name, the value or the stored form
+        of a member by the member. A number no member has is bound as text, as the
+        column stores text, so it matches no row (PostgreSQL reports it, as it
+        does for any value its enum type lacks). Other values are bound as given,
+        so the column type refuses what is no value of the enum.
 
         Example::
 
@@ -973,12 +974,14 @@ class EnumField(BaseField):
             size.filter_value(value=1)  # -> Size.SMALL
             size.filter_value(value="SMALL")  # -> Size.SMALL
             size.filter_value(value=7)  # -> "7"
+            size.filter_value(value=Color.RED)  # -> Color.RED, refused
 
         :param value: compared value
         :type value: Any
         :return: value to bind
         :rtype: Any
         """
+        value = super().filter_value(value=value)
         if value is None or isinstance(value, self.__type__):
             return value
         try:
@@ -987,7 +990,17 @@ class EnumField(BaseField):
             member = next((kind for kind in self.__type__ if kind.value == value), None)
         if member is not None:
             return member
-        return value if isinstance(self.column_type, IntegerEnum) else str(value)
+        return str(value) if self.is_unknown_number(value=value) else value
+
+    def is_unknown_number(self, value: Any) -> bool:
+        """
+        :param value: value no member has
+        :type value: Any
+        :return: whether it is a number, compared with a column storing text
+        :rtype: bool
+        """
+        stores_text = not isinstance(self.column_type, IntegerEnum)
+        return stores_text and type(value) in (int, float, bool)
 
     def filter_values(self, values: list) -> list:
         """
