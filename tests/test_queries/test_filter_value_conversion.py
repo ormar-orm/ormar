@@ -480,3 +480,38 @@ async def test_a_group_with_a_dictionary_view_filters_a_prefetch(library):
         ormar.Prefetch("books", queryset=queryset)
     ).get(name="Ann")
     assert [book.title for book in author.books] == ["a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [lambda model: model, weakref.proxy], ids=["", "weak"])
+async def test_an_enum_field_takes_a_model_by_its_key(library, held):
+    small = Shelf(size=FvcSize.SMALL)
+    shelf = held(small)
+    for condition in (
+        ormar.and_(size=shelf),
+        ormar.and_(size__in=[shelf]),
+        Book.size == shelf,
+        F("size") == shelf,
+    ):
+        assert await titles(queryset=Book.objects.filter(condition)) == ["a"]
+    assert await Book.objects.exclude(size=shelf).delete() == 1
+    assert await titles(queryset=Book.objects.filter(size=FvcSize.SMALL)) == ["a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [FvcLevel.LOW, {"a": 1}], ids=["member", "dict"])
+async def test_a_value_of_another_kind_is_refused(library, value):
+    for kwargs in ({"size": value}, {"size__in": [value]}):
+        with pytest.raises((LookupError, TypeError, DBAPIError)):
+            async with base_ormar_config.database.transaction():
+                await Book.objects.exclude(**kwargs).delete()
+    assert await Book.objects.count() == 3
+
+
+@pytest.mark.asyncio
+async def test_a_group_keeps_the_list_it_was_given(library):
+    names = ["a"]
+    groups = [ormar.or_(title__in=names), F("title").in_(names)]
+    names.append("b")
+    for group in groups:
+        assert await titles(queryset=Book.objects.filter(group)) == ["a"]

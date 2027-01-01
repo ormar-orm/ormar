@@ -478,8 +478,9 @@ def multi_column_filter_actions(
 
 def reusable_value(value: Any) -> Any:
     """
-    Read a generator, a set or a dictionary view into a list, as a filter group
-    is resolved by every query it is given to, and copied by a ``Prefetch``.
+    Read a list, a generator, a set or a dictionary view into a new list, as a
+    filter group keeps the values it was given, is resolved by every query it is
+    given to, and copied by a ``Prefetch``.
 
     Example::
 
@@ -492,9 +493,8 @@ def reusable_value(value: Any) -> Any:
     :rtype: Any
     """
     # a weak proxy to a model passes for an iterator
-    if is_proxy(value=value) or not isinstance(value, (Iterator, Set, ValuesView)):
-        return value
-    return list(value)
+    is_collection = isinstance(value, (list, Iterator, Set, ValuesView))
+    return list(value) if is_collection and not is_proxy(value=value) else value
 
 
 def key_parts_of(key: "PrimaryKey", value: Any) -> tuple[Any, ...]:
