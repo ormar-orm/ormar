@@ -3,6 +3,7 @@ DatabaseConnection module - provides async database connection management.
 """
 
 import asyncio
+import json
 import logging
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext
 from contextvars import ContextVar
@@ -11,6 +12,7 @@ from typing import (
     AsyncContextManager,
     AsyncGenerator,
     AsyncIterator,
+    Callable,
     List,
     Mapping,
     Optional,
@@ -454,6 +456,15 @@ class DatabaseConnection:
     def dialect(self) -> Any:
         """Get the database dialect."""
         return self.engine.dialect
+
+    @property
+    def json_serializer(self) -> Callable[[Any], Any]:
+        """
+        :return: function the values of JSON columns are serialized with, the one
+            SQLAlchemy uses when the option is None
+        :rtype: Callable[[Any], Any]
+        """
+        return self._options["json_serializer"] or json.dumps
 
     @property
     def url(self) -> str:

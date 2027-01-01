@@ -2,7 +2,7 @@ import datetime
 import enum
 import time
 import uuid
-from decimal import Decimal
+import weakref
 from typing import Optional
 
 import pytest
@@ -11,7 +11,6 @@ import pytest_asyncio
 import ormar
 from ormar import F
 from ormar.exceptions import QueryDefinitionError
-from ormar.fields.base import values_of_one_type
 from ormar.queryset.actions.date_parts import date_part_of
 from ormar.queryset.templates import template_cache_for
 from tests.lifespan import init_tests
@@ -32,17 +31,6 @@ class Venue(ormar.Model):
     name: str = ormar.String(max_length=100)
     opened: Optional[datetime.date] = ormar.Date(nullable=True, name="opened_on")
     range: Optional[int] = ormar.Integer(nullable=True)
-
-
-class Price(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="lk_prices")
-
-    id: int = ormar.Integer(primary_key=True)
-    ratio: Optional[float] = ormar.Float(nullable=True)
-    cost: Optional[Decimal] = ormar.Decimal(
-        nullable=True, max_digits=8, decimal_places=2
-    )
-    count: Optional[int] = ormar.Integer(nullable=True)
 
 
 class Event(ormar.Model):
@@ -268,58 +256,11 @@ async def test_models_without_a_key_raise(events, operator, value):
         ("exclude", {"score__in": []}, 0),
         ("filter", {"score__not_in": []}, 0),
         ("filter", {"score__not_in": [1]}, 1),
-        ("filter", {"score__not_in": [1.5, 1]}, 1),
     ],
 )
 async def test_delete_by_lists(events, method, kwargs, left):
     await getattr(Event.objects, method)(**kwargs).delete()
     assert await Event.objects.count() == left
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "values, found",
-    [
-        ([2, 1.5], [1.5, 2]),
-        ([Decimal("1.5"), 2], [1.5, 2]),
-        ([2, Decimal("0.25")], [0.25, 2]),
-        ([Decimal("2"), 1.5], [1.5, 2]),
-        ([2, 0.25], [0.25, 2]),
-        ([True, 2], [1, 2]),
-        ([1, 1.25, Decimal("1.5"), None], [1, 1.5]),
-        ([None, 1.5], [1.5]),
-    ],
-)
-@pytest.mark.parametrize("field", ["ratio", "cost", "count"])
-async def test_lists_of_mixed_numbers(events, field, values, found):
-    stored = [0.25, 1, 1.5, 2, 3]
-    if field == "count":
-        stored, found = [1, 2, 3], [number for number in found if number % 1 == 0]
-    for number in stored:
-        await Price.objects.create(**{field: number})
-    for listed in (values, values[::-1]):
-        matched = Price.objects.filter(**{f"{field}__in": listed})
-        assert [
-            float(row)
-            for row in await matched.order_by(field).values_list(field, flatten=True)
-        ] == found
-        present = [number for number in listed if number is not None]
-        others = Price.objects.filter(**{f"{field}__not_in": present})
-        assert [
-            float(row)
-            for row in await others.order_by(field).values_list(field, flatten=True)
-        ] == [number for number in stored if number not in found]
-
-
-def test_numbers_of_one_type_keep_their_decimal_digits():
-    numbers = [2, 0.1, Decimal("1.50"), None]
-    types = {int, float, Decimal, type(None)}
-    assert values_of_one_type(values=numbers, value_types=types) == [
-        Decimal("2"),
-        Decimal("0.1"),
-        Decimal("1.50"),
-        None,
-    ]
 
 
 @pytest.mark.asyncio
@@ -357,6 +298,29 @@ async def test_lists_of_other_types_do_not_share_statements(events, operator, ex
     template_cache_for(model_cls=Event).clear()
     await Event.objects.filter(**{key: [1]}).all()
     assert await names(queryset=Event.objects.filter(**{key: [1.5]})) == expected
+
+
+@pytest.mark.asyncio
+async def test_weakly_held_models(events):
+    hall = await Venue.objects.get(name="Hall")
+    club = await Venue.objects.create(name="Club")
+    await Event.objects.create(name="delta", venue=club)
+    held = weakref.proxy(hall)
+    for condition in (
+        ormar.and_(venue__not_in=[held]),
+        ormar.and_(venue__pk__not_in=(held,)),
+        ormar.and_(Event.venue.not_in([held])),
+        ormar.and_(ormar.F("venue__id").not_in([held])),
+        ~ormar.and_(venue__pk__range=(held, held)),
+        ~ormar.and_(Event.venue.pk.range(held, hall)),
+    ):
+        found = Event.objects.filter(condition, venue__isnull=False)
+        assert await names(queryset=found) == ["delta"]
+    with pytest.raises(QueryDefinitionError, match="takes no None and no model"):
+        await Event.objects.filter(
+            venue__not_in=[weakref.proxy(unsaved := Venue(name="new"))]
+        ).all()
+    assert unsaved.pk is None
 
 
 @pytest.mark.asyncio

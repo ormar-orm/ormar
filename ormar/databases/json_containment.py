@@ -5,7 +5,9 @@ fields. It finds the rows ``jsonb @>`` of PostgreSQL finds.
 """
 
 import json
-from typing import Any, Optional, Union
+from decimal import Decimal
+from functools import lru_cache
+from typing import Any, Callable, Optional, Union
 
 # name of the SQLite function (see ``json_contains``)
 SQLITE_JSON_CONTAINS = "ormar_json_contains"
@@ -110,27 +112,43 @@ def json_value_contains(target: Any, candidate: Any) -> bool:
     )
 
 
-def decoded_json(stored: Union[str, int, float]) -> Any:
+# decodes JSON with exact numbers, as Python compares them with integers exactly
+DECODER = json.JSONDecoder(parse_float=Decimal)
+
+
+@lru_cache(maxsize=4)
+def decoded_text(text: str) -> Any:
     """
-    Decode a value of a JSON column. SQLite keeps a number in it as a number, not
-    as text.
+    Decode JSON text, keeping numbers with a fraction or an exponent as decimals,
+    so they are compared digit by digit, like ``numeric`` of PostgreSQL. The value
+    of a filter is the same for every row, so it is decoded once; the cache is
+    small, as it also holds the last rows.
 
     Example::
 
-        decoded_json(stored='{"a": [1]}')  # -> {"a": [1]}
-        decoded_json(stored=1)  # -> 1
+        decoded_text('{"a": [1, 0.1]}')  # -> {"a": [1, Decimal("0.1")]}
 
-    :param stored: JSON text, or the number SQLite keeps for the text of one
-    :type stored: Union[str, int, float]
-    :return: decoded value
+    :param text: JSON text
+    :type text: str
+    :return: decoded value, shared by the calls: it must not be changed
     :rtype: Any
     """
-    return json.loads(stored) if isinstance(stored, str) else stored
+    return DECODER.decode(text)
+
+
+# decoders by the type SQLite gives a stored value with: it keeps a number in a
+# JSON column as a number, and bytes, given by a ``json_serializer``, as bytes
+DECODERS: dict[type, Callable[[Any], Any]] = {
+    str: decoded_text,
+    bytes: lambda stored: decoded_text(stored.decode()),
+    int: int,
+    float: lambda stored: Decimal(repr(stored)),
+}
 
 
 def json_contains(
-    target: Optional[Union[str, int, float]],
-    candidate: Optional[Union[str, int, float]],
+    target: Optional[Union[str, bytes, int, float]],
+    candidate: Optional[Union[str, bytes, int, float]],
 ) -> Optional[bool]:
     """
     SQL function ``ormar_json_contains(target, candidate)`` of SQLite. A scalar is
@@ -144,17 +162,19 @@ def json_contains(
         json_contains(target='{"a": ["b"]}', candidate='{"a": "b"}')  # -> False
         json_contains(target=None, candidate="1")  # -> None
 
-    :param target: JSON searched in (see ``decoded_json``), None for NULL
-    :type target: Optional[Union[str, int, float]]
-    :param candidate: JSON searched for (see ``decoded_json``), None for NULL
-    :type candidate: Optional[Union[str, int, float]]
+    :param target: JSON searched in (see ``DECODERS``), None for NULL
+    :type target: Optional[Union[str, bytes, int, float]]
+    :param candidate: JSON searched for (see ``DECODERS``), None for NULL
+    :type candidate: Optional[Union[str, bytes, int, float]]
     :return: whether the target contains the candidate, None (NULL) when either
         is NULL
     :rtype: Optional[bool]
     """
     if target is None or candidate is None:
         return None
-    container, value = decoded_json(stored=target), decoded_json(stored=candidate)
+    container, value = (
+        DECODERS[type(stored)](stored) for stored in (target, candidate)
+    )
     if isinstance(container, list) and not is_container(value=value):
         value = [value]
     return json_value_contains(target=container, candidate=value)

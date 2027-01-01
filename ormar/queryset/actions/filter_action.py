@@ -1,4 +1,5 @@
 import itertools
+import json
 import uuid
 from types import NoneType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, cast
@@ -154,6 +155,11 @@ CHECKED_OPERATORS = REGEX_OPERATORS | {"not_in", "range", "contained_by"}
 JSON_OPERATORS = {"contains": "json_contains", "contained_by": "json_contained_by"}
 # operators whose value is a whole JSON document
 DOCUMENT_OPERATORS = frozenset(JSON_OPERATORS.values())
+# refuses NaN and infinity, which JSON has no numbers for; what only the serializer
+# of the database takes is left to it
+FINITE_ENCODER = json.JSONEncoder(
+    allow_nan=False, skipkeys=True, default=lambda value: None
+)
 # stands for the field of a filtered expression, which is no field of a model
 PLAIN_FIELD = BaseField()
 
@@ -707,6 +713,8 @@ class FilterAction(QueryAction):
             )
         elif self.operator in VALUE_READERS:
             value = VALUE_READERS[self.operator](name=filter_str, value=value)
+            if self.operator in DOCUMENT_OPERATORS:
+                self.check_document(value=value)
         self.filter_value = value
         self._escape_characters_in_clause()
         if self.date_part is not None:
@@ -775,6 +783,30 @@ class FilterAction(QueryAction):
                 f"cannot read its JSON"
             )
         return JSON_OPERATORS[self.operator]
+
+    def check_document(self, value: Any) -> None:
+        """
+        Check that the value of a JSON containment filter can be written as JSON.
+
+        Example::
+
+            Album.objects.filter(info__contains={"tags": {"live"}})
+            # QueryDefinitionError, a set is no JSON value
+            Album.objects.filter(info__contains=[float("nan")])
+            # QueryDefinitionError
+
+        :param value: value of the filter
+        :type value: Any
+        :raises QueryDefinitionError: if the value holds NaN or infinity, or
+            something the JSON serializer of the database does not take
+        """
+        try:
+            FINITE_ENCODER.encode(value)
+            self.target_model.ormar_config.database.json_serializer(value)
+        except (TypeError, ValueError, RecursionError) as error:
+            raise QueryDefinitionError(
+                f"{self.query_str} takes a JSON value: {error}"
+            ) from error
 
     def compared_expression(self, value: Expression) -> Any:
         """
@@ -966,7 +998,6 @@ class FilterAction(QueryAction):
             # ann = Author(id=1), bob = Author(id=2), Kind.ONE = 1
             Book.objects.filter(author=ann)  # binds 1
             Book.objects.filter(author__in=[ann, bob])  # binds [1, 2]
-            Book.objects.filter(score__in=[1, 2.5])  # binds [1.0, 2.5]
             Book.objects.filter(score__range=(1, 5))  # binds (1, 5)
             Book.objects.filter(kind=1)  # binds Kind.ONE
             Book.objects.filter(kind__in=[1, "TWO"])  # binds [Kind.ONE, Kind.TWO]
@@ -1169,6 +1200,37 @@ class FilterAction(QueryAction):
             return slot_literals(literals=bounds.values(), slot=slot)
         return expression_params(value=self.bound_value(), slot=slot)
 
+    def bound_clause(self, value: Any, binder: Optional["SlotBinder"]) -> Any:
+        """
+        Return the bound value as the right side of the condition. Without a
+        binder SQLAlchemy binds a plain value itself, except for a JSON document,
+        which is put into SQL functions and needs its parameter.
+
+        Example::
+
+            # filter(info__contains={"year": 1990})
+            action.bound_clause(value={"year": 1990}, binder=None)  # -> :param_1
+            # filter(name="ann")
+            action.bound_clause(value="ann", binder=None)  # -> "ann"
+
+        :param value: compared value
+        :type value: Any
+        :param binder: names the bound value for statement templates, if given
+        :type binder: Optional[SlotBinder]
+        :return: bind parameter or the plain value
+        :rtype: Any
+        """
+        if binder is not None:
+            return binder.bind(action=self, value=value)
+        if self.operator not in DOCUMENT_OPERATORS:
+            return value
+        return comparison_bind(
+            key=None,
+            value=value,
+            operator=self.operator,
+            compared_type=self.compared_type,
+        )
+
     def get_text_clause(
         self, binder: Optional["SlotBinder"] = None, inserted: Any = None
     ) -> TextClause:
@@ -1201,16 +1263,7 @@ class FilterAction(QueryAction):
             )
             filter_value = like_value_clause(value=filter_value, operator=self.operator)
         elif self.binds_slot():
-            filter_value = (
-                binder.bind(action=self, value=value)
-                if binder is not None
-                else comparison_bind(
-                    key=None,
-                    value=value,
-                    operator=self.operator,
-                    compared_type=self.compared_type,
-                )
-            )
+            filter_value = self.bound_clause(value=value, binder=binder)
         return comparison_clause(
             left=self.filtered_column,
             operator=self.operator,
@@ -1400,18 +1453,25 @@ class ExpressionFilterAction(FilterAction):
     def cache_key(self) -> tuple[Any, ...]:
         """
         :return: the shape of the filtered expression (see ``expression_key``)
+            and, for a ``Case`` whose values are all None compared with a list,
+            the type of the first listed value that is not None, which it is
+            cast to (see ``null_case_type``)
         :rtype: tuple[Any, ...]
         """
-        return ("lhs", expression_key(node=self.lhs))
+        key = ("lhs", expression_key(node=self.lhs))
+        if is_null_case(node=self.lhs) and self.operator in LIST_OPERATORS:
+            return (*key, type(self.first_compared_value()))
+        return key
 
     def first_compared_value(self) -> Any:
         """
-        :return: the compared literal, for a list the first one, None for an
-            empty list
+        :return: the compared literal, for a list the first listed one that is
+            not None, None if there is none
         :rtype: Any
         """
         value = self.bound_value()
-        return next(iter(value), None) if self.operator in LIST_OPERATORS else value
+        listed = value if self.operator in LIST_OPERATORS else [value]
+        return next((item for item in listed if item is not None), None)
 
     def value_type(self, lhs_type: Any) -> Any:
         """

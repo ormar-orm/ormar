@@ -111,6 +111,18 @@ async def test_relations_are_read_and_changed(rows):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("keep_reversed, left", [(True, 1), (False, 0)])
+async def test_relations_are_cleared(rows, keep_reversed, left):
+    name, owner, child, label = rows
+    assert await owner.children.clear(keep_reversed=keep_reversed) == 1
+    assert await type(child).objects.count() == left
+    assert await owner.children.count() == 0
+    await label.owners.add(owner)
+    assert await label.owners.clear() == 1
+    assert await label.owners.count() == 0
+
+
+@pytest.mark.asyncio
 async def test_rows_are_created_or_updated_by_the_key(rows):
     name, owner, child, label = rows
     owners = type(owner).objects

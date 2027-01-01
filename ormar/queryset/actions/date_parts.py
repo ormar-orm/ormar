@@ -98,27 +98,23 @@ class DatePart(BaseField):  # type: ignore[misc]
             f"{name}, got {value!r}"
         )
 
-    def converted_values(self, values: list, value_types: set[type]) -> list:
+    def filter_values(self, values: list) -> list:
         """
         Convert the values of a list, each like ``filter_value``.
 
         Example::
 
             # part "date"
-            part.converted_values(
-                values=[datetime(2020, 5, 3, 22, 0)], value_types={datetime}
-            )
+            part.filter_values(values=[datetime(2020, 5, 3, 22, 0)])
             # -> [date(2020, 5, 3)]
 
         :param values: compared values
         :type values: list
-        :param value_types: types of the values
-        :type value_types: set[type]
         :return: values to bind
         :rtype: list
         """
-        converted = [self.filter_value(value=value) for value in values]
-        return super().converted_values(values=converted, value_types=value_types)
+        listed = super().filter_values(values=values)
+        return [self.filter_value(value=value) for value in listed]
 
     def clause(self, column: Any) -> Any:
         """

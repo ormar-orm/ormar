@@ -84,7 +84,6 @@ A trailing operator name is always the operator, filter a field named like one
 *  **in** - sql ` column IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__in=['Malibu', 'Barclay']`
        * `None` in the list matches no row, filter `NULL` with `isnull`; `exclude()` with a `None` in the list finds no rows, as `x NOT IN (1, NULL)` is never true
-       * numbers of several types, `[2, 1.5]`, are compared as the widest of them
        * or with a queryset, `album__in=Album.objects.filter(year=1990)`, see [subqueries](#subqueries)
 *  **not_in** - sql ` column NOT IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__not_in=['Malibu', 'Barclay']`, or with a queryset
@@ -154,6 +153,9 @@ use one for an enum you filter by range.
 `in` takes a list, a tuple, a set or a generator, and keeps the values it was given.
 A single value, e.g. `name__in="Malibu"` or `name__in=None`, raises
 `QueryDefinitionError`.
+
+Give `in` and `not_in` numbers of one type: PostgreSQL reads the whole list as the type
+of its first value, so `price__in=[2, 1.5]` looks for 2 and 1, `[2.0, 1.5]` for 2 and 1.5.
 
 Some samples:
 
@@ -521,19 +523,25 @@ await Album.objects.filter(labels__contains="live").all()
 A text is a JSON string, not JSON to parse: `labels__contains='["live"]'` looks for that text. Give a list or a dict.
 
 Rows with `NULL` in the column never match, neither in `filter()` nor in `exclude()`. `None` as the value raises `QueryDefinitionError`, filter missing values with `isnull` and a JSON `null` in an array with `[None]`.
-An encrypted field raises `QueryDefinitionError` too, as the database cannot read it.
+An encrypted field raises `QueryDefinitionError` too, as the database cannot read it. So does a value that cannot be written as JSON, like a set, `NaN` or infinity.
 
 | | PostgreSQL | MySQL | SQLite |
 |---|---|---|---|
 | `contains` | `CAST(x AS JSONB) @> CAST(v AS JSONB)` | `JSON_CONTAINS(x, v)` | `ormar_json_contains(x, v)` |
 | `contained_by` | `CAST(v AS JSONB) @> CAST(x AS JSONB)` | `JSON_CONTAINS(v, x)` | `ormar_json_contains(v, x)` |
 
-SQLite has no JSON containment, so ormar registers the function `ormar_json_contains`, written in Python, on its connections. It finds the same rows as PostgreSQL.
+SQLite has no JSON containment, so ormar registers the function `ormar_json_contains`, written in Python, on its connections. It finds the same rows as PostgreSQL and compares numbers exactly too. Only a bare integer over 64 bits, not inside an object or an array, is kept by SQLite as a float. It reads every row, and two kinds of rows make the query raise an error: a text that is no valid JSON, written past ormar, and JSON nested too deep for Python's recursion limit. That is about 1,000 levels to read it, and about 150 levels shared with the value to compare it.
 
 !!!warning
     MySQL searches arrays at any depth, so it finds more rows. There `[1, [2, 3]]` contains `3` and `[3]`, `{"a": ["x", "y"]}` contains `{"a": "x"}`, and `[{"a": 1}]` contains `{"a": 1}`. PostgreSQL and SQLite find none of these. To search for an object in an array on every database give a list: `[{"a": 1}]`.
 
-PostgreSQL cannot convert JSON text with `\u0000` to `jsonb`, so a stored text with a null character makes the query raise an error.
+PostgreSQL cannot convert JSON text with `\u0000` to `jsonb`, so a null character in a stored text or in the value of the filter makes the query raise an error.
+
+On PostgreSQL `contains` uses a GIN index on the column as `jsonb`. `contained_by` uses none:
+
+```sql
+CREATE INDEX albums_info ON albums USING gin ((info::jsonb) jsonb_path_ops);
+```
 
 `icontains`, `startswith`, `endswith` and their case-insensitive forms are still `LIKE` on the JSON text, on SQLite and MySQL (PostgreSQL has no `LIKE` for `json`). For `contains` on the text filter an expression: `F("info").contains("liv")`.
 

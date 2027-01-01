@@ -52,6 +52,7 @@ async def test_json_codecs_default_to_ormar_functions():
     await database.connect()
     try:
         assert database.engine.dialect._json_serializer is serialize_json_column
+        assert database.json_serializer is serialize_json_column
         assert database.engine.dialect._json_deserializer is deserialize_json_column
     finally:
         await database.disconnect()
@@ -68,6 +69,7 @@ async def test_json_codecs_can_be_overridden():
     await database.connect()
     try:
         assert database.engine.dialect._json_serializer is json.dumps
+        assert database.json_serializer is json.dumps
         assert database.engine.dialect._json_deserializer is json.loads
     finally:
         await database.disconnect()

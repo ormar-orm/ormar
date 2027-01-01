@@ -157,6 +157,17 @@ async def test_prefetch_filtered_by_a_json_value(shelf):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operator", ["contains", "icontains", "endswith"])
+async def test_prefetch_filtered_by_a_number_in_text(shelf, operator):
+    await Note.objects.create(name="take 17", shelf=shelf)
+    notes = Note.objects.filter(**{f"name__{operator}": 17})
+    loaded = await Shelf.objects.prefetch_related(
+        Prefetch("notes", queryset=notes)
+    ).get(pk=shelf.pk)
+    assert [note.name for note in loaded.notes] == ["take 17"]
+
+
+@pytest.mark.asyncio
 async def test_subqueries_and_expressions(shelf):
     notes = Note.objects.filter(meta__contains={"tags": ["x"]})
     shelves = Shelf.objects.order_by("name")
@@ -203,6 +214,9 @@ async def test_values_of_a_shared_statement(shelf):
         (Note, {"meta__contains": Note.objects}, "not by 'meta__contains'"),
         (Note, {"name__contained_by": ["a"]}, "ormar.JSON fields only"),
         (Note, {"shelf__contained_by": ["a"]}, "ormar.JSON fields only"),
+        (Note, {"meta__contains": {"a": {1, 2}}}, "meta__contains takes a JSON value"),
+        (Note, {"meta__contains": {"a": [float("nan")]}}, "takes a JSON value"),
+        (Note, {"meta__contained_by": [float("inf")]}, "takes a JSON value"),
         (Setting, {"secret__contains": {"a": 1}}, "encrypted"),
         (Setting, {"secret__contained_by": {"a": 1}}, "encrypted"),
     ],
@@ -273,9 +287,28 @@ def test_sqlite_function(sqlite_connection, target, candidate, expected):
     assert found.fetchone() == (expected,)
 
 
+@pytest.mark.parametrize(
+    "target, candidate, expected",
+    [
+        (f"[{2**53}]", f"[{2**53 + 1}]", 0),
+        (f"[{2**53 + 1}]", f"[{2**53 + 1}.0]", 1),
+        ("[0.1]", "[0.10000000000000000555]", 0),
+        ("[1e25]", f"[{10**25}]", 1),
+        (b'{"a": "\xc3\xa9"}', b'{"a": "\xc3\xa9"}', 1),
+    ],
+)
+def test_sqlite_function_compares_numbers_exactly_and_reads_bytes(
+    sqlite_connection, target, candidate, expected
+):
+    found = sqlite_connection.execute(
+        "SELECT ormar_json_contains(?, ?)", (target, candidate)
+    )
+    assert found.fetchone() == (expected,)
+
+
 def test_sqlite_function_reads_stored_numbers_and_null(sqlite_connection):
     found = sqlite_connection.execute(
-        "SELECT ormar_json_contains(1, '1'), ormar_json_contains('[1.5]', 1.5), "
+        "SELECT ormar_json_contains(1, '1'), ormar_json_contains('[0.1]', 0.1), "
         "ormar_json_contains(NULL, '1'), ormar_json_contains('1', NULL)"
     )
     assert found.fetchone() == (1, 1, None, None)
