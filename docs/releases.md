@@ -1,5 +1,17 @@
 # Release notes
 
+## 0.35.0
+
+### ✨ Breaking changes
+
+* `iexact` filters compare `lower(column) = lower(<value>)` instead of `ILIKE` (`lower(column) LIKE lower(<value>)` on SQLite and MySQL), so an index created with `ormar.IndexColumns("name", case_insensitive=True)` serves them. On PostgreSQL a `pg_trgm` index on the plain column no longer does, it still serves `icontains`. On MySQL `=` follows the column's collation, where `LIKE` compared the characters one by one: `STRASSE` can match `straße`, and collations with `PAD SPACE` ignore trailing spaces; a binary column ignores the case of letters, as on SQLite. ([#2206](https://github.com/ormar-orm/ormar/pull/2206))
+* `iexact` on an enum column compares the text it stores, the member's name unless the field has `store_values=True`. For `class Genre(str, Enum): ROCK = "r"` stored by name, `filter(genre__iexact="r")` no longer finds the row, `filter(genre__iexact="rock")` does: give the member, its name, or use `exact`. ([#2206](https://github.com/ormar-orm/ormar/pull/2206))
+
+### 🐛 Fixes
+
+* `iexact` takes a value with a backslash, which found no rows on PostgreSQL and MySQL, and `None` (`IS NULL`, like `exact`). ([#2206](https://github.com/ormar-orm/ormar/pull/2206))
+* PostgreSQL: `iexact` works on number, boolean, date and native enum columns, which are compared as text, so a value of a `Decimal` column has to be a `Decimal` or a text with the scale of the column (`Decimal("5")` or `"5.00"`, not `5`). ([#2206](https://github.com/ormar-orm/ormar/pull/2206))
+
 ## 0.34.0
 
 ### ✨ Breaking changes
