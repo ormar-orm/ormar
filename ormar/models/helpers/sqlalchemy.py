@@ -233,8 +233,8 @@ def sqlalchemy_columns_from_model_fields(
 
     Sets `owner` on each model_field as reference to newly created Model.
 
-    The related_names are checked before anything of the model is registered, so a
-    refused model can be corrected and defined again.
+    The related_names are checked before the model is registered, and a refused
+    model leaves no copied link tables, so it can be corrected and defined again.
 
     :raises ModelDefinitionError: if validation of related_names fail
     :param model_fields: dictionary of declared ormar model fields
@@ -250,10 +250,10 @@ def sqlalchemy_columns_from_model_fields(
             f"Table {new_model.ormar_config.tablename} had no fields so auto "
             "Integer primary key named `id` created."
         )
-    validate_related_names_in_relations(model_fields, new_model)
     for field in model_fields.values():
         field.owner = new_model
     try:
+        validate_related_names_in_relations(model_fields, new_model)
         verify_related_names(model_fields=model_fields)
     except ormar.ModelDefinitionError:
         remove_copied_link_tables(model_fields=model_fields)

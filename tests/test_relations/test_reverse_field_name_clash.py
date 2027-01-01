@@ -647,7 +647,11 @@ def test_skip_reverse_related_name_taken_raises(
         (list, False),
         (List, False),
         (dict[str, Any], False),
-        (Literal[Side.LEFT], False),
+        (Literal[Side.LEFT], True),
+        (Optional[Side], True),
+        (Optional[pydantic.PositiveInt], True),
+        (Optional[Annotated[list[int], "note"]], True),
+        (Union[int, Coach, None], False),
         (None, False),
     ],
 )
@@ -928,3 +932,59 @@ def test_relation_inherited_by_target_defined_after_it_raises() -> None:
 
             id: int = ormar.Integer(primary_key=True)
             author = ormar.ForeignKey(SpecialAuthor, related_name="books")
+
+
+def test_two_relations_without_names_leave_no_copied_link_table() -> None:
+    config = create_config()
+
+    class Tag(ormar.Model):
+        ormar_config = config.copy(tablename="tags")
+
+        id: int = ormar.Integer(primary_key=True)
+
+    class Tagged(ormar.Model):
+        ormar_config = config.copy(abstract=True)
+
+        id: int = ormar.Integer(primary_key=True)
+        tags = ormar.ManyToMany(Tag, related_name="tagged")
+
+    with pytest.raises(ModelDefinitionError, match="Multiple fields declared"):
+
+        class Broken(Tagged):
+            ormar_config = config.copy(tablename="items")
+
+            first = ormar.ForeignKey(Tag)
+            second = ormar.ForeignKey(Tag)
+
+    class Item(Tagged):
+        ormar_config = config.copy(tablename="items")
+
+        first = ormar.ForeignKey(Tag)
+
+    assert Item.ormar_config.model_fields["tags"].through.ormar_config.table is not None
+
+
+def test_checks_after_a_refused_reference_are_repeated() -> None:
+    config = create_config()
+
+    class Player(ormar.Model):
+        ormar_config = config.copy(tablename="players")
+
+        id: int = ormar.Integer(primary_key=True)
+        idol = ormar.ForeignKey(ForwardRef("Coach"), related_name="fans")
+
+    class Team(ormar.Model):
+        ormar_config = config.copy(tablename="teams")
+
+        id: int = ormar.Integer(primary_key=True)
+        player = ormar.ForeignKey(Player, related_name="idol")
+
+    class Coach(ormar.Model):
+        ormar_config = config.copy(tablename="coaches")
+
+        id: int = ormar.Integer(primary_key=True)
+        player = ormar.ForeignKey(Player, related_name="idol")
+
+    for target in (Coach, Team, Coach):
+        with pytest.raises(ModelDefinitionError, match="'idol'"):
+            Player.update_forward_refs(Coach=target)

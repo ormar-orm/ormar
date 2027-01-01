@@ -1,8 +1,10 @@
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from enum import Enum
 from types import NoneType, UnionType
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     ForwardRef,
     Iterator,
@@ -26,6 +28,7 @@ if TYPE_CHECKING:  # pragma no cover
 PLAIN_TYPES = (
     *(str, int, float, bool, bytes, Decimal, UUID),
     *(date, datetime, time, timedelta),
+    Enum,
 )
 """Types of plain data, a pydantic field of them never stands for a relation."""
 
@@ -171,11 +174,10 @@ def verify_deferred_related_names(model_field: "ForeignKeyField") -> None:
     :return: None
     :rtype: None
     """
-    deferred = model_field.deferred_related_name_checks
-    while deferred:
-        # a refused one stays, so the next update of the references checks it again
-        verify_related_name(model_field=deferred[-1])
-        deferred.pop()
+    for deferred in model_field.deferred_related_name_checks:
+        verify_related_name(model_field=deferred)
+    # kept after a refusal, so the next update of the references checks them again
+    model_field.deferred_related_name_checks.clear()
 
 
 def related_name_taken(
@@ -356,12 +358,14 @@ def is_plain_data(annotation: Any) -> bool:
     origin = get_origin(annotation)
     arguments = [part for part in get_args(annotation) if part not in (None, NoneType)]
     if origin is Literal:
-        return all(type(value) in PLAIN_TYPES for value in arguments)
+        return True
     if origin in (Union, UnionType, list):
         return bool(arguments) and all(
             is_plain_data(annotation=part) for part in arguments
         )
-    return annotation in PLAIN_TYPES
+    if origin is Annotated:
+        return is_plain_data(annotation=arguments[0])
+    return isinstance(annotation, type) and issubclass(annotation, PLAIN_TYPES)
 
 
 def is_attribute_taken(model: type["Model"], name: str) -> bool:
