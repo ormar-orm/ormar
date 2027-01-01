@@ -1,5 +1,4 @@
 import itertools
-from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any, Iterable, Optional, cast
 
 import sqlalchemy
@@ -144,17 +143,10 @@ def listed_values(name: str, value: Any) -> list:
     :param value: value of the filter
     :type value: Any
     :raises QueryDefinitionError: if the value is not a collection of values: a
-        text, a model and None are single values, and the coroutine of
-        ``values_list()`` is not read
+        text, a model and None are single values
     :return: the values
     :rtype: list
     """
-    if isinstance(value, Coroutine):
-        value.close()
-        raise QueryDefinitionError(
-            f"{name} takes no coroutine: values() and values_list() run their "
-            f"query, give it the queryset narrowed by fields()"
-        )
     single = isinstance(value, (str, bytes, BaseModel))
     if single or not isinstance(value, Iterable):
         raise QueryDefinitionError(f"{name} takes a list of values, got {value!r}")
@@ -426,8 +418,8 @@ class FilterAction(QueryAction):
     def compared_expression(self, value: Expression) -> Any:
         """
         Check that the operator takes the expression and return the node to
-        resolve: for a subquery the one selecting the key of the filtered
-        field (see ``key_subquery``).
+        resolve: for a subquery the one selecting the column the filtered field
+        is compared with (see ``Subquery.selecting``).
 
         Example::
 
@@ -447,7 +439,7 @@ class FilterAction(QueryAction):
                 raise QueryDefinitionError(
                     f"A queryset is compared by __in, not by '{self.operator}'"
                 )
-            return self.key_subquery(subquery=value)
+            return value.selecting(relation=self.compared_relation())
         if self.operator not in EXPRESSION_VALUE_OPERATORS:
             raise QueryDefinitionError(
                 f"Expression values take comparison and like filters, not "
@@ -456,58 +448,30 @@ class FilterAction(QueryAction):
             )
         return value._node()
 
-    def key_subquery(self, subquery: Subquery) -> Subquery:
+    def compared_relation(self) -> Optional["ForeignKeyField"]:
         """
-        Return the subquery a foreign key is compared with, selecting the
-        column the foreign key references (its ``to_field`` or the primary
-        key). A model whose primary key is a foreign key also takes a queryset
-        of its own, selecting that key. For other fields the subquery is
-        returned as given and selects the column its queryset picks (see
-        ``selected_column``).
+        Return the foreign key a subquery is compared with.
 
         Example::
 
-            Book.objects.filter(author__in=Author.objects.filter(name="Ann"))
-            # -> WHERE books.author IN (SELECT authors_1.id
-            #    FROM authors AS authors_1 WHERE authors_1.name = ?)
-            Book.objects.filter(title__in=Book.objects.fields("title"))
-            # -> WHERE books.title IN (SELECT books_1.title
-            #    FROM books AS books_1)
-            # Profile.author = ormar.OneToOne(Author, primary_key=True)
-            Profile.objects.filter(pk__in=Profile.objects.filter(bio="a"))
-            # -> WHERE profiles.author IN (SELECT profiles_1.author
-            #    FROM profiles AS profiles_1 WHERE profiles_1.bio = ?)
+            Book.objects.filter(author__in=Author.objects)  # -> Book.author
+            Book.objects.filter(title__in=Book.objects.fields("title"))  # -> None
+            Author.objects.filter(books__in=Book.objects)  # QueryDefinitionError
 
-        :param subquery: subquery given as the filter value
-        :type subquery: Subquery
-        :raises QueryDefinitionError: for a queryset of another model than the
-            foreign key's, or compared with a reverse or many to many relation
-        :return: subquery selecting the compared column
-        :rtype: Subquery
+        :raises QueryDefinitionError: for a reverse or many to many relation
+        :return: the filtered foreign key, None for another field
+        :rtype: Optional[ForeignKeyField]
         """
         field = self.filtered_field()
         if not field.is_relation:
-            return subquery
+            return None
         if not field.kind.holds_columns:
             raise QueryDefinitionError(
                 f"{self.query_str} compares a reverse or many to many relation "
                 f"with a queryset: compare its key, e.g. "
                 f"{self.field_name}__id__in=<queryset>"
             )
-        relation = cast("ForeignKeyField", field)
-        queryset = subquery._queryset
-        table = queryset.model.ormar_config.table
-        if table is relation.to.ormar_config.table:
-            (column,) = relation.link.target_columns()
-        elif table is self.table and relation.primary_key:
-            (column,) = relation.link.source_columns()
-        else:
-            raise QueryDefinitionError(
-                f"{self.query_str} takes a queryset of "
-                f"{relation.to.get_name(lower=False)}, got one of "
-                f"{queryset.model.get_name(lower=False)}"
-            )
-        return Subquery(queryset=queryset, column=column)
+        return cast("ForeignKeyField", field)
 
     def compared_nodes(self) -> tuple[Any, ...]:
         """
@@ -530,6 +494,8 @@ class FilterAction(QueryAction):
             conditions included, each resolving one relation path
         :rtype: list[QueryAction]
         """
+        if not isinstance(self.filter_value, Expression):
+            return []
         return expression_paths(node=self.filter_value, columns=self.expression_columns)
 
     def path_actions(self) -> list[QueryAction]:
@@ -873,14 +839,8 @@ class ExpressionFilterAction(FilterAction):
         column = self.lhs_columns[self.lhs._path]
         return column.target_model.ormar_config.model_fields[column.field_name]
 
-    def key_subquery(self, subquery: Subquery) -> Subquery:
-        """
-        :param subquery: subquery given as the filter value
-        :type subquery: Subquery
-        :return: the subquery as given, as an expression is no foreign key
-        :rtype: Subquery
-        """
-        return subquery
+    def compared_relation(self) -> None:
+        """An expression is no foreign key, a subquery selects what it gives."""
 
     def compared_nodes(self) -> tuple[Any, ...]:
         """

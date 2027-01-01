@@ -56,13 +56,17 @@ lookup methods of its own instead of ``Comparable``.
 
 import copy
 import decimal
+import functools
 import itertools
 import operator
 import re
+from contextvars import ContextVar
+from types import CoroutineType
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Collection,
     Iterable,
     Iterator,
     Mapping,
@@ -92,6 +96,7 @@ from ormar.exceptions import QueryDefinitionError
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar import ForeignKeyField, ManyToManyField, Model
+    from ormar.fields import BaseField
     from ormar.queryset.actions.filter_action import FilterAction
     from ormar.queryset.actions.query_action import QueryAction
     from ormar.queryset.actions.select_action import SelectAction
@@ -141,15 +146,14 @@ class Expression:
         :type op: Callable[[Any, Any], Any]
         :param other: right operand, an expression or a literal
         :type other: Any
-        :raises QueryDefinitionError: if the operand is None or a bool
+        :raises QueryDefinitionError: if the operand is None, a bool or no value
+            to bind (see ``operand_node``)
         :return: the combined expression
         :rtype: Combined
         """
         if other is None or isinstance(other, bool):
             raise QueryDefinitionError("Expressions take no None or bool operands")
-        if isinstance(other, Expression):
-            other = other._node()
-        return Combined(left=self._node(), op=op, right=other)
+        return Combined(left=self._node(), op=op, right=operand_node(value=other))
 
     def __add__(self, other: Any) -> "Combined":
         """SQL ``expression + other``"""
@@ -162,6 +166,91 @@ class Expression:
     def __mul__(self, other: Any) -> "Combined":
         """SQL ``expression * other``"""
         return self._combine(op=operator.mul, other=other)
+
+
+def operand_node(value: Any) -> Any:
+    """
+    Return an operand of an expression as a node of its tree.
+
+    Example::
+
+        operand_node(value=F("score"))  # -> F("score")
+        operand_node(value=1)  # -> 1
+        operand_node(value=Book.objects)  # QueryDefinitionError
+
+    :param value: operand, argument or ``Case`` value, an expression or a literal
+    :type value: Any
+    :raises QueryDefinitionError: if it is neither (see ``bindable_types``)
+    :return: node of the expression, a literal as given
+    :rtype: Any
+    """
+    if isinstance(value, Expression):
+        return value._node()
+    bindable_types(values=(value,))
+    return value
+
+
+def bindable_types(values: Collection[Any]) -> set[type]:
+    """
+    Return the distinct types of values to bind and reject what no database
+    takes: a queryset, a coroutine, a condition and an expression. Drivers
+    report them late, or MySQL binds their text and finds the wrong rows. Each
+    type is checked once, so a long list of plain keys costs one pass.
+
+    Example::
+
+        bindable_types(values=[1, 2])  # -> {int}
+        bindable_types(values=[1, Book.objects])  # QueryDefinitionError
+
+    :param values: values to bind
+    :type values: Collection[Any]
+    :raises QueryDefinitionError: if one of the values cannot be bound
+    :return: types of the values
+    :rtype: set[type]
+    """
+    unbindable = (
+        Expression,
+        CoroutineType,
+        ormar.QuerySet,
+        ormar.relations.querysetproxy.QuerysetProxy,
+        ormar.queryset.clause.FilterGroup,
+    )
+    value_types = set(map(type, values))
+    for value_type in value_types:
+        if issubclass(value_type, unbindable):
+            raise unbindable_error(
+                value=next(value for value in values if type(value) is value_type)
+            )
+    return value_types
+
+
+def unbindable_error(value: Any) -> QueryDefinitionError:
+    """
+    Build the error of a value that cannot be bound. A coroutine is closed, as
+    nobody is going to await it.
+
+    Example::
+
+        unbindable_error(value=Author.objects.values_list("id"))
+        # -> A coroutine is no value: values() and values_list() run their query...
+        unbindable_error(value=Book.objects)
+        # -> QuerySet is no value to bind: ...
+
+    :param value: value that cannot be bound
+    :type value: Any
+    :return: error to raise
+    :rtype: QueryDefinitionError
+    """
+    if isinstance(value, CoroutineType):
+        value.close()
+        return QueryDefinitionError(
+            "A coroutine is no value: values() and values_list() run their query, "
+            "give __in the queryset narrowed by fields()"
+        )
+    return QueryDefinitionError(
+        f"{type(value).__name__} is no value to bind: __in and Exists() take a "
+        f"queryset itself, lists and operands take plain values"
+    )
 
 
 class ExpressionFilter(NamedTuple):
@@ -483,10 +572,7 @@ class Function(Comparable, Expression):
             argument is None or isinstance(argument, bool) for argument in arguments
         ):
             raise QueryDefinitionError(f"{name}() takes no None or bool arguments")
-        self._arguments = tuple(
-            argument._node() if isinstance(argument, Expression) else argument
-            for argument in arguments
-        )
+        self._arguments = tuple(operand_node(value=argument) for argument in arguments)
 
     def _check_arity(self, arguments: tuple[Any, ...]) -> None:
         """
@@ -629,7 +715,7 @@ class When:
         if not groups and not kwargs:
             raise QueryDefinitionError("When() needs a condition")
         self.condition = ormar.queryset.clause.FilterGroup(*groups, **kwargs)
-        self.then = then._node() if isinstance(then, Expression) else then
+        self.then = operand_node(value=then)
         # set on the copies resolved for a query (see ``resolve_expression``)
         self.number = 0
         self.actions: list["FilterAction"] = []
@@ -674,7 +760,7 @@ class Case(Comparable, Expression):
                 "Case() takes one or more When() branches as positional arguments"
             )
         self._whens = list(whens)
-        self._default = default._node() if isinstance(default, Expression) else default
+        self._default = operand_node(value=default)
 
     def _values(self) -> list[Any]:
         """
@@ -1077,7 +1163,7 @@ class Max(Aggregate):
     _sql_name = "max"
 
 
-class OuterRef(Expression):
+class OuterRef(Comparable, Expression):
     """
     Field of the query enclosing a subquery, by its path from that query's
     model, in the filters of the queryset given to ``Exists`` or compared by
@@ -1108,13 +1194,60 @@ class OuterRef(Expression):
         self._path = path
 
 
+def stored_columns(field: "BaseField") -> tuple[str, ...]:
+    """
+    Return the columns the table of a field's model stores for it.
+
+    Example::
+
+        # fields of Book, author = ormar.ForeignKey(Author, name="author_id")
+        stored_columns(field=title)  # -> ("title",)
+        stored_columns(field=author)  # -> ("author_id",)
+        # Author.books, the reverse side
+        stored_columns(field=books)  # -> ()
+
+    :param field: field of a model
+    :type field: BaseField
+    :return: column names, none for a reverse or many to many relation
+    :rtype: tuple[str, ...]
+    """
+    if field.is_relation and not field.kind.holds_columns:
+        return ()
+    return field.column_aliases()
+
+
+def gives_key(relation: "ForeignKeyField", field: "BaseField") -> bool:
+    """
+    Tell whether a field holds the key a foreign key references: it is the
+    referenced field itself, or a foreign key referencing the same one.
+
+    Example::
+
+        # Book.author and Author.boss reference Author.id
+        gives_key(relation=author, field=author_id)  # -> True
+        gives_key(relation=author, field=boss)  # -> True
+        gives_key(relation=author, field=author_name)  # -> False
+
+    :param relation: foreign key stored in one column
+    :type relation: ForeignKeyField
+    :param field: field stored in one column
+    :type field: BaseField
+    :return: whether values of the field are keys the relation stores
+    :rtype: bool
+    """
+    if field is relation.target_field():
+        return True
+    if not field.is_relation:
+        return False
+    return cast("ForeignKeyField", field).target_field() is relation.target_field()
+
+
 class Subquery(Expression):
     """
     A queryset read inside another query: the value of an ``__in`` filter
     given a queryset (``filter(author__in=Author.objects.filter(...))``) or
     the subquery of ``Exists``. It selects one column of the queryset's
-    model: ``column``, else the one field ``fields()`` narrows it to, else
-    the primary key.
+    model, picked by ``selecting`` for the field it is compared with.
 
     Resolved per query (see ``resolve_subquery``) like an aggregate: its
     filter actions are bound with the prefix ``{slot}_s{number}_`` and its
@@ -1137,12 +1270,13 @@ class Subquery(Expression):
         Example::
 
             Subquery(queryset=Author.objects.filter(name="Ann"), column="id")
-            Subquery(queryset=Book.objects.fields("title"))  # column picked later
+            Subquery(queryset=Book.objects.fields("title"))
+            # column picked by ``selecting``
 
         :param queryset: the read queryset
         :type queryset: QuerySet
-        :param column: database name of the selected column, None to pick it
-            from ``fields()`` or the primary key
+        :param column: database name of the selected column, None until it is
+            picked
         :type column: Optional[str]
         """
         self._queryset = queryset
@@ -1152,6 +1286,105 @@ class Subquery(Expression):
         self.actions: list["FilterAction"] = []
         self.outer_columns: dict[str, "SelectAction"] = {}
         self.outer_model: Optional[type["Model"]] = None
+
+    def selecting(self, relation: Optional["ForeignKeyField"] = None) -> "Subquery":
+        """
+        Pick the one column the subquery selects: the field ``fields()`` or
+        ``exclude_fields()`` keep, else the key ``relation`` references, else the
+        primary key. Compared with a foreign key it has to be the key the
+        relation references, or a foreign key referencing the same one.
+
+        Example::
+
+            # Book.author = ormar.ForeignKey(Author)
+            Subquery(queryset=Book.objects.fields("title")).selecting()  # title
+            Subquery(queryset=Author.objects).selecting(relation=author)  # id
+            Subquery(queryset=Book.objects.fields("author")).selecting(
+                relation=author
+            )  # author
+            Subquery(queryset=Author.objects.fields("name")).selecting(
+                relation=author
+            )  # QueryDefinitionError
+
+        :param relation: foreign key the subquery is compared with, None for
+            another field or an expression
+        :type relation: Optional[ForeignKeyField]
+        :raises QueryDefinitionError: if the queryset gives several fields, a
+            field of a related model, a name that is no column, or a column the
+            relation does not store
+        :return: subquery with its column
+        :rtype: Subquery
+        """
+        model = self._queryset.model
+        names = self.kept_fields()
+        if not names:
+            names = list(model.ormar_config.pk.fields)
+            if relation is not None and model.ormar_config.table is (
+                relation.to.ormar_config.table
+            ):
+                names = list(relation.link.target_fields())
+        model_name = model.get_name(lower=False)
+        if len(names) != 1:
+            raise QueryDefinitionError(
+                f"A queryset read as a subquery selects one column, got {names} of "
+                f"{model_name}: pick one with fields()"
+            )
+        field = model.ormar_config.model_fields.get(names[0])
+        if field is None or len(stored_columns(field=field)) != 1:
+            raise QueryDefinitionError(
+                f"A queryset read as a subquery selects one column, '{names[0]}' of "
+                f"{model_name} is not stored in one"
+            )
+        if relation is not None and not gives_key(relation=relation, field=field):
+            raise QueryDefinitionError(
+                f"'{relation.name}' takes a queryset of "
+                f"{relation.to.get_name(lower=False)} giving its "
+                f"'{relation.link.target_fields()[0]}', or foreign keys to it, got "
+                f"'{names[0]}' of {model_name}"
+            )
+        return Subquery(queryset=self._queryset, column=field.column_aliases()[0])
+
+    def kept_fields(self) -> list[str]:
+        """
+        Return the fields ``fields()`` and ``exclude_fields()`` of the queryset
+        keep. Of the fields left by ``exclude_fields()`` the primary key counts
+        only when there is no other.
+
+        Example::
+
+            Subquery(queryset=Book.objects).kept_fields()  # -> []
+            Subquery(queryset=Book.objects.fields("title")).kept_fields()
+            # -> ["title"]
+            Subquery(queryset=Book.objects.exclude_fields("title")).kept_fields()
+            # -> ["author", "score"]
+
+        :raises QueryDefinitionError: if ``fields()`` names fields of a related
+            model
+        :return: field names, sorted; none when the queryset is not narrowed
+        :rtype: list[str]
+        """
+        model = self._queryset.model
+        excludable = self._queryset._excludable
+        own = excludable.get(model_cls=model)
+        if any(
+            item is not own and item.include - {...}
+            for item in excludable.items.values()
+        ):
+            raise QueryDefinitionError(
+                f"A queryset read as a subquery selects a column of its own model "
+                f"{model.get_name(lower=False)}, fields() names fields of a related "
+                f"one"
+            )
+        if own.include:
+            return sorted(own.include - own.exclude)
+        if not own.exclude:
+            return []
+        kept = {
+            name
+            for name, field in model.ormar_config.model_fields.items()
+            if stored_columns(field=field)
+        } - own.exclude
+        return sorted(kept.difference(model.ormar_config.pk.fields) or kept)
 
     def slot_prefix(self, slot: str) -> str:
         """
@@ -1177,66 +1410,67 @@ class OuterColumn(ColumnElement[Any]):
     """
     Placeholder of an ``OuterRef`` in the SQL of a subquery, replaced by the
     column of the enclosing query once the subquery is put into it (see
-    ``subquery_clause``). Left in a statement it fails to compile (see
-    ``compile_outer_column``).
+    ``subquery_clause``). It has the type of that column, so operators and
+    literals next to it are built like next to the column itself.
 
     Example::
 
-        column = OuterColumn(path="id")
-        column.path  # -> "id"
-        str(sqlalchemy.select(column))
-        # raises QueryDefinitionError: OuterRef('id') reads the query
-        # enclosing a subquery: ...
+        column = OuterColumn(path="name", column_type=sqlalchemy.String())
+        column + "x"  # -> concatenation, not a sum of numbers
     """
 
     inherit_cache = True
-    _traverse_internals = [("path", InternalTraversal.dp_string)]
+    _traverse_internals = [
+        ("path", InternalTraversal.dp_string),
+        ("type", InternalTraversal.dp_type),
+    ]
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, column_type: TypeEngine) -> None:
         """
-        Keep the ``OuterRef`` path, the key of the enclosing query's column
-        that replaces the placeholder; the type is unknown until then.
-
-        Example::
-
-            OuterColumn(path="author__name").path  # -> "author__name"
-
-        :param path: path of the ``OuterRef``
+        :param path: path of the ``OuterRef``, the key of the enclosing query's
+            column that replaces the placeholder
         :type path: str
+        :param column_type: type of that column
+        :type column_type: TypeEngine
         """
         self.path = path
-        self.type = NullType()
+        self.type = column_type
 
 
-@compiles(OuterColumn)
-def compile_outer_column(
-    element: OuterColumn, compiler: SQLCompiler, **kwargs: Any
-) -> str:
+# fields of the enclosing query by ``OuterRef`` path while the filters of a
+# subquery are built, None outside of subqueries. Not an argument, as an
+# ``OuterRef`` may be nested in functions, conditions and aggregates
+outer_columns_var: ContextVar[Optional[Mapping[str, "SelectAction"]]] = ContextVar(
+    "outer_columns", default=None
+)
+
+
+def outer_column(node: OuterRef) -> OuterColumn:
     """
-    Fail the compilation of an ``OuterRef`` left in a statement: it has no
-    enclosing query, e.g. used in a filter of the main query.
+    Build the placeholder of an ``OuterRef`` in the subquery being built.
 
     Example::
 
-        await Book.objects.filter(author=ormar.OuterRef("id")).all()
+        # in the filters of Book.objects.filter(author=OuterRef("id"))
+        outer_column(node=OuterRef("id"))  # -> OuterColumn of type Integer
+        # Book.objects.filter(author=OuterRef("id")).all()
         # raises QueryDefinitionError: OuterRef('id') reads the query
-        # enclosing a subquery: use it in the filters of a queryset given to
-        # Exists() or to an __in filter
+        # enclosing a subquery: ...
 
-    :param element: the placeholder
-    :type element: OuterColumn
-    :param compiler: SQLAlchemy compiler
-    :type compiler: SQLCompiler
-    :param kwargs: options of the compilation
-    :type kwargs: Any
-    :raises QueryDefinitionError: always
-    :return: never returns
-    :rtype: str
+    :param node: field of the enclosing query
+    :type node: OuterRef
+    :raises QueryDefinitionError: if no subquery is being built, e.g. in a
+        filter of the main query
+    :return: placeholder typed like the column
+    :rtype: OuterColumn
     """
-    raise QueryDefinitionError(
-        f"OuterRef('{element.path}') reads the query enclosing a subquery: use it "
-        f"in the filters of a queryset given to Exists() or to an __in filter"
-    )
+    columns = outer_columns_var.get()
+    if columns is None:
+        raise QueryDefinitionError(
+            f"OuterRef('{node._path}') reads the query enclosing a subquery: use it "
+            f"in the filters of a queryset given to Exists() or to an __in filter"
+        )
+    return OuterColumn(path=node._path, column_type=columns[node._path].column.type)
 
 
 #: aggregate expressions of ``QuerySet.sum()``, ``avg()``, ``min()`` and
@@ -1320,31 +1554,54 @@ def fields_read(node: Any) -> list[str]:
     return names
 
 
-def expression_aggregates(
-    node: Any, nested: bool = False
-) -> Iterator[tuple[Aggregate, bool]]:
+def compared_nodes(actions: Iterable["FilterAction"]) -> Iterator[Any]:
     """
-    Yield the aggregates of a resolved expression, the ones in ``When``
-    conditions and in the filters of other aggregates included, each with
-    whether it is nested in an aggregate's filter, so computed for the rows of
-    another aggregate instead of for the queried row.
+    Yield the expressions and values filter actions compare (see
+    ``FilterAction.compared_nodes``).
 
-    :param node: resolved expression node or a value
-    :type node: Any
-    :param nested: the expression is in an aggregate's filter
-    :type nested: bool
-    :return: aggregates with whether they are nested
-    :rtype: Iterator[tuple[Aggregate, bool]]
+    Example::
+
+        # actions of Book.objects.filter(F("score") > 1, title="a")
+        list(compared_nodes(actions=actions))  # -> ["a", F("score"), 1]
+
+    :param actions: resolved filter actions
+    :type actions: Iterable[FilterAction]
+    :return: expressions and values
+    :rtype: Iterator[Any]
     """
-    for holder in condition_holders(node=node):
-        if isinstance(holder, Aggregate):
+    for action in actions:
+        yield from action.compared_nodes()
+
+
+def nested_holders(
+    nodes: Iterable[Any], nested: bool = False
+) -> Iterator[tuple[Union[When, Aggregate, "Subquery"], bool]]:
+    """
+    Yield the ``When`` branches, aggregates and subqueries of resolved
+    expressions (see ``condition_holders``), followed by the ones in their own
+    conditions and filters, at any depth, each with whether it is computed for
+    the rows of an aggregate or a subquery instead of for the queried row.
+
+    Example::
+
+        # Case(When(Count("books").filter(Exists(...)) > 1, then=1))
+        list(nested_holders(nodes=[case]))
+        # -> [(When, False), (Count, False), (Subquery, True)]
+
+    :param nodes: resolved expression nodes or values
+    :type nodes: Iterable[Any]
+    :param nested: the nodes are in the filter of an aggregate or a subquery
+    :type nested: bool
+    :return: branches, aggregates and subqueries with whether they are nested
+    :rtype: Iterator[tuple[Union[When, Aggregate, Subquery], bool]]
+    """
+    for node in nodes:
+        for holder in condition_holders(node=node):
             yield holder, nested
-        for action in holder.actions:
-            for value in action.compared_nodes():
-                yield from expression_aggregates(
-                    node=value,
-                    nested=nested or isinstance(holder, (Aggregate, Subquery)),
-                )
+            yield from nested_holders(
+                nodes=compared_nodes(actions=holder.actions),
+                nested=nested or not isinstance(holder, When),
+            )
 
 
 def other_rows_fields_read(node: Any, model: type["Model"]) -> list[str]:
@@ -1364,7 +1621,9 @@ def other_rows_fields_read(node: Any, model: type["Model"]) -> list[str]:
     :rtype: list[str]
     """
     names = []
-    for aggregate, nested in expression_aggregates(node=node):
+    for aggregate, nested in nested_holders(nodes=[node]):
+        if not isinstance(aggregate, Aggregate):
+            continue
         source = cast(AggregateSource, aggregate.source)
         back = (
             None
@@ -1913,7 +2172,7 @@ def expression_clause(
     if isinstance(node, Subquery):
         return subquery_clause(node=node, slot=slot)
     if isinstance(node, OuterRef):
-        return OuterColumn(path=node._path)
+        return outer_column(node=node)
     index = index or itertools.count()
     if isinstance(node, JsonPath):
         return json_path_clause(
@@ -2233,70 +2492,83 @@ def aggregate_clause(node: Aggregate, slot: Optional[str]) -> Any:
     return subquery
 
 
-def kept_table(element: Any) -> Any:
+def kept_element(element: Any) -> Any:
     """
-    Return an alias or a derived table itself, so ``replacement_traverse``
-    does not copy it: it would not copy the columns read from it, and a query
-    enclosing this one would then take the two for different tables.
+    Return an element ``replacement_traverse`` must not copy, to replace it by
+    itself:
+
+    - an alias or a derived table, as the columns read from it are not copied,
+      and a query enclosing this one would then take the two for different tables
+    - a bind parameter, as a copy refers to the original, which would keep its
+      value alive in a cached template (see ``templates.release_values``)
 
     Example::
 
-        kept_table(element=books_1)  # -> books_1
-        kept_table(element=books_1.c.score == 5)  # -> None
+        kept_element(element=books_1)  # -> books_1
+        kept_element(element=books_1.c.score == 5)  # -> None
 
     :param element: element of a subquery
     :type element: Any
-    :return: the element if it is an alias or a derived table, else None, to
-        replace inside it
+    :return: the element if it is to be kept, else None, to replace inside it
     :rtype: Any
     """
-    return element if isinstance(element, (Alias, DerivedTable)) else None
+    kept = (Alias, DerivedTable, BindParameter)
+    return element if isinstance(element, kept) else None
 
 
-class AggregateTables:
+class SubqueryTables:
     """
-    Replaces the tables of an aggregate's subquery before it is correlated:
-    the related table by an alias, so a relation of a model to itself
-    compares two tables, and, where an update or delete may not read the
-    table it writes in a subquery (MySQL error 1093), every table of the
-    queried model, aliased or not, by a derived table of it.
+    Gives every table of a subquery a name of its own, so none is taken for
+    one of the enclosing query (a model read in a subquery of itself, or a
+    relation joined in both). Where a statement may not read the table it
+    writes in a subquery (MySQL error 1093), the table of the enclosing
+    query's model is read from a derived table.
+
+    Example::
+
+        tables = SubqueryTables(parent=Author.ormar_config.table, derived=False)
+        replacement_traverse(obj=select, opts={}, replace=tables.replace)
+        # SELECT books.id FROM books -> SELECT books_1.id FROM books AS books_1
     """
 
-    def __init__(self, root: Any, parent: Any, derived: bool) -> None:
+    def __init__(self, parent: Any, derived: bool) -> None:
         """
-        :param root: table of the related model
-        :type root: Any
-        :param parent: table of the queried model
+        :param parent: table of the enclosing query's model
         :type parent: Any
-        :param derived: read the queried model's table from derived tables
+        :param derived: read that table from derived tables
         :type derived: bool
         """
-        self.root = root
         self.parent = parent
         self.derived = derived
         self.replaced: dict[Any, Any] = {}
 
     def replacement(self, table: Any) -> Any:
         """
+        Return the replacement of one table of the subquery, the same one for
+        every reference. SQLAlchemy makes its name unique: with the name of the
+        replaced alias, which the enclosing query may join too, an ``OuterRef``
+        would read the subquery's own row.
+
+        Example::
+
+            books = Book.ormar_config.table
+            tables.replacement(table=books)  # -> books AS books_1
+            tables.replacement(table=books)  # -> the same alias again
+            tables.replacement(table=books.c.id)  # -> None
+
         :param table: table or alias read by the subquery
         :type table: Any
-        :return: its replacement, the same one for every reference, None to
-            keep it
+        :return: its replacement, None for other elements
         :rtype: Any
         """
-        derived = self.derived and (
-            table is self.parent
-            or (isinstance(table, Alias) and table.element is self.parent)
-        )
-        if not derived and table is not self.root:
+        source = table.element if isinstance(table, Alias) else table
+        if not isinstance(source, sqlalchemy.Table):
             return None
         if table not in self.replaced:
             self.replaced[table] = (
-                sqlalchemy.select(self.parent).subquery(
-                    name=table.name if isinstance(table, Alias) else None
-                )
-                if derived
-                else self.root.alias()
+                sqlalchemy.select(source).subquery()
+                if self.derived and source is self.parent
+                else source.alias()
             )
         return self.replaced[table]
 
@@ -2308,14 +2580,50 @@ class AggregateTables:
         :type kwargs: Any
         :return: the replacement of a replaced table or of its column, None
             to keep the element and replace inside it; another alias or
-            derived table is kept as it is (see ``kept_table``)
+            derived table is kept as it is (see ``kept_element``)
         :rtype: Any
         """
         if isinstance(element, sqlalchemy.Column):
             table = self.replacement(table=element.table)
             return None if table is None else table.c[element.name]
         replacement = self.replacement(table=element)
-        return kept_table(element=element) if replacement is None else replacement
+        return kept_element(element=element) if replacement is None else replacement
+
+
+class AggregateTables(SubqueryTables):
+    """
+    Replaces the tables of an aggregate's subquery before it is correlated:
+    the related table by an alias, so a relation of a model to itself
+    compares two tables, and, where the database needs it, every table of the
+    queried model, aliased or not, by a derived table of it. Other tables are
+    kept.
+    """
+
+    def __init__(self, root: Any, parent: Any, derived: bool) -> None:
+        """
+        :param root: table of the related model
+        :type root: Any
+        :param parent: table of the queried model
+        :type parent: Any
+        :param derived: read the queried model's table from derived tables
+        :type derived: bool
+        """
+        super().__init__(parent=parent, derived=derived)
+        self.root = root
+
+    def replacement(self, table: Any) -> Any:
+        """
+        :param table: table or alias read by the subquery
+        :type table: Any
+        :return: its replacement, the same one for every reference, None to
+            keep it
+        :rtype: Any
+        """
+        source = table.element if isinstance(table, Alias) else table
+        derived = self.derived and source is self.parent
+        if not derived and table is not self.root:
+            return None
+        return super().replacement(table=table)
 
 
 def aggregate_from(node: Aggregate) -> tuple[Any, Any]:
@@ -2412,91 +2720,33 @@ def paths_joined(
     return select_from
 
 
-class SubqueryTables(AggregateTables):
+def outer_ref_replaced(
+    element: Any, columns: Mapping[str, "SelectAction"], **kwargs: Any
+) -> Any:
     """
-    Gives every table of a subquery a name of its own, so none is taken for
-    one of the enclosing query (a model read in a subquery of itself, or a
-    relation joined in both). Where a statement may not read the table it
-    writes in a subquery (MySQL error 1093), the table of the enclosing
-    query's model is read from a derived table (see ``AggregateTables``).
+    Replace the ``OuterRef`` placeholders of a subquery by the columns of the
+    enclosing query, keeping its tables (see ``kept_element``).
 
     Example::
 
-        tables = SubqueryTables(
-            root=None, parent=Author.ormar_config.table, derived=False
-        )
-        replacement_traverse(obj=select, opts={}, replace=tables.replace)
-        # SELECT books.id FROM books -> SELECT books_1.id FROM books AS books_1
+        columns = {"id": SelectAction(select_str="id", model_cls=Author)}
+        outer_ref_replaced(element=outer_column, columns=columns)  # -> authors.id
+        outer_ref_replaced(element=books_1, columns=columns)  # -> books_1
+        outer_ref_replaced(element=books_1.c.score == 5, columns=columns)  # -> None
+
+    :param element: element of the subquery (see ``replacement_traverse``)
+    :type element: Any
+    :param columns: fields of the enclosing query by ``OuterRef`` path
+    :type columns: Mapping[str, SelectAction]
+    :param kwargs: options of the traversal
+    :type kwargs: Any
+    :return: the enclosing query's column, a table itself, None to replace
+        inside another element
+    :rtype: Any
     """
-
-    def replacement(self, table: Any) -> Any:
-        """
-        Return the replacement of one table of the subquery, the same one for
-        every reference: a new alias, or a derived table of the enclosing
-        query's table where the database needs it. Both get a name SQLAlchemy
-        makes unique: with the name of the replaced alias, which the enclosing
-        query may join too, an ``OuterRef`` would read the subquery's own row.
-
-        Example::
-
-            books = Book.ormar_config.table
-            tables.replacement(table=books)  # -> books AS books_1
-            tables.replacement(table=books)  # -> the same alias again
-            tables.replacement(table=books.c.id)  # -> None
-
-        :param table: table or alias read by the subquery
-        :type table: Any
-        :return: its replacement, None for other elements
-        :rtype: Any
-        """
-        source = table.element if isinstance(table, Alias) else table
-        if not isinstance(source, sqlalchemy.Table):
-            return None
-        if table not in self.replaced:
-            self.replaced[table] = (
-                sqlalchemy.select(source).subquery()
-                if self.derived and source is self.parent
-                else source.alias()
-            )
-        return self.replaced[table]
-
-
-class OuterColumns:
-    """
-    Replaces the ``OuterRef`` placeholders of a subquery by the columns of the
-    enclosing query, once the subquery's own tables have their own names (see
-    ``SubqueryTables``): both can read the same joined table.
-    """
-
-    def __init__(self, columns: Mapping[str, "SelectAction"]) -> None:
-        """
-        :param columns: fields of the enclosing query by ``OuterRef`` path
-        :type columns: Mapping[str, SelectAction]
-        """
-        self.columns = columns
-
-    def replace(self, element: Any, **kwargs: Any) -> Any:
-        """
-        Replace one element of the subquery, keeping its tables (see
-        ``kept_table``).
-
-        Example::
-
-            columns.replace(element=OuterColumn(path="id"))  # -> authors.id
-            columns.replace(element=books_1)  # -> books_1
-            columns.replace(element=books_1.c.score == 5)  # -> None
-
-        :param element: element of the subquery (see ``replacement_traverse``)
-        :type element: Any
-        :param kwargs: options of the traversal
-        :type kwargs: Any
-        :return: the enclosing query's column of an ``OuterRef``, a table
-            itself, None to replace inside another element
-        :rtype: Any
-        """
-        if isinstance(element, OuterColumn):
-            return self.columns[element.path].aliased_column
-        return kept_table(element=element)
+    if isinstance(element, OuterColumn):
+        return columns[element.path].aliased_column
+    return kept_element(element=element)
 
 
 def subquery_clause(node: Subquery, slot: Optional[str]) -> Any:
@@ -2512,13 +2762,13 @@ def subquery_clause(node: Subquery, slot: Optional[str]) -> Any:
         # -> SELECT books_1.id FROM books AS books_1
         #    WHERE books_1.author = authors.id
         #    AND books_1.score = :ormar_p0_s0_1
-        #    (correlated with authors, so FROM lists books only once embedded)
+        #    (FROM lists authors too until it is embedded)
 
     The selected column is read from the queryset's model, the tables of its
     filters are joined through foreign keys and its filter values named by a
     ``SlotBinder`` with the prefix ``{slot}_s{number}_``. Every table is then
     replaced (see ``SubqueryTables``) and each ``OuterRef`` by the column of
-    the enclosing query, which the select is correlated with.
+    the enclosing query, whose tables SQLAlchemy leaves out of the ``FROM``.
 
     :param node: resolved subquery
     :type node: Subquery
@@ -2527,39 +2777,65 @@ def subquery_clause(node: Subquery, slot: Optional[str]) -> Any:
     :return: SQL select of one column
     :rtype: Any
     """
-    queryset = node._queryset
-    model = queryset.model
-    table = model.ormar_config.table
-    binder = condition_binder(holder=node, slot=slot)
-    select_from = paths_joined(
-        select_from=table,
-        model=model,
-        paths=[path for action in node.actions for path in action.path_actions()],
-    )
-    subquery: Any = sqlalchemy.select(table.c[node._column]).select_from(select_from)
-    filter_query = ormar.queryset.queries.FilterQuery
-    subquery = filter_query(
-        filter_clauses=queryset.filter_clauses, binder=binder
-    ).apply(expr=subquery)
-    subquery = filter_query(
-        filter_clauses=queryset.exclude_clauses, exclude=True, binder=binder
-    ).apply(expr=subquery)
     outer_config = cast(type["Model"], node.outer_model).ormar_config
     tables = SubqueryTables(
-        root=None,
         parent=outer_config.table,
         derived=not outer_config.database.rules.subquery_reads_written_table,
     )
-    subquery = replacement_traverse(obj=subquery, opts={}, replace=tables.replace)
-    if not node.outer_columns:
-        return subquery.correlate(None)
-    outer_columns = OuterColumns(columns=node.outer_columns)
     subquery = replacement_traverse(
-        obj=subquery, opts={}, replace=outer_columns.replace
+        obj=filtered_select(node=node, slot=slot), opts={}, replace=tables.replace
     )
-    return subquery.correlate(
-        *{column.aliased_table for column in node.outer_columns.values()}
+    # a second pass: in a query of one model in itself a column of the enclosing
+    # query can be the same object as one of the subquery, and the traversal
+    # skips what it has inserted, so one pass would leave the subquery's own
+    # column unreplaced
+    return replacement_traverse(
+        obj=subquery,
+        opts={},
+        replace=functools.partial(outer_ref_replaced, columns=node.outer_columns),
     )
+
+
+def filtered_select(node: Subquery, slot: Optional[str]) -> sqlalchemy.Select:
+    """
+    Build the select of a resolved subquery with the tables as its model names
+    them and placeholders for its ``OuterRef`` fields (see ``subquery_clause``).
+
+    Example::
+
+        # resolved Subquery of Book.objects.filter(author=OuterRef("id"), score=5)
+        filtered_select(node=resolved, slot="ormar_p0")
+        # -> SELECT books.id FROM books
+        #    WHERE books.author = <OuterColumn id> AND books.score = :ormar_p0_s0_1
+
+    :param node: resolved subquery
+    :type node: Subquery
+    :param slot: slot name of a statement template, if built for one
+    :type slot: Optional[str]
+    :return: SQL select of one column
+    :rtype: sqlalchemy.Select
+    """
+    queryset = node._queryset
+    table = queryset.model.ormar_config.table
+    binder = condition_binder(holder=node, slot=slot)
+    select = sqlalchemy.select(table.c[node._column]).select_from(
+        paths_joined(
+            select_from=table,
+            model=queryset.model,
+            paths=[path for action in node.actions for path in action.path_actions()],
+        )
+    )
+    filter_query = ormar.queryset.queries.FilterQuery
+    token = outer_columns_var.set(node.outer_columns)
+    try:
+        select = filter_query(
+            filter_clauses=queryset.filter_clauses, binder=binder
+        ).apply(expr=select)
+        return filter_query(
+            filter_clauses=queryset.exclude_clauses, exclude=True, binder=binder
+        ).apply(expr=select)
+    finally:
+        outer_columns_var.reset(token)
 
 
 def operand_clauses(

@@ -1,11 +1,16 @@
 import enum
+import gc
+import uuid
+import weakref
 from typing import ForwardRef, Optional
 
 import pytest
 import pytest_asyncio
+import sqlalchemy
 
 import ormar
-from ormar import Case, Count, Exists, OuterRef, When
+from ormar import Case, Coalesce, Count, Exists, F, OuterRef, When
+from ormar.databases.connection import DatabaseConnection
 from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.templates import template_cache_for
 from tests.lifespan import init_tests
@@ -52,7 +57,7 @@ class Line(ormar.Model):
     order: Optional[Order] = ormar.ForeignKey(Order)
 
 
-class Level(enum.IntEnum):
+class SqLevel(enum.IntEnum):
     LOW = 1
     HIGH = 2
 
@@ -67,7 +72,7 @@ class Country(ormar.Model):
 class Rank(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="sq_ranks")
 
-    level: Level = ormar.Enum(enum_class=Level, primary_key=True)
+    level: SqLevel = ormar.Enum(enum_class=SqLevel, primary_key=True)
     label: str = ormar.String(max_length=10)
 
 
@@ -93,6 +98,29 @@ class Badge(ormar.Model):
 
     member: Member = ormar.OneToOne(Member, primary_key=True, related_name="badge")
     color: str = ormar.String(max_length=10)
+
+
+class Sample(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="sq_samples")
+
+    id: int = ormar.Integer(primary_key=True)
+    first: str = ormar.String(max_length=10)
+    last: str = ormar.String(max_length=10)
+    full: str = ormar.String(max_length=20)
+    level: SqLevel = ormar.Enum(enum_class=SqLevel)
+    token: uuid.UUID = ormar.UUID()
+
+
+other_config = ormar.OrmarConfig(
+    metadata=sqlalchemy.MetaData(),
+    database=DatabaseConnection("sqlite+aiosqlite:///other_subqueries.db"),
+)
+
+
+class Elsewhere(ormar.Model):
+    ormar_config = other_config.copy(tablename="sq_elsewhere")
+
+    id: int = ormar.Integer(primary_key=True)
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -123,8 +151,8 @@ async def members():
         async with base_ormar_config.database.transaction(force_rollback=True):
             await Country.objects.create(id=7, iso="DE")
             poland = await Country.objects.create(id=8, iso="PL")
-            low = await Rank.objects.create(level=Level.LOW, label="low")
-            high = await Rank.objects.create(level=Level.HIGH, label="high")
+            low = await Rank.objects.create(level=SqLevel.LOW, label="low")
+            high = await Rank.objects.create(level=SqLevel.HIGH, label="high")
             ann = await Member.objects.create(name="Ann", country=poland, rank=high)
             bob = await Member.objects.create(name="Bob", boss=ann, rank=low)
             await Member.objects.create(name="Cid", boss=bob, rank=low)
@@ -171,17 +199,21 @@ async def names(queryset):
         ),
         (
             Book.objects.filter(
-                ormar.F("title").in_(Author.objects.filter(name="Bob").fields("name"))
+                F("title").in_(Author.objects.filter(name="Bob").fields("name"))
             ),
             ["Bob"],
         ),
         (
             Book.objects.filter(
-                title__in=Author.objects.exclude_fields("publisher").fields(
-                    ["id", "name"]
-                )
+                author__in=Book.objects.filter(score=1).fields("author")
             ),
-            ["Bob"],
+            ["a1", "a2"],
+        ),
+        (
+            Book.objects.filter(
+                author__in=Author.objects.filter(name="Bob").fields("id")
+            ),
+            ["b1"],
         ),
         (
             Book.objects.filter(title__in=Author.objects.exclude_fields(["publisher"])),
@@ -530,11 +562,43 @@ def test_subquery_definition_errors(build, message):
             lambda: Publisher.objects.filter(
                 id__in=Publisher.objects.fields("authors")
             ),
-            "fields\\('authors'\\) has to name",
+            "'authors' of Publisher is not stored in one",
+        ),
+        (
+            lambda: Author.objects.filter(Exists(books_by().offset(0))),
+            "no limit",
+        ),
+        (
+            lambda: Author.objects.filter(Exists(books_by().select_for_update())),
+            "select_for_update",
+        ),
+        (
+            lambda: Author.objects.filter(id__in=Elsewhere.objects),
+            "another database",
+        ),
+        (
+            lambda: Author.objects.filter(Exists(Elsewhere.objects)),
+            "another database",
+        ),
+        (
+            lambda: Book.objects.filter(author__in=Author.objects.fields("name")),
+            "'author' takes a queryset of Author giving its 'id'.* got 'name'",
+        ),
+        (
+            lambda: Book.objects.filter(author__in=Author.objects.fields("publisher")),
+            "got 'publisher' of Author",
+        ),
+        (
+            lambda: Book.objects.filter(author__in=Author.objects.fields("nope")),
+            "'nope' of Author is not stored in one",
+        ),
+        (
+            lambda: Book.objects.filter(id__in=Book.objects.fields(["id", "score"])),
+            r"got \['id', 'score'\] of Book",
         ),
         (
             lambda: Book.objects.filter(title__in=Author.objects.fields("nope")),
-            "fields\\('nope'\\) has to name",
+            "'nope' of Author is not stored in one",
         ),
         (
             lambda: Book.objects.filter(title__in=Book.objects.fields("author__name")),
@@ -546,7 +610,7 @@ def test_subquery_definition_errors(build, message):
         ),
         (
             lambda: Book.objects.filter(title__in=Order.objects),
-            r"selects one column, got \['number', 'tenant_id'\] of Order",
+            r"selects one column, got \['tenant_id', 'number'\] of Order",
         ),
         (
             lambda: Publisher.objects.filter(
@@ -584,7 +648,7 @@ async def test_subqueries_are_not_allowed_in_update_values(library):
     value = Case(When(Exists(books_by()), then=1), default=0)
     with pytest.raises(QueryDefinitionError, match="no subqueries"):
         await Author.objects.update(each=True, publisher=None, name=value)
-    nested = Case(When(ormar.F("id") < value, then="x"), default="y")
+    nested = Case(When(F("id") < value, then="x"), default="y")
     with pytest.raises(QueryDefinitionError, match="no subqueries"):
         await Author.objects.update(each=True, name=nested)
     with pytest.raises(QueryDefinitionError, match="upsert"):
@@ -614,7 +678,137 @@ async def test_coroutine_of_values_list_is_no_filter_value(library, model, name)
 
 def test_querysets_are_not_iterable():
     with pytest.raises(TypeError):
-        list(Book.objects)
+        iter(Book.objects)
+    ann = Author(id=1, name="Ann")
+    with pytest.raises(TypeError):
+        iter(ann.books.filter(score=1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: Book.objects.filter(id__in=[1, Book.objects]),
+        lambda: Book.objects.filter(pk__in=[1, Book.objects]),
+        lambda: Book.objects.filter(author__in=[Author.objects.filter(name="Ann")]),
+        lambda: Author.objects.filter(Exists(books_by(id__in=[OuterRef("id")]))),
+        lambda: Book.objects.filter(id__in=[F("score")]),
+        lambda: Member.objects.filter(rank__in=[Rank.objects]),
+        lambda: Order.objects.filter(pk__in=[Order.objects]),
+        lambda: Line.objects.filter(order__in=[Order.objects]),
+        lambda: Book.objects.filter(id=F("id") + Book.objects),
+        lambda: Book.objects.filter(id=Coalesce(F("id"), Book.objects)),
+        lambda: Book.objects.filter(
+            id=Case(When(id=1, then=Book.objects), default=Exists(Book.objects))
+        ),
+        lambda: Book.objects.filter(id=Book.objects.values_list("id")),
+        lambda: Book.objects.filter(pk=Book.objects.values_list("id")),
+        lambda: Book.objects.filter(id__in=[Book.objects.values_list("id")]),
+        lambda: Book.objects.filter(score=F("id") == 1),
+    ],
+)
+async def test_queries_are_no_values_to_bind(library, build):
+    with pytest.raises(QueryDefinitionError):
+        await build().all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "condition, expected",
+    [
+        (lambda: {"full": OuterRef("first") + OuterRef("last")}, [1]),
+        (lambda: {"full": OuterRef("first") + "x"}, [2]),
+        (lambda: {"level": Coalesce(OuterRef("level"), SqLevel.LOW)}, [1, 2]),
+        (lambda: {"token": Coalesce(OuterRef("token"), uuid.UUID(int=9))}, [1, 2]),
+    ],
+    ids=["strings", "string and literal", "enum", "uuid"],
+)
+async def test_outer_ref_has_the_type_of_its_column(library, condition, expected):
+    for number, (last, full, level) in enumerate(
+        [("b", "ab", SqLevel.LOW), ("c", "ax", SqLevel.HIGH)], start=1
+    ):
+        await Sample.objects.create(
+            id=number,
+            first="a",
+            last=last,
+            full=full,
+            level=level,
+            token=uuid.UUID(int=number),
+        )
+    same_row = Sample.objects.filter(id=OuterRef("id"), **condition())
+    samples = await Sample.objects.filter(Exists(same_row)).all()
+    assert [sample.id for sample in samples] == expected
+
+
+@pytest.mark.asyncio
+async def test_outer_ref_is_compared_on_the_left(library):
+    scored = Book.objects.filter(OuterRef("id") == F("author__id"), score__gt=4)
+    assert await names(queryset=Author.objects.filter(Exists(scored))) == ["Ann"]
+    named = Book.objects.filter(OuterRef("name").in_(["Bob", "Cid"]))
+    assert await names(queryset=Author.objects.filter(Exists(named))) == ["Bob", "Cid"]
+
+
+class TrackedText(str):
+    """String whose lifetime can be followed by a weak reference."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda name: Book.objects.filter(author__in=Author.objects.filter(name=name)),
+        lambda name: Book.objects.filter(Exists(Author.objects.filter(name=name))),
+        lambda name: Author.objects.filter(Count("books").filter(title=name) > 0),
+        lambda name: Author.objects.filter(name__in=[name]),
+        lambda name: Author.objects.filter(
+            Exists(Book.objects.filter(title__in=[name]))
+        ),
+    ],
+    ids=["in", "exists", "aggregate", "list", "list in a subquery"],
+)
+async def test_cached_statements_do_not_keep_values(library, build):
+    text = TrackedText("first")
+    alive = weakref.ref(text)
+    await build(text).all()
+    del text
+    gc.collect()
+    assert alive() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (
+            lambda: Book.objects.filter(title__in=Author.objects.fields("name")),
+            lambda: Book.objects.filter(title__in=Author.objects.fields("publisher")),
+        ),
+        (
+            lambda: Book.objects.filter(author__in=Author.objects),
+            lambda: Book.objects.filter(author__in=Author.objects.exclude(name="Ann")),
+        ),
+        (
+            lambda: Author.objects.filter(
+                Exists(Book.objects.filter(score=OuterRef("id")))
+            ),
+            lambda: Author.objects.filter(
+                Exists(Book.objects.filter(score=OuterRef("publisher")))
+            ),
+        ),
+        (
+            lambda: Book.objects.filter(id__in=Author.objects),
+            lambda: Book.objects.filter(id__in=Publisher.objects),
+        ),
+    ],
+    ids=["selected column", "exclude", "outer field", "model"],
+)
+async def test_subqueries_of_other_shapes_build_their_own_statement(
+    library, first, second
+):
+    assert (
+        first().build_select_template().statement
+        is not second().build_select_template().statement
+    )
 
 
 @pytest.mark.asyncio

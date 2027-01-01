@@ -1,7 +1,7 @@
 import copy
 import decimal
 import itertools
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional, cast
+from typing import TYPE_CHECKING, Any, Iterator, Optional, cast
 
 import sqlalchemy
 
@@ -22,9 +22,12 @@ from ormar.queryset.expressions import (
     OuterRef,
     Subquery,
     When,
+    compared_nodes,
     condition_holders,
     expression_leaves,
     expression_whens,
+    nested_holders,
+    stored_columns,
 )
 from ormar.queryset.utils import relation_steps
 from ormar.relations.aliases import alias_for, prefixed_column_name
@@ -214,39 +217,17 @@ def field_column(
         field = column.target_model.ormar_config.model_fields.get(column.field_name)
     except (KeyError, AttributeError):
         field = None
-    readable = field is not None and (
-        not field.is_relation or (foreign_key and is_single_column_key(field=field))
-    )
-    if not readable:
+    if (
+        field is None
+        or (field.is_relation and not foreign_key)
+        or len(stored_columns(field=field)) != 1
+    ):
         raise QueryDefinitionError(
             f"{name}('{path}') has to name a non-relation field"
             f"{' or a foreign key' if foreign_key else ''}, after the relations "
             f"leading to its model if any."
         )
     return column
-
-
-def is_single_column_key(field: Any) -> bool:
-    """
-    Tell whether a relation field is a foreign key stored in one column, the
-    only relation a subquery can select or an ``OuterRef`` can read.
-    Reverse, many to many and composite foreign keys are not.
-
-    Example::
-
-        is_single_column_key(field=Book.ormar_config.model_fields["author"])
-        # -> True
-        is_single_column_key(field=Author.ormar_config.model_fields["books"])
-        # -> False (reverse side)
-
-    :param field: relation field
-    :type field: Any
-    :return: whether the field is a foreign key stored in one column
-    :rtype: bool
-    """
-    return (
-        field.kind.holds_columns and len(cast("ForeignKeyField", field).link.pairs) == 1
-    )
 
 
 def check_json_path(leaf: JsonPath, column: SelectAction) -> None:
@@ -479,21 +460,20 @@ def resolve_subquery(
 ) -> Subquery:
     """
     Copy a subquery with its queryset's filter actions, in the order its
-    select builds them, its selected column (see ``selected_column``) and its
-    ``OuterRef`` fields resolved from ``model``, the enclosing query's model.
-    It runs once per query that holds the subquery, the given one is not
-    changed.
+    select builds them, and its ``OuterRef`` fields resolved from ``model``,
+    the enclosing query's model. It runs once per query that holds the
+    subquery, the given one is not changed.
 
     Example::
 
         subquery = Subquery(
-            queryset=Book.objects.filter(author=OuterRef("id"), score=5)
+            queryset=Book.objects.filter(author=OuterRef("id"), score=5),
+            column="id",
         )
         resolved = resolve_subquery(
             subquery=subquery, model=Author, upsert=False, numbers=count()
         )
         resolved.number  # -> 0
-        resolved._column  # -> "id"
         [action.query_str for action in resolved.actions]  # -> ["author", "score"]
         resolved.outer_columns  # -> {"id": SelectAction of Author.id}
 
@@ -506,9 +486,8 @@ def resolve_subquery(
     :param numbers: numbers of the branches, aggregates and subqueries
     :type numbers: Iterator[int]
     :raises QueryDefinitionError: if the subquery is in an upsert, its
-        queryset has a limit or an offset, its filters read related models
-        through a reverse or many to many relation, or the column it selects
-        is not one
+        queryset cannot be read there (see ``check_subquery_source``), or its
+        filters read related models through a reverse or many to many relation
     :return: resolved subquery
     :rtype: Subquery
     """
@@ -517,10 +496,7 @@ def resolve_subquery(
             "Subqueries are not allowed in update_values of an upsert"
         )
     queryset = subquery._queryset
-    if queryset.limit_count is not None or queryset.query_offset:
-        raise QueryDefinitionError(
-            "A queryset read as a subquery takes no limit() or offset()"
-        )
+    check_subquery_source(queryset=queryset, model=model)
     duplicate = copy.copy(subquery)
     duplicate.number = next(numbers)
     duplicate.actions = ormar.queryset.templates.canonical_actions(
@@ -536,8 +512,6 @@ def resolve_subquery(
                 owner="Filters of a subquery",
                 hint=", filter it in a nested Exists() instead",
             )
-    if duplicate._column is None:
-        duplicate._column = selected_column(queryset=queryset)
     duplicate.outer_model = model
     duplicate.outer_columns = {
         path: field_column(
@@ -549,6 +523,37 @@ def resolve_subquery(
         for path in outer_ref_paths(actions=duplicate.actions)
     }
     return duplicate
+
+
+def check_subquery_source(queryset: "QuerySet", model: type["Model"]) -> None:
+    """
+    Check that a queryset can be read inside a query from ``model``.
+
+    Example::
+
+        check_subquery_source(queryset=Book.objects, model=Author)  # -> None
+        check_subquery_source(queryset=Book.objects.limit(1), model=Author)
+        # raises QueryDefinitionError: ... takes no limit() ...
+
+    :param queryset: queryset read as a subquery
+    :type queryset: QuerySet
+    :param model: model of the enclosing query
+    :type model: type[Model]
+    :raises QueryDefinitionError: if it has a limit, an offset or a row lock, or
+        its model is in another database
+    """
+    sliced = queryset.limit_count is not None or queryset.query_offset is not None
+    if sliced or queryset.row_lock:
+        raise QueryDefinitionError(
+            "A queryset read as a subquery takes no limit(), offset() or "
+            "select_for_update()"
+        )
+    if queryset.model.ormar_config.database.url != model.ormar_config.database.url:
+        raise QueryDefinitionError(
+            f"A query of {model.get_name(lower=False)} cannot read "
+            f"{queryset.model.get_name(lower=False)}, which is in another database: "
+            f"read its values first, e.g. by values_list()"
+        )
 
 
 def pk_path(path: str, model: type["Model"]) -> str:
@@ -591,125 +596,7 @@ def pk_path(path: str, model: type["Model"]) -> str:
     return "__".join([*relations, key.fields[0]])
 
 
-def kept_fields(queryset: "QuerySet") -> list[str]:
-    """
-    Return the fields a queryset read as a subquery may select: the ones
-    ``fields()`` and ``exclude_fields()`` keep, without the primary key when
-    they keep another field, as they always read it. Not narrowed, a queryset
-    gives its primary key.
-
-    Example::
-
-        kept_fields(queryset=Book.objects)  # -> ["id"]
-        kept_fields(queryset=Book.objects.fields("title"))  # -> ["title"]
-        kept_fields(queryset=Book.objects.exclude_fields("title"))
-        # -> ["author", "score"]
-        # Order has the primary key (tenant, number)
-        kept_fields(queryset=Order.objects.fields("tenant"))  # -> ["tenant"]
-
-    :param queryset: queryset read as a subquery
-    :type queryset: QuerySet
-    :return: field names, sorted
-    :rtype: list[str]
-    """
-    model_config = queryset.model.ormar_config
-    key_fields = model_config.pk.fields
-    excludable = queryset._excludable.get(model_cls=queryset.model)
-    if not excludable.include and not excludable.exclude:
-        return sorted(key_fields)
-    stored = {
-        name
-        for name, field in model_config.model_fields.items()
-        if not field.is_relation or field.kind.holds_columns
-    }
-    names = (excludable.include or stored) - excludable.exclude
-    return sorted(names.difference(key_fields) or names.intersection(key_fields))
-
-
-def reads_related_fields(queryset: "QuerySet") -> bool:
-    """
-    Tell whether ``fields()`` of a queryset names fields of a related model.
-
-    Example::
-
-        reads_related_fields(queryset=Book.objects.fields("author"))  # -> False
-        reads_related_fields(queryset=Book.objects.fields("author__name"))  # -> True
-
-    :param queryset: queryset read as a subquery
-    :type queryset: QuerySet
-    :return: whether a field of a related model is selected
-    :rtype: bool
-    """
-    own = queryset._excludable.get(model_cls=queryset.model)
-    return any(
-        item is not own and item.include - {...}
-        for item in queryset._excludable.items.values()
-    )
-
-
-def selected_column(queryset: "QuerySet") -> str:
-    """
-    Pick the one column a queryset read as a subquery selects: the field
-    ``fields()`` (or ``exclude_fields()``) narrows it to, else the primary
-    key. A foreign key selects its own column.
-
-    Example::
-
-        selected_column(queryset=Book.objects)  # -> "id"
-        selected_column(queryset=Book.objects.fields("title"))  # -> "title"
-        selected_column(queryset=Book.objects.fields("author"))  # -> "author"
-        selected_column(queryset=Book.objects.fields(["title", "score"]))
-        # raises QueryDefinitionError: ... got ['score', 'title'] of Book
-
-    :param queryset: queryset read as a subquery
-    :type queryset: QuerySet
-    :raises QueryDefinitionError: if the queryset gives several fields, a field
-        of a related model, or a name that is no column (see ``field_column``)
-    :return: database name of the column the subquery selects
-    :rtype: str
-    """
-    model = queryset.model
-    if reads_related_fields(queryset=queryset):
-        raise QueryDefinitionError(
-            f"A queryset read as a subquery selects a column of its own model "
-            f"{model.get_name(lower=False)}, fields() names fields of a related one"
-        )
-    names = kept_fields(queryset=queryset)
-    if len(names) != 1:
-        raise QueryDefinitionError(
-            f"A queryset read as a subquery selects one column, got {names} of "
-            f"{model.get_name(lower=False)}: pick one with fields()"
-        )
-    column = field_column(path=names[0], model=model, name="fields", foreign_key=True)
-    return column.column.name
-
-
-def holds_subquery(actions: Iterable["FilterAction"]) -> bool:
-    """
-    Tell whether filter actions read a subquery, also in their ``When``
-    conditions and aggregate filters.
-
-    Example::
-
-        # actions of Author.objects.filter(Exists(Book.objects), name="Ann")
-        holds_subquery(actions=actions)  # -> True
-        # actions of Author.objects.filter(name="Ann")
-        holds_subquery(actions=actions)  # -> False
-
-    :param actions: resolved filter actions
-    :type actions: Iterable[FilterAction]
-    :return: whether one of them holds a ``Subquery``
-    :rtype: bool
-    """
-    return any(
-        isinstance(holder, Subquery) or holds_subquery(actions=holder.actions)
-        for action in actions
-        for value in action.compared_nodes()
-        for holder in condition_holders(node=value)
-    )
-
-
-def outer_ref_paths(actions: Iterable["FilterAction"]) -> Iterator[str]:
+def outer_ref_paths(actions: list["FilterAction"]) -> Iterator[str]:
     """
     Yield the paths of the ``OuterRef`` fields filter actions read, the ones
     in their ``When`` conditions and aggregate filters included, but not in
@@ -722,18 +609,17 @@ def outer_ref_paths(actions: Iterable["FilterAction"]) -> Iterator[str]:
         list(outer_ref_paths(actions=resolved.actions))  # -> ["id"]
 
     :param actions: resolved filter actions of a subquery
-    :type actions: Iterable[FilterAction]
+    :type actions: list[FilterAction]
     :return: paths, possibly repeated
     :rtype: Iterator[str]
     """
-    for action in actions:
-        for value in action.compared_nodes():
-            for leaf in expression_leaves(node=value):
-                if isinstance(leaf, OuterRef):
-                    yield leaf._path
-            for holder in condition_holders(node=value):
-                if not isinstance(holder, Subquery):
-                    yield from outer_ref_paths(actions=holder.actions)
+    for node in compared_nodes(actions=actions):
+        for leaf in expression_leaves(node=node):
+            if isinstance(leaf, OuterRef):
+                yield leaf._path
+        for holder in condition_holders(node=node):
+            if not isinstance(holder, Subquery):
+                yield from outer_ref_paths(actions=holder.actions)
 
 
 def aggregate_source(aggregate: Aggregate, model: type["Model"]) -> AggregateSource:
@@ -917,7 +803,10 @@ def resolve_when(
         upsert=upsert,
         owner="When() conditions",
     )
-    if update and holds_subquery(actions=duplicate.actions):
+    if update and any(
+        isinstance(holder, Subquery)
+        for holder, _ in nested_holders(nodes=compared_nodes(actions=duplicate.actions))
+    ):
         raise QueryDefinitionError(
             "When() conditions of update() values take no subqueries (Exists() "
             "or __in=<queryset>): filter the updated rows with them instead"

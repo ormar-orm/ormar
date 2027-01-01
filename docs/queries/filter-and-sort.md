@@ -466,6 +466,15 @@ A foreign key is compared with the column it references, so the queryset is one 
 await Track.objects.filter(album__in=Album.objects.filter(year=1990)).all()
 ```
 
+A queryset narrowed to a foreign key to the same column is taken too:
+
+```python
+# tracks of the albums that have a hit
+# WHERE tracks.album IN (SELECT tracks_1.album FROM tracks AS tracks_1
+#                        WHERE tracks_1.hit = true)
+await Track.objects.filter(album__in=Track.objects.filter(hit=True).fields("album")).all()
+```
+
 Any other field is compared with the primary key of the queryset's model, or with the one field `fields()` and `exclude_fields()` keep.
 It is the lazy form of `values_list("name", flatten=True)`, which runs its query when awaited:
 
@@ -499,15 +508,19 @@ await Album.objects.filter(
 
 `OuterRef` names a field or a foreign key of the enclosing query's model, also of a related model (`OuterRef("band__name")`), which is joined there; `pk` names the primary key (`OuterRef("pk")`).
 A reverse relation of an instance is a queryset too once it is filtered: `Exists(album.tracks.filter(length__gt=300))`.
-A many to many relation of an instance is not, as it is read through another table.
+Without `filter()` the relation is a plain list of the models loaded so far, which may be none.
+`track__in=album.tracks` compares with those, `track__in=album.tracks.filter()` with all tracks of the album in the database.
+A many to many relation of an instance is no queryset, as it is read through another table.
 A subquery nested in a subquery reads the query one level up.
 Subqueries work in `filter()`, `exclude()`, `get()`, `count()`, `exists()`, `delete()`, the filters of `update()` and in `When()` conditions and aggregate filters of reads.
 
 Some limits keep the SQL portable:
 
 * the queryset's filters read related models through foreign keys only; for a reverse or many to many relation, nest another `Exists()`;
-* the queryset takes no `limit()` or `offset()`, and its ordering is not used;
-* a subquery selects one column of the queryset's own model, so a composite primary key is compared part by part, e.g. `tenant_id__in=Order.objects.fields("tenant_id")`;
+* the queryset takes no `limit()`, `offset()` or `select_for_update()`, and its ordering is not used;
+* the queryset's model is in the same database;
+* a subquery selects one column of the queryset's own model, so `fields(["id", "name"])` raises `QueryDefinitionError`;
+* a composite primary key is compared part by part, e.g. `tenant_id__in=Order.objects.fields("tenant_id")`;
 * `update()` values and upserts take no subqueries in their `When()` conditions; filter the updated rows instead.
 
 On MySQL a subquery reads the enclosing query's table from a derived table, as MySQL rejects a `delete()` or `update()` reading the table it writes (error 1093).

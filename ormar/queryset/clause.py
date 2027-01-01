@@ -1,5 +1,6 @@
 import copy
 from enum import Enum
+from types import CoroutineType
 from typing import TYPE_CHECKING, Any, Generator, Iterator, Optional, Union, cast
 
 import sqlalchemy
@@ -17,7 +18,12 @@ from ormar.queryset.actions.filter_action import (
     listed_values,
     split_filter_key,
 )
-from ormar.queryset.expressions import Expression, ExpressionFilter, Subquery
+from ormar.queryset.expressions import (
+    Expression,
+    ExpressionFilter,
+    Subquery,
+    unbindable_error,
+)
 from ormar.relations.querysetproxy import QuerysetProxy
 
 if TYPE_CHECKING:  # pragma no cover
@@ -249,20 +255,18 @@ class Exists(FilterGroup):
         :type queryset: QuerySet
         :raises QueryDefinitionError: if the argument is not a queryset
         """
-        subquery = compared_value(value=queryset)
-        if not isinstance(subquery, Subquery):
+        read = queryset_of(value=queryset)
+        if read is None:
             raise QueryDefinitionError(
                 f"Exists() takes a queryset, e.g. Model.objects.filter(...), got "
                 f"{type(queryset).__name__}"
             )
         # any column will do, the first of the primary key
-        key = subquery._queryset.model.ormar_config.pk
+        column = read.model.ormar_config.pk.column_aliases()[0]
         super().__init__(
             _expression_filters=[
                 ExpressionFilter(
-                    lhs=Subquery(
-                        queryset=subquery._queryset, column=key.column_aliases()[0]
-                    ),
+                    lhs=Subquery(queryset=read, column=column),
                     operator="exists",
                     value=True,
                 )
@@ -563,26 +567,50 @@ def reusable_value(value: Any) -> Any:
     return list(value) if isinstance(value, Iterator) else value
 
 
+def queryset_of(value: Any) -> Any:
+    """
+    Return a queryset, for a filtered relation of an instance the one it runs.
+
+    Example::
+
+        queryset_of(value=Book.objects)  # -> Book.objects
+        queryset_of(value=ann.books.filter(score=5))  # -> its queryset
+        queryset_of(value="ann")  # -> None
+
+    :param value: value of a filter or argument of ``Exists``
+    :type value: Any
+    :return: the queryset, None for other values
+    :rtype: Any
+    """
+    if isinstance(value, QuerysetProxy):
+        return value.queryset
+    return value if isinstance(value, ormar.QuerySet) else None
+
+
 def compared_value(value: Any) -> Any:
     """
-    Wrap a queryset given as a filter value, also one of a relation, in the
-    ``Subquery`` reading it. The actions of every kind of filter take it as
-    an expression.
+    Wrap a queryset given as a filter value in the ``Subquery`` reading it, so
+    the actions of every kind of filter take it as an expression, and reject a
+    value that cannot be bound.
 
     Example::
 
         compared_value(value=Author.objects.filter(name="Ann"))  # -> Subquery
-        compared_value(value=ann.books.filter(score=5))  # -> Subquery
         compared_value(value="ann")  # -> "ann"
+        compared_value(value=Author.objects.all())  # QueryDefinitionError
 
     :param value: value of a filter
     :type value: Any
+    :raises QueryDefinitionError: for a coroutine or a condition
     :return: subquery of a queryset, other values as given
     :rtype: Any
     """
-    if isinstance(value, QuerysetProxy):
-        value = value.queryset
-    return Subquery(queryset=value) if isinstance(value, ormar.QuerySet) else value
+    queryset = queryset_of(value=value)
+    if queryset is not None:
+        return Subquery(queryset=queryset)
+    if isinstance(value, (CoroutineType, FilterGroup)):
+        raise unbindable_error(value=value)
+    return value
 
 
 def key_parts_of(key: "PrimaryKey", value: Any) -> tuple[Any, ...]:
