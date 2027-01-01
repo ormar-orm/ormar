@@ -1,4 +1,3 @@
-import copy
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union, cast
 
@@ -77,10 +76,15 @@ class FilterGroup:
             ``resolve_expression``)
         :rtype: FilterGroup
         """
-        duplicate = copy.copy(self)
-        duplicate._nested_groups = [group.copy_tree() for group in self._nested_groups]
-        duplicate._resolved = False
-        duplicate.actions = []
+        nested = self._nested_groups
+        # runs for every group given to a query, copy.copy() is much slower
+        duplicate = object.__new__(type(self))
+        duplicate.__dict__ = {
+            **self.__dict__,
+            "_nested_groups": [group.copy_tree() for group in nested] if nested else [],
+            "_resolved": False,
+            "actions": [],
+        }
         return duplicate
 
     def resolve(
