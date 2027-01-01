@@ -1,7 +1,9 @@
+import contextlib
 import datetime
 
 import pytest
 import pytest_asyncio
+from sqlalchemy.exc import DBAPIError
 
 import ormar
 from ormar.queryset.templates import template_cache_for
@@ -38,8 +40,10 @@ async def found(**kwargs):
 
 @pytest.mark.asyncio
 async def test_a_list_of_texts_leaves_the_next_list_of_dates_alone(readings):
-    # only built, as PostgreSQL refuses to compare a date with a text
-    Reading.objects.filter(day__in=["2020-01-02"]).build_select_template()
+    # PostgreSQL refuses to compare a date with a text
+    with contextlib.suppress(DBAPIError):
+        async with base_ormar_config.database.transaction():
+            await found(day__in=["2020-01-02"])
     assert await found(day__in=[datetime.date(2020, 1, 2)]) == [1]
 
 
