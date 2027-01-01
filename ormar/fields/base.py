@@ -166,6 +166,26 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         """
         return NOT_A_RELATION
 
+    def always_has_related_row(self) -> bool:
+        """
+        Tells if each row of the model has a related row, so an inner join of
+        the relation returns the same rows as an outer one.
+
+        Example::
+
+            fields = Track.ormar_config.model_fields
+            # album: Album = ormar.ForeignKey(Album, nullable=False)
+            fields["album"].always_has_related_row()  # -> True
+            # cover: Optional[Cover] = ormar.ForeignKey(Cover)
+            fields["cover"].always_has_related_row()  # -> False
+            fields["name"].always_has_related_row()  # -> False
+
+        :return: whether the field is a foreign key whose column is never NULL
+            and has a constraint in the database
+        :rtype: bool
+        """
+        return False
+
     def get_alias(self) -> str:
         """
         Used to translate Model column names to database column names during db queries.

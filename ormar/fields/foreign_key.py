@@ -1983,6 +1983,41 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
             key = self.typed_key(value=key)
         return self.checked_key(value=key)
 
+    def has_database_constraint(self) -> bool:
+        """
+        Example::
+
+            # album: Album = ormar.ForeignKey(Album)
+            Track.ormar_config.model_fields["album"].has_database_constraint()
+            # -> True, False with db_constraint=False or on a view model
+
+        :return: whether the database checks that the related row exists
+        :rtype: bool
+        """
+        is_stored = self.kind.holds_columns and not self.owner.ormar_config.view
+        return is_stored and self.db_constraint
+
+    def always_has_related_row(self) -> bool:
+        """
+        Tells if each row of the model has a related row. A nullable column can
+        hold ``NULL``, and a foreign key without a database constraint the key
+        of a row that does not exist.
+
+        Example::
+
+            fields = Track.ormar_config.model_fields
+            # album: Album = ormar.ForeignKey(Album, nullable=False)
+            fields["album"].always_has_related_row()  # -> True
+            # label = ormar.ForeignKey(Label, nullable=False, db_constraint=False)
+            fields["label"].always_has_related_row()  # -> False
+
+        :return: whether the foreign key is required in the model and in the
+            database, which also checks the related row
+        :rtype: bool
+        """
+        is_optional = self.nullable or self.sql_nullable
+        return self.has_database_constraint() and not is_optional
+
     def target_value_of(self, related: Any) -> Any:
         """
         :param related: related model, its key-only model, a dict of its

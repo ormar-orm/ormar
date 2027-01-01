@@ -57,6 +57,7 @@ from ormar.queryset.expressions import (
 from ormar.queryset.prefetch import Prefetch
 from ormar.queryset.queries.prefetch_query import PrefetchQuery
 from ormar.queryset.queries.query import Query, matched_rows_clause
+from ormar.queryset.row_lock import RowLock, locked_paths
 from ormar.queryset.templates import (
     PKS_SLOT,
     AggregateColumn,
@@ -207,7 +208,7 @@ class QuerySet(Generic[T]):
         proxy_source_model: Optional[type["Model"]] = None,
         reverse_result: bool = False,
         prefetch_querysets: Optional[dict[str, "QuerySet"]] = None,
-        row_lock: Optional[dict[str, bool]] = None,
+        row_lock: Optional[RowLock] = None,
         annotations: Optional[Annotations] = None,
     ) -> None:
         self.proxy_source_model = proxy_source_model
@@ -225,7 +226,7 @@ class QuerySet(Generic[T]):
         self._prefetch_querysets: dict[str, "QuerySet"] = (
             {} if prefetch_querysets is None else prefetch_querysets
         )
-        self.row_lock = row_lock or {}
+        self.row_lock = row_lock
         self._annotations: Annotations = annotations or NO_ANNOTATIONS
 
     @property
@@ -266,7 +267,7 @@ class QuerySet(Generic[T]):
         proxy_source_model: Optional[type["Model"]] = None,
         reverse_result: Optional[bool] = None,
         prefetch_querysets: Optional[dict[str, "QuerySet"]] = None,
-        row_lock: Optional[dict[str, bool]] = None,
+        row_lock: Optional[RowLock] = None,
         annotations: Optional[Annotations] = None,
     ) -> "QuerySet":
         """
@@ -501,10 +502,11 @@ class QuerySet(Generic[T]):
             limit_count=limit if limit is not None else self.limit_count,
             binder=binder,
             annotations=self._annotations,
+            inner_joins=self.row_lock.inner_joins() if self.row_lock else frozenset(),
         )
         exp = qry.build_select_expression()
         if self.row_lock:
-            exp = exp.with_for_update(of=self.table, **self.row_lock)
+            exp = self.row_lock.apply(expr=exp, model=self.model)
         return exp
 
     def build_select_template(
@@ -785,7 +787,7 @@ class QuerySet(Generic[T]):
             self.limit_cache_key(limit=limit),
             bool(offset or self.query_offset),
             self.limit_sql_raw,
-            tuple(self.row_lock.items()),
+            self.row_lock,
             self._annotations.cache_key(),
         )
 
@@ -931,7 +933,7 @@ class QuerySet(Generic[T]):
             relations = self.model._follow_relation_paths(
                 max_depth=max_depth, follow_reverse=follow_reverse
             )
-        return self.rebuild_self(select_related=relations)
+        return self.select_related(related=relations)
 
     def prefetch_related(
         self, related: Union[list, str, FieldAccessor, Prefetch]
@@ -2015,12 +2017,34 @@ class QuerySet(Generic[T]):
         skip_locked: bool = False,
         read: bool = False,
         no_key: bool = False,
+        of: Union[list, str, FieldAccessor, None] = None,
     ) -> "QuerySet[T]":
         """
         Lock the rows of the main model read by this queryset until the end of
         the transaction (``SELECT ... FOR UPDATE OF <table>``). It has to run
-        inside a transaction; joined related models are not locked and SQLite
-        runs the query without locks.
+        inside a transaction; joined related models are not locked unless
+        named in ``of`` and SQLite runs the query without locks.
+
+        ``of`` names relations whose rows are locked too, each step of a path
+        on its own: ``of=["album", "album__artist"]``. Every step has to be a
+        foreign key that always has a related row: required, with a ``NOT
+        NULL`` column and a database constraint. The relations are loaded like
+        with ``select_related()``, with an inner join, as PostgreSQL cannot
+        lock the optional side of an outer join.
+
+        A second call replaces the options of the first one, ``of`` included.
+
+        Example::
+
+            async with database.transaction():
+                track = await Track.objects.select_for_update().get(position=1)
+                # SELECT ... FROM tracks WHERE tracks.position = :p ...
+                # FOR UPDATE OF tracks
+                tracks = await Track.objects.select_for_update(
+                    of=[Track.album.artist], nowait=True
+                ).all()
+                # SELECT ... FROM tracks JOIN albums ... JOIN artists ...
+                # FOR UPDATE OF tracks, <artists alias> NOWAIT
 
         :param nowait: raise instead of waiting for rows locked by others
         :type nowait: bool
@@ -2032,19 +2056,25 @@ class QuerySet(Generic[T]):
             rows referencing the locked ones (``FOR NO KEY UPDATE`` /
             ``FOR KEY SHARE``)
         :type no_key: bool
-        :raises QueryDefinitionError: if both nowait and skip_locked are set
+        :param of: relations whose rows are locked too, names or field accessors
+        :type of: Union[list, str, FieldAccessor, None]
+        :raises QueryDefinitionError: if both nowait and skip_locked are set,
+            or the rows of a relation of ``of`` cannot be locked
         :return: QuerySet
         :rtype: QuerySet
         """
         if nowait and skip_locked:
             raise QueryDefinitionError("Use either nowait or skip_locked, not both.")
-        return self.rebuild_self(
-            row_lock={
-                "nowait": nowait,
-                "skip_locked": skip_locked,
-                "read": read,
-                "key_share": no_key,
-            }
+        paths = locked_paths(model=self.model, of=of)
+        queryset = self.select_related(related=list(paths)) if paths else self
+        return queryset.rebuild_self(
+            row_lock=RowLock(
+                nowait=nowait,
+                skip_locked=skip_locked,
+                read=read,
+                key_share=no_key,
+                of=paths,
+            )
         )
 
     def limit(
