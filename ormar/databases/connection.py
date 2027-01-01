@@ -16,6 +16,7 @@ from typing import (
     Optional,
     Set,
     Type,
+    cast,
 )
 
 from sqlalchemy import event
@@ -144,6 +145,7 @@ class DatabaseConnection:
         self._connect_lock: Optional[asyncio.Lock] = None
         self._connect_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._creation: Optional["asyncio.Future[None]"] = None
+        self._stopped_creation: Optional["asyncio.Future[None]"] = None
         self._native_execution = native_execution
         self.native_backend: Optional[NativeBackend] = None
 
@@ -178,6 +180,9 @@ class DatabaseConnection:
                 # in a task of its own, which disconnect() cancels
                 creation = asyncio.ensure_future(self._create_engines())
                 self._creation = creation
+                caller = cast("asyncio.Task[Any]", asyncio.current_task())
+                # may be above 0 already, see below
+                caller_cancels = caller.cancelling()
                 try:
                     await creation
                     if self._force_rollback:
@@ -188,16 +193,17 @@ class DatabaseConnection:
                         await self._global_transaction.__aenter__()
                 except BaseException as error:
                     await self._dispose_shielded(engines=self._forget_engines())
-                    current = asyncio.current_task()
-                    # cancelling(): a driver may turn the cancellation into an
-                    # error of its own, so the task does not end as cancelled
-                    if creation.cancelling() and not (current and current.cancelling()):
+                    # the task itself does not tell: a driver may turn the
+                    # cancellation into an error of its own, and up to Python 3.12
+                    # a failed TaskGroup leaves cancelling() of its task at 1
+                    stopped = creation is self._stopped_creation
+                    if stopped and caller.cancelling() == caller_cancels:
                         raise ConnectionError(
                             "disconnect() stopped connect() while it opened the pool"
                         ) from error
                     raise
                 finally:
-                    self._creation = None
+                    self._creation = self._stopped_creation = None
 
     async def _create_engines(self) -> None:
         """
@@ -353,8 +359,9 @@ class DatabaseConnection:
         """
         # stops a connect() that is opening the pool (it may wait for a
         # connection that never answers), then waits for it to clean up
-        if self._creation is not None:
-            self._creation.cancel()
+        if self._creation is not None and self._creation.cancel():
+            # tells connect() who stopped it
+            self._stopped_creation = self._creation
         async with self._lock_for_running_loop():
             if self._engine is not None:
                 try:

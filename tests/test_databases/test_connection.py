@@ -532,9 +532,11 @@ async def test_timeout_in_transaction_raises_timeout_error():
     database = base_ormar_config.database
     async with database:
         with pytest.raises(TimeoutError):
-            async with asyncio.timeout(0.05):
+            async with asyncio.timeout(None) as timeout:
                 async with database.transaction():
                     await Team.objects.create(name="timed out")
+                    # counted from here, so a slow insert does not use it up
+                    timeout.reschedule(asyncio.get_running_loop().time() + 0.05)
                     await run_slow_statement(database=database, started=asyncio.Event())
         assert not await Team.objects.filter(name="timed out").exists()
         await assert_no_transaction_left(database)
