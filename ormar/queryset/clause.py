@@ -16,6 +16,7 @@ from ormar.queryset.actions.filter_action import (
     KeyNullFilterAction,
     split_filter_key,
 )
+from ormar.relations.utils import is_proxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import ForeignKeyField, Model
@@ -221,8 +222,10 @@ def reusable_value(value: Any) -> Any:
     :return: list of the values, other values as given
     :rtype: Any
     """
-    is_read_once = isinstance(value, (Iterator, Set, ValuesView))
-    return list(value) if is_read_once else value
+    # a weak proxy to a model passes for an iterator
+    if is_proxy(value=value) or not isinstance(value, (Iterator, Set, ValuesView)):
+        return value
+    return list(value)
 
 
 def or_(*args: FilterGroup, **kwargs: Any) -> FilterGroup:

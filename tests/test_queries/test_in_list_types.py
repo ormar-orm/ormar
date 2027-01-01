@@ -1,6 +1,7 @@
 import contextlib
 import datetime
 import enum
+import weakref
 from typing import Optional
 
 import pytest
@@ -151,3 +152,11 @@ async def test_a_group_with_a_dictionary_view_filters_a_prefetch(readings):
         ormar.Prefetch("readings", queryset=queryset)
     ).all()
     assert [reading.id for reading in shelves[0].readings] == [1]
+
+
+@pytest.mark.asyncio
+async def test_filter_groups_take_a_weakly_held_model(readings):
+    held = await Reading.objects.get()
+    reading = weakref.proxy(held)
+    for condition in (ormar.or_(id=reading), Reading.id == reading, F("id") == reading):
+        assert await Reading.objects.filter(condition).count() == 1
