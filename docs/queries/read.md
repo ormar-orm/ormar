@@ -406,7 +406,7 @@ Both methods raise `QueryDefinitionError` for a `select_for_update()` queryset o
 
 !!!note
     MySQL adds a note with the select and its values to every `EXPLAIN`.
-    `asyncmy` logs it as a warning of the `asyncmy` logger, `aiomysql` issues a Python warning.
+    The `asyncmy` driver logs it as a warning of its `asyncmy` logger.
 
 ## Model methods
 
