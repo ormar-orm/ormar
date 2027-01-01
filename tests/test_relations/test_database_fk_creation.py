@@ -38,7 +38,7 @@ class B(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=64, nullalbe=False)
-    a: A = ormar.ForeignKey(to=A, ondelete=ormar.ReferentialAction.CASCADE)
+    a: Optional[A] = ormar.ForeignKey(to=A, ondelete=ormar.ReferentialAction.CASCADE)
 
 
 class C(ormar.Model):
@@ -46,7 +46,7 @@ class C(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=64, nullalbe=False)
-    b: B = ormar.ForeignKey(to=B, ondelete=ormar.ReferentialAction.CASCADE)
+    b: Optional[B] = ormar.ForeignKey(to=B, ondelete=ormar.ReferentialAction.CASCADE)
 
 
 create_test_database = init_tests(base_ormar_config)

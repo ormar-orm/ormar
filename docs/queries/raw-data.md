@@ -34,6 +34,7 @@ Return a list of dictionaries representing the values of the columns coming from
 You can select a subset of fields with fields parameter, that accepts the same set of parameters as `fields()` method.
 
 Note that passing fields to `values(fields)` is actually a shortcut for calling `fields(fields).values()`.
+The keys come in the order of `fields`, as in [values_list](#values_list).
 
 Related fields in `fields` (like `category__name`) join their relations automatically, so
 you do not need to call `select_related()` for them. The same applies to related fields
@@ -63,7 +64,7 @@ class Category(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=40)
-    sort_order: int = ormar.Integer(nullable=True)
+    sort_order: Optional[int] = ormar.Integer(nullable=True)
 
 
 class Post(ormar.Model):
@@ -226,6 +227,21 @@ You can select a subset of fields with fields parameter, that accepts the same s
 
 Note that passing fields to `values_list(fields)` is actually a shortcut for calling `fields(fields).values_list()`.
 
+The values of each tuple come in the order of `fields`, so you can unpack them in that order.
+`pk` names the primary key, also after a relation (`category__pk`).
+
+```python
+await Post.objects.values_list(["category__name", "name"])
+# -> [("News", "Ormar strikes again!"), ...]
+```
+
+A relation name (like `category` when its fields are selected) keeps its columns together at its place, in the order the model declares them.
+A dict of fields gives the order of its keys.
+A set has no order, so its fields come in the order the model declares them.
+Columns you did not name, like the through model columns of a many-to-many path or fields selected by an earlier `fields()` call, come after the named ones, the latter in the order of those calls.
+Without `fields` the values follow the `fields()` calls of the queryset in the same way, in the order of the calls.
+Without either the values come in the order the model declares the fields, followed by the annotations.
+
 Related fields in `fields` (like `category__name`) join their relations automatically, so
 you do not need to call `select_related()` for them. The same applies to related fields
 selected earlier with `fields()`, while `exclude_fields()` never joins. A field naming
@@ -261,7 +277,7 @@ class Category(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=40)
-    sort_order: int = ormar.Integer(nullable=True)
+    sort_order: Optional[int] = ormar.Integer(nullable=True)
 
 
 class Post(ormar.Model):
@@ -300,7 +316,7 @@ class Category(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=40)
-    sort_order: int = ormar.Integer(nullable=True)
+    sort_order: Optional[int] = ormar.Integer(nullable=True)
     # new column below
     created_by: Optional[User] = ormar.ForeignKey(User, related_name="categories")
 
@@ -415,9 +431,19 @@ await Author.objects.distinct().order_by("name").values("city")
 # QueryDefinitionError: distinct() values are ordered by the returned fields only
 ```
 
-On PostgreSQL `json` values cannot be compared, so `JSON` fields are compared as `jsonb` inside the `DISTINCT`.
+Values of a many to many relation include the columns of the through model, which differ in every row.
+Pass `exclude_through=True` to compare only the related model's fields.
 
-Models are always returned once, so `distinct()` does not change `all()`, `get()` or `count()`.
+The database decides which values are equal:
+
+* MySQL compares text without regard to case by default, so `"Ann"` and `"ann"` are one value.
+* PostgreSQL cannot compare `json`, so `JSON` fields are compared as `jsonb`.
+* SQLite compares `JSON` fields as text, so the same keys in another order are another value.
+* Fields encrypted with `FERNET` are stored differently each time, so equal values are not found.
+
+`select_for_update()` with the values of `distinct()` raises `QueryDefinitionError`, as they belong to no single row.
+
+Models are always returned once, so `distinct()` does not change `all()`, `get()`, `count()` or the aggregates.
 
 To keep one row per group, e.g. the newest book of each author, use `distinct(on=...)`, see [filtering and sorting](./filter-and-sort.md#distinct-on).
 

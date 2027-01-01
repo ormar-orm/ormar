@@ -41,29 +41,9 @@ class Query:
     ``annotations`` are selected after the columns, each under its name.
 
     ``shape`` (see ``SelectShape``) keeps distinct rows: one row per
-    combination of the ``distinct(on=...)`` fields, or for ``values()`` of a
-    ``distinct()`` queryset only the returned columns, each combination once.
-
-    ``QuerySet.build_select_expression`` creates it from the queryset's
-    options.
-
-    Example::
-
-        # Book.objects.filter(year__gt=1999).order_by("-year").limit(2)
-        Query(
-            model_cls=Book,
-            select_related=[],
-            filter_clauses=[year_filter],
-            exclude_clauses=[],
-            offset=None,
-            limit_count=2,
-            excludable=ExcludableItems(),
-            order_bys=[year_order],
-            limit_raw_sql=False,
-        ).build_select_expression()
-        # -> SELECT books.id AS id, books.title AS title, books.year AS year,
-        #    books.author AS author FROM books WHERE books.year > ?
-        #    ORDER BY books.year desc LIMIT ? OFFSET ?
+    combination of the ``distinct(on=...)`` fields, the first in the order of
+    ``kept_order_bys``, or for ``values()`` of a ``distinct()`` queryset only
+    the returned columns, each combination once.
     """
 
     def __init__(  # noqa CFQ002
@@ -80,6 +60,7 @@ class Query:
         binder: Optional["SlotBinder"] = None,
         annotations: Optional["Annotations"] = None,
         shape: SelectShape = PLAIN_SHAPE,
+        kept_order_bys: Optional[list["OrderAction"]] = None,
     ) -> None:
         self.query_offset = offset
         self.limit_count = limit_count
@@ -103,6 +84,7 @@ class Query:
         self.binder = binder
         self.annotations = annotations or NO_ANNOTATIONS
         self.shape = shape
+        self.kept_order_bys = kept_order_bys or []
         self.row_condition: Optional[Any] = None
 
     def _init_sorted_orders(self) -> None:
@@ -237,9 +219,7 @@ class Query:
     def _apply_row_filters(self, expr: sqlalchemy.sql.Select) -> sqlalchemy.sql.Select:
         """
         Apply the filters and the rows ``distinct(on=...)`` keeps (see
-        ``_distinct_on_condition``) to a select reading the joined tables;
-        only the kept rows when ``values()`` joined its own relations (see
-        ``_join_values_relations``), as the window applied the filters.
+        ``_distinct_on_condition``) to a select reading the joined tables.
 
         Example::
 
@@ -253,8 +233,7 @@ class Query:
         :return: filtered select
         :rtype: sqlalchemy.sql.selectable.Select
         """
-        if self.shape.values_joins is None:
-            expr = self._apply_filters(expr)
+        expr = self._apply_filters(expr)
         if self.row_condition is not None:
             expr = expr.where(self.row_condition)
         return expr
@@ -279,6 +258,8 @@ class Query:
         :type paths: tuple[str, ...]
         """
         self._select_related = list(paths)
+        self.filter_clauses = []
+        self.exclude_clauses = []
         self.used_aliases = []
         self.sorted_orders = {}
         self._init_sorted_orders()
@@ -287,15 +268,9 @@ class Query:
     def _distinct_on_condition(self) -> Any:
         """
         Keep the first row of each combination of the ``distinct(on=...)``
-        fields, in the order of the select and then of the primary key, by
-        primary key. The rows are numbered with a window function over the
-        joined and filtered tables::
-
-            books.id IN (SELECT ormar_distinct.id FROM (
-                SELECT books.id, row_number() OVER (
-                    PARTITION BY books.author ORDER BY books.year DESC, books.id
-                ) AS ormar_row FROM books WHERE <filters>
-            ) AS ormar_distinct WHERE ormar_distinct.ormar_row = 1)
+        fields, in the order of ``_kept_row_order`` and then of the primary
+        key, by primary key. The rows are numbered with a window function over
+        the joined and filtered tables.
 
         Example::
 
@@ -316,18 +291,14 @@ class Query:
             self.table.c[alias]
             for alias in self.model_cls.ormar_config.pk.column_aliases()
         ]
+        rules = self.model_cls.ormar_config.database.rules
         row_number = sqlalchemy.func.row_number().over(
             partition_by=[
-                action.get_text_clause() for action in self.shape.distinct_on
+                rules.comparable_column(column=action.aliased_table.c[alias])
+                for action in self.shape.distinct_on
+                for alias in action.field_aliases
             ],
-            order_by=[
-                *(
-                    order.window_clause()
-                    for order, clause in self.sorted_orders.items()
-                    if clause is not None
-                ),
-                *pk_columns,
-            ],
+            order_by=[*self._kept_row_order(), *pk_columns],
         )
         numbered = self._apply_filters(
             sqlalchemy.sql.select(
@@ -339,16 +310,42 @@ class Query:
         ).where(numbered.c.ormar_row == sqlalchemy.literal_column(text="1"))
         return self.model_cls.ormar_config.pk.row_value().in_(kept)
 
+    def _kept_row_order(self) -> list[Any]:
+        """
+        Return the order in which ``distinct(on=...)`` takes the first row:
+        the one of ``order_by()``, then the default order of the model unless
+        ``order_by()`` orders by the model's own fields.
+
+        Example::
+
+            # Book.objects.distinct(on="author").order_by("-year")
+            self._kept_row_order()  # -> [books.year desc]
+            # Book.objects.distinct(on="author")
+            self._kept_row_order()  # -> [books.id]
+
+        :raises QueryDefinitionError: if an order reads a relation that is
+            not joined
+        :return: clauses ordering the window
+        :rtype: list[Any]
+        """
+        orders = list(self.kept_order_bys)
+        for order in orders:
+            if self.sorted_orders.get(order) is None:
+                raise QueryDefinitionError(
+                    f"distinct(on=...) picks the kept rows by order_by("
+                    f"'{order.query_str}'), which reads a relation that is not "
+                    f"joined, add select_related('{order.related_str}')"
+                )
+        if not any(order.is_source_model_order for order in orders):
+            orders += ormar.OrderAction.from_model_defaults(self.model_cls)
+        return [order.window_clause() for order in orders]
+
     def _project_values(self, columns: list[Any]) -> sqlalchemy.sql.Select:
         """
         Select only the columns ``values()`` returns, each combination once,
         in a derived table; ordered by the orders of ``order_by()`` on
         returned columns and then limited outside of it, as a ``DISTINCT``
-        select can be ordered only by the selected expressions::
-
-            SELECT ormar_values.name FROM (
-                SELECT DISTINCT authors.name AS name FROM authors WHERE <filters>
-            ) AS ormar_values ORDER BY ormar_values.name DESC LIMIT 10
+        select can be ordered only by the selected expressions.
 
         Example::
 
@@ -366,8 +363,8 @@ class Query:
 
         :param columns: labelled columns and annotations of the select
         :type columns: list[Any]
-        :raises QueryDefinitionError: if ``order_by()`` orders by a column
-            that is not returned
+        :raises QueryDefinitionError: if no column is returned or
+            ``order_by()`` orders by one that is not
         :return: projected select
         :rtype: sqlalchemy.sql.selectable.Select
         """
@@ -383,6 +380,8 @@ class Query:
             annotation_names=request.annotation_names,
         )
         labels = dict.fromkeys(label for label, _ in returned.names)
+        if not labels:
+            raise QueryDefinitionError("distinct() values() returns no field")
         rules = self.model_cls.ormar_config.database.rules
         by_label = {
             column.key: rules.comparable_column(column=column) for column in columns
@@ -521,8 +520,11 @@ class Query:
         :return: expression with all present clauses applied
         :rtype: sqlalchemy.sql.selectable.Select
         """
-        expr = self._apply_row_filters(expr)
-        if not self._pagination_query_required():
+        if self._pagination_query_required():
+            # the limited sub query keeps the distinct(on=...) rows already
+            expr = self._apply_filters(expr)
+        else:
+            expr = self._apply_row_filters(expr)
             expr = LimitQuery(limit_count=self.limit_count, binder=self.binder).apply(
                 expr=expr
             )

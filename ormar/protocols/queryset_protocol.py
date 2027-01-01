@@ -1,4 +1,5 @@
-from typing import TYPE_CHECKING, Any, Optional, Sequence, Union
+import decimal
+from typing import TYPE_CHECKING, Any, Optional, Sequence, TypeVar, Union
 
 try:
     from typing import Protocol
@@ -9,6 +10,11 @@ if TYPE_CHECKING:  # noqa: C901; #pragma nocover
     from ormar import Model
     from ormar.queryset.prefetch import Prefetch
     from ormar.relations.querysetproxy import QuerysetProxy
+
+#: Python type of a field ``sum()`` and ``avg()`` take, for their overloads
+NumberT = TypeVar("NumberT", int, float, decimal.Decimal)
+#: Python type of a field ``min()`` and ``max()`` take, for their overloads
+ValueT = TypeVar("ValueT")
 
 
 class QuerySetProtocol(Protocol):  # pragma: nocover

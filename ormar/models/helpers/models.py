@@ -63,6 +63,11 @@ def populate_default_options_values(  # noqa: CCR001
         and field.__pydantic_type__ == pydantic.Json
         and field.encrypt_backend == ormar.EncryptBackends.NONE
     }
+    new_model._not_null_row_fields = frozenset(
+        name
+        for name, field in model_fields.items()
+        if not field.nullable and not new_model.model_fields[name].is_required()
+    )
     new_model._bytes_fields = {
         name for name, field in model_fields.items() if field.__type__ is bytes
     }

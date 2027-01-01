@@ -49,7 +49,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     name: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python
@@ -458,7 +458,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     name: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python
@@ -506,7 +506,7 @@ class Book(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     author: Optional[Author] = ormar.ForeignKey(Author)
     title: str = ormar.String(max_length=100)
-    year: int = ormar.Integer(nullable=True)
+    year: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 Let's create some sample data:
@@ -1136,7 +1136,7 @@ await Owner.objects.order_by(
 
 ### distinct on
 
-`distinct(on: Union[str, list[str]]) -> QuerySet`
+`distinct(on: Union[str, FieldAccessor, list]) -> QuerySet`
 
 `distinct(on=...)` keeps one row for each combination of the given fields.
 The kept row is the first one in the order of `order_by()`.
@@ -1151,7 +1151,11 @@ await Book.objects.distinct(on=["author__country"]).order_by("-year").values(
 # the newest book of each country
 ```
 
-Rows with the same values in the `order_by()` fields are kept by primary key, the lowest first.
+Filters apply first, so the kept row is the first one of the rows matching them, wherever `filter()` stands in the chain.
+Of the rows with the same values in the `order_by()` fields the one with the lowest primary key is kept.
+Without `order_by()` on the model's own fields the model's default order decides.
+
+An `order_by()` field of a related model needs its relation joined, e.g. with `select_related()`, otherwise `QueryDefinitionError` is raised.
 
 The fields belong to the model or to models reached through foreign keys, which are joined like in `select_related()`.
 Fields of reverse and many to many relations match many rows, so they raise `QueryDefinitionError`.
@@ -1170,16 +1174,22 @@ SELECT books.* FROM books WHERE books.id IN (
 
 `ROW_NUMBER()` needs SQLite 3.25 or newer and MySQL 8.0 or newer (MariaDB 10.2 or newer).
 
+`first()`, `last()`, `get()` and negative slices read the same kept rows, in their own order.
+
 The result keeps the order of `order_by()`, and `limit()`, `count()`, `exists()` and the aggregates read only the kept rows.
 `values()` with named fields joins only the relations those fields and the orders read, so a filter on a reverse or many to many relation does not repeat the kept rows.
 
 ```python
 await Book.objects.distinct(on="author").count()
-# 3 - the number of authors with books
+# 3 - one book of each author
 ```
+
+Rows without a value count as one combination, so the books without an author keep one book too.
 
 `update()` and `delete()` do not apply `distinct(on=...)` and raise `QueryDefinitionError`.
 A queryset takes one kind of `distinct()`: calling `distinct()` and `distinct(on=...)`, or `distinct(on=...)` with other fields, on the same queryset raises `QueryDefinitionError`.
+
+Values are compared by the database, see [distinct](./raw-data.md#distinct).
 
 ### Default sorting in ormar
 

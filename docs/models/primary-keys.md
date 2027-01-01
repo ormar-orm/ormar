@@ -61,6 +61,10 @@ order.pk = (1, 8)  # sets tenant_id and number
   flat tuple with one part per column, a column shared by several fields once
   (`membership.pk == (1, "alice", "core")`, see
   [link tables keyed by foreign keys to several columns](../relations/foreign-key.md#link-tables-keyed-by-foreign-keys-to-several-columns)).
+  Such a key can also be given with one item per key field, each foreign key of
+  several columns as its own key, a dict or a model:
+  `pk=(1, (1, "alice"), "core")`. A column several fields share must get the same
+  value from each of them, `(1, (2, "alice"), "core")` raises `QueryDefinitionError`.
 * Foreign keys **to** models with a composite key are stored in one column per key
   part (see [foreign keys to several columns](../relations/foreign-key.md#foreign-keys-to-several-columns)).
   Many-to-many relations to and from models with a composite key work the same way:
@@ -82,6 +86,13 @@ await Order.objects.get(pk={"tenant_id": 1, "number": 7})
 await Order.objects.filter(pk__in=[(1, 7), (2, 3)]).all()
 await Order.objects.exclude(pk=(1, 7)).all()
 await Order.objects.order_by("pk").all()  # by tenant_id, then number
+
+await Membership.objects.get(pk=(1, "alice", "core"))  # one part per column
+await Membership.objects.get(pk=(1, (1, "alice"), "core"))  # one part per field
+
+# an instance of the model stands for its key
+await Order.objects.get(pk=order)  # as pk=(1, 7) when order.pk == (1, 7)
+await Order.objects.filter(pk__in=[order, other_order]).all()
 ```
 
 `pk` lookups also work inside `ormar.or_()` / `ormar.and_()` groups and through
@@ -89,8 +100,9 @@ relations (`Book.objects.filter(author__pk=1)`). On a composite key `pk=` and
 `pk__in=` compile to a row-value comparison,
 `(tenant_id, number) IN ((1, 7), (2, 3))`, and only those two lookups are available.
 A composite key value with a `None` part raises `QueryDefinitionError`. A key value
-that doesn't match the key (wrong number of parts, unknown field names) raises
-`QueryDefinitionError`.
+that doesn't match the key (wrong number of parts, unknown field names, a shared
+column given two values) raises `QueryDefinitionError`, also in `filter()` on a
+foreign key stored in several columns.
 
 Python-style filters work on the key too, also through relations. On a composite key
 `==` and `in_()` / `<<` compile to the same row-value comparison as `pk=` and

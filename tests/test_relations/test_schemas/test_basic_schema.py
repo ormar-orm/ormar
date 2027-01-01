@@ -5,6 +5,7 @@ import pytest
 import ormar
 from tests.lifespan import init_tests
 from tests.settings import create_config
+from tests.worker_database import worker_name
 
 from .dialect import requires_schemas
 
@@ -14,14 +15,18 @@ base_ormar_config = create_config()
 
 
 class HrEmployee(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="employees", schema="hr")
+    ormar_config = base_ormar_config.copy(
+        tablename="employees", schema=worker_name(name="hr")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
 
 
 class ItEmployee(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="employees", schema="it")
+    ormar_config = base_ormar_config.copy(
+        tablename="employees", schema=worker_name(name="it")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
@@ -31,8 +36,8 @@ create_test_database = init_tests(base_ormar_config)
 
 
 def test_table_objects_carry_their_schema():  # pragma: no cover
-    assert HrEmployee.ormar_config.table.schema == "hr"
-    assert ItEmployee.ormar_config.table.schema == "it"
+    assert HrEmployee.ormar_config.table.schema == worker_name(name="hr")
+    assert ItEmployee.ormar_config.table.schema == worker_name(name="it")
 
 
 @pytest.mark.asyncio

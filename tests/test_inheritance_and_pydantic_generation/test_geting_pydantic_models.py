@@ -108,7 +108,7 @@ def test_getting_pydantic_model():
     assert issubclass(PydanticItem, pydantic.BaseModel)
     assert not PydanticItem.model_fields["name"].is_required()
     assert PydanticItem.model_fields["name"].default == "test"
-    assert PydanticItem.model_fields["name"].annotation == Optional[str]
+    assert PydanticItem.model_fields["name"].annotation is str
     assert not PydanticItem.model_fields["category"].is_required()
     NestedCategory = relation_schema(schema=PydanticItem, field="category")
     assert relation_schema(schema=NestedCategory, field="items") is PydanticItem

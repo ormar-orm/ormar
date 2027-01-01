@@ -428,7 +428,14 @@ class EmployeeV20(ormar.Model):
 
 ## Deprecated methods
 
-All methods listed below are deprecated and will be removed in version 0.30 of `ormar`.
+The `ormar` versions of `dict()`, `json()` and `construct()` are removed in version 0.33.
+Calls to them now reach the deprecated methods of `pydantic`, which are removed in pydantic V3.
+
+* Calls with the parameters of `pydantic` give the same result as `model_dump()`, `model_dump_json()` and `model_construct()`, with the deprecation warning of `pydantic`.
+* Parameters that only `ormar` has, e.g. `exclude_primary_keys`, `exclude_through_models`, `exclude_list` or `relation_map`, raise `TypeError`.
+* Arguments of `json.dumps()` given to `json()`, e.g. `indent=2`, raise `TypeError` too. They were ignored before.
+
+`copy()` raises `TypeError`, see [below](#copy-becomes-the-model_copy).
 
 ### `dict()` becomes the `model_dump()`
 
@@ -527,3 +534,15 @@ album = Album.model_construct(**params)
 ```
 
 To read more about construct please refer to `pydantic` documentation.
+
+### `copy()` becomes the `model_copy()`
+
+`copy()` is deprecated in `pydantic` and does not know the relations and the save state of an `ormar` model. Since version 0.33 it raises `TypeError`.
+
+```python
+# ormar < 0.33
+new_album = album.copy(update={"name": "Animals"})
+
+# ormar >= 0.33
+new_album = album.model_copy(update={"name": "Animals"})
+```

@@ -16,6 +16,7 @@ from ormar.queryset.actions.order_action import (
     order_actions_for,
 )
 from ormar.queryset.actions.select_action import check_condition_path
+from ormar.queryset.templates.cache_keys import order_cache_key
 
 
 @dataclass(frozen=True)
@@ -112,27 +113,28 @@ class SelectShape:
         """
         return self.values is not None
 
-    def cache_key(self) -> tuple:
+    def cache_key(self, order_bys: Iterable[OrderAction] = ()) -> tuple:
         """
         Return the part of the select's cache key (see
         ``QuerySet.select_cache_key``) that the shape changes.
 
         Example::
 
-            SelectShape().cache_key()  # -> ()
-            SelectShape().with_distinct(model_cls=Book, on="author").cache_key()
-            # -> (False, ("author",), None, None)
+            shape = SelectShape().with_distinct(model_cls=Book, on="author")
+            shape.cache_key(order_bys=Book.objects.order_by("-year").order_bys)
+            # -> (False, ("author",), None, None, (("-year", "desc", "", None),))
 
-        :return: what changes the SQL of the select, empty for a plain one
+        :param order_bys: orders ``distinct(on=...)`` picks the kept rows by
+        :type order_bys: Iterable[OrderAction]
+        :return: what changes the SQL of the select
         :rtype: tuple
         """
-        if not self:
-            return ()
         return (
             self.distinct,
             tuple(action.query_str for action in self.distinct_on),
             self.values,
             self.values_joins,
+            order_cache_key(order_bys=order_bys) if self.distinct_on else (),
         )
 
     def with_distinct(
@@ -156,15 +158,20 @@ class SelectShape:
         :param model_cls: queried model
         :type model_cls: type[Model]
         :param on: fields keeping one row per combination of their values,
-            None or empty for distinct values
+            None for distinct values
         :type on: Union[str, Iterable[str], None]
         :raises QueryDefinitionError: if a field is not a field of the model
-            or of a model reached through foreign keys, or the queryset keeps
-            distinct rows another way already
+            or of a model reached through foreign keys, there are none, or the
+            queryset keeps distinct rows another way already
         :return: the shape keeping distinct rows
         :rtype: SelectShape
         """
         names = [on] if isinstance(on, str) else list(on or ())
+        if on is not None and not names:
+            raise QueryDefinitionError(
+                "distinct(on=...) takes at least one field, call distinct() "
+                "without on for distinct values"
+            )
         actions = tuple(
             action
             for name in names
@@ -202,9 +209,7 @@ class SelectShape:
         """
         return replace(self, values=request) if self.distinct else self
 
-    def with_values_joins(
-        self, select_related: list[str], read_paths: Iterable[str]
-    ) -> "SelectShape":
+    def with_values_joins(self, read_paths: Iterable[str]) -> "SelectShape":
         """
         Return the shape with the relations ``values()`` of a
         ``distinct(on=...)`` queryset joins: only the ones the returned
@@ -214,14 +219,9 @@ class SelectShape:
         Example::
 
             shape = SelectShape().with_distinct(model_cls=Book, on="author")
-            shape.with_values_joins(
-                select_related=["author", "author__country"],
-                read_paths={"author"},
-            )
+            shape.with_values_joins(read_paths={"author"})
             # -> SelectShape(distinct_on=(...), values_joins=("author",))
 
-        :param select_related: joined relations of the queryset
-        :type select_related: list[str]
         :param read_paths: relations the returned fields and orders read
         :type read_paths: Iterable[str]
         :return: for ``distinct(on=...)`` the shape joining in ``values()``
@@ -230,15 +230,7 @@ class SelectShape:
         """
         if not self.distinct_on:
             return self
-        read = set(read_paths)
-        return replace(
-            self,
-            values_joins=tuple(
-                path
-                for path in select_related
-                if any(name == path or name.startswith(f"{path}__") for name in read)
-            ),
-        )
+        return replace(self, values_joins=tuple(sorted(read_paths)))
 
 
 def distinct_on_actions(model_cls: type["ormar.Model"], name: str) -> list[OrderAction]:

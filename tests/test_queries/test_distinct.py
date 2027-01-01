@@ -306,6 +306,34 @@ async def test_distinct_does_not_change_models_or_count(library) -> None:
             [("Ann", 2), ("Bob", 2)],
             id="annotation_order",
         ),
+        pytest.param(
+            lambda: (
+                Author.objects.distinct(on="extra")
+                .order_by("name")
+                .values_list("name", flatten=True)
+            ),
+            ["Ann", "Cid"],
+            id="json_field",
+        ),
+        pytest.param(
+            lambda: (
+                Book.objects.distinct(on=[Book.author])
+                .order_by("-year")
+                .values_list("title", flatten=True)
+            ),
+            ["a2", "b1", "c1"],
+            id="field_accessor",
+        ),
+        pytest.param(
+            lambda: (
+                Book.objects.select_related("author__country")
+                .distinct(on="year")
+                .order_by(["-author__name", "year"])
+                .values_list("title", flatten=True)
+            ),
+            ["c1", "b1", "a1", "a2"],
+            id="values_ordered_by_part_of_a_joined_path",
+        ),
     ],
 )
 async def test_distinct_on(library, build: Any, expected: list) -> None:
@@ -321,7 +349,62 @@ async def test_distinct_on_reads_kept_rows_only(library) -> None:
     assert await newest.sum("year") == 2010 + 2005 + 1990
     assert [book.title for book in await newest.limit(2).all()] == ["a2", "b1"]
     assert (await newest.get()).title == "a2"
-    assert (await newest.last()).title == "c1"
+    assert [book.title async for book in newest.iterate()] == ["a2", "b1", "c1"]
+
+
+@pytest.mark.asyncio
+async def test_distinct_on_keeps_the_same_rows_read_in_another_order(library) -> None:
+    newest = Book.objects.distinct(on="author").order_by("-year")
+    assert (await newest.exclude(title="c1").last()).title == "b1"
+    assert [book.title for book in await newest[-2:].all()] == ["b1", "c1"]
+    assert (await Author.objects.distinct(on="city").get()).name == "Bob"
+
+
+@pytest.mark.asyncio
+async def test_distinct_on_ties_go_to_the_lowest_primary_key(library) -> None:
+    ann = await Author.objects.get(name="Ann")
+    await Book.objects.create(title="a3", year=1990, author=ann)
+    oldest = await (
+        Book.objects.distinct(on="author__city").order_by("year").values("title")
+    )
+    assert oldest == [{"title": "c1"}, {"title": "b1"}]
+
+
+@pytest.mark.asyncio
+async def test_distinct_on_random_order_with_limited_join(library) -> None:
+    books = await (
+        Book.objects.select_related("author")
+        .distinct(on="author")
+        .order_by("?")
+        .limit(5)
+        .all()
+    )
+    assert sorted(book.title[0] for book in books) == ["a", "b", "c"]
+
+
+@pytest.mark.asyncio
+async def test_distinct_on_aggregate_of_excluded_field(library) -> None:
+    newest = Book.objects.exclude_fields("year").distinct(on="author")
+    assert await newest.order_by("-year").sum("year") == 2010 + 2005 + 1990
+
+
+@pytest.mark.asyncio
+async def test_distinct_on_order_by_relation_not_joined_raises(library) -> None:
+    with pytest.raises(QueryDefinitionError, match="select_related.'author'"):
+        await Book.objects.distinct(on="year").order_by("author__name").all()
+
+
+@pytest.mark.asyncio
+async def test_distinct_values_cannot_be_locked(library) -> None:
+    with pytest.raises(QueryDefinitionError, match="cannot lock the values"):
+        await Author.objects.distinct().select_for_update().values("city")
+
+
+@pytest.mark.asyncio
+async def test_distinct_values_without_fields_raises(library) -> None:
+    nothing = Country.objects.exclude_fields(["id", "code"])
+    with pytest.raises(QueryDefinitionError, match="returns no field"):
+        await nothing.distinct().values()
 
 
 @pytest.mark.asyncio
@@ -375,6 +458,7 @@ async def test_distinct_on_select_for_update(library) -> None:
         pytest.param("-year", "takes field names", id="direction"),
         pytest.param("?", "takes field names", id="random"),
         pytest.param("", "takes field names", id="empty_name"),
+        pytest.param([], "at least one field", id="no_fields"),
         pytest.param(["year", 3], "takes field names", id="not_a_string"),
         pytest.param("nope", "has no field 'nope'", id="unknown_field"),
         pytest.param("nope__name", "follows no relation", id="unknown_relation"),
