@@ -193,6 +193,27 @@ else:
     T = TypeVar("T", bound="Model")
 
 
+#: attributes of a queryset by the arguments of ``__init__`` and
+#: ``QuerySet.rebuild_self`` setting them
+QUERYSET_ATTRIBUTES = {
+    "filter_clauses": "filter_clauses",
+    "exclude_clauses": "exclude_clauses",
+    "select_related": "_select_related",
+    "limit_count": "limit_count",
+    "offset": "query_offset",
+    "excludable": "_excludable",
+    "order_bys": "order_bys",
+    "prefetch_related": "_prefetch_related",
+    "limit_raw_sql": "limit_sql_raw",
+    "proxy_source_model": "proxy_source_model",
+    "reverse_result": "_reverse_result",
+    "prefetch_querysets": "_prefetch_querysets",
+    "row_lock": "row_lock",
+    "annotations": "_annotations",
+    "shape": "_shape",
+}
+
+
 class QuerySet(Generic[T]):
     """
     Main class to perform database queries, exposed on each model as objects attribute.
@@ -281,43 +302,36 @@ class QuerySet(Generic[T]):
         """
         Method that returns new instance of queryset based on passed params,
         all not passed params are taken from current values.
+
+        Every chained call ends here, so the attributes are copied instead of
+        passed through ``__init__``; only a queryset class with an own
+        ``__init__`` is built by calling it.
+
+        Example::
+
+            Author.objects.rebuild_self(limit_count=5).limit_count  # -> 5
+
+        :return: changed copy of the queryset
+        :rtype: QuerySet
         """
-        overwrites = {
-            "select_related": "_select_related",
-            "offset": "query_offset",
-            "excludable": "_excludable",
-            "prefetch_related": "_prefetch_related",
-            "limit_raw_sql": "limit_sql_raw",
-            "reverse_result": "_reverse_result",
-            "prefetch_querysets": "_prefetch_querysets",
-            "annotations": "_annotations",
-            "shape": "_shape",
-        }
-        passed_args = locals()
-
-        def replace_if_none(arg_name: str) -> Any:
-            if passed_args.get(arg_name) is None:
-                return getattr(self, overwrites.get(arg_name, arg_name))
-            return passed_args.get(arg_name)
-
-        return self.__class__(
-            model_cls=self.model_cls,
-            filter_clauses=replace_if_none("filter_clauses"),
-            exclude_clauses=replace_if_none("exclude_clauses"),
-            select_related=replace_if_none("select_related"),
-            limit_count=replace_if_none("limit_count"),
-            offset=replace_if_none("offset"),
-            excludable=replace_if_none("excludable"),
-            order_bys=replace_if_none("order_bys"),
-            prefetch_related=replace_if_none("prefetch_related"),
-            limit_raw_sql=replace_if_none("limit_raw_sql"),
-            proxy_source_model=replace_if_none("proxy_source_model"),
-            reverse_result=replace_if_none("reverse_result"),
-            prefetch_querysets=replace_if_none("prefetch_querysets"),
-            row_lock=replace_if_none("row_lock"),
-            annotations=replace_if_none("annotations"),
-            shape=replace_if_none("shape"),
-        )
+        passed = locals()
+        state = self.__dict__.copy()
+        for argument, attribute in QUERYSET_ATTRIBUTES.items():
+            value = passed[argument]
+            if value is not None:
+                state[attribute] = value
+        queryset_class = self.__class__
+        if queryset_class.__init__ is not QuerySet.__init__:
+            return queryset_class(
+                model_cls=self.model_cls,
+                **{
+                    argument: state[attribute]
+                    for argument, attribute in QUERYSET_ATTRIBUTES.items()
+                },
+            )
+        rebuilt = queryset_class.__new__(queryset_class)
+        rebuilt.__dict__.update(state)
+        return rebuilt
 
     async def _prefetch_related_models(
         self, models: list["T"], rows: list
