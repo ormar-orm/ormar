@@ -12,6 +12,7 @@ from sqlalchemy.pool.base import reset_commit, reset_none, reset_rollback
 
 from ormar.databases.connection import DatabaseConnection
 from ormar.databases.native.adapters import DriverAdapter
+from ormar.databases.native.adapters.asyncmy import AsyncmyAdapter
 
 ASYNCMY_URL = "mysql+asyncmy://user:pass@127.0.0.1:1/db"
 
@@ -25,7 +26,7 @@ class FakeConnection:
 
 
 def adapter_answering(answer: bool) -> type:
-    class Adapter:
+    class Adapter(DriverAdapter):
         @staticmethod
         def needs_rollback_on_return(dbapi_connection):
             return answer
@@ -50,10 +51,8 @@ def test_adapters_roll_back_every_connection_by_default():
     ],
 )
 def test_reset_listener(state, answer, rollbacks):
-    database = DatabaseConnection(ASYNCMY_URL)
-    database._lazy_reset_adapter = adapter_answering(answer)
     connection = FakeConnection()
-    database._reset_returned_connection(connection, None, state)
+    adapter_answering(answer).reset_returned_connection(connection, None, state)
     assert connection.rollbacks == rollbacks
 
 
@@ -86,3 +85,18 @@ async def test_asyncmy_native_engine_replaces_pool_rollback():
 )
 async def test_engine_keeps_pool_reset(url, options, reset):
     assert await pool_reset(url, **options) == (reset, 0)
+
+
+@pytest.mark.asyncio
+async def test_connection_returned_after_configure_resets_as_its_engine(monkeypatch):
+    monkeypatch.setattr(
+        AsyncmyAdapter, "needs_rollback_on_return", staticmethod(lambda conn: True)
+    )
+    database = DatabaseConnection(ASYNCMY_URL, min_connections=0)
+    await database.connect()
+    pool = database.engine.pool
+    await database.disconnect()
+    database.configure(native_execution=False)
+    connection = FakeConnection()
+    pool.dispatch.reset(connection, None, PoolResetState(False, False, True))
+    assert connection.rollbacks == 1

@@ -25,6 +25,7 @@ from typing import (
 from sqlalchemy import exc
 from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.pool import PoolResetState
 
 from ormar.databases.native.compiler import (
     BoundBatch,
@@ -89,6 +90,40 @@ class DriverAdapter(abc.ABC):
         :rtype: bool
         """
         return True
+
+    @classmethod
+    def reset_returned_connection(
+        cls,
+        dbapi_connection: Any,
+        connection_record: Any,
+        reset_state: PoolResetState,
+    ) -> None:
+        """
+        Pool ``reset`` listener that replaces the pool's rollback on return
+        when ``lazy_pool_reset`` is set. It rolls back the same connections
+        the pool would, except the ones the adapter knows are idle.
+
+        Example::
+
+            event.listen(
+                engine.sync_engine, "reset", AsyncmyAdapter.reset_returned_connection
+            )
+            await Album.objects.get(id=1)  # no ROLLBACK after the SELECT
+
+        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
+        :type dbapi_connection: Any
+        :param connection_record: pool record of the connection
+        :type connection_record: Any
+        :param reset_state: why and how the connection is reset
+        :type reset_state: PoolResetState
+        """
+        # Same conditions as the pool's own rollback: a connection that cannot
+        # be used from here is terminated instead, and one whose transaction
+        # SQLAlchemy just closed needs no second rollback.
+        if not reset_state.asyncio_safe or reset_state.transaction_was_reset:
+            return
+        if cls.needs_rollback_on_return(dbapi_connection):
+            dbapi_connection.rollback()
 
     @abc.abstractmethod
     async def fetch_all(
