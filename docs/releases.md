@@ -6,7 +6,7 @@
 
 * `in` filters take a collection of values: `filter(name__in=None)`, which found no rows, and `filter(name__in="abc")`, which looked for the single characters, raise `QueryDefinitionError`. The values are read when the filter is created, so changing the list later does not change the filter. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 
-* `gt`, `gte`, `lt` and `lte` filters on an `ormar.Enum` field given a raw value, e.g. `size__gt=1`, compare with what the column stores for that member, like for the member itself. That is its name unless the field has `store_values=True`, so declare it for an enum you filter by range. MySQL compared the position of the member, SQLite returned every row. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
+* `gt`, `gte`, `lt` and `lte` filters on an `ormar.Enum` field given a raw value, e.g. `size__gt=1`, compare with what the column stores for that member, like for the member itself. That is its name, or its value as text with `store_values=True`, and PostgreSQL follows the order of the members; only an `int` enum with `store_values=True` is stored and compared as numbers. MySQL compared the position of the member, SQLite returned every row for `gt` and `gte` and none for `lt` and `lte`, PostgreSQL raised an error. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 
 ### 🆕 Features
 

@@ -118,10 +118,13 @@ await Album.objects.filter(genre__in=["ROCK", 2]).all()
 ```
 
 A name or a value no member has matches no row, or raises an error where the column
-cannot be compared with it: an enum type of PostgreSQL, an integer column of an int
-enum with `store_values=True` given a text, a field with `validate_strings=True`. `gt`, `lt` and the other comparisons of an
-enum column compare what it stores, which is the names unless the field is declared
-with `store_values=True` (PostgreSQL uses the order of the members).
+cannot be compared with it: an enum type of PostgreSQL, an integer column of an `int`
+enum given a text, a field with `validate_strings=True`.
+
+`gt`, `lt` and the other comparisons of an enum column compare what it stores: the
+names, or with `store_values=True` the values as text. PostgreSQL uses the order of
+the members. Only an `int` enum with `store_values=True` is compared as numbers, so
+use one for an enum you filter by range.
 
 `in` takes a list, a tuple, a set or a generator, and keeps the values it was given.
 A single value, e.g. `name__in="Malibu"` or `name__in=None`, raises
