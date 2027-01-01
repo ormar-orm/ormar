@@ -1,4 +1,5 @@
 import itertools
+from collections.abc import Iterator, Set, ValuesView
 from typing import TYPE_CHECKING, Any, Optional, cast
 
 import sqlalchemy
@@ -114,6 +115,27 @@ LIKE_OPERATORS = (
     "endswith",
     "iendswith",
 )
+
+
+def indexed_values(values: Any) -> Any:
+    """
+    Turn a set, a dictionary view or a generator given to an ``in`` filter into
+    a list: the values are read several times and the list is bound with the
+    type of the first one.
+
+    Example::
+
+        indexed_values(values={1})  # -> [1]
+        indexed_values(values=(key for key in [1, 2]))  # -> [1, 2]
+        indexed_values(values=(1, 2))  # -> (1, 2)
+
+    :param values: value of an ``in`` filter
+    :type values: Any
+    :return: a list of the values, other values as given
+    :rtype: Any
+    """
+    has_no_index = isinstance(values, (Set, ValuesView, Iterator))
+    return list(values) if has_no_index else values
 
 
 def has_like_wildcards(value: Any) -> bool:
@@ -356,6 +378,8 @@ class FilterAction(QueryAction):
             value, self.expression_columns = resolve_expression(
                 node=value._node(), model=model_cls, upsert=upsert
             )
+        if self.operator == "in":
+            value = indexed_values(values=value)
         self.filter_value = value
         self._escape_characters_in_clause()
 

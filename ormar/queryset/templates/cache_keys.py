@@ -13,7 +13,6 @@ reads, ``QuerySet.build_write_template`` for filtered updates and deletes::
 from typing import (
     TYPE_CHECKING,
     Any,
-    Collection,
     Iterable,
     Tuple,
 )
@@ -24,24 +23,6 @@ if TYPE_CHECKING:  # pragma: no cover
     from ormar.models.excludable import ExcludableItems
     from ormar.queryset.actions.filter_action import FilterAction
     from ormar.queryset.actions.order_action import OrderAction
-
-
-def first_listed(values: Any) -> Any:
-    """
-    Return the first value of an ``in`` filter without using up a generator.
-
-    Example::
-
-        first_listed(values=[1, 2])  # -> 1
-        first_listed(values=[])  # -> None
-        first_listed(values=(key for key in [1]))  # -> None, left unread
-
-    :param values: values of an ``in`` filter
-    :type values: Any
-    :return: the first value, None if there is none
-    :rtype: Any
-    """
-    return next(iter(values), None) if isinstance(values, Collection) else None
 
 
 def value_cache_key(action: "FilterAction") -> Any:
@@ -70,7 +51,7 @@ def value_cache_key(action: "FilterAction") -> Any:
     if action.operator == "isnull":
         return ("isnull", bool(value))
     if action.operator == "in":
-        return ("in", type(first_listed(values=value)))
+        return ("in", type(value[0] if value else None))
     if not action.binds_slot():
         return ("literal", value)
     return ("value", type(value))
