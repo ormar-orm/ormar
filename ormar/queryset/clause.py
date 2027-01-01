@@ -1,4 +1,5 @@
 import copy
+from collections.abc import Iterator, Set, ValuesView
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union, cast
 
@@ -55,7 +56,9 @@ class FilterGroup:
         self._nested_groups: list["FilterGroup"] = list(args)
         self._resolved = False
         self.is_source_model_filter = False
-        self._kwargs_dict = kwargs
+        self._kwargs_dict = {
+            name: reusable_value(value=value) for name, value in kwargs.items()
+        }
         self._expression_filters = _expression_filters or []
         self.actions: list[FilterAction] = []
 
@@ -200,6 +203,28 @@ class FilterGroup:
         return clause
 
 
+def reusable_value(value: Any) -> Any:
+    """
+    Read a generator, a set or a dictionary view given to a filter into a list
+    when the filter is created: its values are read several times, a filter
+    group by every query it is given to, and a list is bound with the type of
+    its first value.
+
+    Example::
+
+        reusable_value(value=(key for key in [1, 2]))  # -> [1, 2]
+        reusable_value(value={1})  # -> [1]
+        reusable_value(value="ann")  # -> "ann"
+
+    :param value: value of a filter
+    :type value: Any
+    :return: list of the values, other values as given
+    :rtype: Any
+    """
+    is_read_once = isinstance(value, (Iterator, Set, ValuesView))
+    return list(value) if is_read_once else value
+
+
 def or_(*args: FilterGroup, **kwargs: Any) -> FilterGroup:
     """
     Construct or filter from nested groups and keyword arguments
@@ -285,7 +310,8 @@ class QueryClause:
         own_filter_clauses = []
         select_related = list(self._select_related)
 
-        for key, value in kwargs.items():
+        for key, given in kwargs.items():
+            value = reusable_value(value=given)
             actions = (
                 pk_filter_actions(model_cls=self.model_cls, name=key, value=value)
                 or multi_column_filter_actions(

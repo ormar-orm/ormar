@@ -1,12 +1,14 @@
 import contextlib
 import datetime
 import enum
+from typing import Optional
 
 import pytest
 import pytest_asyncio
 from sqlalchemy.exc import DBAPIError
 
 import ormar
+from ormar import F
 from ormar.queryset.templates import template_cache_for
 from tests.lifespan import init_tests
 from tests.settings import create_config
@@ -19,6 +21,12 @@ class IltLevel(enum.IntEnum):
     HIGH = 2
 
 
+class Shelf(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="ilt_shelves")
+
+    id: int = ormar.Integer(primary_key=True)
+
+
 class Reading(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="ilt_readings")
 
@@ -26,6 +34,7 @@ class Reading(ormar.Model):
     score: int = ormar.Integer()
     day: datetime.date = ormar.Date()
     level: IltLevel = ormar.Enum(enum_class=IltLevel)
+    shelf: Optional[Shelf] = ormar.ForeignKey(Shelf, related_name="readings")
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -99,3 +108,46 @@ async def test_in_takes_every_collection_with_and_without_a_kept_statement(
     assert await found(score__in=values()) == [1]
     assert await found(score__in=values()) == [1]
     assert await found(pk__in=values()) == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "group",
+    [
+        lambda: ormar.or_(score__in=(value for value in [1])),
+        lambda: Reading.score.in_(value for value in [1]),  # type: ignore[attr-defined]
+        lambda: F("score").in_(value for value in [1]),
+    ],
+    ids=["or_", "field", "F"],
+)
+async def test_a_group_with_a_generator_matches_the_same_rows_again(readings, group):
+    condition = group()
+    assert await Reading.objects.filter(condition).count() == 1
+    assert await Reading.objects.filter(condition).count() == 1
+    assert await Reading.objects.exclude(condition).delete() == 0
+    assert await Reading.objects.count() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "values",
+    [
+        lambda reading: (item for item in [reading]),
+        lambda reading: {1: reading}.values(),
+    ],
+    ids=["generator", "dictionary view"],
+)
+async def test_pk_in_takes_models_of_every_collection(readings, values):
+    reading = await Reading.objects.get()
+    assert await found(pk__in=values(reading)) == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_group_with_a_dictionary_view_filters_a_prefetch(readings):
+    shelf = await Shelf.objects.create(id=1)
+    await Reading.objects.update(each=True, shelf=shelf)
+    queryset = Reading.objects.filter(ormar.or_(score__in={1: "a"}.keys()))
+    shelves = await Shelf.objects.prefetch_related(
+        ormar.Prefetch("readings", queryset=queryset)
+    ).all()
+    assert [reading.id for reading in shelves[0].readings] == [1]

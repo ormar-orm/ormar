@@ -211,7 +211,9 @@ class Comparable:
         return ormar.queryset.clause.FilterGroup(
             _expression_filters=[
                 ExpressionFilter(
-                    lhs=cast(Expression, self), operator=operator, value=value
+                    lhs=cast(Expression, self),
+                    operator=operator,
+                    value=ormar.queryset.clause.reusable_value(value=value),
                 )
             ]
         )
