@@ -56,32 +56,40 @@ class AllTypes(ormar.Model):
     small: int = ormar.SmallInteger(default=0, on_update=7)
     ratio: float = ormar.Float(default=0.0, on_update=3.14)
     note: str = ormar.String(max_length=100, default="initial", on_update="updated_s")
-    body: str = ormar.Text(default="", on_update="updated_t")
+    body: Optional[str] = ormar.Text(default="", on_update="updated_t")
     amount: Decimal = ormar.Decimal(
         max_digits=10,
         decimal_places=2,
         default=Decimal("0.00"),
         on_update=Decimal("9.99"),
     )
-    when: datetime = ormar.DateTime(default=_past, on_update=datetime(2030, 1, 1))
-    day: date = ormar.Date(default=date(2000, 1, 1), on_update=date(2030, 1, 1))
-    clock: time = ormar.Time(default=time(0, 0, 0), on_update=time(12, 30, 45))
-    meta: dict = ormar.JSON(default={"v": 0}, on_update={"v": 1})
-    token: uuid.UUID = ormar.UUID(
+    when: Optional[datetime] = ormar.DateTime(
+        default=_past, on_update=datetime(2030, 1, 1)
+    )
+    day: Optional[date] = ormar.Date(
+        default=date(2000, 1, 1), on_update=date(2030, 1, 1)
+    )
+    clock: Optional[time] = ormar.Time(
+        default=time(0, 0, 0), on_update=time(12, 30, 45)
+    )
+    meta: Optional[dict] = ormar.JSON(default={"v": 0}, on_update={"v": 1})
+    token: Optional[uuid.UUID] = ormar.UUID(
         default=uuid.UUID("00000000-0000-0000-0000-000000000000"),
         on_update=UPDATED_UUID,
     )
-    blob: bytes = ormar.LargeBinary(
+    blob: Optional[bytes] = ormar.LargeBinary(
         max_length=100, default=b"initial_blob", on_update=b"updated_blob"
     )
-    blob64: str = ormar.LargeBinary(
+    blob64: Optional[str] = ormar.LargeBinary(
         max_length=100,
         represent_as_base64_str=True,
         default=b"initial_b64",
         on_update=b"updated_b64",
     )
-    size: Size = ormar.Enum(enum_class=Size, default=Size.SMALL, on_update=Size.LARGE)
-    secret: str = ormar.String(
+    size: Optional[Size] = ormar.Enum(
+        enum_class=Size, default=Size.SMALL, on_update=Size.LARGE
+    )
+    secret: Optional[str] = ormar.String(
         max_length=100,
         default="initial_secret",
         on_update="updated_secret",

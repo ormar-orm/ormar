@@ -1,4 +1,5 @@
 import asyncio
+import decimal
 import functools
 from contextlib import aclosing
 from typing import (
@@ -27,6 +28,7 @@ from ormar.exceptions import (
     QueryDefinitionError,
 )
 from ormar.models.row_registry import RowRegistry
+from ormar.protocols.queryset_protocol import NumberT, ValueT
 from ormar.queryset import FieldAccessor, SelectAction
 from ormar.queryset.actions.order_action import (
     AnnotationOrderAction,
@@ -42,8 +44,11 @@ from ormar.queryset.actions.select_action import (
 from ormar.queryset.annotations import NO_ANNOTATIONS, Annotations
 from ormar.queryset.clause import FilterGroup, QueryClause
 from ormar.queryset.expressions import (
+    AGGREGATE_FUNCTIONS,
+    Aggregate,
     Expression,
     Random,
+    aggregated_value,
     expression_key,
     expression_params,
     fields_read,
@@ -81,9 +86,15 @@ from ormar.queryset.utils import (
     get_or_create_with_retry,
     get_relationship_alias_model_and_str,
     normalize_slice,
+    requested_groups,
     to_many_relation_paths,
+    translate_pk_paths,
 )
-from ormar.queryset.values_columns import extract_values, values_column_map
+from ormar.queryset.values_columns import (
+    extract_values,
+    field_positions,
+    values_column_map,
+)
 from ormar.queryset.write_statements import (
     BulkUpdateWrite,
     DeleteWrite,
@@ -125,13 +136,27 @@ def rows_by_columns(
 ) -> dict[tuple[str, ...], list[dict[str, Any]]]:
     """
     Group the rows of ``bulk_update`` by the updated columns each row holds, so
-    a model holding only some fields (a key-only model) writes those, as its
-    ``update()`` does. Rows holding none of them are left out::
+    a model holding only some fields (a key-only model, or one loaded without
+    some columns) writes those, as its ``update()`` does. Rows holding none of
+    them are left out.
+
+    Example::
 
         rows_by_columns(
             rows=[{"new_id": 1, "new_name": "a"}, {"new_id": 2}],
             columns=("name",),
         )  # -> {("name",): [{"new_id": 1, "new_name": "a"}]}
+        rows_by_columns(
+            rows=[
+                {"new_id": 1, "new_name": "a", "new_title": "t"},
+                {"new_id": 2, "new_title": "u"},
+            ],
+            columns=("name", "title"),
+        )
+        # -> {
+        #     ("name", "title"): [{"new_id": 1, "new_name": "a", "new_title": "t"}],
+        #     ("title",): [{"new_id": 2, "new_title": "u"}],
+        # }
 
     :param rows: parameters of each row, keyed ``new_<column>``
     :type rows: list[dict[str, Any]]
@@ -528,8 +553,8 @@ class QuerySet(Generic[T]):
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
-        if wrap is not None and self._annotations:
-            return self._without_annotations().build_select_template(
+        if wrap is not None and (self._annotations or self._excludable.items):
+            return self._without_projection().build_select_template(
                 variant=variant,
                 limit=limit,
                 offset=offset,
@@ -982,7 +1007,7 @@ class QuerySet(Generic[T]):
         )
 
         select_to_add, prefetch_to_add = self._classify_flatten_paths(
-            excludable._flatten_paths
+            excludable.flatten_paths
         )
         new_select = sorted(set(self._select_related) | select_to_add)
         new_prefetch = sorted(set(self._prefetch_related) | prefetch_to_add)
@@ -1079,7 +1104,7 @@ class QuerySet(Generic[T]):
             model_cls=self.model_cls,  # type: ignore
             slot=slot,
         )
-        if excludable._flatten_paths:
+        if excludable.flatten_paths:
             excludable.validate_flatten_vs_excludable(
                 source_model=self.model_cls  # type: ignore
             )
@@ -1202,15 +1227,30 @@ class QuerySet(Generic[T]):
         )
         return self.rebuild_self(annotations=annotations, select_related=select_related)
 
-    def _without_annotations(self) -> "QuerySet[T]":
+    def _without_projection(self) -> "QuerySet[T]":
         """
-        :return: the queryset without annotations and the orders by them,
-            for ``count()``, ``exists()`` and the aggregates, which return no
-            rows
+        Copy of the queryset for statements that return no model rows, so
+        the columns chosen for the models do not limit what they read.
+
+        Example::
+
+            queryset = Shop.objects.annotate(total=Sum(path="sales__items")).order_by(
+                columns="-total"
+            )
+            queryset._without_projection()._annotations  # empty
+            queryset._without_projection().order_bys  # [], the order was by total
+            await Sale.objects.exclude_fields(columns="items").sum(columns="items")
+            # 3
+
+        :return: the queryset without annotations, the orders by them and
+            the fields chosen with ``fields()`` / ``exclude_fields()``, for
+            ``count()``, ``exists()`` and the aggregates, which return no rows
+            and read any column of the joined tables
         :rtype: QuerySet
         """
         return self.rebuild_self(
             annotations=NO_ANNOTATIONS,
+            excludable=ormar.ExcludableItems(),
             order_bys=[
                 order
                 for order in self.order_bys
@@ -1229,14 +1269,31 @@ class QuerySet(Generic[T]):
         Return a list of dictionaries with column values in order of the fields
         passed or all fields from queried models.
 
+        With ``fields`` the keys come in the order of ``fields`` (a set has no
+        order, so its fields come in model order); columns not named, like
+        those of through models, come after them. Without ``fields`` the keys
+        follow the ``fields()`` calls of the queryset the same way, and come
+        in model order without them. ``pk`` names the primary key.
+
         To filter for given row use filter/exclude methods before values,
         to limit number of rows use limit/offset or paginate before values.
 
-        Annotations are returned too: all of them when no ``fields`` are
-        given, otherwise only the ones named in ``fields``. They always come
-        after the fields.
+        Annotations are returned too: all of them, after the fields, when no
+        ``fields`` are given, otherwise only the ones named in ``fields``, at
+        their place.
 
         Note that it always return a list even for one row from database.
+
+        Example::
+
+            await Book.objects.values(fields=["author__name", "title"])
+            # [{"author__name": "Ann", "title": "Dune"}]
+            await Book.objects.values(fields=["pages", "pk"])
+            # [{"pages": 100, "id": 1}]
+            await Book.objects.fields(columns="pages").fields(columns="title").values()
+            # [{"pages": 100, "title": "Dune"}]
+            await Book.objects.values(fields={"pages", "title"})
+            # [{"title": "Dune", "pages": 100}], a set keeps model order
 
         :param exclude_through: flag if through models should be excluded
         :type exclude_through: bool
@@ -1246,7 +1303,11 @@ class QuerySet(Generic[T]):
         :type _as_dict: bool
         :param fields: field name or list of field names to extract from db
         :type fields:  Union[list, str, set, dict]
+        :return: one dictionary per row
+        :rtype: list
         """
+        if fields:
+            fields = translate_pk_paths(fields=fields, model_cls=self.model)
         queryset, annotation_names, model_columns = self._values_queryset(fields=fields)
         excludable = queryset._excludable.with_projection_exclusions(
             source_model=self.model,
@@ -1269,6 +1330,10 @@ class QuerySet(Generic[T]):
             exclude_through=exclude_through,
             column_names=list(rows[0].keys()) if model_columns else [],  # type: ignore
             annotation_names=annotation_names,
+            field_order=field_positions(
+                groups=requested_groups(fields=fields or ())
+                + list(self._excludable.include_groups)
+            ),
         )
         result = extract_values(rows=rows, columns=columns, as_dict=_as_dict)
         names = columns.returned_names()
@@ -1328,6 +1393,12 @@ class QuerySet(Generic[T]):
         Return a list of tuples with column values in order of the fields passed or
         all fields from queried models.
 
+        With ``fields`` the values come in the order of ``fields``, so they can be
+        unpacked in that order (a set has no order, so its fields come in model
+        order); columns not named, like those of through models, come after
+        them. Without ``fields`` the values follow the ``fields()`` calls of the
+        queryset the same way, and come in model order without them.
+
         When one field is passed you can flatten the list of tuples into list of values
         of that single field.
 
@@ -1336,12 +1407,23 @@ class QuerySet(Generic[T]):
 
         Note that it always return a list even for one row from database.
 
+        Example::
+
+            await Book.objects.values_list(fields=["pages", "title"])
+            # [(100, "Dune")]
+            await Book.objects.values_list(fields="title", flatten=True)
+            # ["Dune"]
+            await Book.objects.values_list(fields=["shelf", "pages"])
+            # [((1, 7), 100)], a composite foreign key as a tuple
+
         :param exclude_through: flag if through models should be excluded
         :type exclude_through: bool
         :param fields: field name or list of field names to extract from db
         :type fields: Union[str, list[str]]
         :param flatten: when one field is passed you can flatten the list of tuples
         :type flatten: bool
+        :return: one tuple per row, or one value per row when flattened
+        :rtype: list
         """
         return await self.values(
             fields=fields,
@@ -1395,7 +1477,9 @@ class QuerySet(Generic[T]):
             )
             return int(result) if result is not None else 0
 
-    async def _query_aggr_function(self, func_name: str, columns: list) -> Any:
+    async def _query_aggr_function(
+        self, func_name: str, columns: Union[str, FieldAccessor, list]
+    ) -> Any:
         """
         Runs the aggregate function ``func_name`` on ``columns``, joining the
         relations of related columns first.
@@ -1405,17 +1489,38 @@ class QuerySet(Generic[T]):
         it is read from, so each of them is counted once. ``max`` and ``min``
         do not depend on repeated rows and read the joined select directly.
 
+        Each value has the type of its field on every database (``avg`` a
+        ``float``, a ``Decimal`` for a decimal field, see
+        ``Avg._field_result_type``), and ``sum`` of no rows is zero.
+
+        Example::
+
+            await Sale.objects._query_aggr_function(func_name="sum", columns="items")
+            # 3
+            await Shop.objects._query_aggr_function(
+                func_name="sum", columns=["rank", "sales__items"]
+            )
+            # {"rank": 8, "sales__items": 3}, each shop's rank counted once
+
         :param func_name: aggregate function name
         :type func_name: str
-        :param columns: dunder paths of the aggregated columns
-        :type columns: list
+        :param columns: dunder path or field accessor of the aggregated
+            column, or a list of them
+        :type columns: Union[str, FieldAccessor, list]
         :raises QueryDefinitionError: if a column does not exist or ``sum`` /
             ``avg`` get a non numeric column
         :return: aggregated value, or values by column if several were passed
         :rtype: Any
         """
+        paths = extract_access_chains(columns)
+        if isinstance(paths, str):
+            paths = [paths]
+        if not paths:
+            raise QueryDefinitionError(
+                f"{func_name}() takes at least one column, none were passed"
+            )
         select_actions = [
-            SelectAction(select_str=column, model_cls=self.model) for column in columns
+            SelectAction(select_str=column, model_cls=self.model) for column in paths
         ]
         if func_name in ["sum", "avg"]:
             if any(not x.is_numeric for x in select_actions):
@@ -1436,26 +1541,38 @@ class QuerySet(Generic[T]):
         if missing_joins:
             return await self.select_related(
                 related=missing_joins
-            )._query_aggr_function(func_name=func_name, columns=columns)
+            )._query_aggr_function(func_name=func_name, columns=paths)
+        aggregate = AGGREGATE_FUNCTIONS[func_name]
         wrap = functools.partial(
             self._aggregate_statement,
-            func_name=func_name,
+            aggregate=aggregate,
             select_actions=select_actions,
         )
         template = self.build_select_template(
-            variant=("aggregate", func_name, tuple(columns)), wrap=wrap
+            variant=("aggregate", func_name, tuple(paths)), wrap=wrap
         )
         async with self.model_config.database.get_query_executor() as executor:
             result = await executor.fetch_one(
                 query=template.statement, params=template.params
             )
-        values_by_column = dict(zip(columns, result.values()))  # type: ignore
-        return values_by_column if len(columns) > 1 else values_by_column[columns[0]]
+        values_by_column = {
+            column: aggregated_value(
+                aggregate=aggregate,
+                field_type=select_action.get_target_field_type(),
+                value=value,
+            )
+            for column, select_action, value in zip(
+                paths,
+                select_actions,
+                result.values(),  # type: ignore
+            )
+        }
+        return values_by_column if len(paths) > 1 else values_by_column[paths[0]]
 
     def _aggregate_statement(
         self,
         select: sqlalchemy.sql.Select,
-        func_name: str,
+        aggregate: type[Aggregate],
         select_actions: list[SelectAction],
     ) -> Any:
         """
@@ -1464,10 +1581,20 @@ class QuerySet(Generic[T]):
         repeats (see ``aggregate_statement``). Runs only when the statement is
         not cached yet.
 
+        Example::
+
+            # Shop.objects.sum(columns=["rank", "sales__items"]): the join to sales
+            # repeats each shop's rows, so rank is summed over distinct shops
+            Shop.objects.select_related(related="sales")._aggregate_statement(
+                select=read_select, aggregate=Sum, select_actions=actions
+            )
+            # SELECT (SELECT sum(rank) FROM (SELECT DISTINCT id, rank ...)) AS rank,
+            #        (SELECT sum(<alias>_items) FROM (...)) AS sales__items
+
         :param select: read select of the queryset
         :type select: sqlalchemy.sql.Select
-        :param func_name: aggregate function name
-        :type func_name: str
+        :param aggregate: aggregate expression class of the function
+        :type aggregate: type[Aggregate]
         :param select_actions: aggregated columns
         :type select_actions: list[SelectAction]
         :return: aggregate statement
@@ -1477,13 +1604,14 @@ class QuerySet(Generic[T]):
             to_many_relation_paths(
                 source_model=self.model, relation_paths=self._select_related
             )
-            if func_name in ["sum", "avg"]
+            if aggregate._sql_name in ["sum", "avg"]
             else set()
         )
         columns = [
             AggregateColumn(
                 label=select_action.result_label,
                 column_name=select_action.get_text_clause().name,
+                column_type=select_action.column.type,
                 row_key_names=(
                     select_action.row_key_names()
                     if select_action.repeated_by(many_paths=many_paths)
@@ -1492,54 +1620,143 @@ class QuerySet(Generic[T]):
             )
             for select_action in select_actions
         ]
-        return aggregate_statement(select=select, func_name=func_name, columns=columns)
+        return aggregate_statement(select=select, aggregate=aggregate, columns=columns)
 
-    async def max(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def max(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def max(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def max(self, columns: Optional[ValueT]) -> Optional[ValueT]: ...  # noqa: A003
+
+    async def max(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns max value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches. The value has the type of the field.
 
-        :return: max value of column(s)
+        Pass a field accessor (``Book.year``) for a value typed as the field.
+
+        Example::
+
+            await Sale.objects.max(columns="day")  # datetime.date(2022, 1, 1)
+            await Sale.objects.max(columns=["items", "price"])
+            # {"items": 2, "price": Decimal("2.25")}
+            await Sale.objects.filter(items__gt=5).max(columns="items")  # None
+
+        :param columns: dunder path or field accessor of the column, or a
+            list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: max value of the column, or values by column if several
+            columns were passed
         :rtype: Any
         """
-        if not isinstance(columns, list):
-            columns = [columns]
         return await self._query_aggr_function(func_name="max", columns=columns)
 
-    async def min(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def min(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def min(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def min(self, columns: Optional[ValueT]) -> Optional[ValueT]: ...  # noqa: A003
+
+    async def min(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns min value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches. The value has the type of the field.
 
-        :return: min value of column(s)
+        Pass a field accessor (``Book.year``) for a value typed as the field.
+
+        Example::
+
+            await Sale.objects.min(columns=Sale.items)  # 1
+            await Sale.objects.min(columns="price")  # Decimal("1.25")
+
+        :param columns: dunder path or field accessor of the column, or a
+            list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: min value of the column, or values by column if several
+            columns were passed
         :rtype: Any
         """
-        if not isinstance(columns, list):
-            columns = [columns]
         return await self._query_aggr_function(func_name="min", columns=columns)
 
-    async def sum(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def sum(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def sum(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def sum(self, columns: Optional[NumberT]) -> NumberT: ...  # noqa: A003
+
+    async def sum(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns sum value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before). The sum has the
+        type of the field (``int``, ``float`` or ``Decimal``) and is zero when
+        no row matches.
 
-        :return: sum value of columns
-        :rtype: int
+        Pass a field accessor (``Book.pages``) for a sum typed as the field.
+
+        Example::
+
+            await Sale.objects.sum(columns="items")  # 3
+            await Sale.objects.sum(columns=["items", "price"])
+            # {"items": 3, "price": Decimal("3.50")}
+            await Sale.objects.filter(items__gt=5).sum(columns="items")  # 0
+            await Shop.objects.sum(columns="sales__items")  # 3
+
+        :param columns: dunder path or field accessor of a numeric column, or
+            a list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: sum of the column, or sums by column if several columns
+            were passed
+        :rtype: Union[int, float, Decimal, dict]
         """
-        if not isinstance(columns, list):
-            columns = [columns]
         return await self._query_aggr_function(func_name="sum", columns=columns)
 
-    async def avg(self, columns: Union[str, list[str]]) -> Any:
+    @overload
+    async def avg(self, columns: str) -> Any: ...
+
+    @overload
+    async def avg(self, columns: list) -> Any: ...
+
+    @overload
+    async def avg(  # type: ignore[overload-overlap]
+        self, columns: Optional[float]
+    ) -> Optional[float]: ...
+
+    @overload
+    async def avg(
+        self, columns: Optional[decimal.Decimal]
+    ) -> Optional[decimal.Decimal]: ...
+
+    async def avg(self, columns: Any) -> Any:
         """
         Returns avg value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches: a ``float`` for an integer or float field, a ``Decimal`` for a
+        decimal field.
 
-        :return: avg value of columns
-        :rtype: Union[int, float, list]
+        Example::
+
+            await Sale.objects.avg(columns="items")  # 1.5
+            await Sale.objects.avg(columns="price")  # Decimal("1.75")
+            await Sale.objects.filter(items__gt=5).avg(columns="items")  # None
+
+        :param columns: dunder path or field accessor of a numeric column, or
+            a list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: average of the column, or averages by column if several
+            columns were passed
+        :rtype: Union[float, Decimal, None, dict]
         """
-        if not isinstance(columns, list):
-            columns = [columns]
         return await self._query_aggr_function(func_name="avg", columns=columns)
 
     def _filters_read_related(self) -> bool:
@@ -2508,13 +2725,31 @@ class QuerySet(Generic[T]):
         with the same pk passed twice the statements run in the order of the
         column sets, not of the list.
 
+        Columns a model was loaded without (``fields()``, ``exclude_fields()``)
+        are not written for it unless assigned since.
+
         No per-model signals are sent; ``post_bulk_update`` is sent once with
         all the passed models, the skipped ones included.
+
+        Example::
+
+            albums = await Album.objects.fields(["id", "name"]).all()
+            for album in albums:
+                album.name = album.name.upper()
+            await Album.objects.bulk_update(objects=albums)
+            # writes name of every album, year (not loaded) keeps its value
+
+            await Album.objects.bulk_update(objects=albums, columns=["year"])
+            # ModelPersistenceError: Album was loaded without year, ...
 
         :param objects: list of ormar models
         :type objects: list[Model]
         :param columns: list of columns to update
         :type columns: list[str]
+        :raises ModelPersistenceError: if ``columns`` names a field a model
+            was loaded without
+        :return: None
+        :rtype: None
         """
         self.model.verify_writable()
         if not objects:
@@ -2523,6 +2758,17 @@ class QuerySet(Generic[T]):
         ready_objects = []
         persisted_keys: list[Any] = []
         key = self.model_config.pk
+        onupdate_fields = self.model._onupdate_fields
+        if columns:
+            # ``on_update`` fields get their value below, like in ``update()``
+            written = [
+                name
+                for name in columns
+                if self.model.get_column_name_from_alias(alias=name)
+                not in onupdate_fields
+            ]
+            for obj in objects:
+                obj.verify_columns_loaded(columns=written)
         columns = (
             list(columns)
             if columns
@@ -2537,7 +2783,6 @@ class QuerySet(Generic[T]):
             if field not in columns:
                 columns.append(field)
 
-        onupdate_fields = self.model._onupdate_fields
         for field_name in onupdate_fields:
             if field_name not in columns:
                 columns.append(field_name)
@@ -2567,8 +2812,16 @@ class QuerySet(Generic[T]):
                 }
             )
             new_kwargs = obj.prepare_model_to_update(new_kwargs)
+            # columns of fields the model was loaded without keep their value
+            skipped = self.model.columns_stored_only_by(
+                field_names=obj._unloaded_fields()
+            )
             ready_objects.append(
-                {"new_" + k: v for k, v in new_kwargs.items() if k in columns}
+                {
+                    "new_" + k: v
+                    for k, v in new_kwargs.items()
+                    if k in columns and k not in skipped
+                }
             )
             persisted_keys.append(obj.persisted_key)
             if i % 100 == 99:  # pragma: no cover

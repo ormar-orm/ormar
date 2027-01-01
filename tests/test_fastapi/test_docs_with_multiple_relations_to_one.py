@@ -18,14 +18,14 @@ class CA(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="cas")
 
     id: UUID = ormar.UUID(primary_key=True, default=uuid4)
-    ca_name: str = ormar.Text(default="")
+    ca_name: Optional[str] = ormar.Text(default="")
 
 
 class CB1(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="cb1s")
 
     id: UUID = ormar.UUID(primary_key=True, default=uuid4)
-    cb1_name: str = ormar.Text(default="")
+    cb1_name: Optional[str] = ormar.Text(default="")
     ca1: Optional[CA] = ormar.ForeignKey(CA, nullable=True)
 
 
@@ -33,7 +33,7 @@ class CB2(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="cb2s")
 
     id: UUID = ormar.UUID(primary_key=True, default=uuid4)
-    cb2_name: str = ormar.Text(default="")
+    cb2_name: Optional[str] = ormar.Text(default="")
     ca2: Optional[CA] = ormar.ForeignKey(CA, nullable=True)
 
 

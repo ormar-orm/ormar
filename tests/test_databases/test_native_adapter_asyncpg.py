@@ -1,3 +1,4 @@
+import asyncio
 import functools
 
 import pytest
@@ -98,3 +99,26 @@ async def test_prepare_called_once_per_plan(database, adapter, monkeypatch):
                 raw, compiler.bind(items.select().where(items.c.name == name))
             )
     assert counter.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_transaction_after_a_begin_cancelled_too_late_commits(
+    database, adapter, monkeypatch
+):
+    async def cancelled_after_begin(self, sa_connection):
+        raw = await sa_connection.get_raw_connection()
+        await raw.driver_connection.execute("BEGIN")
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncpgAdapter, "start_transaction", cancelled_after_begin)
+        with pytest.raises(asyncio.CancelledError):
+            await database.transaction().__aenter__()
+    async with database.get_query_executor(transactional=True) as executor:
+        await executor.execute(query=items.insert().values(name="kept"))
+    # on a new connection: the one that wrote the row sees it uncommitted too
+    await database.disconnect()
+    await database.connect()
+    async with database.get_query_executor() as executor:
+        kept = items.select().where(items.c.name == "kept")
+        assert len(await executor.fetch_all(query=kept)) == 1

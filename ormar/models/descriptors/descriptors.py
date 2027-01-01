@@ -3,12 +3,12 @@ from typing import TYPE_CHECKING, Any, cast
 
 from ormar.fields.parsers import decode_bytes, encode_json
 from ormar.fields.relation_kind import REVERSE_KINDS
-from ormar.relations.utils import referent
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar import Model
     from ormar.fields import ForeignKeyField
     from ormar.models.primary_key import PrimaryKey
+    from ormar.relations import Relation
 
 
 class PydanticDescriptor:
@@ -163,6 +163,22 @@ class RelationDescriptor:
         instance: "Model", field: "ForeignKeyField", value: Any
     ) -> list["Model"]:
         """
+        Finds the children that setting a reverse relation moves to
+        ``instance``, so they are marked as not saved; a child that holds
+        ``instance`` or another instance of its row already does not change.
+
+        Example::
+
+            album = Album(id=1, name="Blue")
+            t1 = Track(id=1, title="a", album=album)  # holds the album
+            t2 = Track(id=2, title="b")  # holds no album
+            t3 = Track(id=3, title="c", album=Album(id=1, name="Blue"))  # same row
+            t4 = Track(id=4, title="d", album=Album(id=2, name="Red"))
+            field = Album.ormar_config.model_fields["tracks"]
+            RelationDescriptor._moved_children(
+                instance=album, field=field, value=[t1, t2, t3, t4]
+            )  # -> [t2, t4]
+
         :param instance: parent given the children of a reverse relation
         :type instance: Model
         :param field: the reverse relation field of the parent
@@ -177,19 +193,13 @@ class RelationDescriptor:
             "ForeignKeyField",
             field.to.ormar_config.model_fields[field.get_related_name()],
         )
-        link = foreign_key.link
-        parent_values = link.values_for(related=instance)
+        parent_key = foreign_key.parent_key(parent=instance)
         children = value if isinstance(value, list) else [value]
         return [
             child
             for child in children
             if isinstance(child, field.to)
-            and referent(value=(parent := getattr(child, foreign_key.name)))
-            is not instance
-            # a parent without a key: every child not holding this very instance
-            # is moved
-            and (
-                None in parent_values.values()
-                or link.values_for(related=parent) != parent_values
-            )
+            and not cast(
+                "Relation", child._orm._get(name=foreign_key.name)
+            ).holds_parent(field=foreign_key, parent=instance, parent_key=parent_key)
         ]

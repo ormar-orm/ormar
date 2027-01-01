@@ -1,4 +1,5 @@
 import uuid
+from typing import Optional
 
 import pytest
 
@@ -24,7 +25,7 @@ class JimmyProfile(ormar.Model):
         primary_key=True, default=uuid.uuid4(), uuid_format="string"
     )
     name = ormar.String(max_length=42, default="JimmyProfile")
-    user: JimmyUser = ormar.ForeignKey(to=JimmyUser)
+    user: Optional[JimmyUser] = ormar.ForeignKey(to=JimmyUser)
 
 
 class JimmyAccount(ormar.Model):
@@ -34,7 +35,7 @@ class JimmyAccount(ormar.Model):
         primary_key=True, default=uuid.uuid4(), uuid_format="string"
     )
     name = ormar.String(max_length=42, default="JimmyAccount")
-    user: JimmyUser = ormar.ForeignKey(to=JimmyUser)
+    user: Optional[JimmyUser] = ormar.ForeignKey(to=JimmyUser)
 
 
 create_test_database = init_tests(base_ormar_config)

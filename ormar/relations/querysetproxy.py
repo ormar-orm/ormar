@@ -1,3 +1,4 @@
+import decimal
 from _weakref import CallableProxyType
 from typing import (  # noqa: I100, I201
     TYPE_CHECKING,
@@ -16,6 +17,7 @@ from typing import (  # noqa: I100, I201
 
 import ormar  # noqa: I100, I202
 from ormar.exceptions import ModelPersistenceError, NoMatch, QueryDefinitionError
+from ormar.protocols.queryset_protocol import NumberT, ValueT
 from ormar.relations.utils import is_dead_proxy, required_key_error
 
 if TYPE_CHECKING:  # pragma no cover
@@ -152,6 +154,11 @@ class QuerysetProxy(Generic[T]):
         Returns filter kwargs matching the through model rows linking the owner
         with the child of given primary key.
 
+        Example::
+
+            post.tags.queryset_proxy._get_through_link_kwargs(child_pk=2)
+            # -> {"post": 1, "tag": 2}, post.pk == 1
+
         :param child_pk: primary key of the child
         :type child_pk: Any
         :return: through column names mapped to owner and child pk values
@@ -211,10 +218,56 @@ class QuerysetProxy(Generic[T]):
         except NoMatch:
             await self.create_through_instance(child=child, **kwargs)
 
+    async def link_through_instance(self, child: "T", **kwargs: Any) -> bool:
+        """
+        Writes the through model row linking the owner with ``child`` for
+        ``save_related()``: inserts it, or writes the given fields whose
+        stored value differs, and tells whether it wrote anything, so a link
+        whose row already holds the values is not written again.
+
+        Example::
+
+            await post.tags.queryset_proxy.link_through_instance(child=news, sort=1)
+            # -> True, the through row of news is inserted with sort=1
+            await post.tags.queryset_proxy.link_through_instance(child=news, sort=1)
+            # -> False, the row holds sort=1 already
+            await post.tags.queryset_proxy.link_through_instance(child=news, sort=2)
+            # -> True, UPDATE ... SET sort=2
+
+        :param child: child model instance
+        :type child: Model
+        :param kwargs: fields of the through model
+        :type kwargs: Any
+        :return: whether the through row was inserted or updated
+        :rtype: bool
+        """
+        try:
+            through_model = await self.relation.through.objects.get(
+                **self._get_through_link_kwargs(child_pk=child.pk)
+            )
+        except NoMatch:
+            await self.create_through_instance(child=child, **kwargs)
+            return True
+        changed = {
+            name: value
+            for name, value in kwargs.items()
+            if getattr(through_model, name) != value
+        }
+        if changed:
+            await through_model.update(_partial=True, **changed)
+        return bool(changed)
+
     async def delete_through_instance(self, child_pk: Any) -> int:
         """
         Removes the through model instances linking the owner with the child of
-        given primary key from the database for m2m relations.
+        given primary key from the database for m2m relations. The child
+        itself is neither deleted nor removed from the list in memory.
+
+        Example::
+
+            await post.tags.add(item=news)  # news.pk == 1
+            await post.tags.queryset_proxy.delete_through_instance(child_pk=1)  # -> 1
+            await post.tags.queryset_proxy.delete_through_instance(child_pk=1)  # -> 0
 
         :param child_pk: primary key of the child
         :type child_pk: Any
@@ -260,43 +313,134 @@ class QuerysetProxy(Generic[T]):
         """
         return await self.queryset.count(distinct=distinct)
 
-    async def max(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def max(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def max(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def max(self, columns: Optional[ValueT]) -> Optional[ValueT]: ...  # noqa: A003
+
+    async def max(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns max value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches. The value has the type of the field.
 
-        :return: max value of column(s)
+        Actual call delegated to QuerySet.
+
+        Example::
+
+            await shop.sales.max(columns="day")  # datetime.date(2022, 1, 1)
+
+        :param columns: dunder path or field accessor of the column, or a
+            list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: max value of the column, or values by column if several
+            columns were passed
         :rtype: Any
         """
         return await self.queryset.max(columns=columns)
 
-    async def min(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def min(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def min(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def min(self, columns: Optional[ValueT]) -> Optional[ValueT]: ...  # noqa: A003
+
+    async def min(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns min value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches. The value has the type of the field.
 
-        :return: min value of column(s)
+        Actual call delegated to QuerySet.
+
+        Example::
+
+            await shop.sales.min(columns="items")  # 1
+
+        :param columns: dunder path or field accessor of the column, or a
+            list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: min value of the column, or values by column if several
+            columns were passed
         :rtype: Any
         """
         return await self.queryset.min(columns=columns)
 
-    async def sum(self, columns: Union[str, list[str]]) -> Any:  # noqa: A003
+    @overload
+    async def sum(self, columns: str) -> Any: ...  # noqa: A003
+
+    @overload
+    async def sum(self, columns: list) -> Any: ...  # noqa: A003
+
+    @overload
+    async def sum(self, columns: Optional[NumberT]) -> NumberT: ...  # noqa: A003
+
+    async def sum(self, columns: Any) -> Any:  # noqa: A003
         """
         Returns sum value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before). The sum has the
+        type of the field (``int``, ``float`` or ``Decimal``) and is zero when
+        no row matches.
 
-        :return: sum value of columns
-        :rtype: int
+        Actual call delegated to QuerySet.
+
+        Example::
+
+            await shop.sales.sum(columns="items")  # 3
+            await empty_shop.sales.sum(columns="items")  # 0
+
+        :param columns: dunder path or field accessor of a numeric column, or
+            a list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: sum of the column, or sums by column if several columns
+            were passed
+        :rtype: Union[int, float, Decimal, dict]
         """
         return await self.queryset.sum(columns=columns)
 
-    async def avg(self, columns: Union[str, list[str]]) -> Any:
+    @overload
+    async def avg(self, columns: str) -> Any: ...
+
+    @overload
+    async def avg(self, columns: list) -> Any: ...
+
+    @overload
+    async def avg(  # type: ignore[overload-overlap]
+        self, columns: Optional[float]
+    ) -> Optional[float]: ...
+
+    @overload
+    async def avg(
+        self, columns: Optional[decimal.Decimal]
+    ) -> Optional[decimal.Decimal]: ...
+
+    async def avg(self, columns: Any) -> Any:
         """
         Returns avg value of columns for rows matching the given criteria
-        (applied with `filter` and `exclude` if set before).
+        (applied with `filter` and `exclude` if set before), None when no row
+        matches: a ``float`` for an integer or float field, a ``Decimal`` for a
+        decimal field.
 
-        :return: avg value of columns
-        :rtype: Union[int, float, list]
+        Actual call delegated to QuerySet.
+
+        Example::
+
+            await shop.sales.avg(columns="price")  # Decimal("1.75")
+            await empty_shop.sales.avg(columns="items")  # None
+
+        :param columns: dunder path or field accessor of a numeric column, or
+            a list of them
+        :type columns: Union[str, FieldAccessor, list]
+        :return: average of the column, or averages by column if several
+            columns were passed
+        :rtype: Union[float, Decimal, None, dict]
         """
         return await self.queryset.avg(columns=columns)
 
@@ -312,6 +456,19 @@ class QuerysetProxy(Generic[T]):
 
         The related models loaded in the relation are unlinked from the owner in
         memory too, as after ``remove()``.
+
+        Example::
+
+            await post.tags.add(item=news)
+            await post.tags.add(item=tech)
+            await post.tags.clear()  # -> 2, both through rows are deleted
+            post.tags  # -> []
+            await Tag.objects.count()  # -> 2, the tags stay
+
+            # an album with 2 tracks
+            await album.tracks.clear()  # -> 2, the tracks stay, album=None
+            # or
+            await album.tracks.clear(keep_reversed=False)  # -> 2, deleted
 
         :param keep_reversed: flag if reverse models in reverse FK should be deleted
         or not, keep_reversed=False deletes them from database.
@@ -391,15 +548,27 @@ class QuerysetProxy(Generic[T]):
         Return a list of dictionaries with column values in order of the fields
         passed or all fields from queried models.
 
+        With ``fields`` the keys come in the order of ``fields`` (a set has no
+        order, so its fields come in model order); columns not named, like
+        those of through models, come after them.
+
         To filter for given row use filter/exclude methods before values,
         to limit number of rows use limit/offset or paginate before values.
 
         Note that it always return a list even for one row from database.
 
+        Example::
+
+            genre = await Genre.objects.get(name="scifi")
+            await genre.books.values(fields=["pages", "title"])
+            # [{"pages": 100, "title": "Dune"}]
+
         :param exclude_through: flag if through models should be excluded
         :type exclude_through: bool
         :param fields: field name or list of field names to extract from db
         :type fields:  Union[list, str, set, dict]
+        :return: one dictionary per row
+        :rtype: list
         """
         return await self.queryset.values(
             fields=fields, exclude_through=exclude_through
@@ -415,6 +584,11 @@ class QuerysetProxy(Generic[T]):
         Return a list of tuples with column values in order of the fields passed or
         all fields from queried models.
 
+        With ``fields`` the values come in the order of ``fields``, so they can be
+        unpacked in that order (a set has no order, so its fields come in model
+        order); columns not named, like those of through models, come after
+        them.
+
         When one field is passed you can flatten the list of tuples into list of values
         of that single field.
 
@@ -423,12 +597,24 @@ class QuerysetProxy(Generic[T]):
 
         Note that it always return a list even for one row from database.
 
+        Example::
+
+            genre = await Genre.objects.get(name="scifi")
+            await genre.books.values_list(fields=["pages", "title"])
+            # [(100, "Dune")]
+            await genre.books.values_list(
+                fields="title", flatten=True, exclude_through=True
+            )
+            # ["Dune"]
+
         :param exclude_through: flag if through models should be excluded
         :type exclude_through: bool
         :param fields: field name or list of field names to extract from db
         :type fields: Union[str, list[str]]
         :param flatten: when one field is passed you can flatten the list of tuples
         :type flatten: bool
+        :return: one tuple per row, or one value per row when flattened
+        :rtype: list
         """
         return await self.queryset.values(
             fields=fields,

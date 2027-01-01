@@ -190,7 +190,8 @@ async def test_assigned_linked_tag_of_a_list_not_loaded_is_not_linked_twice(data
 
     post.tags = [await Tag.objects.get(id=1)]
 
-    assert await post.save_related() == 1
+    # the stored link holds its values already: nothing is written or counted
+    assert await post.save_related() == 0
     assert await stored_links() == [(1, 1, None)]
 
 
@@ -301,3 +302,31 @@ async def test_loaded_tags_are_not_recorded_as_assigned(database, name):
     post = await LOADS[name](await loaded_post())
 
     assert post._orm.hand_edited_list(name="tags") is None
+
+
+@pytest.mark.asyncio
+async def test_values_written_by_add_are_kept(database):
+    tag = await Tag(id=1).save()
+    first = await Post(id=1).save()
+    await first.tags.add(tag, weight=1)
+    # loaded with the through model of post 1
+    carried = (await Post.objects.select_related("tags").get(id=1)).tags[0]
+    post = await Post(id=2).save()
+    post.tags = [carried]
+    await post.tags.add(carried, weight=5)
+
+    assert await post.save_related() == 0
+    assert await stored_links() == [(1, 1, 1), (2, 1, 5)]
+
+
+@pytest.mark.asyncio
+async def test_link_written_by_add_and_deleted_since_stays_deleted(database):
+    post = await Post(id=1).save()
+    tag = await Tag(id=1).save()
+    post.tags = [tag, await Tag(id=2).save()]
+    await post.tags.add(tag)
+    await PostTag.objects.delete(each=True)
+
+    # tag 2 was not given to add(), so it is linked here
+    assert await post.save_related() == 1
+    assert await stored_links() == [(1, 2, None)]
