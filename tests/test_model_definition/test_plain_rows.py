@@ -32,10 +32,12 @@ class Item(ormar.Model):
     title: str = ormar.String(max_length=100, name="item_title")
     amount: decimal.Decimal = ormar.Decimal(max_digits=10, decimal_places=2)
     flag: bool = ormar.Boolean(default=True)
-    stamp: datetime.datetime = ormar.DateTime(default=datetime.datetime(2020, 1, 1))
-    payload: dict = ormar.JSON(default={})
-    uid: uuid.UUID = ormar.UUID(default=uuid.UUID(int=7))
-    color: Color = ormar.Enum(enum_class=Color, default=Color.RED)
+    stamp: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime(2020, 1, 1)
+    )
+    payload: Optional[dict] = ormar.JSON(default={})
+    uid: Optional[uuid.UUID] = ormar.UUID(default=uuid.UUID(int=7))
+    color: Optional[Color] = ormar.Enum(enum_class=Color, default=Color.RED)
     note: Optional[str] = ormar.String(max_length=100, nullable=True)
 
 
@@ -53,7 +55,7 @@ class Snapshotted(ormar.Model):
     )
 
     id: int = ormar.Integer(primary_key=True)
-    data: dict = ormar.JSON(default={})
+    data: Optional[dict] = ormar.JSON(default={})
 
 
 class Owner(ormar.Model):

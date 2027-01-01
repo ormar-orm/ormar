@@ -62,7 +62,8 @@ def test_unsigned_rejects_negative_values():
     with pytest.raises(pydantic.ValidationError):
         Owner(small=5)
     big_schema = Owner.model_json_schema()["properties"]["big"]
-    assert {"minimum": 0, "type": "integer"} in big_schema["anyOf"]
+    assert big_schema["minimum"] == 0
+    assert big_schema["type"] == "integer"
 
 
 @pytest.mark.asyncio

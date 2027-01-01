@@ -42,7 +42,7 @@ class Human(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="humans")
 
     id: UUID = ormar.UUID(primary_key=True, default=uuid4)
-    name: str = ormar.Text(default="")
+    name: Optional[str] = ormar.Text(default="")
     pets: list[Animal] = ormar.ManyToMany(
         Animal,
         related_name="care_takers",

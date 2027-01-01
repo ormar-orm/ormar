@@ -46,7 +46,7 @@ class Book(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=255)
-    author: Author = ormar.ForeignKey(Author)
+    author: Optional[Author] = ormar.ForeignKey(Author)
 
 
 # database is accessible from class
@@ -111,6 +111,19 @@ async def create_multiple_authors_with_books():
     Outside a transaction they run on other connections and commit at once.
     See [iterate](queries/read.md#iterate).
 
+!!!warning
+    With `asyncpg`, tasks sharing a transaction must not run statements while an
+    `iterate()` of the transaction streams through SQLAlchemy, e.g. `asyncio.gather()`
+    of two `iterate()` loops, or of a loop and a `count()`.
+    SQLAlchemy reads the rows of a stream without holding the connection, so asyncpg
+    raises `InterfaceError: another operation is in progress`.
+    A stream goes through SQLAlchemy with `native_execution=False`, and also with native
+    execution for statements ormar cannot run natively: raw `text()` queries without
+    result columns, plain SQL strings and selects with duplicate result labels.
+    Statements in the loop body of the same task are fine.
+    Other streams hold the connection only while they fetch a batch, and the
+    statements of other tasks run between the batches.
+
 ## Force Rollback for Testing
 
 Transactions can be extremely useful during testing when you can apply force rollback
@@ -173,7 +186,7 @@ class Book(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=255)
-    author: Author = ormar.ForeignKey(Author)
+    author: Optional[Author] = ormar.ForeignKey(Author)
 
 
 async def create_author_and_books_transactional(author_name: str, book_titles: list[str]):
@@ -288,7 +301,7 @@ The rows of the queried model are always locked, so `of` takes only relations an
 The relations are loaded like with `select_related()`.
 They are joined with an inner join, as PostgreSQL cannot lock the nullable side of an outer join.
 A foreign key column that cannot be `NULL` always matches a row, so the inner join returns the same rows.
-Optional foreign keys, foreign keys with a nullable column, reverse and many to many relations raise `QueryDefinitionError`.
+Optional foreign keys, foreign keys with a nullable column or `db_constraint=False`, reverse and many to many relations raise `QueryDefinitionError`.
 
 With `skip_locked=True` a row is skipped also when one of its related rows named in `of` is locked by another transaction.
 
@@ -366,6 +379,34 @@ async with database.transaction():
     `iterate()` outside a transaction runs on `database.iterate_engine`, a second engine
     with its own pool, not on `database.engine`.
     Attach engine event listeners to both, see [Database Connection](models/index.md#database-connection).
+
+## Interrupted statements
+
+A statement cancelled while it runs, e.g. by a timeout, closes the connection of its transaction.
+So does a statement that loses its connection.
+The database rolls the transaction back, so everything written in it is lost.
+When the code catches the cancellation and stays in the block, the next statement raises `TransactionInterruptedError`.
+So does the commit when the block exits, and a savepoint opened after it.
+
+```python
+from ormar.exceptions import TransactionInterruptedError
+
+async with database.transaction():
+    await Author.objects.create(name="Stephen King")
+    try:
+        await asyncio.wait_for(slow_report(), timeout=1)
+    except TimeoutError:
+        pass
+    await Author.objects.count()  # raises TransactionInterruptedError
+# Stephen King is not saved
+```
+
+Leave the block and run the work again in a new transaction.
+`TransactionInterruptedError` is a `sqlalchemy.exc.PendingRollbackError`, the error SQLAlchemy raises there.
+A block left with an error, the cancellation itself included, rolls back as before.
+
+Tasks sharing the transaction, e.g. with `asyncio.gather()`, see this error only for statements they start after the interruption.
+A task whose statement already waits for the connection when another task's statement is cancelled gets the driver's error instead, e.g. `InterfaceError`.
 
 ## Transaction Context Management
 

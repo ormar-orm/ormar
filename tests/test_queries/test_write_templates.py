@@ -62,8 +62,8 @@ class Stamped(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="write_template_stamped")
 
     id: int = ormar.Integer(primary_key=True)
-    stamp: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
-    payload: dict = ormar.JSON(default={})
+    stamp: Optional[datetime.datetime] = ormar.DateTime(default=datetime.datetime.now)
+    payload: Optional[dict] = ormar.JSON(default={})
     name: str = ormar.String(max_length=50)
 
 

@@ -33,12 +33,14 @@ class Plain(ormar.Model):
     amount: decimal.Decimal = ormar.Decimal(max_digits=10, decimal_places=2)
     ratio: float = ormar.Float(default=1.5)
     flag: bool = ormar.Boolean(default=True)
-    day: datetime.date = ormar.Date(default=datetime.date(2020, 1, 1))
-    stamp: datetime.datetime = ormar.DateTime(default=datetime.datetime(2020, 1, 1))
-    payload: dict = ormar.JSON(default={})
-    uid: uuid.UUID = ormar.UUID(default=uuid.uuid4)
-    color: Color = ormar.Enum(enum_class=Color, default=Color.RED)
-    blob: bytes = ormar.LargeBinary(max_length=50, default=b"x")
+    day: Optional[datetime.date] = ormar.Date(default=datetime.date(2020, 1, 1))
+    stamp: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime(2020, 1, 1)
+    )
+    payload: Optional[dict] = ormar.JSON(default={})
+    uid: Optional[uuid.UUID] = ormar.UUID(default=uuid.uuid4)
+    color: Optional[Color] = ormar.Enum(enum_class=Color, default=Color.RED)
+    blob: Optional[bytes] = ormar.LargeBinary(max_length=50, default=b"x")
     note: Optional[str] = ormar.String(max_length=100, nullable=True)
 
 
@@ -53,6 +55,14 @@ class Pet(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     owner: Optional[Owner] = ormar.ForeignKey(Owner)
+
+
+class Visit(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="trusted_visits")
+
+    id: int = ormar.Integer(primary_key=True)
+    owner: Optional[Owner] = ormar.ForeignKey(Owner, related_name="owned_visits")
+    sitter: Optional[Owner] = ormar.ForeignKey(Owner, related_name="sat_visits")
 
 
 class Validated(ormar.Model):
@@ -101,7 +111,7 @@ class EnumValues(ormar.Model):
     model_config = pydantic.ConfigDict(use_enum_values=True)
 
     id: int = ormar.Integer(primary_key=True)
-    color: Color = ormar.Enum(enum_class=Color, default=Color.RED)
+    color: Optional[Color] = ormar.Enum(enum_class=Color, default=Color.RED)
 
 
 class Stripped(ormar.Model):
@@ -264,6 +274,17 @@ async def test_cross_check_detects_trusted_mismatch(connected, monkeypatch, excl
         )
         with pytest.raises(AssertionError, match="Trusted row construction"):
             await Plain.objects.exclude_fields(exclude).all()
+
+
+def test_detached_copy_copies_a_model_reached_twice_once():
+    owner = Owner(id=1)
+    visit = Visit(id=1, owner=owner, sitter=owner)
+
+    copy = cross_check.detached_copy(model=visit)
+
+    assert copy.owner is copy.sitter
+    assert copy.owner is not owner
+    assert copy.owner.id == 1
 
 
 def test_reverse_relation_resets_eligibility():

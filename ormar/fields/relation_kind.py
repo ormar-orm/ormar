@@ -10,10 +10,11 @@ field's kind instead of combining the ``virtual`` / ``is_multi`` /
 from dataclasses import dataclass
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class RelationKind:
     """
-    Kind of a relation field.
+    Kind of a relation field. Each kind exists once, so kinds are compared and
+    hashed by identity, which is cheap for each relation a model builds.
 
     :ivar name: kind name, for messages and debugging
     :ivar many: whether the field holds a list of related models
@@ -45,3 +46,6 @@ FOREIGN_KEY_KINDS = {
     (True, True): REVERSE_ONE_TO_ONE,
 }
 """Kind of a foreign key field by its ``(one_to_one, virtual)`` flags."""
+
+REVERSE_KINDS = frozenset((REVERSE_FOREIGN_KEY, REVERSE_ONE_TO_ONE))
+"""Kinds of the relations whose related models hold the foreign key."""

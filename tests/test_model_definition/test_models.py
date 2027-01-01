@@ -53,7 +53,7 @@ class LargeBinaryNullableStr(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="my_str_bolbs2")
 
     id: int = ormar.Integer(primary_key=True)
-    test_binary: str = ormar.LargeBinary(
+    test_binary: Optional[str] = ormar.LargeBinary(
         max_length=100000,
         represent_as_base64_str=True,
         nullable=True,
@@ -97,7 +97,7 @@ class Product(ormar.Model):
     name: str = ormar.String(max_length=100)
     rating: int = ormar.Integer(minimum=1, maximum=5)
     in_stock: bool = ormar.Boolean(default=False)
-    last_delivery: datetime.date = ormar.Date(default=datetime.date.today)
+    last_delivery: Optional[datetime.date] = ormar.Date(default=datetime.date.today)
 
 
 class CountryNameEnum(Enum):
@@ -118,9 +118,11 @@ class Country(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="country")
 
     id: int = ormar.Integer(primary_key=True)
-    name: CountryNameEnum = ormar.Enum(enum_class=CountryNameEnum, default="Canada")
+    name: Optional[CountryNameEnum] = ormar.Enum(
+        enum_class=CountryNameEnum, default="Canada"
+    )
     taxed: bool = ormar.Boolean(default=True)
-    country_code: int = ormar.Enum(enum_class=CountryCodeEnum, default=1)
+    country_code: Optional[int] = ormar.Enum(enum_class=CountryCodeEnum, default=1)
 
 
 class NullableCountry(ormar.Model):

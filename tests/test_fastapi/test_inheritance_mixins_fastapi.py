@@ -20,8 +20,12 @@ class AuditMixin:
 
 
 class DateFieldsMixins:
-    created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
-    updated_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+    created_date: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.now
+    )
+    updated_date: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime.now
+    )
 
 
 class Category(ormar.Model, DateFieldsMixins, AuditMixin):
