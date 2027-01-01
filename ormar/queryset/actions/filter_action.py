@@ -30,7 +30,6 @@ from ormar.queryset.expressions import (
     numbered_nodes,
     slot_literals,
 )
-from ormar.queryset.utils import is_model_name
 
 if TYPE_CHECKING:  # pragma: nocover
     from ormar import ForeignKeyField, Model
@@ -424,27 +423,19 @@ class FilterAction(QueryAction):
             super()._determine_filter_target_table()
         except QueryDefinitionError as exc:
             raise QueryDefinitionError(f"filter '{self.query_str}': {exc}") from None
-        model_name = self.target_model.__name__
-        if not is_model_name(model=self.target_model, name=self.field_name):
-            raise QueryDefinitionError(
-                f"filter '{self.query_str}': '{self.field_name}' is no field of "
-                f"{model_name}"
-            )
-        if self.names_relation_without_column():
+        field = self.target_model.ormar_config.model_fields.get(self.field_name)
+        if field is None:
+            if self.field_name not in self.table.columns:
+                raise QueryDefinitionError(
+                    f"filter '{self.query_str}': '{self.field_name}' is no field "
+                    f"of {self.target_model.__name__}"
+                )
+        elif field.is_relation and not field.kind.holds_columns:
             raise QueryDefinitionError(
                 f"filter '{self.query_str}': the relation '{self.field_name}' has "
-                f"no column in the table of {model_name}, filter by a field of the "
-                f"related model, e.g. {self.field_name}__pk"
+                f"no column in the table of {self.target_model.__name__}, filter by "
+                f"a field of the related model, e.g. {self.field_name}__pk"
             )
-
-    def names_relation_without_column(self) -> bool:
-        """
-        :return: whether the filter names a relation stored in another table, a
-            reverse or a many to many one
-        :rtype: bool
-        """
-        field = self.target_model.ormar_config.model_fields.get(self.field_name)
-        return field is not None and field.is_relation and not field.kind.holds_columns
 
     def _escape_characters_in_clause(self) -> None:
         """
