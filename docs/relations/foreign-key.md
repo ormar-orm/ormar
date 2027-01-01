@@ -348,9 +348,11 @@ You can overwrite related model field name by providing `related_name` parameter
     the `related_name` for you. Therefore, in that situation you **have to** provide `related_name`
     for all but one (one can be default and generated) or all related fields.
 
+### Names that are taken
+
 The `related_name` has to be free on the related model, also when ormar generates it from the model name.
-A column, a pydantic field, a relation declared there or any other attribute of the model, like a method or `save`, takes the name.
-Such a relation raises `ModelDefinitionError` when the model is defined.
+A relation with a taken name raises `ModelDefinitionError` when the model is defined.
+If the relation uses a `ForwardRef`, `update_forward_refs()` raises it.
 
 ```python
 class Author(ormar.Model):
@@ -363,6 +365,47 @@ class Book(ormar.Model):
     author = ormar.ForeignKey(Author, related_name="name")
 # ModelDefinitionError: related_name 'name' of relation Book.author collides
 # with the field 'name' on model Author, set another related_name.
+```
+
+A name is taken by a column, a pydantic field, another relation, a method, a property or any other attribute of the
+related model, also one that comes from ormar, like `save` or `signals`.
+
+These do not take a name:
+
+* an attribute set to `None`
+* a deprecated method of pydantic, like `json`, `dict`, `copy` or `schema`, unless the model defines its own
+* with `skip_reverse=True`, any attribute that is not a field, as the reverse relation is not set on the model
+
+You can annotate the reverse relation on the related model, so that editors and type checkers know it.
+The annotation has to name the model with the relation, or be `Any` or a plain `list`.
+
+```python
+class Author(ormar.Model):
+    ...
+    books: Optional[list["Book"]] = None
+
+
+class Book(ormar.Model):
+    ...
+    author = ormar.ForeignKey(Author, related_name="books")
+```
+
+Two foreign keys can name each other.
+Each one is stored in its own column, and setting one sets the other on the related instance.
+So use it only for two sides of the same link; otherwise give each foreign key its own `related_name`.
+
+```python
+class User(ormar.Model):
+    ...
+    profile = ormar.OneToOne(ForwardRef("Profile"), related_name="user")
+
+
+class Profile(ormar.Model):
+    ...
+    user = ormar.OneToOne(User, related_name="profile")
+
+
+User.update_forward_refs(Profile=Profile)
 ```
 
 ## Referential Actions

@@ -1,10 +1,8 @@
-import inspect
 import warnings
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    Collection,
     ForwardRef,
     Optional,
     Union,
@@ -29,6 +27,7 @@ from ormar.fields.relation_kind import (
 )
 from ormar.models.descriptors import RelationDescriptor, relation_descriptor
 from ormar.models.helpers.rebuild import mark_for_rebuild
+from ormar.models.helpers.related_names_validation import resolved_relations
 from ormar.models.helpers.sqlalchemy import adjust_through_many_to_many_model
 from ormar.models.relation_graph import RelationGraph
 from ormar.relations.relation_proxy import RelationProxy
@@ -39,21 +38,33 @@ if TYPE_CHECKING:  # pragma no cover
     from ormar.fields import BaseField, ForeignKeyField, ManyToManyField
 
 
-NOT_FOUND = object()
-"""Marks an attribute missing on a class, as None is a value too."""
-
-
 def expand_reverse_relationship(model_field: "ForeignKeyField") -> None:
     """
-    If the reverse relation has not been set before it's set here.
+    Register the reverse side of a relation on the related model, unless a field
+    already holds its related_name there. Whether the relation may use the name is
+    checked before, see ``verify_related_name``. A field there that still leads to
+    an unresolved ForwardRef gets the relation to check again once it is resolved.
 
-    :param model_field:
-    :type model_field:
+    Example::
+
+        album = Track.ormar_config.model_fields["album"]  # related_name="tracks"
+        expand_reverse_relationship(model_field=album)
+        Album.ormar_config.model_fields["tracks"].to  # -> Track
+
+    :param model_field: relation field
+    :type model_field: ForeignKeyField
     :return: None
     :rtype: None
     """
-    if reverse_field_not_already_registered(model_field=model_field):
+    existing = model_field.to.ormar_config.model_fields.get(
+        model_field.get_related_name()
+    )
+    if existing is None:
         register_reverse_model_fields(model_field=model_field)
+    elif existing.has_unresolved_forward_refs():
+        cast("ForeignKeyField", existing).deferred_related_name_checks.append(
+            model_field
+        )
 
 
 def expand_reverse_relationships(model: type["Model"]) -> None:
@@ -66,15 +77,8 @@ def expand_reverse_relationships(model: type["Model"]) -> None:
     :param model: model on which relation should be checked and registered
     :type model: Model class
     """
-    model_fields = list(model.ormar_config.model_fields.values())
-    for model_field in model_fields:
-        if (
-            model_field.is_relation
-            and not model_field.has_unresolved_forward_refs()
-            and not model_field.is_through
-        ):
-            model_field = cast("ForeignKeyField", model_field)
-            expand_reverse_relationship(model_field=model_field)
+    for model_field in resolved_relations(model_fields=model.ormar_config.model_fields):
+        expand_reverse_relationship(model_field=model_field)
 
 
 def reverse_field_annotation(kind: RelationKind, annotation: Any) -> Any:
@@ -601,129 +605,3 @@ def register_through_shortcut_fields(model_field: "ManyToManyField") -> None:
     )
     setattr(model_field.owner, through_name, RelationDescriptor(name=through_name))
     setattr(model_field.to, through_name, RelationDescriptor(name=through_name))
-
-
-def reverse_field_not_already_registered(model_field: "ForeignKeyField") -> bool:
-    """
-    Checks if the reverse side of the relation is not yet registered on the
-    related model, i.e. no field named as the relation's related_name (user
-    defined or generated from the model name) exists there.
-
-    The name has to be free on the related model or hold the other side of
-    this relation: the reverse field when the relation is a forward one, the
-    forward field when it is a reverse one. It is taken by a column, a
-    pydantic field, a private attribute, a computed field, a relation of the
-    same side, a through model shortcut, any other attribute (e.g. a method
-    like ``save``) or the other side of a relation with another model. A
-    relation descriptor inherited from a parent model that has no field on the
-    related model counts as free.
-
-    Example::
-
-        class Track(ormar.Model):
-            ...
-            album: Optional[Album] = ormar.ForeignKey(Album, related_name="tracks")
-
-
-        # while Track is created: True, so Album gets the reverse field "tracks"
-        # afterwards the other side is there:
-        album_field = Track.ormar_config.model_fields["album"]
-        reverse_field_not_already_registered(model_field=album_field)  # False
-
-        # a Song.album with related_name="name" (a column of Album) raises:
-        # ModelDefinitionError: related_name 'name' of relation Song.album
-        # collides with the field 'name' on model Album, set another related_name.
-        # related_name="tracks": collides with the reverse relation 'tracks'
-        # to model Track on model Album
-
-    :raises ModelDefinitionError: if the name is taken on the related model
-    :param model_field: original relation ForeignKey field
-    :type model_field: relation Field
-    :return: result of the check
-    :rtype: bool
-    """
-    related_name = model_field.get_related_name()
-    target = model_field.to
-    existing = target.ormar_config.model_fields.get(related_name)
-    if existing is None:
-        taken_by = attribute_taking_name(model=target, name=related_name)
-    else:
-        taken_by = field_taking_name(existing=existing, model_field=model_field)
-    if taken_by is None:
-        return existing is None
-    generated = "" if model_field.related_name else " (generated from the model name)"
-    raise ModelDefinitionError(
-        f"related_name '{related_name}'{generated} of relation "
-        f"{model_field.owner.get_name(lower=False)}.{model_field.name} collides "
-        f"with the {taken_by} on model {target.get_name(lower=False)}, "
-        "set another related_name."
-    )
-
-
-def attribute_taking_name(model: type["Model"], name: str) -> Optional[str]:
-    """
-    Describe what takes a name on a model that has no ormar field of that name.
-
-    Example::
-
-        attribute_taking_name(model=Album, name="save")  # -> "attribute 'save'"
-        attribute_taking_name(model=Album, name="tracks")  # -> None, free
-
-    :param model: related model
-    :type model: type[Model]
-    :param name: related_name of a relation
-    :type name: str
-    :return: description of the holder, None when the name is free; a relation
-        descriptor inherited from a parent model is free
-    :rtype: Optional[str]
-    """
-    holders: dict[str, Collection[str]] = {
-        "field": model.model_fields,
-        "private attribute": model.__private_attributes__,
-        "computed field": model.__pydantic_decorators__.computed_fields,
-    }
-    for kind, names in holders.items():
-        if name in names:
-            return f"{kind} '{name}'"
-    attribute = inspect.getattr_static(model, name, NOT_FOUND)
-    if attribute is NOT_FOUND or isinstance(attribute, RelationDescriptor):
-        return None
-    return f"attribute '{name}'"
-
-
-def field_taking_name(
-    existing: "BaseField", model_field: "ForeignKeyField"
-) -> Optional[str]:
-    """
-    Describe the ormar field that takes the related_name of a relation.
-
-    Example::
-
-        # Track.album = ForeignKey(Album, related_name="tracks"), defined before
-        fields = Album.ormar_config.model_fields
-        album = Track.ormar_config.model_fields["album"]
-        field_taking_name(existing=fields["tracks"], model_field=album)  # -> None
-        field_taking_name(existing=fields["name"], model_field=album)
-        # -> "field 'name'"
-
-    :param existing: field of the related model named like the related_name
-    :type existing: BaseField
-    :param model_field: relation field with the related_name
-    :type model_field: ForeignKeyField
-    :return: description of the field, None when it is the other side of the
-        relation
-    :rtype: Optional[str]
-    """
-    if existing.is_through:
-        return f"through model shortcut '{existing.name}'"
-    if not existing.is_relation:
-        return f"field '{existing.name}'"
-    if bool(existing.virtual) == bool(model_field.virtual):
-        return f"relation '{existing.name}'"
-    if (
-        existing.to == model_field.owner
-        or existing.to.ormar_config == model_field.owner.ormar_config
-    ):
-        return None
-    side = "reverse relation" if existing.virtual else "relation"
-    return f"{side} '{existing.name}' to model {existing.to.get_name(lower=False)}"

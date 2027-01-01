@@ -18,6 +18,7 @@ from ormar.models.descriptors import PkDescriptor, RelationDescriptor
 from ormar.models.helpers.pydantic import set_relation_pydantic_field
 from ormar.models.helpers.related_names_validation import (
     validate_related_names_in_relations,
+    verify_related_names,
 )
 from ormar.models.primary_key import build_primary_key
 
@@ -232,6 +233,9 @@ def sqlalchemy_columns_from_model_fields(
 
     Sets `owner` on each model_field as reference to newly created Model.
 
+    The related_names are checked before anything of the model is registered, so a
+    refused model can be corrected and defined again.
+
     :raises ModelDefinitionError: if validation of related_names fail
     :param model_fields: dictionary of declared ormar model fields
     :type model_fields: dict[str, ormar.Field]
@@ -247,6 +251,9 @@ def sqlalchemy_columns_from_model_fields(
             "Integer primary key named `id` created."
         )
     validate_related_names_in_relations(model_fields, new_model)
+    for field in model_fields.values():
+        field.owner = new_model
+    verify_related_names(model_fields=model_fields)
     return _process_fields(model_fields=model_fields, new_model=new_model)
 
 
@@ -258,8 +265,6 @@ def _process_fields(
 
     Collects the primary key field names and columns.
 
-    Sets `owner` on each model_field as reference to newly created Model.
-
     :param model_fields: dictionary of declared ormar model fields
     :type model_fields: dict[str, ormar.Field]
     :param new_model:
@@ -270,7 +275,6 @@ def _process_fields(
     columns = []
     pk_fields = []
     for field_name, field in model_fields.items():
-        field.owner = new_model
         if _is_through_model_not_set(field):
             field.create_default_through_model()
         if field.primary_key:

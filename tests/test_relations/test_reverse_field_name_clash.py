@@ -1,10 +1,12 @@
-from typing import Any, Callable, ForwardRef, Optional
+from typing import Any, Callable, ForwardRef, List, Literal, Optional, Sequence, Union
 
 import pydantic
 import pytest
 
 import ormar
 from ormar.exceptions import ModelDefinitionError
+from ormar.models.helpers.related_names_validation import annotates_reverse_side
+from ormar.relations.relation_proxy import RelationProxy
 from tests.lifespan import init_tests
 from tests.settings import create_config
 
@@ -27,6 +29,62 @@ class Coach(ormar.Model):
 
 Player.update_forward_refs()
 Coach.update_forward_refs()
+
+
+class User(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="clash_users")
+
+    id: int = ormar.Integer(primary_key=True)
+    profile = ormar.OneToOne(
+        ForwardRef("Profile"), related_name="user", db_constraint=False
+    )
+    spouse = ormar.ForeignKey(ForwardRef("User"), related_name="spouse")
+    posts = ormar.ManyToMany(ForwardRef("Post"), related_name="fans")
+
+
+class Profile(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="clash_profiles")
+
+    id: int = ormar.Integer(primary_key=True)
+    user = ormar.OneToOne(User, related_name="profile")
+
+
+class Post(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="clash_posts")
+
+    id: int = ormar.Integer(primary_key=True)
+    user = ormar.ForeignKey(User)
+
+
+User.update_forward_refs(Profile=Profile, Post=Post)
+
+
+class Writer(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="clash_writers")
+
+    id: int = ormar.Integer(primary_key=True)
+    novels: Optional[List["Novel"]] = None
+    _poems: str = pydantic.PrivateAttr(default="private")
+
+    @property
+    def essays(self) -> str:
+        return f"essays of {self.id}"
+
+    @pydantic.computed_field  # type: ignore[prop-decorator]
+    @property
+    def letters(self) -> int:
+        return 7
+
+
+class Novel(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="clash_novels")
+
+    id: int = ormar.Integer(primary_key=True)
+    writer = ormar.ForeignKey(Writer, related_name="novels")
+    essayist = ormar.ForeignKey(Writer, related_name="essays", skip_reverse=True)
+    poet = ormar.ForeignKey(Writer, related_name="_poems", skip_reverse=True)
+    sender = ormar.ForeignKey(Writer, related_name="letters", skip_reverse=True)
+    editor = ormar.ForeignKey(Writer, related_name="save", skip_reverse=True)
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -55,6 +113,61 @@ async def test_reverse_m2m_next_to_fk_named_like_owner_saves() -> None:
             )
             assert loaded_coach.fans[0].id == 1
             assert loaded_coach.players[0].id == 1
+
+
+@pytest.mark.asyncio
+async def test_forward_relations_naming_each_other_load() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            first = await User.objects.create(id=1)
+            user = await User.objects.create(id=2, spouse=first)
+            profile = await Profile.objects.create(id=3, user=user)
+            await user.update(profile=profile)
+            post = await Post.objects.create(id=4, user=user)
+            await user.posts.add(post)
+
+            loaded = await User.objects.select_related(
+                ["profile", "spouse", "posts"]
+            ).get(id=2)
+            assert (loaded.profile.id, loaded.spouse.id) == (3, 1)
+            assert [entry.id for entry in loaded.posts] == [4]
+            loaded_profile = await Profile.objects.select_related("user").get()
+            assert loaded_profile.user.id == 2
+            loaded_post = await Post.objects.prefetch_related(["user", "fans"]).get()
+            assert loaded_post.user.id == 2
+            assert [fan.id for fan in loaded_post.fans] == [2]
+
+
+@pytest.mark.asyncio
+async def test_annotated_reverse_side_is_the_relation() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            writer = await Writer.objects.create(id=1)
+            await Novel.objects.create(id=2, writer=writer)
+
+            loaded = await Writer.objects.select_related("novels").get()
+            assert loaded.novels is not None
+            assert [novel.id for novel in loaded.novels] == [2]
+            assert await Writer.objects.filter(novels__id=2).count() == 1
+
+
+@pytest.mark.asyncio
+async def test_skip_reverse_keeps_attributes_of_target() -> None:
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            writer = await Writer(id=1).save()
+            await Novel.objects.create(
+                id=2, essayist=writer, poet=writer, sender=writer, editor=writer
+            )
+
+            novel = await Novel.objects.select_related(
+                ["essayist", "poet", "sender", "editor"]
+            ).get()
+            assert novel.essayist.essays == "essays of 1"
+            assert novel.poet._poems == "private"
+            assert novel.sender.letters == 7
+            assert novel.editor.id == 1
+            assert await Writer.objects.filter(essays__id=2).count() == 1
 
 
 @pytest.mark.parametrize("coach_first", [True, False])
@@ -352,12 +465,7 @@ def test_related_name_taken_on_forward_ref_target_raises_on_resolution() -> None
         Book.update_forward_refs(Writer=Writer)
 
 
-@pytest.mark.parametrize(
-    "related_name, taken_by", [("label", "field"), ("parent", "relation")]
-)
-def test_self_reference_related_name_taken_raises(
-    related_name: str, taken_by: str
-) -> None:
+def test_self_reference_related_name_taken_raises() -> None:
     config = create_config()
 
     class Node(ormar.Model):
@@ -365,11 +473,9 @@ def test_self_reference_related_name_taken_raises(
 
         id: int = ormar.Integer(primary_key=True)
         label: str = ormar.String(max_length=100)
-        parent = ormar.ForeignKey(ForwardRef("Node"), related_name=related_name)
+        parent = ormar.ForeignKey(ForwardRef("Node"), related_name="label")
 
-    with pytest.raises(
-        ModelDefinitionError, match=f"the {taken_by} '{related_name}' on model Node"
-    ):
+    with pytest.raises(ModelDefinitionError, match="the field 'label' on model Node"):
         Node.update_forward_refs()
 
 
@@ -413,10 +519,48 @@ def test_related_name_taken_by_pydantic_member_raises(
     assert (author._secret, author.label) == ("s", "author 1")
 
 
-@pytest.mark.parametrize("related_name", ["helper", "_related_names"])
-def test_related_name_taken_by_attribute_set_to_none_raises(
-    related_name: str,
-) -> None:
+def book_with_related_name(
+    config: ormar.OrmarConfig, author: type[ormar.Model], **relation: Any
+) -> type[ormar.Model]:
+    class Book(ormar.Model):
+        ormar_config = config.copy(tablename="books")
+
+        id: int = ormar.Integer(primary_key=True)
+        author_id = ormar.ForeignKey(author, **relation)
+
+    return Book
+
+
+@pytest.mark.parametrize(
+    "related_name",
+    ["helper", "json", "copy", "schema", "validate", "from_orm", "register", "mro"],
+)
+def test_related_name_of_unused_attribute_is_free(related_name: str) -> None:
+    config = create_config()
+    author = author_model(config=config)
+    author.helper = None  # type: ignore[attr-defined]
+
+    book = book_with_related_name(
+        config=config, author=author, related_name=related_name
+    )
+
+    assert author.ormar_config.model_fields[related_name].to is book
+    instance = author(id=1, name="a", **{related_name: [book(id=2)]})
+    assert [entry.id for entry in getattr(instance, related_name)] == [2]
+
+
+@pytest.mark.parametrize("related_name", ["signals", "_related_names", "objects"])
+def test_related_name_of_attribute_used_by_ormar_raises(related_name: str) -> None:
+    config = create_config()
+    author = author_model(config=config)
+
+    with pytest.raises(
+        ModelDefinitionError, match=f"the attribute '{related_name}' on model Author"
+    ):
+        book_with_related_name(config=config, author=author, related_name=related_name)
+
+
+def test_related_name_of_own_method_named_like_pydantic_one_raises() -> None:
     config = create_config()
 
     class Author(ormar.Model):
@@ -424,16 +568,162 @@ def test_related_name_taken_by_attribute_set_to_none_raises(
 
         id: int = ormar.Integer(primary_key=True)
 
-    Author.helper = None  # type: ignore[attr-defined]
+        def schema(self) -> str:  # type: ignore[override]
+            return f"schema {self.id}"
+
     with pytest.raises(
-        ModelDefinitionError, match=f"the attribute '{related_name}' on model Author"
+        ModelDefinitionError, match="the attribute 'schema' on model Author"
+    ):
+        book_with_related_name(config=config, author=Author, related_name="schema")
+    assert Author(id=1).schema() == "schema 1"
+
+
+@pytest.mark.parametrize(
+    "related_name, taken_by",
+    [("name", "field"), ("nick", "field"), ("pk", "attribute")],
+)
+def test_skip_reverse_related_name_taken_raises(
+    related_name: str, taken_by: str
+) -> None:
+    config = create_config()
+
+    class Author(ormar.Model):
+        ormar_config = config.copy(tablename="authors")
+
+        id: int = ormar.Integer(primary_key=True)
+        name: str = ormar.String(max_length=100)
+        nick: Optional[str] = None
+
+    with pytest.raises(
+        ModelDefinitionError, match=f"the {taken_by} '{related_name}' on model Author"
+    ):
+        book_with_related_name(
+            config=config, author=Author, related_name=related_name, skip_reverse=True
+        )
+
+
+@pytest.mark.parametrize(
+    "annotation, expected",
+    [
+        (Coach, True),
+        ("Coach", True),
+        (ForwardRef("Coach"), True),
+        (list[Coach], True),
+        (list["Coach"], True),
+        (List["Coach"], True),
+        (Optional[list["Coach"]], True),
+        (Optional[List[Union[Coach, str]]], True),
+        (Sequence["Coach"], True),
+        (RelationProxy["Coach"], True),
+        ("list[models.Coach] | None", True),
+        (Any, True),
+        (list, True),
+        (List, True),
+        (Optional[list[Any]], True),
+        ("typing.Optional[list]", True),
+        (str, False),
+        ("str", False),
+        (list[str], False),
+        (Optional[int], False),
+        (list[Player], False),
+        ("list[CoachNote]", False),
+        (dict, False),
+        (dict[str, Any], False),
+        (dict[str, Coach], False),
+        (Literal["Coach"], False),
+    ],
+)
+def test_annotation_of_reverse_side(annotation: Any, expected: bool) -> None:
+    assert annotates_reverse_side(annotation=annotation, model=Coach) is expected
+
+
+@pytest.mark.parametrize("target", ["Coach", "Team"])
+def test_fk_named_like_unresolved_relation_is_checked_on_resolution(
+    target: str,
+) -> None:
+    config = create_config()
+
+    class Team(ormar.Model):
+        ormar_config = config.copy(tablename="teams")
+
+        id: int = ormar.Integer(primary_key=True)
+
+    class Player(ormar.Model):
+        ormar_config = config.copy(tablename="players")
+
+        id: int = ormar.Integer(primary_key=True)
+        idol = ormar.ForeignKey(ForwardRef("Idol"), related_name="fans")
+
+    class Coach(ormar.Model):
+        ormar_config = config.copy(tablename="coaches")
+
+        id: int = ormar.Integer(primary_key=True)
+        player = ormar.ForeignKey(Player, related_name="idol")
+
+    if target == "Coach":
+        Player.update_forward_refs(Idol=Coach)
+        assert Coach.ormar_config.model_fields["fans"].to is Player
+        return
+    with pytest.raises(
+        ModelDefinitionError,
+        match="related_name 'idol' of relation Coach.player collides with the "
+        "relation 'idol' on model Player",
+    ):
+        Player.update_forward_refs(Idol=Team)
+
+
+@pytest.mark.parametrize("second_ref", ["concrete", "forward_ref"])
+def test_two_relations_of_one_model_claiming_one_name_raise(second_ref: str) -> None:
+    config = create_config()
+    author_cls = author_model(config=config)
+
+    with pytest.raises(
+        ModelDefinitionError,
+        match="related_name 'books' of relation Book.editor collides with the "
+        "reverse relation 'books' to model Book on model Author",
     ):
 
         class Book(ormar.Model):
             ormar_config = config.copy(tablename="books")
 
             id: int = ormar.Integer(primary_key=True)
-            author = ormar.ForeignKey(Author, related_name=related_name)
+            author = ormar.ForeignKey(author_cls)
+            editor = ormar.ForeignKey(
+                author_cls if second_ref == "concrete" else ForwardRef("Author"),
+                related_name="books",
+            )
+
+        Book.update_forward_refs(Author=author_cls)
+
+
+def test_refused_model_can_be_corrected() -> None:
+    config = create_config()
+    author_cls = author_model(config=config)
+
+    class Publisher(ormar.Model):
+        ormar_config = config.copy(tablename="publishers")
+
+        id: int = ormar.Integer(primary_key=True)
+
+    def define_book(related_name: str) -> type[ormar.Model]:
+        class Book(ormar.Model):
+            ormar_config = config.copy(tablename="books")
+
+            id: int = ormar.Integer(primary_key=True)
+            publishers = ormar.ManyToMany(Publisher)
+            author = ormar.ForeignKey(author_cls, related_name=related_name)
+
+        return Book
+
+    tables = set(config.metadata.tables)
+    with pytest.raises(ModelDefinitionError, match="the field 'name' on model Author"):
+        define_book(related_name="name")
+    assert set(config.metadata.tables) == tables
+    assert list(Publisher.ormar_config.model_fields) == ["id"]
+
+    book = define_book(related_name="books")
+    assert author_cls.ormar_config.model_fields["books"].to is book
+    assert Publisher.ormar_config.model_fields["books"].to is book
 
 
 def test_generated_related_name_taken_raises() -> None:

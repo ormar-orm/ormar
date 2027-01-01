@@ -55,6 +55,10 @@ from ormar.models.helpers.rebuild import (
     rebuild_pending_models,
     schema_snapshot,
 )
+from ormar.models.helpers.related_names_validation import (
+    verify_deferred_related_names,
+    verify_related_name,
+)
 from ormar.models.helpers.relations import (
     expand_reverse_relationship,
     reset_relation_caches,
@@ -2183,6 +2187,8 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
                 field = cast(ForeignKeyField, field)
                 field.evaluate_forward_ref(globalns=globalns, localns=localns)
                 field.set_self_reference_flag()
+                verify_related_name(model_field=field)
+                verify_deferred_related_names(model_field=field)
                 if field.is_multi and not field.through:
                     field = cast(ormar.ManyToManyField, field)
                     field.create_default_through_model()

@@ -6,9 +6,18 @@
 
 * **A `related_name` taken on the related model raises `ModelDefinitionError` when the model is defined** ([#2128](https://github.com/ormar-orm/ormar/pull/2128))
 
-    The check covers user-defined names and the ones generated from the model name (`<model>s`), and the error names the column, pydantic field, private attribute, computed field, relation, through model shortcut or attribute that takes the name. Before, a column (`related_name="name"`) raised `AttributeError`, and a pydantic field, a method or other attribute (`related_name="save"`) was silently replaced by the reverse relation. A relation declared on the related model that leads back, or the relation's own name on a self-referencing model, left the reverse relation unregistered. A relation declared there with a `ForwardRef` raised only once the reference resolved.
+    The check covers the names you set and the ones generated from the model name (`<model>s`). These relations raise now:
 
-    Generated names can collide too: a model named `Signal` with a foreign key to `Author` generates `signals`, which `Author` already has (`Model.signals`). Set or rename the `related_name` to fix it.
+    * The name of a column. It raised `AttributeError` before.
+    * The name of a pydantic field, private attribute, computed field, method, property or other attribute of the related model, also one of ormar like `save` or `signals`. The reverse relation replaced it without a warning before. A model named `Signal` with a foreign key to `Author` generates `signals`, and adding to any relation of such an author failed.
+    * A `ManyToMany` named like a relation declared on the related model, e.g. two `ManyToMany` naming each other. Queries failed before, e.g. with `KeyError`.
+    * Two relations of one model with the same name on the related model. The second one got no reverse relation before.
+
+    Set another `related_name`, or rename the attribute. If you do not need the reverse relation, `skip_reverse=True` keeps an attribute that is not a field.
+
+    Still allowed are foreign keys naming each other, a pydantic field that annotates the reverse relation (`books: Optional[list["Book"]] = None`), attributes set to `None` and the deprecated methods of pydantic (e.g. `json`, `schema`). See [names that are taken](relations/foreign-key.md#names-that-are-taken).
+
+    A model refused when it is defined registers nothing, so you can correct it and define it again, e.g. in a notebook. This does not apply to a relation refused by `update_forward_refs()`.
 
 ## 0.34.0
 
