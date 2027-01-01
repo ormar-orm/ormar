@@ -223,10 +223,17 @@ class FieldAccessor(Expression):
 
     def iexact(self, other: Any) -> FilterGroup:
         """
-        works as sql `column = <VALUE>` case-insensitive
+        Compare case-insensitively, as SQL ``lower(column) = lower(<VALUE>)``,
+        the same as ``filter(<field>__iexact=<VALUE>)``. A field that is not
+        text is cast to text first.
 
-        :param other: value to check agains operator
-        :type other: str
+        Example::
+
+            await Book.objects.filter(Book.title.iexact("ann")).all()
+            # WHERE lower(books.title) = lower(:value), finds "Ann" and "ANN"
+
+        :param other: value to check against operator
+        :type other: Any
         :return: FilterGroup for operator
         :rtype: ormar.queryset.clause.FilterGroup
         """

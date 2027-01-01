@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.35.0
+
+### ✨ Breaking changes
+
+* `iexact` filters compare `lower(column) = lower(<value>)` instead of `ILIKE` (`lower(column) LIKE lower(<value>)` on SQLite and MySQL), so an index created with `ormar.IndexColumns("name", case_insensitive=True)` serves them. On PostgreSQL a `pg_trgm` index on the plain column no longer does, it still serves `icontains`. On MySQL `=` follows the column's collation, where `LIKE` compared the characters one by one: `STRASSE` can match `straße`, and collations with `PAD SPACE` ignore trailing spaces.
+
+### 🐛 Fixes
+
+* `iexact` takes a value with a backslash (it found no rows), `None` (`IS NULL`, like `exact`), and number, boolean, date and native enum columns on PostgreSQL, which are compared as text. An enum column compares the text it stores, the member's name unless the field has `store_values=True`.
+
 ## 0.34.0
 
 ### ✨ Breaking changes

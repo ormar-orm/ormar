@@ -72,8 +72,12 @@ A trailing operator name is always the operator, filter a field named like one
        * can be written as`album__name__ne='Malibu'`
        * rows with `NULL` in the column never match, include them with
          `ormar.or_(x__ne=v, x__isnull=True)`
-*  **iexact** - exact match sql `column = <VALUE>` (case insensitive)
+*  **iexact** - exact match ignoring case, sql `lower(column) = lower(<VALUE>)`
       * can be written as`album__name__iexact='malibu'`
+      * `%` and `_` match themselves
+      * an index on `lower(column)` serves it, see `case_insensitive` of `ormar.IndexColumns`
+      * on MySQL it follows the column's collation, e.g. `STRASSE` can match `straße`
+      * `None` reads `column IS NULL`
 *  **contains** - sql `column LIKE '%<VALUE>%'`
        * can be written as`album__name__contains='Mal'`
 *  **icontains** - sql `column LIKE '%<VALUE>%'` (case insensitive)
@@ -123,7 +127,7 @@ Product.objects.filter(
       * can be written as `Track.album.name != 'Malibu'`
       * rows with `NULL` in the column never match, include them with
         `ormar.or_(Track.album.name != 'Malibu', Track.album.name.isnull(True))`
-*  **iexact** - exact match sql `column = <VALUE>` (case insensitive)
+*  **iexact** - exact match ignoring case, sql `lower(column) = lower(<VALUE>)`
       * can be written as `Track.album.name.iexact('malibu')`
 *  **contains** - sql `column LIKE '%<VALUE>%'`
        * can be written as `Track.album.name % 'Mal')`
