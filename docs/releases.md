@@ -6,9 +6,11 @@
 
 * `in` filters take a collection of values: `filter(name__in=None)`, which found no rows, and `filter(name__in="abc")`, which looked for the single characters, raise `QueryDefinitionError`. The values are read when the filter is created, so changing the list later does not change the filter. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 
+* `gt`, `gte`, `lt` and `lte` filters on an `ormar.Enum` field given a raw value, e.g. `size__gt=1`, compare with what the column stores for that member, like for the member itself. That is its name unless the field has `store_values=True`, so declare it for an enum you filter by range. MySQL compared the position of the member, SQLite returned every row. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
+
 ### 🆕 Features
 
-* A filter on an `ormar.Enum` field takes a member, its name or its value: `filter(size=1)`, `filter(size__in=["SMALL", 2])`, also in `When()` conditions and for a relation to a model whose key is an enum. A raw value found no rows on SQLite, failed on PostgreSQL (`operator does not exist`) and was compared with the position of the member on MySQL. Comparisons like `size__gt=1` now compare with what the column stores for that member, the name unless the field has `store_values=True`. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
+* A filter on an `ormar.Enum` field takes a member, its name or its value: `filter(size=1)`, `filter(size__in=["SMALL", 2])`, also in `When()` conditions and for a relation to a model whose key is an enum. A raw value found no rows on SQLite, failed on PostgreSQL (`operator does not exist`) and was compared with the position of the member on MySQL. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 
 ### 🐛 Fixes
 

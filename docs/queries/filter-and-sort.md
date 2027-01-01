@@ -117,8 +117,9 @@ await Album.objects.filter(genre=1).all()
 await Album.objects.filter(genre__in=["ROCK", 2]).all()
 ```
 
-A name or a value no member has matches no row; PostgreSQL raises an error, as it
-does for any value its enum type lacks. `gt`, `lt` and the other comparisons of an
+A name or a value no member has matches no row, or raises an error where the column
+cannot be compared with it: an enum type of PostgreSQL, an integer column of an int
+enum with `store_values=True` given a text, a field with `validate_strings=True`. `gt`, `lt` and the other comparisons of an
 enum column compare what it stores, which is the names unless the field is declared
 with `store_values=True` (PostgreSQL uses the order of the members).
 

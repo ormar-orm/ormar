@@ -917,9 +917,8 @@ class EnumField(BaseField):
     @cached_property
     def members_by_value(self) -> dict[Any, E]:
         """
-        Members by everything a filter may name them with. The same key may
-        name two members, the form the column stores wins, then the name, then
-        the value.
+        Members by everything a filter may name them with. One key can mean two
+        members: the form the column stores wins, then the name, then the value.
 
         Example::
 
@@ -934,7 +933,7 @@ class EnumField(BaseField):
         named = self.__type__.__members__
         by_value = {
             member.value: member
-            for member in self.__type__
+            for member in named.values()
             if is_hashable(value=member.value)
         }
         return {**by_value, **named, **self.members_by_stored()}

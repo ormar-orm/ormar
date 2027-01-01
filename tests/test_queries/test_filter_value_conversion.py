@@ -65,6 +65,12 @@ class FvcStrict(enum.Enum):
     _missing_ = classmethod(lambda cls, value: cls[value.upper()])
 
 
+class FvcAccess(enum.Flag):
+    READ = 1
+    WRITE = 2
+    FULL = 3
+
+
 class Shelf(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="fvc_shelves")
 
@@ -86,6 +92,7 @@ class Item(ormar.Model):
     gloss: FvcPaint = ormar.Enum(enum_class=FvcPaint, enum_name="fvcgloss")
     priority: FvcPriority = ormar.Enum(enum_class=FvcPriority, store_values=True)
     strict: FvcStrict = ormar.Enum(enum_class=FvcStrict)
+    access: FvcAccess = ormar.Enum(enum_class=FvcAccess)
 
 
 class Slot(ormar.Model):
@@ -249,6 +256,7 @@ async def test_when_condition_with_models_in_a_filter_value(library):
         ({"swap": "A"}, ["a"]),
         ({"swap__in": ["B", "X"]}, ["a", "b"]),
     ],
+    ids=str,
 )
 async def test_enum_filters_take_member_values_and_names(library, kwargs, expected):
     assert await titles(queryset=Book.objects.filter(**kwargs)) == expected
@@ -374,6 +382,9 @@ async def test_a_single_value_no_member_has_finds_nothing(library, queryset):
         ({"priority": 2}, False),
         ({"priority": 7}, False),
         ({"strict": "y"}, True),
+        ({"access": 3}, True),
+        ({"access": "FULL"}, True),
+        ({"access": 1}, False),
         ({"shelf": 1}, True),
         ({"shelf": "LARGE"}, False),
         ({"shelf__in": [1, 2]}, True),
@@ -393,6 +404,7 @@ async def test_enum_columns_of_every_kind(kwargs, found):
                 gloss=FvcPaint.WHITE,
                 priority=FvcPriority.LOW,
                 strict=FvcStrict.YES,
+                access=FvcAccess.FULL,
             )
             assert await Item.objects.filter(**kwargs).exists() is found
 
