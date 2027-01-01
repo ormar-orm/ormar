@@ -13,6 +13,7 @@ reads, ``QuerySet.build_write_template`` for filtered updates and deletes::
 from typing import (
     TYPE_CHECKING,
     Any,
+    Collection,
     Iterable,
     Tuple,
 )
@@ -25,6 +26,24 @@ if TYPE_CHECKING:  # pragma: no cover
     from ormar.queryset.actions.order_action import OrderAction
 
 
+def first_listed(values: Any) -> Any:
+    """
+    Return the first value of an ``in`` filter without using up a generator.
+
+    Example::
+
+        first_listed(values=[1, 2])  # -> 1
+        first_listed(values=[])  # -> None
+        first_listed(values=(key for key in [1]))  # -> None, left unread
+
+    :param values: values of an ``in`` filter
+    :type values: Any
+    :return: the first value, None if there is none
+    :rtype: Any
+    """
+    return next(iter(values), None) if isinstance(values, Collection) else None
+
+
 def value_cache_key(action: "FilterAction") -> Any:
     """
     Return the part of a filter value that changes the SQL text::
@@ -32,13 +51,13 @@ def value_cache_key(action: "FilterAction") -> Any:
         filter(name__isnull=True)  # -> ("isnull", True)   IS NULL
         filter(name=None)  # -> ("literal", None)  IS NULL
         filter(active=True)  # -> ("literal", True)  literal true
-        filter(id__in=[1, 2])  # -> "in"               IN (expanding)
+        filter(id__in=[1, 2])  # -> ("in", int)        IN (expanding)
         filter(name="a")  # -> ("value", str)     = :ormar_p0
         filter(a__lt=F("b") + 1)  # -> ("expr", <shape>)  < b + :ormar_p0_0
 
     Values written into the SQL text are part of the key as they are. For a
     bound value only its type is kept, so values of different types never
-    share a statement.
+    share a statement. A list is bound with the type of its first value.
 
     :param action: filter action
     :type action: FilterAction
@@ -51,7 +70,7 @@ def value_cache_key(action: "FilterAction") -> Any:
     if action.operator == "isnull":
         return ("isnull", bool(value))
     if action.operator == "in":
-        return "in"
+        return ("in", type(first_listed(values=value)))
     if not action.binds_slot():
         return ("literal", value)
     return ("value", type(value))
