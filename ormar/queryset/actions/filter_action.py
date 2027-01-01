@@ -227,8 +227,6 @@ def text_clause(value: Any) -> Any:
     :return: the expression, cast to text if it is not text or is an enum
     :rtype: Any
     """
-    # Enum subclasses String, but native enums (PostgreSQL) have no replace()
-    # or lower()
     if not isinstance(value.type, sqlalchemy.String) or isinstance(
         value.type, sqlalchemy.Enum
     ):
@@ -240,16 +238,13 @@ def like_value_clause(value: Any, operator: str) -> Any:
     """
     Turn an SQL expression's value into the right side of a filter: for the
     ``LIKE`` lookups escaped (see ``escape_like_clause``) and wrapped in ``%``
-    (see ``like_pattern``), for ``iexact`` cast to text (see ``text_clause``);
-    for the other operators the value itself.
+    (see ``like_pattern``), for the other operators the value itself.
 
     Example::
 
         columns = Book.ormar_config.table.columns
         like_value_clause(value=columns.title, operator="exact")
         # -> books.title
-        like_value_clause(value=columns.score, operator="iexact")
-        # -> CAST(books.score AS VARCHAR)
         like_value_clause(value=columns.title, operator="startswith")
         # -> replace(replace(replace(books.title, '!', '!!'), '%', '!%'),
         #            '_', '!_') || '%'
@@ -261,8 +256,6 @@ def like_value_clause(value: Any, operator: str) -> Any:
     :return: right side of the condition
     :rtype: Any
     """
-    if operator == "iexact":
-        return text_clause(value=value)
     if operator not in LIKE_OPERATORS:
         return value
     value = escape_like_clause(value=value)
@@ -626,6 +619,37 @@ class FilterAction(QueryAction):
             return {}
         return expression_params(value=self.bound_value(), slot=slot)
 
+    def bound_clause(self, value: Any, binder: Optional["SlotBinder"]) -> Any:
+        """
+        Return the bound value as the right side of the condition. Without a
+        binder SQLAlchemy binds a plain value itself, except for ``iexact``,
+        which puts the value into SQL functions and needs its parameter.
+
+        Example::
+
+            # filter(name__iexact="ann")
+            action.bound_clause(value="ann", binder=None)  # -> :param_1
+            # filter(name="ann")
+            action.bound_clause(value="ann", binder=None)  # -> "ann"
+
+        :param value: compared value
+        :type value: Any
+        :param binder: names the bound value for statement templates, if given
+        :type binder: Optional[SlotBinder]
+        :return: bind parameter or the plain value
+        :rtype: Any
+        """
+        if binder is not None:
+            return binder.bind(action=self, value=value)
+        if self.operator != "iexact":
+            return value
+        return comparison_bind(
+            key=None,
+            value=value,
+            operator=self.operator,
+            compared_type=self.column.type,
+        )
+
     def get_text_clause(
         self, binder: Optional["SlotBinder"] = None, inserted: Any = None
     ) -> TextClause:
@@ -655,16 +679,7 @@ class FilterAction(QueryAction):
             )
             filter_value = like_value_clause(value=filter_value, operator=self.operator)
         elif self.binds_slot():
-            filter_value = (
-                binder.bind(action=self, value=value)
-                if binder is not None
-                else comparison_bind(
-                    key=None,
-                    value=value,
-                    operator=self.operator,
-                    compared_type=self.column.type,
-                )
-            )
+            filter_value = self.bound_clause(value=value, binder=binder)
         return comparison_clause(
             left=self.aliased_column,
             operator=self.operator,
