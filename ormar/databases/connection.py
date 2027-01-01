@@ -803,10 +803,10 @@ class DatabaseConnection:
     def _has_connection_listeners(self) -> bool:
         """
         Tell if event listeners need queries to open an SQLAlchemy connection:
-        ``engine_connect`` ones run only on it, and ``reset`` ones may wait for
-        the server while the connection goes back to the pool, which
-        SQLAlchemy's connection protects from a cancellation. Asked per query,
-        as listeners may be added at any time.
+        ``engine_connect`` ones run only on it, and ``reset``, ``checkin`` and
+        ``close`` ones may wait for the server while the connection goes back
+        to the pool, which SQLAlchemy's connection protects from a
+        cancellation. Asked per query, as listeners may be added at any time.
 
         Example::
 
@@ -823,11 +823,14 @@ class DatabaseConnection:
         :rtype: bool
         """
         engine = self.engine.sync_engine
+        pool_events = engine.pool.dispatch
         own_reset_listeners = 0 if self._lazy_reset_adapter is None else 1
         return (
             bool(engine.dispatch.engine_connect)
             or bool(CONNECTION_EVENTS.engine_connect)
-            or len(engine.pool.dispatch.reset) > own_reset_listeners
+            or bool(pool_events.checkin)
+            or bool(pool_events.close)
+            or len(pool_events.reset) > own_reset_listeners
         )
 
     async def iterate(

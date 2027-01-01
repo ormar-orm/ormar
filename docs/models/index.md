@@ -336,15 +336,16 @@ outside of a transaction on asyncpg and asyncmy also take their connection strai
 the pool, without an SQLAlchemy `Connection`. Pool events (`connect`, `checkout`,
 `checkin`, `reset`) still fire for them. When the engine has `engine_connect` listeners
 (e.g. a `SET search_path` per tenant), on the engine or on the `Engine` or `Connection`
-class, or `reset` listeners, queries open the `Connection` again so the listeners run,
-also for listeners added after `connect()`. Other engine-level execution options that
-SQLAlchemy applies per connection, such as `logging_token` or `postgresql_readonly`, add
-an `engine_connect` listener of their own, so such engines keep opening the `Connection`
-too. A statement ormar runs through SQLAlchemy (e.g. a raw `text()` query of the query
-executor) opens the `Connection` as before. On MySQL this applies with the default
-isolation level (AUTOCOMMIT) and `pool_reset_on_return`; with your own every query gets
-a `Connection` as before. To go back to SQLAlchemy's execution layer, e.g. while
-debugging, pass `native_execution=False`:
+class, or `reset`, `checkin` or `close` pool listeners, queries open the `Connection`
+again so the listeners run, also for listeners added after `connect()`. Other
+engine-level execution options that SQLAlchemy applies per connection, such as
+`logging_token` or `postgresql_readonly`, add an `engine_connect` listener of their own,
+so such engines keep opening the `Connection` too. A statement ormar runs through
+SQLAlchemy (e.g. a raw `text()` query of the query executor) opens the `Connection` as
+before. On MySQL this applies with the default isolation level (AUTOCOMMIT) and
+`pool_reset_on_return`; with your own every query gets a `Connection` as before. To go
+back to SQLAlchemy's execution layer, e.g. while debugging, pass
+`native_execution=False`:
 
 ```python
 database = DatabaseConnection(DATABASE_URL, native_execution=False)

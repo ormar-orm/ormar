@@ -5,12 +5,12 @@ pool connection, without an SQLAlchemy connection around it.
 
 import asyncio
 from types import TracebackType
-from typing import Optional, Type
+from typing import Optional, Type, cast
 
 from sqlalchemy import exc
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
-from sqlalchemy.pool import PoolProxiedConnection
+from sqlalchemy.pool import PoolProxiedConnection, QueuePool
 from sqlalchemy.util import greenlet_spawn
 
 from ormar.databases.native.backend import NativeBackend
@@ -110,11 +110,29 @@ class PooledQueryExecutor(QueryExecutor):
         own, would cost most of what the missing SQLAlchemy connection saves.
         """
         if self._connection is not None:
-            await asyncio.shield(asyncio.ensure_future(self._connection.close()))
-        elif self._interrupted:
+            await self._connection.__aexit__(exc_type, exc_value, traceback)
+        elif self._interrupted or self._pool_overflows():
             await asyncio.shield(asyncio.ensure_future(greenlet_spawn(self._raw.close)))
         else:
             await greenlet_spawn(self._raw.close)
+
+    def _pool_overflows(self) -> bool:
+        """
+        Tell if more connections are open than the pool keeps, so the returned
+        one may be closed, which waits for the server.
+
+        Example::
+
+            # pool_size=1, max_overflow=1
+            async with database.get_query_executor() as first:
+                first._pool_overflows()  # False
+                async with database.get_query_executor() as second:
+                    second._pool_overflows()  # True
+
+        :return: the pool holds overflow connections
+        :rtype: bool
+        """
+        return cast(QueuePool, self._engine.sync_engine.pool).overflow() > 0
 
     async def _sa_connection(self) -> AsyncConnection:
         """

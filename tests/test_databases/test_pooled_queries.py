@@ -242,11 +242,14 @@ async def test_engine_connect_listener_keeps_the_sqlalchemy_connection(
 
 @pytest.mark.usefixtures("gadgets")
 @pytest.mark.asyncio
-async def test_reset_listener_keeps_the_sqlalchemy_connection() -> None:
-    def on_reset(*args: Any) -> None:
+@pytest.mark.parametrize("name", ["reset", "checkin", "close"])
+async def test_listener_of_a_returned_connection_keeps_the_sqlalchemy_one(
+    name: str,
+) -> None:
+    def on_return(*args: Any) -> None:
         """May query the server, e.g. to close the cursors of the session."""
 
-    event.listen(database.engine.sync_engine, "reset", on_reset)
+    event.listen(database.engine.sync_engine, name, on_return)
     async with database.get_query_executor() as executor:
         assert executor._connection is not None
 
@@ -273,8 +276,10 @@ async def test_iterate_outside_a_transaction(native: bool) -> None:
 
 @pytest.mark.usefixtures("gadgets")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interrupted", [True, False], ids=["interrupted", "text"])
-async def test_cancelled_release_gives_the_connection_back(interrupted: bool) -> None:
+@pytest.mark.parametrize("state", ["interrupted", "overflow", "text"])
+async def test_cancelled_release_gives_the_connection_back(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
     releasing = asyncio.Event()
 
     def slow(close: Any) -> Any:
@@ -287,9 +292,12 @@ async def test_cancelled_release_gives_the_connection_back(interrupted: bool) ->
 
     async def query() -> None:
         async with database.get_query_executor() as executor:
-            if interrupted:
+            closed: Any = executor._raw
+            if state == "interrupted":
                 await executor._invalidate()
-                closed: Any = executor._raw
+            elif state == "overflow":
+                # the pool keeps none of its connections
+                monkeypatch.setattr(pool(), "overflow", lambda: 1)
             else:
                 await executor.fetch_val(query=sa.text("SELECT 1"))
                 assert executor._connection is not None

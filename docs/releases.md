@@ -31,7 +31,7 @@
 
 ### ⚡ Performance
 
-* Queries outside of a transaction take their connection straight from the pool instead of opening an SQLAlchemy `Connection` around it, which cost more CPU than most native statements; one is opened only when a statement runs through SQLAlchemy or a driver error is translated. `get()` uses about 15–30% less CPU on PostgreSQL and MySQL, and is 1.1–1.2× faster with 10 concurrent tasks. Applies with native execution on asyncpg, and on asyncmy with the default isolation level and `pool_reset_on_return`. Pool events still fire for them, and with `engine_connect` or `reset` listeners queries keep opening the `Connection`, so the listeners run as before. See [native execution](models/index.md). ([#2126](https://github.com/ormar-orm/ormar/pull/2126))
+* Queries outside of a transaction take their connection straight from the pool instead of opening an SQLAlchemy `Connection` around it, which cost more CPU than most native statements; one is opened only when a statement runs through SQLAlchemy or a driver error is translated. `get()` uses about 15–30% less CPU on PostgreSQL and MySQL, and is 1.1–1.2× faster with 10 concurrent tasks. Applies with native execution on asyncpg, and on asyncmy with the default isolation level and `pool_reset_on_return`. Pool events still fire for them, and with `engine_connect`, `reset`, `checkin` or `close` listeners queries keep opening the `Connection`, so the listeners run as before. See [native execution](models/index.md). ([#2126](https://github.com/ormar-orm/ormar/pull/2126))
 
 ### 🐛 Fixes
 
