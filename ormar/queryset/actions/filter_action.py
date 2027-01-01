@@ -1,12 +1,9 @@
-import datetime
-import enum
-import functools
 import itertools
-import weakref
-from collections.abc import Coroutine, Iterable
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence, cast
+from types import NoneType
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, cast
 
 import sqlalchemy
+from pydantic import BaseModel
 from sqlalchemy import TextClause
 from sqlalchemy.sql import operators as sql_operators
 from sqlalchemy.sql.elements import BindParameter
@@ -14,6 +11,8 @@ from sqlalchemy.types import NullType
 
 import ormar  # noqa: I100, I202
 from ormar.exceptions import QueryDefinitionError
+from ormar.fields.base import BaseField, holds_model
+from ormar.queryset.actions.date_parts import DatePart, date_part_of
 from ormar.queryset.actions.query_action import QueryAction, join_paths
 from ormar.queryset.actions.select_action import (
     SelectAction,
@@ -22,11 +21,13 @@ from ormar.queryset.actions.select_action import (
 )
 from ormar.queryset.expressions import (
     Combined,
+    DialectClause,
     Expression,
     F,
     Func,
     Function,
     Subquery,
+    bindable_types,
     condition_params,
     expression_clause,
     expression_key,
@@ -37,17 +38,15 @@ from ormar.queryset.expressions import (
     numbered_nodes,
     slot_literals,
 )
-from ormar.relations.querysetproxy import QuerysetProxy
 
 if TYPE_CHECKING:  # pragma: nocover
     from ormar import ForeignKeyField, Model
-    from ormar.fields import BaseField
     from ormar.queryset.templates import SlotBinder
 
 FILTER_OPERATORS = {
     "exact": "__eq__",
     "ne": "__ne__",
-    "iexact": "__eq__",
+    "iexact": "ilike",
     "contains": "like",
     "icontains": "ilike",
     "startswith": "like",
@@ -110,8 +109,8 @@ VALUE_ESCAPE = "\\"
 # escape character of expression values, escaped in SQL; unlike a backslash
 # it is no escape character in MySQL string literals
 EXPRESSION_ESCAPE = "!"
-# operators taking an expression value; ``in`` takes a list and ``isnull`` a
-# bool, so neither has an expression form
+# operators taking an expression value; the others take a list, the ends of a
+# range, a pattern or a bool, so they have no expression form
 EXPRESSION_VALUE_OPERATORS = (
     "exact",
     "ne",
@@ -127,6 +126,8 @@ EXPRESSION_VALUE_OPERATORS = (
     "endswith",
     "iendswith",
 )
+# operators whose value is a list of values of the field
+LIST_OPERATORS = ("in", "not_in")
 LIKE_OPERATORS = (
     "contains",
     "icontains",
@@ -135,182 +136,100 @@ LIKE_OPERATORS = (
     "endswith",
     "iendswith",
 )
-# operators whose value is a list (or a queryset), each item converted like a
-# single value
-LIST_OPERATORS = ("in", "not_in")
-# operators whose value is no value of the field: patterns and flags
-PATTERN_OPERATORS = (*LIKE_OPERATORS, "isnull", "regex", "iregex")
-# parts of dates, times and timestamps filtered like fields of their own
-# (``published__year=2020``), by the types of the fields they are read from
-CALENDAR_PARTS = ("year", "month", "day", "week_day", "iso_week_day")
-CLOCK_PARTS = ("hour", "minute", "second")
-DATE_PARTS = {
-    datetime.date: CALENDAR_PARTS,
-    datetime.datetime: (*CALENDAR_PARTS, *CLOCK_PARTS, "date"),
-    datetime.time: CLOCK_PARTS,
-}
-# operators of ``year`` (and of ``date`` on a timestamp, ``exact`` only)
-# written as bounds of the bare column, so an index on it can be used
-BOUNDED_PART_OPERATORS = {
-    "year": ("exact", "gt", "gte", "lt", "lte"),
-    "date": ("exact",),
-}
-ALL_DATE_PARTS = frozenset(part for parts in DATE_PARTS.values() for part in parts)
+# operators matching the text with a regular expression
+REGEX_OPERATORS = ("regex", "iregex")
+# operators comparing the text the column stores, so a raw value is no value
+# of the field and only a model is replaced
+TEXT_OPERATORS = ("iexact", *LIKE_OPERATORS, *REGEX_OPERATORS)
+# stands for the field of a filtered expression, which is no field of a model
+PLAIN_FIELD = BaseField()
 
 
-def filter_value_of(field: Optional["BaseField"], value: Any) -> Any:
+def listed_values(name: str, value: Any) -> list:
     """
-    Convert a value a filter compares a field with into the value the
-    field's column stores. It is the one conversion of every filter value
-    (each item of an ``in`` list too, also in ``When`` conditions), so a
-    model, a ``to_field`` key and an enum name all bind the stored value.
+    Return the values of an ``in`` or ``not_in`` filter as a new list, so a
+    generator is read once and the filter keeps the values it was given.
 
     Example::
 
-        # Book.author -> Author, Author.country -> Country(to_field="iso"),
-        # Book.kind = ormar.Enum(enum_class=Kind), Kind.ONE = 1
-        fields = Book.ormar_config.model_fields
-        filter_value_of(field=fields["author"], value=Author(id=1, name="Ann"))  # -> 1
-        filter_value_of(
-            field=Author.ormar_config.model_fields["country"],
-            value=Country(id=5, iso="PL"),
-        )  # -> "PL"
-        filter_value_of(field=fields["kind"], value=1)  # -> Kind.ONE
-        filter_value_of(field=fields["kind"], value="ONE")  # -> Kind.ONE
-        filter_value_of(field=fields["kind"], value=3)  # -> 3 (no member)
+        listed_values(name="id__in", value={1: "a", 2: "b"}.keys())  # -> [1, 2]
+        listed_values(name="id__in", value=5)  # QueryDefinitionError
+        listed_values(name="name__in", value="abc")  # QueryDefinitionError
 
-    See ``value_converter``.
-
-    :param field: filtered field, None when the path names no field
-    :type field: Optional[BaseField]
-    :param value: compared value
+    :param name: filter key, for the error message
+    :type name: str
+    :param value: value of the filter
     :type value: Any
-    :return: value to bind
-    :rtype: Any
+    :raises QueryDefinitionError: if the value is not a collection of values: a
+        text, a model and None are single values
+    :return: the values
+    :rtype: list
     """
-    return value_converter(field=field)(value)
+    single = isinstance(value, (str, bytes, BaseModel))
+    if single or not isinstance(value, Iterable):
+        raise QueryDefinitionError(f"{name} takes a list of values, got {value!r}")
+    return list(value)
 
 
-def value_converter(field: Optional["BaseField"]) -> Callable[[Any], Any]:
+def range_ends(name: str, value: Any) -> tuple[Any, Any]:
     """
-    Pick the conversion of the values compared with a field, once per field:
-    a foreign key replaces an ormar model by the value it stores for it, an
-    enum field a member's stored form, name or value by the member (a raw
-    int was bound as an integer, which PostgreSQL does not compare with a
-    text enum), and any other field a model by its primary key.
+    Return the two ends of a ``range`` filter.
 
     Example::
 
-        fields = Book.ormar_config.model_fields
-        value_converter(field=fields["title"])  # -> model_key
-        value_converter(field=fields["author"])
-        # -> partial(related_key, relation=fields["author"])
-        value_converter(field=fields["kind"])(1)  # -> Kind.ONE
+        range_ends(name="score__range", value=[1, 5])  # -> (1, 5)
+        range_ends(name="score__range", value=(1, None))  # QueryDefinitionError
+        range_ends(name="score__range", value=5)  # QueryDefinitionError
 
-    :param field: filtered field, None when the path names no field
-    :type field: Optional[BaseField]
-    :return: conversion of one value
-    :rtype: Callable[[Any], Any]
-    """
-    if (
-        field is not None
-        and field.is_relation
-        and not field.virtual
-        and not field.is_multi
-    ):
-        return functools.partial(related_key, relation=cast("ForeignKeyField", field))
-    column_type = getattr(field, "column_type", None)
-    enum_class = getattr(column_type, "enum_class", None)
-    if enum_class is None:
-        return model_key
-    return functools.partial(
-        enum_member,
-        enum_class=enum_class,
-        stored=getattr(column_type, "_object_lookup", {}),
-    )
-
-
-def model_key(value: Any) -> Any:
-    """
-    Replace an ormar model by its primary key and keep any other value. It
-    converts values compared with a field that is no foreign key and no enum.
-
-    Example::
-
-        model_key(value=Author(id=1, name="Ann"))  # -> 1
-        model_key(value="Ann")  # -> "Ann"
-
-    :param value: compared value
+    :param name: filter key, for the error message
+    :type name: str
+    :param value: value of the filter
     :type value: Any
-    :return: the primary key of an ormar model, other values as given
-    :rtype: Any
+    :raises QueryDefinitionError: if the value is no list or tuple of two values
+        to bind
+    :return: lower and upper end
+    :rtype: tuple[Any, Any]
     """
-    return value.pk if isinstance(value, ormar.Model) else value
+    pair = isinstance(value, (list, tuple)) and len(value) == 2
+    if not pair or NoneType in bindable_types(values=value):
+        raise QueryDefinitionError(
+            f"{name} takes the two ends of the range, e.g. (1, 5), got {value!r}"
+        )
+    return value[0], value[1]
 
 
-def related_key(value: Any, relation: "ForeignKeyField") -> Any:
+def regex_pattern(name: str, value: Any) -> str:
     """
-    Replace an ormar model by the value a foreign key stores for it (its
-    ``to_field`` column, the primary key by default) and keep any other
-    value. It converts values compared with a foreign key.
+    Return the pattern of a ``regex`` or ``iregex`` filter.
 
     Example::
 
-        # Author.country = ormar.ForeignKey(Country, to_field="iso")
-        country = Author.ormar_config.model_fields["country"]
-        related_key(value=Country(id=5, iso="PL"), relation=country)  # -> "PL"
-        related_key(value="DE", relation=country)  # -> "DE"
+        regex_pattern(name="title__regex", value="^The")  # -> "^The"
+        regex_pattern(name="title__regex", value=None)  # QueryDefinitionError
 
-    :param value: compared value
+    :param name: filter key, for the error message
+    :type name: str
+    :param value: value of the filter
     :type value: Any
-    :param relation: filtered foreign key
-    :type relation: ForeignKeyField
-    :return: the value the foreign key stores for an ormar model, other
-        values as given
-    :rtype: Any
+    :raises QueryDefinitionError: if the value is not a string
+    :return: the pattern
+    :rtype: str
     """
-    if isinstance(value, ormar.Model):
-        return relation.target_value_of(related=value)
+    if not isinstance(value, str):
+        raise QueryDefinitionError(
+            f"{name} takes a regular expression as a string, got {value!r}"
+        )
     return value
 
 
-def enum_member(
-    value: Any, enum_class: type[enum.Enum], stored: Mapping[Any, Any]
-) -> Any:
-    """
-    Turn a raw value of an enum field into the member, trying the form the
-    column stores first (with ``store_values=True`` a stored value may equal
-    another member's name), then the member name, then the member value. A
-    value no member has is returned as given, so the database reports it.
-
-    Example::
-
-        # class Kind(enum.Enum): ONE = 1; TWO = 2
-        enum_member(value="ONE", enum_class=Kind, stored={})  # -> Kind.ONE
-        enum_member(value=1, enum_class=Kind, stored={})  # -> Kind.ONE
-        enum_member(value=7, enum_class=Kind, stored={})  # -> 7
-
-    :param value: compared value
-    :type value: Any
-    :param enum_class: enum of the field
-    :type enum_class: type[enum.Enum]
-    :param stored: members by the string the column stores for them
-    :type stored: Mapping[Any, Any]
-    :return: the member, values no member has as given
-    :rtype: Any
-    """
-    if value is None or isinstance(value, enum_class):
-        return value
-    if isinstance(value, str):
-        member = stored.get(value)
-        if member is not None:
-            return member
-        if value in enum_class.__members__:
-            return enum_class[value]
-    try:
-        return enum_class(value)
-    except ValueError:
-        return value
+# readers of the values of operators that take no single value of the field
+VALUE_READERS: dict[str, Callable[..., Any]] = {
+    "in": listed_values,
+    "not_in": listed_values,
+    "range": range_ends,
+    "regex": regex_pattern,
+    "iregex": regex_pattern,
+}
 
 
 def has_like_wildcards(value: Any) -> bool:
@@ -394,7 +313,11 @@ def escape_like_clause(value: Any) -> Any:
     :return: SQL text expression matching the value in ``LIKE``
     :rtype: Any
     """
-    value = text_clause(value=value)
+    # Enum subclasses String, but native enums (PostgreSQL) have no replace()
+    if not isinstance(value.type, sqlalchemy.String) or isinstance(
+        value.type, sqlalchemy.Enum
+    ):
+        value = sqlalchemy.cast(expression=value, type_=sqlalchemy.String())
     for character in (EXPRESSION_ESCAPE, *ESCAPE_CHARACTERS):
         value = sqlalchemy.func.replace(
             value,
@@ -405,50 +328,12 @@ def escape_like_clause(value: Any) -> Any:
     return value
 
 
-def text_clause(value: Any) -> Any:
-    """
-    Cast an SQL expression to text unless it already is text, so ``LIKE``,
-    ``replace()`` and ``lower()`` can take it. Enums are cast too: a native
-    PostgreSQL enum has no ``replace()`` or ``lower()``.
-
-    Example::
-
-        columns = Book.ormar_config.table.columns
-        text_clause(value=columns.title)  # -> books.title
-        text_clause(value=columns.score)  # -> CAST(books.score AS VARCHAR)
-        text_clause(value=columns.kind)  # -> CAST(books.kind AS VARCHAR)
-
-    :param value: SQL expression
-    :type value: Any
-    :return: the expression, cast to text if it is not text or is an enum
-    :rtype: Any
-    """
-    # Enum subclasses String, but native enums (PostgreSQL) have no replace()
-    # or lower()
-    if not isinstance(value.type, sqlalchemy.String) or isinstance(
-        value.type, sqlalchemy.Enum
-    ):
-        return sqlalchemy.cast(expression=value, type_=sqlalchemy.String())
-    return value
-
-
 def like_value_clause(value: Any, operator: str) -> Any:
     """
-    Turn an SQL expression's value into the right side of a filter: for the
-    ``LIKE`` lookups escaped (see ``escape_like_clause``) and wrapped in ``%``
-    (see ``like_pattern``), for ``iexact`` cast to text (see ``text_clause``);
-    for the other operators the value itself.
-
-    Example::
-
-        columns = Book.ormar_config.table.columns
-        like_value_clause(value=columns.title, operator="exact")
-        # -> books.title
-        like_value_clause(value=columns.score, operator="iexact")
-        # -> CAST(books.score AS VARCHAR)
-        like_value_clause(value=columns.title, operator="startswith")
-        # -> replace(replace(replace(books.title, '!', '!!'), '%', '!%'),
-        #            '_', '!_') || '%'
+    Turn an SQL expression's value into the right side of a filter: for
+    ``iexact`` and the ``LIKE`` lookups escaped (see ``escape_like_clause``),
+    the lookups also wrapped in ``%`` (see ``like_pattern``); for the other
+    operators the value itself.
 
     :param value: SQL expression
     :type value: Any
@@ -457,11 +342,11 @@ def like_value_clause(value: Any, operator: str) -> Any:
     :return: right side of the condition
     :rtype: Any
     """
-    if operator == "iexact":
-        return text_clause(value=value)
-    if operator not in LIKE_OPERATORS:
+    if operator != "iexact" and operator not in LIKE_OPERATORS:
         return value
     value = escape_like_clause(value=value)
+    if operator == "iexact":
+        return value
     return like_pattern(value=value, operator=operator)
 
 
@@ -471,19 +356,9 @@ def comparison_bind(
     """
     Build the bind parameter of a compared value the way SQLAlchemy builds
     the one of ``column <op> value``: typed after ``compared_type`` (its bind
-    processing for dates, JSON, enums and so on) and expanding for ``in``
-    and ``not_in``, rendering one placeholder per item of the list given on
-    each call (``range`` binds its ends with ``range_binds``).
-
-    Example::
-
-        score = Book.ormar_config.table.columns.score
-        comparison_bind(
-            key="ormar_p0", value=3, operator="gt", compared_type=score.type
-        )
-        # -> :ormar_p0, bound 3 as INTEGER
-        comparison_bind(key=None, value=[1, 2], operator="in", compared_type=score.type)
-        # -> anonymous expanding parameter, IN (?, ?) on each call
+    processing for dates, JSON, enums and so on) and expanding for ``in`` and
+    ``not_in``, rendering one placeholder per item of the list given on each
+    call. Each end of a ``range`` is bound on its own.
 
     :param key: name of the parameter, None for an anonymous one
     :type key: Optional[str]
@@ -507,42 +382,64 @@ def comparison_bind(
     )
 
 
-def range_binds(
-    key: Optional[str], values: Sequence[Any], compared_type: Any
-) -> list[Optional[BindParameter]]:
+def regex_clause(left: Any, value: Any) -> Any:
     """
-    Bind the two ends of a range, named ``{key}_0`` and ``{key}_1``; an end
-    given as None is left out (bounds of a date part, see
-    ``FilterAction.range_ends``).
+    Match a text with a regular expression, in the syntax of the database.
+    ``REGEXP`` of MySQL follows the collation, case-insensitive by default, so
+    the match type is passed.
 
     Example::
 
-        score_type = Book.ormar_config.table.columns.score.type
-        range_binds(key="ormar_p0", values=(1, 5), compared_type=score_type)
-        # -> [:ormar_p0_0 (1), :ormar_p0_1 (5)]
-        range_binds(key="ormar_p0", values=(1, None), compared_type=score_type)
-        # -> [:ormar_p0_0 (1), None]
+        regex_clause(left=books.c.title, value=bindparam("p"))
+        # PostgreSQL: books.title ~ :p
+        # MySQL:      REGEXP_LIKE(books.title, :p, 'c')
+        # SQLite:     books.title REGEXP :p
 
-    :param key: name of the action's slot, None for anonymous parameters
-    :type key: Optional[str]
-    :param values: lower and upper end
-    :type values: Sequence[Any]
-    :param compared_type: type the ends are compared to
-    :type compared_type: Any
-    :return: bind parameters of the ends, None for a missing end
-    :rtype: list[Optional[BindParameter]]
+    :param left: filtered expression
+    :type left: Any
+    :param value: pattern or its bind parameter
+    :type value: Any
+    :return: SQL condition
+    :rtype: Any
     """
-    return [
-        None
-        if value is None
-        else comparison_bind(
-            key=None if key is None else f"{key}_{index}",
-            value=value,
-            operator="gte",
-            compared_type=compared_type,
-        )
-        for index, value in enumerate(values)
-    ]
+    return DialectClause(
+        default=left.regexp_match(value), mysql=left.regexp_match(value, flags="c")
+    )
+
+
+def iregex_clause(left: Any, value: Any) -> Any:
+    """
+    Match a text with a regular expression ignoring case. SQLite matches with
+    Python's ``re``, which takes the flag in the pattern.
+
+    Example::
+
+        iregex_clause(left=books.c.title, value=bindparam("p"))
+        # PostgreSQL: books.title ~* :p
+        # MySQL:      REGEXP_LIKE(books.title, :p, 'i')
+        # SQLite:     books.title REGEXP '(?i)' || :p
+
+    :param left: filtered expression
+    :type left: Any
+    :param value: pattern or its bind parameter
+    :type value: Any
+    :return: SQL condition
+    :rtype: Any
+    """
+    return DialectClause(
+        default=left.regexp_match(value, flags="i"),
+        sqlite=left.regexp_match(sql_string(text="(?i)").concat(value)),
+    )
+
+
+# builders of conditions that are no ``column <op> value`` of SQLAlchemy
+CLAUSE_BUILDERS: dict[str, Callable[..., Any]] = {
+    "isnull": lambda left, value: left.is_(None) if value else left.isnot(None),
+    "exists": lambda left, value: left.exists(),
+    "range": lambda left, value: left.between(*value),
+    "regex": regex_clause,
+    "iregex": iregex_clause,
+}
 
 
 def comparison_clause(
@@ -550,9 +447,8 @@ def comparison_clause(
 ) -> Any:
     """
     Compare an SQL expression with a value by a filter operator, the last
-    step of every filter's SQL. ``isnull``, ``iexact`` and ``exists`` have
-    their own SQL, the other operators call the column operator of
-    ``FILTER_OPERATORS``.
+    step of every filter's SQL. The operators of ``CLAUSE_BUILDERS`` have their
+    own SQL, the others call the column operator of ``FILTER_OPERATORS``.
 
     Example::
 
@@ -573,7 +469,8 @@ def comparison_clause(
     :param operator: filter operator
     :type operator: str
     :param value: compared value or bind parameter; for ``isnull`` whether the
-        expression is null; for ``exists`` (``left`` is a subquery) True
+        expression is null; for ``exists`` (``left`` is a subquery) True; for
+        ``range`` the two ends
     :type value: Any
     :param escape: ``ESCAPE`` character of the ``LIKE`` wildcards in the
         value, None when nothing is escaped
@@ -581,187 +478,12 @@ def comparison_clause(
     :return: SQL condition
     :rtype: Any
     """
-    if operator == "isnull":
-        return left.is_(None) if value else left.isnot(None)
-    if operator == "iexact":
-        if value is None:
-            return left.is_(None)
-        return lower_clause(value=text_clause(value=left)) == lower_clause(
-            value=text_clause(value=value)
-        )
-    if operator == "exists":
-        return left.exists()
-    if operator == "range":
-        return left.between(*value)
-    if operator in ("regex", "iregex"):
-        return regex_clause(left=left, pattern=value, insensitive=operator == "iregex")
+    if operator in CLAUSE_BUILDERS:
+        return CLAUSE_BUILDERS[operator](left=left, value=value)
     clause = getattr(left, FILTER_OPERATORS[operator])(value)
     if escape is not None:
         clause.modifiers["escape"] = escape
     return clause
-
-
-def regex_clause(left: Any, pattern: Any, insensitive: bool) -> Any:
-    """
-    Match a text expression with a regular expression, in the syntax of the
-    database (POSIX on PostgreSQL, ICU on MySQL, Python's ``re`` on SQLite,
-    whose ``regexp()`` SQLAlchemy registers on every connection). MySQL's
-    ``REGEXP`` follows the collation, case-insensitive by default, so both
-    lookups pass the match type.
-
-    Example::
-
-        regex_clause(left=books.c.title, pattern=bindparam("p"), insensitive=False)
-        # PostgreSQL: books.title ~ :p
-        # MySQL:      REGEXP_LIKE(books.title, :p, 'c')
-        # SQLite:     books.title REGEXP :p
-        regex_clause(left=books.c.title, pattern=bindparam("p"), insensitive=True)
-        # PostgreSQL: books.title ~* :p
-        # MySQL:      REGEXP_LIKE(books.title, :p, 'i')
-        # SQLite:     books.title REGEXP ('(?i)' || :p)
-
-    :param left: filtered expression
-    :type left: Any
-    :param pattern: bound pattern or SQL expression
-    :type pattern: Any
-    :param insensitive: ignore case
-    :type insensitive: bool
-    :return: SQL condition
-    :rtype: Any
-    """
-    return ormar.queryset.expressions.DialectClause(
-        default=left.regexp_match(pattern, flags="i" if insensitive else None),
-        sqlite=(
-            left.regexp_match(sql_string(text="(?i)").concat(pattern))
-            if insensitive
-            else None
-        ),
-        mysql=left.regexp_match(pattern, flags="i" if insensitive else "c"),
-    )
-
-
-def date_part_clause(column: Any, part: str) -> Any:
-    """
-    Read a part of a date, time or timestamp column as an integer, or for
-    ``date`` the date of a timestamp, in the SQL of each database.
-
-    Example::
-
-        date_part_clause(column=events.c.at, part="year")
-        # PostgreSQL, MySQL: EXTRACT(year FROM events.at)
-        # SQLite: CAST(STRFTIME('%Y', events.at) AS INTEGER)
-        date_part_clause(column=events.c.at, part="date")
-        # PostgreSQL, MySQL: CAST(events.at AS DATE), SQLite: date(events.at)
-
-    The parts::
-
-        year, month, day, hour, minute
-            EXTRACT(<part> FROM x), CAST(STRFTIME(...) AS INTEGER) on SQLite
-        second       FLOOR(EXTRACT(second FROM x)) on PostgreSQL (it has a
-                     fraction there)
-        week_day     1 (Sunday) to 7 (Saturday): EXTRACT(dow FROM x) + 1,
-                     DAYOFWEEK(x) on MySQL
-        iso_week_day 1 (Monday) to 7 (Sunday): EXTRACT(isodow FROM x),
-                     WEEKDAY(x) + 1 on MySQL, (STRFTIME('%w', x) + 6) % 7 + 1
-                     on SQLite
-        date         CAST(x AS DATE), DATE(x) on SQLite
-
-    :param column: filtered column in the aliased table of its join
-    :type column: Any
-    :param part: name of the part (see ``DATE_PARTS``)
-    :type part: str
-    :return: SQL expression of the part
-    :rtype: Any
-    """
-    dialect_clause = ormar.queryset.expressions.DialectClause
-    if part == "date":
-        return dialect_clause(
-            default=sqlalchemy.cast(expression=column, type_=sqlalchemy.Date()),
-            sqlite=sqlalchemy.func.date(column, type_=sqlalchemy.Date()),
-        )
-    if part == "iso_week_day":
-        sunday_first = sqlalchemy.extract("dow", column)
-        return dialect_clause(
-            default=sqlalchemy.extract("isodow", column),
-            sqlite=(sunday_first + 6) % 7 + 1,
-            mysql=sqlalchemy.func.weekday(column, type_=sqlalchemy.Integer()) + 1,
-        )
-    if part == "week_day":
-        return dialect_clause(
-            default=sqlalchemy.extract("dow", column) + 1,
-            mysql=sqlalchemy.func.dayofweek(column, type_=sqlalchemy.Integer()),
-        )
-    extracted = sqlalchemy.extract(part, column)
-    if part == "second":
-        return dialect_clause(
-            default=sqlalchemy.func.floor(extracted, type_=sqlalchemy.Integer()),
-            sqlite=extracted,
-            mysql=extracted,
-        )
-    return extracted
-
-
-def date_part_of(model: type["Model"], path: list[str]) -> Optional[str]:
-    """
-    Return the date part a filter path ends in, if its last part names one and
-    the parts before it a date, time or timestamp field. A field named like
-    a part (``year``) is not taken for one.
-
-    Example::
-
-        # Event.day = ormar.Date(), Event.tm = ormar.Time()
-        date_part_of(model=Event, path=["day", "year"])  # -> "year"
-        date_part_of(model=Book, path=["author", "year"])  # -> None
-        date_part_of(model=Event, path=["name"])  # -> None
-        date_part_of(model=Event, path=["tm", "year"])
-        # raises QueryDefinitionError: 'year' is no part of the time field
-        # 'tm', it has hour, minute, second
-
-    :param model: model the path starts from
-    :type model: type[Model]
-    :param path: field path of the filter key
-    :type path: list[str]
-    :raises QueryDefinitionError: if the part is not one of the field's type
-    :return: the part, None when the path names a field
-    :rtype: Optional[str]
-    """
-    if len(path) < 2 or path[-1] not in ALL_DATE_PARTS:
-        return None
-    target = model
-    for relation in path[:-2]:
-        field = target.ormar_config.model_fields.get(relation)
-        if field is None or not field.is_relation:
-            return None
-        target = field.to
-    field = target.ormar_config.model_fields.get(path[-2])
-    field_type = getattr(field, "__type__", None)
-    if field is None or field.is_relation or field_type not in DATE_PARTS:
-        return None
-    if path[-1] not in DATE_PARTS[field_type]:
-        raise QueryDefinitionError(
-            f"'{path[-1]}' is no part of the {field_type.__name__} field "
-            f"'{path[-2]}', it has {', '.join(DATE_PARTS[field_type])}"
-        )
-    return path[-1]
-
-
-def lower_clause(value: Any) -> Any:
-    """
-    Wrap a text expression in SQL ``lower()``. ``iexact`` lowers both sides,
-    ``lower(column) = lower(:value)``, so it can use an index on
-    ``lower(column)``.
-
-    Example::
-
-        lower_clause(value=Book.ormar_config.table.columns.title)
-        # -> lower(books.title)
-
-    :param value: SQL expression or bind parameter of text
-    :type value: Any
-    :return: SQL ``lower()`` of the value
-    :rtype: Any
-    """
-    return sqlalchemy.func.lower(value, type_=sqlalchemy.String())
 
 
 def split_filter_key(key: str) -> tuple[str, list[str]]:
@@ -790,55 +512,6 @@ def split_filter_key(key: str) -> tuple[str, list[str]]:
     return parts[-1], parts[:-1]
 
 
-def day_bounds(
-    value: Any, date_part: str, field_type: type
-) -> Optional[tuple[Any, Any]]:
-    """
-    Return the first day of a ``year`` (or the day of a ``date``) and the
-    first day after it, as datetimes at midnight for a datetime field. A
-    ``year`` or ``date`` filter compares the bare column with them, so an
-    index on the column can be used.
-
-    Example::
-
-        day_bounds(value=2020, date_part="year", field_type=date)
-        # -> (date(2020, 1, 1), date(2021, 1, 1))
-        day_bounds(value=date(2020, 5, 3), date_part="date", field_type=datetime)
-        # -> (datetime(2020, 5, 3, 0, 0), datetime(2020, 5, 4, 0, 0))
-        day_bounds(value=9999, date_part="year", field_type=date)  # -> None
-
-    :param value: compared year or date
-    :type value: Any
-    :param date_part: ``year`` or ``date``
-    :type date_part: str
-    :param field_type: python type of the field
-    :type field_type: type
-    :return: the bounds, None for a value that has none (no int or date, or
-        a year or day at the end of the calendar), compared by the function
-        form instead
-    :rtype: Optional[tuple[Any, Any]]
-    """
-    try:
-        if date_part == "year":
-            if isinstance(value, bool) or not isinstance(value, (int, str)):
-                return None
-            start = datetime.date(int(value), 1, 1)
-            end = datetime.date(int(value) + 1, 1, 1)
-        else:
-            if not isinstance(value, datetime.date):
-                return None
-            start = value.date() if isinstance(value, datetime.datetime) else value
-            end = start + datetime.timedelta(days=1)
-    except (ValueError, OverflowError):
-        return None
-    if field_type is datetime.datetime:
-        return (
-            datetime.datetime.combine(start, datetime.time.min),
-            datetime.datetime.combine(end, datetime.time.min),
-        )
-    return start, end
-
-
 class FilterAction(QueryAction):
     """
     Represents a single WHERE predicate on a queryset.
@@ -848,9 +521,8 @@ class FilterAction(QueryAction):
     ``get(...)`` / ``first(...)``.
     """
 
-    # part of a date, time or timestamp field the filter reads (see
-    # ``date_part_of``), None to read the field
-    date_part: Optional[str] = None
+    # part of a date, time or timestamp the filter reads, None for the field
+    date_part: Optional[DatePart] = None
 
     def __init__(
         self,
@@ -873,111 +545,92 @@ class FilterAction(QueryAction):
         super().__init__(query_str=filter_str, model_cls=model_cls)
         self.expression_columns: dict[str, SelectAction] = {}
         self._bound_value: Any = None
-        self._bound_ready = False
-        if (
-            self.field_name
-            and self.filtered_field() is None
-            and self.field_name not in self.table.columns
-        ):
-            raise QueryDefinitionError(
-                f"'{self.field_name}' is no field of "
-                f"{self.target_model.get_name(lower=False)}, named by the filter "
-                f"'{filter_str}'"
-            )
-        value = self.subquery_of(value=value)
-        if self.operator in ("regex", "iregex") and value is None:
-            raise QueryDefinitionError(
-                f"{self.query_str} takes a pattern, not None: filter missing "
-                f"values with __isnull"
-            )
-        if self.operator == "range" and not (
-            isinstance(value, (list, tuple))
-            and len(value) == 2
-            and not any(item is None or isinstance(item, Expression) for item in value)
-        ):
-            raise QueryDefinitionError(
-                f"{self.query_str} takes the two ends of the range, e.g. (1, 5), "
-                f"neither None nor an expression, got {value!r}"
-            )
-        if isinstance(value, Subquery):
-            if self.operator not in LIST_OPERATORS:
-                raise QueryDefinitionError(
-                    f"A queryset is compared by __in, not by '{self.operator}'"
-                )
-        elif isinstance(value, Expression):
-            if self.operator not in EXPRESSION_VALUE_OPERATORS:
-                raise QueryDefinitionError(
-                    f"Expression values take comparison and like filters, not "
-                    f"'{self.operator}': in takes a list of values or a "
-                    f"queryset, isnull a bool"
-                )
-        elif self.operator in LIST_OPERATORS:
-            if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
-                raise QueryDefinitionError(
-                    f"{filter_str} takes a list of values, got {value!r}"
-                )
-            # read once: a generator would be empty on the next read
-            value = list(value)
+        self._bound_once = False
         if isinstance(value, Expression):
             value, self.expression_columns = resolve_expression(
-                node=value._node(), model=model_cls, upsert=upsert
+                node=self.compared_expression(value=value),
+                model=model_cls,
+                upsert=upsert,
             )
+        elif self.operator in VALUE_READERS:
+            value = VALUE_READERS[self.operator](name=filter_str, value=value)
         self.filter_value = value
         self._escape_characters_in_clause()
 
-    def subquery_of(self, value: Any) -> Any:
+    def compared_expression(self, value: Expression) -> Any:
         """
-        Turn a queryset value (also of a relation, ``author.books``) into the
-        subquery reading it, selecting the column a foreign key references,
-        or for other fields the column the queryset picks (see
-        ``selected_column``). Other values are returned as given.
+        Check that the operator takes the expression and return the node to
+        resolve: for a subquery the one selecting the column the filtered field
+        is compared with (see ``Subquery.selecting``).
 
         Example::
 
-            Book.objects.filter(author__in=Author.objects.filter(name="Ann"))
-            # -> WHERE books.author IN (SELECT authors_1.id
-            #    FROM authors AS authors_1 WHERE authors_1.name = ?)
-            Book.objects.filter(title__in=Book.objects.fields("title"))
-            # -> WHERE books.title IN (SELECT books_1.title
-            #    FROM books AS books_1)
+            Book.objects.filter(score__gt=F("pages"))  # -> F("pages")
+            Book.objects.filter(author__in=Author.objects)  # -> Subquery
+            Book.objects.filter(author=Author.objects)  # QueryDefinitionError
+            Book.objects.filter(score__in=F("pages"))  # QueryDefinitionError
 
-        :param value: filter value
-        :type value: Any
-        :raises QueryDefinitionError: for a coroutine (an awaited
-            ``values_list()``), or a queryset of another model than the
-            foreign key's or compared with a reverse or many to many relation
-        :return: the subquery of a queryset, other values as given
+        :param value: expression value of the filter
+        :type value: Expression
+        :raises QueryDefinitionError: if the operator takes no such expression
+        :return: expression node to resolve
         :rtype: Any
         """
-        if isinstance(value, QuerysetProxy):
-            value = value.queryset
-        if not isinstance(value, ormar.QuerySet):
-            if self.operator in LIST_OPERATORS and isinstance(value, Coroutine):
-                value.close()
+        if isinstance(value, Subquery):
+            if self.operator not in LIST_OPERATORS:
                 raise QueryDefinitionError(
-                    "A coroutine is no filter value: values() and values_list() "
-                    "run their query, give __in the queryset narrowed by fields()"
+                    f"A queryset is compared by __in and __not_in, not by "
+                    f"'{self.operator}'"
                 )
-            return value
-        # an expression filter compares no field
-        field = self.filtered_field() if self.field_name else None
-        if field is None or not field.is_relation:
-            return Subquery(queryset=value)
-        if field.virtual or field.is_multi:
+            return value.selecting(relation=self.compared_relation())
+        if self.operator not in EXPRESSION_VALUE_OPERATORS:
+            raise QueryDefinitionError(
+                f"Expression values take comparison and like filters, not "
+                f"'{self.operator}': in takes a list of values or a "
+                f"queryset, so does not_in, range two values, regex and iregex a "
+                f"string, isnull a bool"
+            )
+        return value._node()
+
+    def compared_relation(self) -> Optional["ForeignKeyField"]:
+        """
+        Return the foreign key a subquery is compared with.
+
+        Example::
+
+            Book.objects.filter(author__in=Author.objects)  # -> Book.author
+            Book.objects.filter(title__in=Book.objects.fields("title"))  # -> None
+            Author.objects.filter(books__in=Book.objects)  # QueryDefinitionError
+
+        :raises QueryDefinitionError: for a reverse or many to many relation
+        :return: the filtered foreign key, None for another field
+        :rtype: Optional[ForeignKeyField]
+        """
+        field = self.filtered_field()
+        if not field.is_relation:
+            return None
+        if not field.kind.holds_columns:
             raise QueryDefinitionError(
                 f"{self.query_str} compares a reverse or many to many relation "
                 f"with a queryset: compare its key, e.g. "
                 f"{self.field_name}__id__in=<queryset>"
             )
-        relation = cast("ForeignKeyField", field)
-        if value.model.ormar_config.table is not relation.to.ormar_config.table:
-            raise QueryDefinitionError(
-                f"{self.query_str} takes a queryset of "
-                f"{relation.to.get_name(lower=False)}, got one of "
-                f"{value.model.get_name(lower=False)}"
-            )
-        (pair,) = relation.link.pairs
-        return Subquery(queryset=value, column=pair.target_column)
+        return cast("ForeignKeyField", field)
+
+    def compared_nodes(self) -> tuple[Any, ...]:
+        """
+        Return the expressions and values the filter compares, read to find
+        what they hold (subqueries, aggregates, ``OuterRef`` fields).
+
+        Example::
+
+            Book.objects.filter(score__gt=F("pages"))  # -> (F("pages"),)
+            Book.objects.filter(F("score") > 1)  # -> (F("score"), 1)
+
+        :return: the value, for a filtered expression both sides
+        :rtype: tuple[Any, ...]
+        """
+        return (self.filter_value,)
 
     def value_paths(self) -> list[QueryAction]:
         """
@@ -985,6 +638,8 @@ class FilterAction(QueryAction):
             conditions included, each resolving one relation path
         :rtype: list[QueryAction]
         """
+        if not isinstance(self.filter_value, Expression):
+            return []
         return expression_paths(node=self.filter_value, columns=self.expression_columns)
 
     def path_actions(self) -> list[QueryAction]:
@@ -1027,80 +682,29 @@ class FilterAction(QueryAction):
         self.field_name = path[-1]
         self.related_parts = path[:-1]
 
-    @property
-    def filtered_column(self) -> Any:
-        """
-        Return the left side of the filter's condition: the filtered column,
-        or the part of it a date part lookup reads.
-
-        Example::
-
-            FilterAction(filter_str="name", value="a", model_cls=Event)
-            # .filtered_column -> events.name
-            FilterAction(filter_str="at__hour", value=3, model_cls=Event)
-            # .filtered_column -> EXTRACT(hour FROM events.at)
-            #    (CAST(STRFTIME('%H', events.at) AS INTEGER) on SQLite)
-
-        :return: the filtered column in the aliased table of its join, or the
-            part of it a date part lookup reads (see ``date_part_clause``)
-        :rtype: Any
-        """
-        if self.date_part is None:
-            return self.aliased_column
-        return date_part_clause(column=self.aliased_column, part=self.date_part)
-
-    def compared_type(self) -> Any:
-        """
-        Return the SQL type a value is bound with, so it gets the right bind
-        processing: the filtered column's, or the type of the date part.
-
-        Example::
-
-            FilterAction(filter_str="name", value="a", model_cls=Event)
-            # .compared_type() -> VARCHAR(50)
-            FilterAction(filter_str="at__hour", value=3, model_cls=Event)
-            # .compared_type() -> INTEGER
-            FilterAction(filter_str="at__date", value=date(2020, 5, 3), ...)
-            # .compared_type() -> DATE
-
-        :return: the type a value is bound with: the filtered column's, or
-            for a date part an integer or (``date``) a date
-        :rtype: Any
-        """
-        if self.date_part is None:
-            return self.column.type
-        if self.date_part == "date":
-            return sqlalchemy.Date()
-        return sqlalchemy.Integer()
-
     def _escape_characters_in_clause(self) -> None:
         """
-        Prepare the value of a ``LIKE`` lookup when the action is created:
-        escape the wildcards ``%`` and ``_`` with a backslash and wrap the
-        text in ``%``. Other operators keep their value.
+        Escapes the special characters ["%", "_"] if needed.
+        Adds `%` for `like` queries.
+
+        ``iexact`` is compiled to ``ilike`` too, so its value is escaped the
+        same way, but it is not wrapped in ``%``::
+
+            filter(name__iexact="a_c")  # matches "A_C", not "abc"
 
         An expression value is escaped and wrapped in ``%`` in SQL when the
         clause is built (see ``like_value_clause``), always with
         ``ESCAPE '!'``.
 
-        Example::
-
-            FilterAction(filter_str="title__icontains", value="50%_off", ...)
-            # filter_value -> "%50\\%\\_off%", has_escaped_character -> True
-            FilterAction(filter_str="title__startswith", value="ab", ...)
-            # filter_value -> "ab%", has_escaped_character -> False
-            FilterAction(filter_str="title", value="a%", ...)
-            # filter_value -> "a%" (no LIKE lookup, nothing changes)
-
         :raises QueryDefinitionError: if contains or icontains is used with
-            ormar model instance
-        :return: None, sets ``filter_value`` and ``has_escaped_character``
-        :rtype: None
+        ormar model instance
         """
         self.has_escaped_character = False
-        if self.operator not in LIKE_OPERATORS:
+        if self.operator != "iexact" and self.operator not in LIKE_OPERATORS:
             return
-        if isinstance(self.filter_value, ormar.Model):
+        if self.operator in LIKE_OPERATORS and isinstance(
+            self.filter_value, ormar.Model
+        ):
             raise QueryDefinitionError(
                 "You cannot use contains and icontains with instance of the Model"
             )
@@ -1110,9 +714,10 @@ class FilterAction(QueryAction):
         self.has_escaped_character = has_like_wildcards(value=self.filter_value)
         if self.has_escaped_character:
             self.filter_value = escape_like(value=self.filter_value)
-        self.filter_value = like_pattern(
-            value=self.filter_value, operator=self.operator
-        )
+        if self.operator in LIKE_OPERATORS:
+            self.filter_value = like_pattern(
+                value=self.filter_value, operator=self.operator
+            )
 
     def escape_character(self) -> Optional[str]:
         """
@@ -1129,68 +734,156 @@ class FilterAction(QueryAction):
 
     def bound_value(self) -> Any:
         """
-        Return the value bound to the query, converted like a value written
-        to the filtered field (see ``filter_value_of``), each item of an
-        ``in`` list on its own. ``LIKE`` patterns, ``isnull`` flags and
-        expressions are returned as they are.
+        Return the value bound to the query, converted by the filtered field
+        (see ``BaseField.filter_value``), each item of a list and each end of a
+        range on its own. Expressions, ``isnull`` flags and the text of
+        ``iexact``, ``LIKE`` and regular expression lookups are returned as
+        they are. ``None`` in a list is left out, as it matches no row in ``IN``
+        and makes ``NOT IN`` match none.
 
         Example::
 
             # ann = Author(id=1), bob = Author(id=2), Kind.ONE = 1
             Book.objects.filter(author=ann)  # binds 1
             Book.objects.filter(author__in=[ann, bob])  # binds [1, 2]
-            Book.objects.filter(author__range=(ann, bob))  # binds (1, 2)
+            Book.objects.filter(score__not_in=[1, None])  # binds [1]
+            Book.objects.filter(score__range=(1, 5))  # binds (1, 5)
             Book.objects.filter(kind=1)  # binds Kind.ONE
             Book.objects.filter(kind__in=[1, "TWO"])  # binds [Kind.ONE, Kind.TWO]
-            Book.objects.filter(score__in=[1, None])  # binds [1]
             Book.objects.filter(title__contains="ab")  # binds "%ab%"
 
-        Computed once per action: the value is read by every call collecting
-        the values of a cached template, and a list is converted once.
+        The value is read several times per query, so it is converted once,
+        unless it is or holds a model: a queryset run again binds the key the
+        model has then, e.g. once it was saved.
 
         :return: value to bind
         :rtype: Any
         """
-        if self._bound_ready:
+        if self._bound_once:
             return self._bound_value
-        value = self.filter_value
-        if self.operator not in PATTERN_OPERATORS and not isinstance(value, Expression):
-            convert = value_converter(field=self.filtered_field())
-            if self.operator == "range":
-                value = tuple(convert(item) for item in value)
-            elif self.operator not in LIST_OPERATORS:
-                value = convert(value)
-            elif None in value:
-                # a NULL item matches no row in IN and no row at all in NOT IN
-                value = [convert(item) for item in value if item is not None]
-            elif convert is model_key:
-                # the most common list, values of a plain field, is only
-                # scanned for models by the types of its items, in C
-                # (models in relation lists are weak proxies, ``ProxyType``)
-                if any(
-                    kind in weakref.ProxyTypes or issubclass(kind, ormar.Model)
-                    for kind in set(map(type, value))
-                ):
-                    value = [model_key(item) for item in value]
-            else:
-                value = [convert(item) for item in value]
-        self._bound_value, self._bound_ready = value, True
+        value = self.converted_value()
+        if value is self.filter_value or not self.compares_model():
+            self._bound_value, self._bound_once = value, True
         return value
 
-    def filtered_field(self) -> Optional["BaseField"]:
+    def converted_value(self) -> Any:
         """
-        Return the field the filter compares, so ``bound_value`` converts the
-        value for it. None when the name is a table column with no field.
+        :return: the value converted by the filtered field, see ``bound_value``
+        :rtype: Any
+        """
+        if self.binds_as_given():
+            return self.filter_value
+        if self.operator in LIST_OPERATORS:
+            return self.filtered_field().filter_values(values=self.filter_value)
+        if self.operator == "range":
+            convert = self.filtered_field().filter_value
+            return tuple(convert(value=end) for end in self.filter_value)
+        return self.filtered_field().filter_value(value=self.filter_value)
+
+    def compares_model(self) -> bool:
+        """
+        :return: whether the value is a model or holds one, whose key may change
+            until the query runs again
+        :rtype: bool
+        """
+        if self.operator in (*LIST_OPERATORS, "range"):
+            return holds_model(values=self.filter_value)
+        return isinstance(self.filter_value, ormar.Model)
+
+    def binds_as_given(self) -> bool:
+        """
+        Tells if the value is no value of the filtered field: an expression, an
+        ``isnull`` flag or the text of an ``iexact``, ``LIKE`` or regular
+        expression lookup.
+
+        :return: whether the value needs no conversion
+        :rtype: bool
+        """
+        if self.operator in TEXT_OPERATORS:
+            return not self.compares_model()
+        return self.operator == "isnull" or isinstance(self.filter_value, Expression)
+
+    def filtered_field(self) -> BaseField:
+        """
+        Return the field the filter compares, which converts the value. The
+        filter may name it by its column.
 
         Example::
 
             FilterAction(filter_str="author__name", value="Ann", model_cls=Book)
             # .filtered_field() -> Author.ormar_config.model_fields["name"]
+            FilterAction(filter_str="at__hour", value=3, model_cls=Event)
+            # .filtered_field() -> DatePart "hour"
 
-        :return: the filtered field, whose column the value is compared with
-        :rtype: Optional[BaseField]
+        :return: the filtered field or the part of it, ``PLAIN_FIELD`` for a
+            column that belongs to no single field
+        :rtype: BaseField
         """
-        return self.target_model.ormar_config.model_fields.get(self.field_name)
+        if self.date_part is not None:
+            return self.date_part
+        fields = self.target_model.ormar_config.model_fields
+        if self.field_name in fields:
+            return fields[self.field_name]
+        name = self.target_model.get_column_name_from_alias(self.field_name)
+        return fields.get(name, PLAIN_FIELD)
+
+    @property
+    def filtered_column(self) -> Any:
+        """
+        Return the left side of the condition.
+
+        Example::
+
+            FilterAction(filter_str="name", value="a", model_cls=Event)
+            # .filtered_column -> events.name
+            FilterAction(filter_str="at__hour", value=3, model_cls=Event)
+            # .filtered_column -> EXTRACT(hour FROM events.at)
+
+        :return: the filtered column in the aliased table of its join, or the
+            date part read from it; as text for a regular expression, so the
+            pattern is not converted like a value of the column
+        :rtype: Any
+        """
+        column = self.aliased_column
+        if self.date_part is not None:
+            column = self.date_part.clause(column=column)
+        if self.operator in REGEX_OPERATORS:
+            return sqlalchemy.type_coerce(column, sqlalchemy.String())
+        return column
+
+    @property
+    def compared_type(self) -> Any:
+        """
+        :return: SQL type a value is bound with: of the filtered column or date
+            part, text for a regular expression
+        :rtype: Any
+        """
+        if self.operator in REGEX_OPERATORS:
+            return sqlalchemy.String()
+        if self.date_part is None:
+            return self.column.type
+        return self.date_part.column_type
+
+    def column_bounds(self) -> Optional[dict[str, Any]]:
+        """
+        Return the bounds of the bare column a date part lookup is written as,
+        so an index on the column can be used (see ``DatePart.column_bounds``).
+
+        Example::
+
+            filter(day__year=2020)
+            # -> {"gte": date(2020, 1, 1), "lt": date(2021, 1, 1)}
+            filter(day__month=5)  # -> None
+            filter(day=date(2020, 1, 1))  # -> None
+
+        :return: bounds by operator, None for other filters
+        :rtype: Optional[dict[str, Any]]
+        """
+        if self.date_part is None:
+            return None
+        return self.date_part.column_bounds(
+            operator=self.operator, value=self.bound_value()
+        )
 
     def binds_slot(self) -> bool:
         """
@@ -1218,29 +911,25 @@ class FilterAction(QueryAction):
         """
         Return the filtered side of the action for template cache keys (see
         ``templates.action_cache_key``): the field path and the table alias of
-        its joined relation.
+        its joined relation. A date part is compared itself or by bounds of the
+        column, depending on the value (see ``column_bounds``).
 
         :return: hashable key of the filtered side
         :rtype: tuple[Any, ...]
         """
-        if self.date_part in BOUNDED_PART_OPERATORS:
-            # bounds of the column or the function form, by the value
-            return (self.query_str, self.table_prefix, self.range_ends() is None)
-        return (self.query_str, self.table_prefix)
+        if self.date_part is None:
+            return (self.query_str, self.table_prefix)
+        return (self.query_str, self.table_prefix, self.column_bounds() is None)
 
     def slot_params(self, slot: str) -> dict[str, Any]:
         """
         Return the values the action binds in a template, keyed like the
-        parameters ``get_text_clause`` names for ``slot``. A cached template
-        is run with these values instead of being built again.
+        parameters ``get_text_clause`` names for ``slot``::
 
-        Example::
-
-            # slot="ormar_p0"
             filter(name="a")  # -> {"ormar_p0": "a"}
             filter(score__lt=F("limit") + 1)  # -> {"ormar_p0_0": 1}
             filter(score__range=(1, 5))  # -> {"ormar_p0_0": 1, "ormar_p0_1": 5}
-            filter(day__year__lt=2020)  # -> {"ormar_p0_1": date(2020, 1, 1)}
+            filter(day__year__lt=2020)  # -> {"ormar_p0_0": date(2020, 1, 1)}
             filter(name=None)  # -> {}
 
         :param slot: slot name of the action
@@ -1250,60 +939,13 @@ class FilterAction(QueryAction):
         """
         if not self.binds_slot():
             return {}
-        ends = self.range_ends()
-        if ends is not None:
-            return {
-                f"{slot}_{index}": end
-                for index, end in enumerate(ends)
-                if end is not None
-            }
-        return expression_params(value=self.bound_value(), slot=slot)
-
-    def range_ends(self) -> Optional[tuple[Any, Any]]:
-        """
-        Return the ends a bound value is compared with: the two of ``range``,
-        or the bounds of the bare column a ``year`` or ``date`` lookup is
-        written as, so an index on the column can be used.
-
-        Example::
-
-            filter(score__range=(1, 5))  # -> (1, 5)
-            filter(day__year=2020)  # -> (date(2020, 1, 1), date(2021, 1, 1))
-            filter(day__year__lt=2020)  # -> (None, date(2020, 1, 1))
-            filter(at__date=date(2020, 5, 3))
-            # -> (datetime(2020, 5, 3, 0, 0), datetime(2020, 5, 4, 0, 0))
-            filter(at__hour=3)  # -> None
-            filter(day__year=F("id"))  # -> None, compared as EXTRACT(...)
-
-        The lower end is inclusive, the upper exclusive for the bounds,
-        inclusive for ``range``.
-
-        :return: lower and upper end, None for a missing end; None when the
-            value is no range
-        :rtype: Optional[tuple[Any, Any]]
-        """
-        if self.operator == "range":
-            return cast(tuple[Any, Any], self.bound_value())
-        if self.operator not in BOUNDED_PART_OPERATORS.get(self.date_part or "", ()):
-            return None
+        bounds = self.column_bounds()
+        if bounds is not None:
+            return slot_literals(literals=bounds.values(), slot=slot)
         value = self.bound_value()
-        if isinstance(value, Expression):
-            return None
-        bounds = day_bounds(
-            value=value,
-            date_part=cast(str, self.date_part),
-            field_type=cast("BaseField", self.filtered_field()).__type__,
-        )
-        if bounds is None:
-            return None
-        start, end = bounds
-        return {
-            "exact": (start, end),
-            "gt": (end, None),
-            "gte": (start, None),
-            "lt": (None, start),
-            "lte": (None, end),
-        }[self.operator]
+        if self.operator == "range":
+            return slot_literals(literals=value, slot=slot)
+        return expression_params(value=value, slot=slot)
 
     def get_text_clause(
         self, binder: Optional["SlotBinder"] = None, inserted: Any = None
@@ -1322,6 +964,9 @@ class FilterAction(QueryAction):
         :return: complied and escaped clause
         :rtype: sqlalchemy.sql.elements.TextClause
         """
+        bounds = self.column_bounds()
+        if bounds is not None:
+            return self.bounds_clause(binder=binder, bounds=bounds)
         value = self.bound_value()
         filter_value = value
         if isinstance(value, Expression):
@@ -1330,29 +975,11 @@ class FilterAction(QueryAction):
                 columns=self.expression_columns,
                 slot=binder.slots[id(self)] if binder is not None else None,
                 inserted=inserted,
-                reference_type=self.compared_type(),
+                reference_type=self.compared_type,
             )
             filter_value = like_value_clause(value=filter_value, operator=self.operator)
-        elif self.binds_slot():
-            ends = self.range_ends()
-            if ends is not None and self.operator != "range":
-                return self.bounds_clause(binder=binder, ends=ends)
-            filter_value = (
-                range_binds(
-                    key=binder.slots[id(self)] if binder is not None else None,
-                    values=value,
-                    compared_type=self.compared_type(),
-                )
-                if ends is not None
-                else binder.bind(action=self, value=value)
-                if binder is not None
-                else comparison_bind(
-                    key=None,
-                    value=value,
-                    operator=self.operator,
-                    compared_type=self.compared_type(),
-                )
-            )
+        elif binder is not None and self.binds_slot():
+            filter_value = binder.bind(action=self, value=value)
         return comparison_clause(
             left=self.filtered_column,
             operator=self.operator,
@@ -1361,45 +988,41 @@ class FilterAction(QueryAction):
         )
 
     def bounds_clause(
-        self, binder: Optional["SlotBinder"], ends: tuple[Any, Any]
+        self, binder: Optional["SlotBinder"], bounds: dict[str, Any]
     ) -> Any:
         """
-        Compare the bare column with the bounds of a ``year`` or ``date``
-        lookup instead of the date part, so an index on the column is used.
-        A missing end adds no comparison.
+        Compare the bare column with the bounds of a date part.
 
         Example::
 
             filter(day__year=2020)
-            # -> events.day >= :p0 AND events.day < :p1
-            #    (date(2020, 1, 1) and date(2021, 1, 1) bound)
-            filter(day__year__lt=2020)  # -> events.day < :p1
-            filter(at__date=date(2020, 5, 3))
-            # -> events.at >= :p0 AND events.at < :p1
+            # -> events.day >= :ormar_p0_0 AND events.day < :ormar_p0_1
+            filter(day__year__lt=2020)  # -> events.day < :ormar_p0_0
 
-        :param binder: names the bound ends for statement templates, if given
+        :param binder: names the bounds for statement templates, if given
         :type binder: Optional[SlotBinder]
-        :param ends: lower (inclusive) and upper (exclusive) bound of the bare
-            column, None for a missing one (see ``range_ends``)
-        :type ends: tuple[Any, Any]
+        :param bounds: bounds by operator (see ``column_bounds``)
+        :type bounds: dict[str, Any]
         :return: the column compared with its bounds
         :rtype: Any
         """
-        lower, upper = range_binds(
-            key=binder.slots[id(self)] if binder is not None else None,
-            values=ends,
-            # naive bounds, read in the session's time zone like the parts
-            # (an aware type makes asyncpg read them in the client's)
-            compared_type=(
-                sqlalchemy.DateTime()
-                if isinstance(self.column.type, sqlalchemy.DateTime)
-                else self.column.type
-            ),
-        )
-        column = self.aliased_column
+        slot = binder.slots[id(self)] if binder is not None else None
+        bounds_type = cast(DatePart, self.date_part).bounds_type()
         return sqlalchemy.and_(
-            *([] if lower is None else [column >= lower]),
-            *([] if upper is None else [column < upper]),
+            *(
+                comparison_clause(
+                    left=self.aliased_column,
+                    operator=operator,
+                    value=comparison_bind(
+                        key=f"{slot}_{index}" if slot is not None else None,
+                        value=bound,
+                        operator=operator,
+                        compared_type=bounds_type,
+                    ),
+                    escape=None,
+                )
+                for index, (operator, bound) in enumerate(bounds.items())
+            )
         )
 
 
@@ -1462,11 +1085,10 @@ class ExpressionFilterAction(FilterAction):
     def _determine_filter_target_table(self) -> None:
         """The action has no own relation path, its fields resolve their own."""
 
-    def filtered_field(self) -> Optional["BaseField"]:
+    def filtered_field(self) -> BaseField:
         """
         Return the field a bare ``F("path")`` reads, so the value is converted
-        like in a filter on that field; other expressions compare the value as
-        given.
+        like in a filter on that field.
 
         Example::
 
@@ -1474,16 +1096,27 @@ class ExpressionFilterAction(FilterAction):
             # -> Book.ormar_config.model_fields["kind"], binds Kind.ONE
             Book.objects.filter(F("author__name") == "Ann")
             # -> Author.ormar_config.model_fields["name"]
-            Book.objects.filter(Func("lower", F("title")) == "ann")  # -> None
+            Book.objects.filter(Func("lower", F("title")) == "ann")
+            # -> PLAIN_FIELD
 
-        :return: the field a bare ``F("path")`` reads, None for other
-            expressions
-        :rtype: Optional[BaseField]
+        :return: the field a bare ``F("path")`` reads, ``PLAIN_FIELD`` for
+            other expressions
+        :rtype: BaseField
         """
         if not isinstance(self.lhs, F):
-            return None
+            return PLAIN_FIELD
         column = self.lhs_columns[self.lhs._path]
         return column.target_model.ormar_config.model_fields[column.field_name]
+
+    def compared_relation(self) -> None:
+        """An expression is no foreign key, a subquery selects what it gives."""
+
+    def compared_nodes(self) -> tuple[Any, ...]:
+        """
+        :return: the filtered expression and the value
+        :rtype: tuple[Any, ...]
+        """
+        return (self.lhs, self.filter_value)
 
     def path_actions(self) -> list[QueryAction]:
         """
@@ -1517,26 +1150,18 @@ class ExpressionFilterAction(FilterAction):
     def cache_key(self) -> tuple[Any, ...]:
         """
         :return: the shape of the filtered expression (see ``expression_key``)
-            and, for a ``Case`` whose values are all None compared by ``in``,
-            the type of the first listed value that is not None, which it is
-            cast to (see
-            ``null_case_type``)
         :rtype: tuple[Any, ...]
         """
-        key = ("lhs", expression_key(node=self.lhs))
-        if is_null_case(node=self.lhs) and self.operator == "in":
-            return (*key, type(self.first_compared_value()))
-        return key
+        return ("lhs", expression_key(node=self.lhs))
 
     def first_compared_value(self) -> Any:
         """
-        :return: the compared literal, for ``in`` the first listed one that is
-            not None, None if there is none
+        :return: the compared literal, for a list the first one, None for an
+            empty list
         :rtype: Any
         """
         value = self.bound_value()
-        listed = value if self.operator == "in" else [value]
-        return next((item for item in listed if item is not None), None)
+        return next(iter(value), None) if self.operator in LIST_OPERATORS else value
 
     def value_type(self, lhs_type: Any) -> Any:
         """
@@ -1741,6 +1366,14 @@ class KeyInFilterAction(FilterAction):
         :rtype: str
         """
         return "in"
+
+    def filtered_field(self) -> BaseField:
+        """
+        :return: ``PLAIN_FIELD``, as the values are keys of several columns,
+            split and converted before
+        :rtype: BaseField
+        """
+        return PLAIN_FIELD
 
     def key_columns(self) -> list[sqlalchemy.Column]:
         """

@@ -256,9 +256,14 @@ class QueryExecutor:
             OPEN_STREAMS[self._connection] = token
         try:
             if bound is None:
-                async with self._connection.stream(
+                result = await self._connection.stream(
                     statement=query, parameters=params
-                ) as result:
+                )
+                # used as a context manager, SQLAlchemy's stream closes the
+                # result only when the loop reads it to the end; after a break
+                # or an error the open cursor would keep a SQLite read lock,
+                # also after the commit and the disconnect, until gc
+                try:
                     if not self._unbuffered_streams:
                         # SQLAlchemy grows its fetch size up to 1000 rows
                         async for row in result.mappings():
@@ -270,18 +275,14 @@ class QueryExecutor:
                         result.mappings().partitions(ITERATE_BATCH_SIZE),
                     )
                     rows = self._yield_rows(batches=batches, token=token)
-                    # SQLAlchemy closes the result only on a clean exit or
-                    # GeneratorExit; an error raised here would leave the
-                    # cursor (and a SQLite read lock) open until gc
-                    try:
-                        async with (
-                            contextlib.aclosing(batches),
-                            contextlib.aclosing(rows),
-                        ):
-                            async for row in rows:
-                                yield row
-                    finally:
-                        await result.close()
+                    async with (
+                        contextlib.aclosing(batches),
+                        contextlib.aclosing(rows),
+                    ):
+                        async for row in rows:
+                            yield row
+                finally:
+                    await result.close()
                 return
             assert self._native is not None
             raw = await self._raw_connection()

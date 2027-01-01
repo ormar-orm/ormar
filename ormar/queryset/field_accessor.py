@@ -262,8 +262,8 @@ class FieldAccessor(Expression):
     def regex(self, other: str) -> FilterGroup:
         """
         Keep rows whose value matches a regular expression anywhere in it, as
-        SQL ``column ~ <PATTERN>`` (``REGEXP`` on SQLite and MySQL), in the
-        syntax of the database. Case is matched.
+        SQL ``column ~ <PATTERN>`` (``REGEXP`` on SQLite, ``REGEXP_LIKE`` on
+        MySQL), in the syntax of the database. Case is matched.
 
         Example::
 
@@ -280,8 +280,8 @@ class FieldAccessor(Expression):
     def iregex(self, other: str) -> FilterGroup:
         """
         Keep rows whose value matches a regular expression, ignoring case, as
-        SQL ``column ~* <PATTERN>`` (``REGEXP`` with a case-insensitive flag on
-        SQLite and MySQL).
+        SQL ``column ~* <PATTERN>`` (``REGEXP`` on SQLite and ``REGEXP_LIKE`` on
+        MySQL, with a case-insensitive flag).
 
         Example::
 
@@ -297,17 +297,10 @@ class FieldAccessor(Expression):
 
     def iexact(self, other: Any) -> FilterGroup:
         """
-        Compare case-insensitively, as SQL ``lower(column) = lower(<VALUE>)``,
-        the same as ``filter(<field>__iexact=<VALUE>)``. A field that is not
-        text is cast to text first.
+        works as sql `column = <VALUE>` case-insensitive
 
-        Example::
-
-            await Book.objects.filter(Book.title.iexact("ann")).all()
-            # WHERE lower(books.title) = lower(:value), finds "Ann" and "ANN"
-
-        :param other: value to check against operator
-        :type other: Any
+        :param other: value to check agains operator
+        :type other: str
         :return: FilterGroup for operator
         :rtype: ormar.queryset.clause.FilterGroup
         """

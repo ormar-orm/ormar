@@ -48,7 +48,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     name: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python
@@ -72,23 +72,20 @@ A trailing operator name is always the operator, filter a field named like one
        * can be written as`album__name__ne='Malibu'`
        * rows with `NULL` in the column never match, include them with
          `ormar.or_(x__ne=v, x__isnull=True)`
-*  **iexact** - exact match ignoring case, sql `lower(column) = lower(<VALUE>)`
+*  **iexact** - exact match sql `column = <VALUE>` (case insensitive)
       * can be written as`album__name__iexact='malibu'`
-      * `%` and `_` match themselves, and an index on `lower(column)` can serve it
-      * on MySQL it follows the column's collation, e.g. `STRASSE` matches `straße`
-      * `None` reads `column IS NULL`
 *  **contains** - sql `column LIKE '%<VALUE>%'`
        * can be written as`album__name__contains='Mal'`
 *  **icontains** - sql `column LIKE '%<VALUE>%'` (case insensitive)
        * can be written as`album__name__icontains='mal'`
 *  **in** - sql ` column IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__in=['Malibu', 'Barclay']`
-       * `None` in the list is left out, as it matches no row; filter `NULL` with `isnull`
+       * `None` and unsaved models in the list are left out, as they match no row; filter `NULL` with `isnull`
        * or with a queryset, `album__in=Album.objects.filter(year=1990)`, see [subqueries](#subqueries)
 *  **not_in** - sql ` column NOT IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__not_in=['Malibu', 'Barclay']`, or with a queryset
        * rows with `NULL` in the column never match, like with `ne`
-       * `None` in the list is left out, as with `in`; an empty list matches every row, `NULL` ones too
+       * `None` and unsaved models in the list are left out, as with `in`; an empty list matches every row, `NULL` ones too
        * a subquery that selects a `NULL` makes `NOT IN` match no row at all, filter the `NULL`s out of the queryset
 *  **range** - sql `column BETWEEN <LOW> AND <HIGH>`, both ends included
        * can be written as`position__range=(1, 3)`
@@ -139,6 +136,19 @@ await Album.objects.filter(genre=1).all()
 await Album.objects.filter(genre__in=["ROCK", 2]).all()
 ```
 
+A name or a value no member has matches no row, or raises an error where the column
+cannot be compared with it: an enum type of PostgreSQL, an integer column of an `int`
+enum given a text, a field with `validate_strings=True`.
+
+`gt`, `lt` and the other comparisons of an enum column compare what it stores: the
+names, or with `store_values=True` the values as text. PostgreSQL uses the order of
+the members. Only an `int` enum with `store_values=True` is compared as numbers, so
+use one for an enum you filter by range.
+
+`in` takes a list, a tuple, a set or a generator, and keeps the values it was given.
+A single value, e.g. `name__in="Malibu"` or `name__in=None`, raises
+`QueryDefinitionError`.
+
 Some samples:
 
 ```python
@@ -163,7 +173,7 @@ Product.objects.filter(
       * can be written as `Track.album.name != 'Malibu'`
       * rows with `NULL` in the column never match, include them with
         `ormar.or_(Track.album.name != 'Malibu', Track.album.name.isnull(True))`
-*  **iexact** - exact match ignoring case, sql `lower(column) = lower(<VALUE>)`
+*  **iexact** - exact match sql `column = <VALUE>` (case insensitive)
       * can be written as `Track.album.name.iexact('malibu')`
 *  **contains** - sql `column LIKE '%<VALUE>%'`
        * can be written as `Track.album.name % 'Mal')`
@@ -284,9 +294,9 @@ await Track.objects.filter(play_count__gt=Greatest(F("position"), 10)).all()
 ### Filtering on expressions
 
 `F()`, arithmetic and functions can also be the filtered side. Compare them with
-`==`, `!=`, `<`, `<=`, `>`, `>=` or the lookup methods `in_()`, `iexact()`,
-`contains()`, `icontains()`, `startswith()`, `istartswith()`, `endswith()`,
-`iendswith()` and `isnull()`. Each comparison is a filter group, like
+`==`, `!=`, `<`, `<=`, `>`, `>=` or the lookup methods `in_()`, `not_in()`,
+`iexact()`, `contains()`, `icontains()`, `startswith()`, `istartswith()`,
+`endswith()`, `iendswith()` and `isnull()`. Each comparison is a filter group, like
 `ormar.and_()`: pass it to `filter()`, `exclude()`, `get()` and the other
 methods taking filters, or combine it with `ormar.or_()`, `&`, `|` and `~`.
 
@@ -333,7 +343,7 @@ escaped in SQL (`replace(value, '%', '!%')` and so on, with `ESCAPE '!'`), so
 `name__contains=F("code")` with a code `a_c` matches `xa_cx` but not `abc`. A
 value that is not text (e.g. an integer column) is cast to text first.
 
-`in_()` takes a list of literals and `isnull()` a bool, neither takes an
+`in_()` and `not_in()` take a list of literals and `isnull()` a bool, none takes an
 expression.
 
 A literal value is bound with the type of the filtered expression. A `Func`
@@ -478,7 +488,6 @@ A filter on a date, time or datetime field can read a part of it, compared with 
 await Album.objects.filter(released__year=1990).all()
 
 # WHERE EXTRACT(month FROM albums.released) IN (6, 7, 8)
-
 await Album.objects.filter(released__month__in=[6, 7, 8]).all()
 await Album.objects.filter(released__year__range=(1990, 1999)).all()
 await Track.objects.filter(album__released__week_day=1).all()
@@ -524,7 +533,8 @@ Simple expressions read the same on all three, these do not:
 
 On SQLite the `regexp()` function comes from SQLAlchemy, which registers it on every connection.
 MySQL needs version 8 (`REGEXP_LIKE`); MariaDB is not supported for these lookups.
-A pattern of `None` raises `QueryDefinitionError`, filter missing values with `isnull`.
+The pattern is a string, anything else, like `None` or an expression, raises `QueryDefinitionError`.
+Filter missing values with `isnull`.
 
 | | PostgreSQL | MySQL | SQLite |
 |---|---|---|---|
@@ -533,13 +543,22 @@ A pattern of `None` raises `QueryDefinitionError`, filter missing values with `i
 
 ### Subqueries
 
-An `__in` filter takes a queryset, read as a subquery in the same statement.
+An `__in` or `__not_in` filter takes a queryset, read as a subquery in the same statement.
 A foreign key is compared with the column it references, so the queryset is one of the related model:
 
 ```python
 # WHERE tracks.album IN (SELECT albums_1.id FROM albums AS albums_1
 #                        WHERE albums_1.year = 1990)
 await Track.objects.filter(album__in=Album.objects.filter(year=1990)).all()
+```
+
+A queryset narrowed to a foreign key to the same column is taken too:
+
+```python
+# tracks of the albums that have a hit
+# WHERE tracks.album IN (SELECT tracks_1.album FROM tracks AS tracks_1
+#                        WHERE tracks_1.hit = true)
+await Track.objects.filter(album__in=Track.objects.filter(hit=True).fields("album")).all()
 ```
 
 Any other field is compared with the primary key of the queryset's model, or with the one field `fields()` and `exclude_fields()` keep.
@@ -574,21 +593,26 @@ await Album.objects.filter(
 ```
 
 `OuterRef` names a field or a foreign key of the enclosing query's model, also of a related model (`OuterRef("band__name")`), which is joined there; `pk` names the primary key (`OuterRef("pk")`).
-A relation of an instance is a queryset too: `Exists(album.tracks.filter(length__gt=300))`.
+A reverse relation of an instance is a queryset too once it is filtered: `Exists(album.tracks.filter(length__gt=300))`.
+Without `filter()` the relation is a plain list of the models loaded so far, which may be none.
+`track__in=album.tracks` compares with those, `track__in=album.tracks.filter()` with all tracks of the album in the database.
+A many to many relation of an instance is no queryset, as it is read through another table.
 A subquery nested in a subquery reads the query one level up.
 Subqueries work in `filter()`, `exclude()`, `get()`, `count()`, `exists()`, `delete()`, the filters of `update()` and in `When()` conditions and aggregate filters of reads.
 
 Some limits keep the SQL portable:
 
 * the queryset's filters read related models through foreign keys only; for a reverse or many to many relation, nest another `Exists()`;
-* the queryset takes no `limit()` or `offset()`, and its ordering is not used;
-* a subquery selects one column, so a composite primary key is compared part by part;
+* the queryset takes no `limit()`, `offset()` or `select_for_update()`, and its ordering is not used;
+* the queryset's model is in the same database;
+* a subquery selects one column of the queryset's own model, so `fields(["id", "name"])` raises `QueryDefinitionError`;
+* a composite primary key is compared part by part, e.g. `tenant_id__in=Order.objects.fields("tenant_id")`;
 * `update()` values and upserts take no subqueries in their `When()` conditions; filter the updated rows instead.
 
 On MySQL a subquery reads the enclosing query's table from a derived table, as MySQL rejects a `delete()` or `update()` reading the table it writes (error 1093).
 MySQL merges it back into the query of a read, so reads pay nothing; a `delete()` or `update()` materializes it.
 
-`exclude(album__in=queryset)` is `NOT IN`: when the queryset selects a `NULL`, no row matches, as `x NOT IN (1, NULL)` is never true.
+`exclude(album__in=queryset)` and `filter(album__not_in=queryset)` are `NOT IN`: when the queryset selects a `NULL`, no row matches, as `x NOT IN (1, NULL)` is never true.
 Exclude the `NULL`s in the queryset, e.g. `Album.objects.filter(label__isnull=False).fields("label")`, or use `exclude(Exists(...))`.
 
 ### exclude
@@ -625,7 +649,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     name: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python
@@ -673,7 +697,7 @@ class Book(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     author: Optional[Author] = ormar.ForeignKey(Author)
     title: str = ormar.String(max_length=100)
-    year: int = ormar.Integer(nullable=True)
+    year: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 Let's create some sample data:

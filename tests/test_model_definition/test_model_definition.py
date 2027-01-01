@@ -21,7 +21,7 @@ class ExampleModel(Model):
 
     test: int = ormar.Integer(primary_key=True)
     test_string: str = ormar.String(max_length=250)
-    test_text: str = ormar.Text(default="")
+    test_text: typing.Optional[str] = ormar.Text(default="")
     test_bool: bool = ormar.Boolean(nullable=False)
     test_float = ormar.Float(nullable=True)
     test_datetime = ormar.DateTime(default=datetime.datetime.now)
@@ -64,14 +64,14 @@ class Account(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="accounts")
 
     id: int = ormar.Integer(primary_key=True)
-    user: User = ormar.ForeignKey(User, index=False)
+    user: typing.Optional[User] = ormar.ForeignKey(User, index=False)
 
 
 class Purchase(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="purchases")
 
     id: int = ormar.Integer(primary_key=True)
-    user: User = ormar.ForeignKey(User, index=True)
+    user: typing.Optional[User] = ormar.ForeignKey(User, index=True)
 
 
 create_test_database = init_tests(base_ormar_config)

@@ -278,6 +278,12 @@ await (
     Pk column cannot be excluded - it's always auto added even if explicitly
     excluded.
 
+!!!note
+    A model loaded with some columns only can be updated: `update()`, `upsert()`,
+    `save_related()` and `bulk_update()` write the loaded columns and the ones you
+    assign, never the others. See
+    [models loaded with selected columns](../models/methods.md#models-loaded-with-selected-columns).
+
 !!!note 
     All methods that do not return the rows explicitly returns a QuerySet instance so
     you can chain them together
@@ -349,6 +355,20 @@ posts[0].model_dump()['categories']  # [1, 2, 3]
     Relations listed in `flatten_fields()` are **auto-loaded** — single-valued
     foreign keys are added to `select_related()`, many-to-many and reverse
     relations to `prefetch_related()`. You don't have to load them yourself.
+
+A pickled model keeps its flattened related models with their columns, and the
+unpickled model is dumped flattened too:
+
+```python
+car = await Car.objects.flatten_fields('manufacturer').get(name='Corolla')
+restored = pickle.loads(pickle.dumps(car))
+
+restored.manufacturer.name             # "Toyota"
+restored.model_dump()['manufacturer']  # 1
+```
+
+A flattened model that you put into a model loaded by another query keeps its
+data in the pickle of that model, but is no longer flattened after unpickling.
 
 ### flatten_all on model_dump
 

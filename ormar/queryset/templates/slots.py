@@ -29,6 +29,7 @@ from sqlalchemy.sql.elements import BindParameter
 from sqlalchemy.sql.sqltypes import TupleType
 
 from ormar.queryset.actions.filter_action import comparison_bind
+from ormar.queryset.expressions import slot_literals
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.queryset.actions.filter_action import FilterAction
@@ -201,9 +202,12 @@ class SlotBinder:
             id(action): f"{prefix}{index}" for index, action in enumerate(actions)
         }
 
-    def bind(self, action: "FilterAction", value: Any) -> BindParameter:
+    def bind(
+        self, action: "FilterAction", value: Any
+    ) -> Union[BindParameter, List[BindParameter]]:
         """
-        Return the named bind parameter for a filter action's value.
+        Return the named bind parameter for a filter action's value, for a
+        ``range`` one for each end.
 
         The parameter is compared to the column's type, or the type of the
         date part a filter reads (see ``comparison_bind``).
@@ -214,20 +218,27 @@ class SlotBinder:
             binder = SlotBinder(actions=[score_action, hour_action], prefix="ormar_p")
             binder.bind(action=score_action, value=3)  # -> :ormar_p0, INTEGER
             binder.bind(action=hour_action, value=3)  # -> :ormar_p1, INTEGER
+            # range_action: filter(score__range=(1, 5)), the third one
+            binder.bind(action=range_action, value=(1, 5))
+            # -> [:ormar_p2_0, :ormar_p2_1]
 
         :param action: filter action the value belongs to
         :type action: FilterAction
         :param value: value to bind
         :type value: Any
-        :return: named bind parameter
-        :rtype: BindParameter
+        :return: named bind parameter, a list of two for a ``range``
+        :rtype: Union[BindParameter, List[BindParameter]]
         """
-        return comparison_bind(
-            key=self.slots[id(action)],
-            value=value,
+        bind = functools.partial(
+            comparison_bind,
             operator=action.operator,
-            compared_type=action.compared_type(),
+            compared_type=action.compared_type,
         )
+        slot = self.slots[id(action)]
+        if action.operator == "range":
+            ends = slot_literals(literals=value, slot=slot)
+            return [bind(key=key, value=end) for key, end in ends.items()]
+        return bind(key=slot, value=value)
 
     def bind_key_in(
         self, action: "FilterAction", value: Any, column_types: List[Any]

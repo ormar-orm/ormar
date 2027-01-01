@@ -11,10 +11,12 @@ from typing import (
     AsyncContextManager,
     AsyncGenerator,
     AsyncIterator,
+    List,
     Mapping,
     Optional,
     Set,
     Type,
+    cast,
 )
 
 from sqlalchemy import event
@@ -40,7 +42,7 @@ from ormar.databases.native.adapters.base import (
 from ormar.databases.native.backend import NativeBackend
 from ormar.databases.native.compiler import NativeCompiler
 from ormar.databases.query_executor import QueryExecutor
-from ormar.databases.transaction import Transaction
+from ormar.databases.transaction import Transaction, ensure_usable
 from ormar.fields.parsers import deserialize_json_column, serialize_json_column
 
 _transaction_connection: ContextVar[Optional[AsyncConnection]] = ContextVar(
@@ -50,7 +52,8 @@ _transaction_connection: ContextVar[Optional[AsyncConnection]] = ContextVar(
 logger = logging.getLogger(__name__)
 
 # releases of transactions cancelled while waiting for their connection's
-# lock (see ``DatabaseConnection.finish_transaction``), referenced until done
+# lock (see ``DatabaseConnection.finish_transaction``) and disposals of
+# engines of a failed connect() or disconnect(), referenced until done
 PENDING_RELEASES: Set["asyncio.Future[None]"] = set()
 
 
@@ -77,7 +80,7 @@ class DatabaseConnection:
             reads from outside a transaction, and its overflow; 0 makes
             ``iterate()`` read on the main pool.
             ``json_serializer`` and ``json_deserializer`` of JSON columns
-            default to orjson.
+            default to meteorjson.
         """
         self._force_rollback = options.pop("force_rollback", False)
         self._url = url
@@ -126,64 +129,147 @@ class DatabaseConnection:
         )
 
         self._global_transaction: Optional[Transaction] = None
+        self._connect_lock: Optional[asyncio.Lock] = None
+        self._connect_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._creation: Optional["asyncio.Future[None]"] = None
+        self._stopped_creation: Optional["asyncio.Future[None]"] = None
         self._native_execution = native_execution
         self.native_backend: Optional[NativeBackend] = None
 
     async def connect(self) -> None:
-        """Connect to the database by creating the async engine."""
-        if self._engine is None:
-            engine_options = dict(self._options)
-            if self._autocommit_by_default:
-                engine_options["isolation_level"] = "AUTOCOMMIT"
-            if self._lazy_reset_adapter is not None:
-                engine_options["pool_reset_on_return"] = None
-            self._engine = create_async_engine(self._url, **engine_options)
-            # iterate() outside a transaction holds its connection for the
-            # whole loop: a pool of its own keeps the queries of the loop
-            # body from waiting for connections loops hold
-            # (SQLite reads its rows at once, ``iterate_pool_size=0`` reads on
-            # the main pool)
-            if self._iterate_pool_size and not self.rules.buffered_iterate:
-                engine_options["pool_size"] = self._iterate_pool_size
-                engine_options["max_overflow"] = self._iterate_pool_size
-                self._iterate_engine = create_async_engine(self._url, **engine_options)
-            if self._lazy_reset_adapter is not None:
-                for engine in filter(None, (self._engine, self._iterate_engine)):
-                    event.listen(
-                        engine.sync_engine, "reset", self._reset_returned_connection
-                    )
-            # Engine (or a view of the same engine/pool) in AUTOCOMMIT mode.
-            # Standalone queries use this to avoid a BEGIN/COMMIT round-trip
-            # per call, matching legacy `databases`-library semantics. Explicit
-            # Transactions keep using ``self._engine`` so BEGIN / SAVEPOINT
-            # still work.
-            self._autocommit_engine = (
-                self._engine
-                if self._autocommit_by_default
-                else self._engine.execution_options(isolation_level="AUTOCOMMIT")
-            )
+        """
+        Connect to the database by creating the async engine.
 
-            self.native_backend = build_native_backend(
-                dialect=self._engine.dialect, enabled=self._native_execution
-            )
+        Either the database ends up connected or nothing of the attempt is
+        left: when opening the connections up front fails, or ``connect()`` is
+        cancelled (e.g. by a startup timeout), the engines are disposed and
+        the error is raised, so a retry connects again. A ``disconnect()``
+        meanwhile stops it: ``connect()`` then raises ``ConnectionError``.
 
-            # Set up SQLite foreign keys pragma if using SQLite
-            if self.rules.foreign_keys_pragma:  # pragma: nocover
+        Example::
 
-                @event.listens_for(self._engine.sync_engine, "connect")
-                def set_sqlite_pragma(dbapi_conn: Any, connection_record: Any) -> None:
-                    cursor = dbapi_conn.cursor()
-                    cursor.execute("PRAGMA foreign_keys=ON")
-                    cursor.close()
+            database = DatabaseConnection("sqlite+aiosqlite:///db.sqlite")
+            await database.connect()
+            database.is_connected  # True
 
-            await self._open_min_connections()
+            # nothing listens on port 1
+            database = DatabaseConnection("postgresql+asyncpg://u:p@127.0.0.1:1/x")
+            await database.connect()  # raises ConnectionRefusedError
+            database.is_connected  # False, a later connect() starts over
 
-            if self._force_rollback:
-                assert self._global_transaction is None
-                self._global_transaction = Transaction(
-                    self, force_rollback=self._force_rollback
+        :raises ConnectionError: when ``disconnect()`` stopped the connect
+        :return: None
+        :rtype: None
+        """
+        # a second connect() while the first one opens the pool waits for it
+        async with self._lock_for_running_loop():
+            if self._engine is None:
+                # in a task of its own, which disconnect() cancels
+                creation = asyncio.ensure_future(self._create_engines())
+                self._creation = creation
+                caller = cast("asyncio.Task[Any]", asyncio.current_task())
+                # may be above 0 already, see below
+                caller_cancels = caller.cancelling()
+                try:
+                    await creation
+                    if self._force_rollback:
+                        # in the caller's task, whose queries join it
+                        self._global_transaction = Transaction(
+                            self, force_rollback=True
+                        )
+                        await self._global_transaction.__aenter__()
+                except BaseException as error:
+                    await self._dispose_shielded(engines=self._forget_engines())
+                    # the task itself does not tell: a driver may turn the
+                    # cancellation into an error of its own, and up to Python 3.12
+                    # a failed TaskGroup leaves cancelling() of its task at 1
+                    stopped = creation is self._stopped_creation
+                    if stopped and caller.cancelling() == caller_cancels:
+                        raise ConnectionError(
+                            "disconnect() stopped connect() while it opened the pool"
+                        ) from error
+                    raise
+                finally:
+                    self._creation = self._stopped_creation = None
+
+    async def _create_engines(self) -> None:
+        """
+        Create the engines (main, autocommit view and the ``iterate()`` pool
+        where the dialect needs one), build the native backend and open
+        ``min_connections`` pooled connections. ``connect()`` runs it in a task
+        of its own, so ``disconnect()`` can cancel it.
+
+        Example::
+
+            database = DatabaseConnection("sqlite+aiosqlite:///db.sqlite")
+            await database._create_engines()
+            database._engine  # AsyncEngine
+            database._autocommit_engine is database._engine  # True on SQLite
+            database._iterate_engine  # None, SQLite reads its rows at once
+            database.native_backend  # NativeBackend with the aiosqlite adapter
+
+        :return: None
+        :rtype: None
+        """
+        engine_options = dict(self._options)
+        if self._autocommit_by_default:
+            engine_options["isolation_level"] = "AUTOCOMMIT"
+        if self._lazy_reset_adapter is not None:
+            engine_options["pool_reset_on_return"] = None
+        self._engine = create_async_engine(self._url, **engine_options)
+        # iterate() outside a transaction holds its connection for the
+        # whole loop: a pool of its own keeps the queries of the loop
+        # body from waiting for connections loops hold
+        # (SQLite reads its rows at once, ``iterate_pool_size=0`` reads on
+        # the main pool)
+        if self._iterate_pool_size and not self.rules.buffered_iterate:
+            engine_options["pool_size"] = self._iterate_pool_size
+            engine_options["max_overflow"] = self._iterate_pool_size
+            self._iterate_engine = create_async_engine(self._url, **engine_options)
+        if self._lazy_reset_adapter is not None:
+            for engine in filter(None, (self._engine, self._iterate_engine)):
+                event.listen(
+                    engine.sync_engine, "reset", self._reset_returned_connection
                 )
-                await self._global_transaction.__aenter__()
+        # Engine (or a view of the same engine/pool) in AUTOCOMMIT mode.
+        # Standalone queries use this to avoid a BEGIN/COMMIT round-trip
+        # per call, matching legacy `databases`-library semantics. Explicit
+        # Transactions keep using ``self._engine`` so BEGIN / SAVEPOINT
+        # still work.
+        self._autocommit_engine = (
+            self._engine
+            if self._autocommit_by_default
+            else self._engine.execution_options(isolation_level="AUTOCOMMIT")
+        )
+
+        self.native_backend = build_native_backend(
+            dialect=self._engine.dialect, enabled=self._native_execution
+        )
+
+        # Set up SQLite foreign keys pragma if using SQLite
+        if self.rules.foreign_keys_pragma:  # pragma: nocover
+
+            @event.listens_for(self._engine.sync_engine, "connect")
+            def set_sqlite_pragma(dbapi_conn: Any, connection_record: Any) -> None:
+                """
+                Turn on foreign key checks on every new SQLite connection,
+                which SQLite leaves off by default.
+
+                Example::
+
+                    async with database.engine.connect() as conn:
+                        await conn.execute(text("PRAGMA foreign_keys"))  # 1
+
+                :param dbapi_conn: new DBAPI connection
+                :type dbapi_conn: Any
+                :param connection_record: pool record of the connection
+                :type connection_record: Any
+                """
+                cursor = dbapi_conn.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.close()
+
+        await self._open_min_connections()
 
     def _reset_returned_connection(
         self,
@@ -220,36 +306,130 @@ class DatabaseConnection:
         Open ``min_connections`` pooled connections at once and return them to
         the pool, capped at the pool size (connections beyond it are closed
         when returned).
+
+        When one of them fails, the others are cancelled and every opened one
+        is returned before its error is raised, so none stays checked out.
+
+        Example::
+
+            database = DatabaseConnection(
+                "sqlite+aiosqlite:///db.sqlite", pool_size=3, min_connections=2
+            )
+            await database.connect()  # calls _open_min_connections()
+            database.engine.pool.checkedin()  # 2
+
+        :return: None
+        :rtype: None
         """
         assert self._engine is not None
         count = min(self._min_connections, self._options["pool_size"])
         if count > 0:
             async with AsyncExitStack() as stack:
-                await asyncio.gather(
-                    *(
-                        stack.enter_async_context(self._engine.connect())
-                        for _ in range(count)
-                    )
-                )
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        for _ in range(count):
+                            group.create_task(
+                                stack.enter_async_context(self._engine.connect())
+                            )
+                except BaseExceptionGroup as failed:
+                    # a connection error, not the cancellation, when the
+                    # caller is cancelled while a connect fails (TaskGroup)
+                    raise failed.exceptions[0] from None
 
     async def disconnect(self) -> None:
         """
         Disconnect from the database and dispose of the engine.
         In case of force_rollback, also roll back the global transaction.
         """
-        if self._engine is not None:
-            if self._force_rollback:
-                assert self._global_transaction is not None
-                await self._global_transaction.__aexit__()
-                self._global_transaction = None
+        # stops a connect() that is opening the pool (it may wait for a
+        # connection that never answers), then waits for it to clean up
+        if self._creation is not None and self._creation.cancel():
+            # tells connect() who stopped it
+            self._stopped_creation = self._creation
+        async with self._lock_for_running_loop():
+            if self._engine is not None:
+                try:
+                    if self._force_rollback:
+                        assert self._global_transaction is not None
+                        await self._global_transaction.__aexit__()
+                finally:
+                    # also when the rollback fails, so connect() starts over
+                    await self._dispose_shielded(engines=self._forget_engines())
 
-            await self._engine.dispose()
-            if self._iterate_engine is not None:
-                await self._iterate_engine.dispose()
-            self._engine = None
-            self._iterate_engine = None
-            self._autocommit_engine = None
-            self.native_backend = None
+    def _lock_for_running_loop(self) -> asyncio.Lock:
+        """
+        Return the lock ``connect()`` and ``disconnect()`` run under, one per
+        event loop: an asyncio lock used in one loop fails in another, and a
+        database created at import is often used by several (``asyncio.run``
+        called again, a loop per test).
+
+        Example::
+
+            async def lock():
+                return database._lock_for_running_loop()
+
+
+            asyncio.run(lock()) is asyncio.run(lock())  # False, a lock per loop
+            # within one loop every call returns the same lock
+
+        :return: lock of the running event loop
+        :rtype: asyncio.Lock
+        """
+        loop = asyncio.get_running_loop()
+        if self._connect_lock is None or self._connect_lock_loop is not loop:
+            self._connect_lock = asyncio.Lock()
+            self._connect_lock_loop = loop
+        return self._connect_lock
+
+    def _forget_engines(self) -> List[AsyncEngine]:
+        """
+        Forget the engines, so the database reads as disconnected at once.
+        The caller disposes of the returned engines (see ``_dispose_shielded``).
+
+        Example::
+
+            engine = database.engine  # connected, SQLite
+            database._forget_engines() == [engine]  # True
+            database.is_connected  # False
+
+        :return: the engines to dispose of
+        :rtype: List[AsyncEngine]
+        """
+        engines = [
+            engine
+            for engine in (self._engine, self._iterate_engine)
+            if engine is not None
+        ]
+        self._engine = None
+        self._iterate_engine = None
+        self._autocommit_engine = None
+        self._global_transaction = None
+        self.native_backend = None
+        return engines
+
+    async def _dispose_shielded(self, engines: List[AsyncEngine]) -> None:
+        """
+        Dispose of forgotten engines in a task a cancellation of the caller
+        does not stop, so their pooled connections are closed.
+
+        Example::
+
+            database = DatabaseConnection(
+                "sqlite+aiosqlite:///db.sqlite", pool_size=3, min_connections=2
+            )
+            await database.connect()
+            engine = database.engine
+            engine.pool.checkedin()  # 2
+            await database._dispose_shielded(engines=database._forget_engines())
+            engine.pool.checkedin()  # 0
+
+        :param engines: engines to dispose of
+        :type engines: List[AsyncEngine]
+        """
+        disposal = asyncio.ensure_future(dispose_engines(engines=engines))
+        PENDING_RELEASES.add(disposal)
+        disposal.add_done_callback(PENDING_RELEASES.discard)
+        await asyncio.shield(disposal)
 
     @property
     def is_connected(self) -> bool:
@@ -568,6 +748,7 @@ class DatabaseConnection:
         trans_conn = self.get_transaction_connection()
         if trans_conn is not None:
             # Inside a transaction - reuse the transaction's connection
+            ensure_usable(connection=trans_conn)
             yield QueryExecutor(
                 connection=trans_conn,
                 native=self.native_backend,
@@ -627,6 +808,8 @@ class DatabaseConnection:
                     Transaction(self, engine=self._iterate_engine or self.engine)
                 )
                 connection = transaction.connection
+            else:
+                ensure_usable(connection=connection)
             executor = QueryExecutor(
                 connection=connection,
                 native=self.native_backend,
@@ -689,6 +872,31 @@ class DatabaseConnection:
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Async context manager exit - disconnect from database."""
         await self.disconnect()
+
+
+async def dispose_engines(engines: List[AsyncEngine]) -> None:
+    """
+    Dispose of engines, closing their pooled connections. Runs as the task
+    ``DatabaseConnection._dispose_shielded`` shields from cancellation.
+
+    Example::
+
+        database = DatabaseConnection(
+            "sqlite+aiosqlite:///db.sqlite", pool_size=3, min_connections=2
+        )
+        await database.connect()
+        engine = database.engine
+        engine.pool.checkedin()  # 2
+        await dispose_engines(engines=[engine])
+        engine.pool.checkedin()  # 0
+
+    :param engines: engines to dispose of
+    :type engines: List[AsyncEngine]
+    :return: None
+    :rtype: None
+    """
+    for engine in engines:
+        await engine.dispose()
 
 
 def build_native_backend(dialect: Dialect, enabled: bool) -> Optional[NativeBackend]:

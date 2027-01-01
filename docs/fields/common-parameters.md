@@ -26,8 +26,8 @@ Used both in sql and pydantic (changes pk field to optional for autoincrement).
 
 Automatically changed to True if user provide one of the following:
 
-* `default` value or function is provided (a literal default stays not null with
-  [`not_null_defaults`](#not-null-literal-defaults-not_null_defaults))
+* `default` value or function is provided, except a simple literal default, which stays not null
+  (see [`not_null_defaults`](#not-null-literal-defaults-not_null_defaults))
 * `server_default` value or function is provided
 * `autoincrement` is set on `Integer` `primary_key` field
 
@@ -44,18 +44,47 @@ If you want to set different setting for pydantic and the database see `sql_null
     By default all `ForeignKeys` are also nullable, meaning the related `Model` is not required.
     
     If you change the `ForeignKey` column to `nullable=False`, it becomes required.
+
+### The annotation does not set nullability
+
+The annotation of a field is not read to decide if it is nullable: the parameters above decide.
+When the two disagree, the model emits one `OrmarAnnotationNullabilityWarning` (a `UserWarning`)
+listing the fields.
+
+```python
+class Book(ormar.Model):
+    ormar_config = base_ormar_config.copy()
+
+    id: int = ormar.Integer(primary_key=True)
+    author: Author = ormar.ForeignKey(Author)  # nullable, annotated without None
+    note: Optional[str] = ormar.String(max_length=100)  # NOT NULL, annotated Optional
+
+# OrmarAnnotationNullabilityWarning: Model Book: annotations disagree with the fields:
+# author is nullable, note is NOT NULL. Change the annotation, or pass nullable= ...
+```
+
+Make them agree by changing the annotation (`author: Optional[Author]`) or by passing `nullable`
+(`ormar.ForeignKey(Author, nullable=False)`).
+
+* A field whose only default is a `server_default` may be annotated without `None`, as the
+  database fills it.
+* Primary keys, many to many and reverse relations, and fields without an annotation or with one
+  that does not tell (`Any`, a type variable, a `ForwardRef`) are not checked, and neither are
+  annotations written as strings, so none in a module with `from __future__ import annotations`.
+* Abstract models and proxy models do not warn; each concrete model checks its own and its
+  inherited fields.
     
 
 ### NOT NULL literal defaults (`not_null_defaults`)
 
 A field with a simple literal `default` (`bool`, `int`, `float`, `Decimal`, or `str` on a
-`String` field, the ones that also get a column default, see [default](#default)) is nullable
-today. With `OrmarConfig(not_null_defaults=True)` such a field becomes `nullable=False` and
-`sql_nullable=False`: the column is `NOT NULL DEFAULT ...` and the pydantic type is not
-`Optional`, but the field is still optional to pass because of the default.
+`String` field, the ones that also get a column default, see [default](#default)) is
+`nullable=False` and `sql_nullable=False`: the column is `NOT NULL DEFAULT ...` and the pydantic
+type is not `Optional`, but the field is still optional to pass because of the default.
+`OrmarConfig(not_null_defaults=True)` is the default since 0.33.
 
 ```python
-base_ormar_config = ormar.OrmarConfig(..., not_null_defaults=True)
+base_ormar_config = ormar.OrmarConfig(...)
 
 
 class User(ormar.Model):
@@ -84,15 +113,14 @@ User(is_active=None)  # ValidationError
     [selecting columns](../queries/select-columns.md)), so the rule that a field has to be
     nullable to be excluded still applies. `load_all(exclude=...)` keeps the current value of
     the model's own excluded fields with `nullable=False`, including a local change that was
-    not saved yet; excluded fields of related models are not covered yet.
+    not saved yet; excluded fields of related models read `None`, as the query loaded them.
 
-!!!warning
-    Without the flag (`not_null_defaults=None`) the fields stay nullable and each model with
-    such fields emits one `DeprecationWarning` listing them: **in 0.32 the default changes to
-    `True`**. Set `not_null_defaults=True` to opt in now, `not_null_defaults=False` to keep the
-    old behaviour without the warning, or `nullable=True` on single fields. Switching an existing
-    project on needs a migration, see
+!!!note
+    Before 0.33 such fields were nullable. Keep that for the whole config with
+    `not_null_defaults=False`, or for single fields with `nullable=True`. Switching an existing
+    project needs a migration, see
     [NOT NULL literal defaults](../models/migrations.md#not-null-literal-defaults-not_null_defaults).
+    Until it runs, a row that still holds `NULL` is read as `None`.
 
 ## sql_nullable
 
@@ -132,11 +160,15 @@ name: str = ormar.String(max_length=200, default="Name")
 # note that when you call a function it's not a pointer to Callable
 # a definition like this will call the function at startup and assign
 # the result of the function to the default, so it will be constant value for all instances
-created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now())
+created_date: datetime.datetime = ormar.DateTime(
+    default=datetime.datetime.now(), nullable=False
+)
 
 # if you want to pass Callable reference (note that it cannot have arguments)
 # note lack of the parenthesis -> ormar will call this function for you on each model
-created_date: datetime.datetime = ormar.DateTime(default=datetime.datetime.now)
+created_date: datetime.datetime = ormar.DateTime(
+    default=datetime.datetime.now, nullable=False
+)
 
 # Callable can be a function, builtin, class etc.
 ```
@@ -233,7 +265,7 @@ class Task(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     # callable - invoked on every update
     updated_at: datetime = ormar.DateTime(
-        default=datetime.now, on_update=datetime.now
+        default=datetime.now, on_update=datetime.now, nullable=False
     )
     # static value
     is_dirty: bool = ormar.Boolean(default=False, on_update=True)
@@ -300,6 +332,18 @@ Used in sql only.
 Sets the unique constraint on a table's column.
 
 Used in sql only.
+
+## comment
+
+`comment`: `str` = `None` -> defaults to None
+
+Sets the comment of the column in the database (`COMMENT` in `CREATE TABLE` on MySQL, `COMMENT ON COLUMN` on PostgreSQL; SQLite ignores it).
+
+```python
+title: str = ormar.String(max_length=100, comment="Title shown in the catalogue")
+```
+
+A comment for the whole table is set with `comment` of `OrmarConfig`, see [table comment](../models/index.md#table-comment).
 
 ## overwrite_pydantic_type
 

@@ -1,5 +1,14 @@
 import base64
-from typing import TYPE_CHECKING, Any, Collection, NamedTuple, Optional, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Collection,
+    NamedTuple,
+    Optional,
+    TypeGuard,
+    Union,
+    cast,
+)
 
 from pydantic.plugin._schema_validator import (
     PluggableSchemaValidator,
@@ -314,69 +323,6 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         return model_dict
 
     @classmethod
-    def dump_all_json_fields_to_str(cls, model_dict: dict) -> dict:
-        """
-        Receives dictionary of model that is about to be saved and changes
-        all json fields into strings
-
-        :param model_dict: dictionary of model that is about to be saved
-        :type model_dict: dict
-        :return: dictionary of model that is about to be saved
-        :rtype: dict
-        """
-        for key, value in model_dict.items():
-            if key in cls._json_fields:
-                model_dict[key] = encode_json(value)
-        return model_dict
-
-    @classmethod
-    def serialize_nested_models_json_fields(
-        cls, kwargs: dict
-    ) -> list[tuple["Model", dict[str, Any]]]:
-        """
-        Serializes JSON fields of related model instances passed in kwargs to
-        strings, as pydantic validation of the model validates them again
-        against their JSON fields, which only accept strings.
-
-        The related models keep the serialized values only for the validation:
-        the decoded values are returned, so they can be restored with
-        ``restore_nested_models_json_fields`` afterwards.
-
-        :param kwargs: dictionary of keyword arguments
-        :type kwargs: dict
-        :return: related models with their decoded JSON field values
-        :rtype: list[tuple[Model, dict[str, Any]]]
-        """
-        decoded = []
-        for value in kwargs.values():
-            # getattr first, as isinstance on pydantic model metaclass is slow
-            json_fields = getattr(value, "_json_fields", None)
-            if json_fields and isinstance(value, ormar.Model):
-                values = value.__dict__
-                decoded.append(
-                    (
-                        value,
-                        {name: values[name] for name in json_fields if name in values},
-                    )
-                )
-                value.dump_all_json_fields_to_str(values)
-        return decoded
-
-    @staticmethod
-    def restore_nested_models_json_fields(
-        decoded: list[tuple["Model", dict[str, Any]]],
-    ) -> None:
-        """
-        Restores decoded JSON field values of related models serialized by
-        ``serialize_nested_models_json_fields``.
-
-        :param decoded: related models with their decoded JSON field values
-        :type decoded: list[tuple[Model, dict[str, Any]]]
-        """
-        for model, values in decoded:
-            model.__dict__.update(values)
-
-    @classmethod
     def save_layout(cls) -> SaveLayout:
         """
         Returns the fields the preparation of each saved row looks at,
@@ -599,6 +545,71 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
             return main_schema["schema"]["fields"]
 
     @staticmethod
+    def _saves_related_instance(instance: "Model", save_all: bool) -> bool:
+        """
+        Tells if ``save_related()`` writes the row of a related model: one not
+        saved yet or without a key, or any under ``save_all=True``. A key-only
+        model (given by its key or a dict with it) is never written.
+
+        Example::
+
+            category = await Category.objects.get(id=1)
+            SavePrepareMixin._saves_related_instance(category, save_all=False)
+            # -> False
+            SavePrepareMixin._saves_related_instance(category, save_all=True)
+            # -> True
+            key_only = Post(categories=[1]).categories[0]
+            SavePrepareMixin._saves_related_instance(key_only, save_all=True)
+            # -> False
+
+        :param instance: related model reached by ``save_related()``
+        :type instance: Model
+        :param save_all: flag if all models should be saved or only not saved ones
+        :type save_all: bool
+        :return: True if the row of ``instance`` is written
+        :rtype: bool
+        """
+        if instance.__pk_only__:
+            return False
+        return save_all or not instance.pk or not instance.saved
+
+    @staticmethod
+    def _links_through_row(
+        relation_field: Optional["ForeignKeyField"],
+        instance: "Model",
+        saves_instance: bool,
+    ) -> TypeGuard["ForeignKeyField"]:
+        """
+        Tells if ``save_related()`` writes the through model row linking a many
+        to many child: a child it writes, or a key-only child, which it links
+        without writing the child itself.
+
+        Example::
+
+            key_only = Post(categories=[1]).categories[0]
+            field = Post.ormar_config.model_fields["categories"]
+            SavePrepareMixin._links_through_row(field, key_only, False)  # -> True
+            category = await Category.objects.get(id=1)
+            SavePrepareMixin._links_through_row(field, category, False)  # -> False
+            author_field = Post.ormar_config.model_fields["author"]
+            SavePrepareMixin._links_through_row(author_field, category, True)
+            # -> False, not a many to many relation
+
+        :param relation_field: field of the relation leading to ``instance``
+        :type relation_field: Optional[ForeignKeyField]
+        :param instance: related model reached by ``save_related()``
+        :type instance: Model
+        :param saves_instance: flag if the row of ``instance`` is written
+        :type saves_instance: bool
+        :return: True if the through model row is written, which also tells
+            type checkers that ``relation_field`` is set
+        :rtype: TypeGuard[ForeignKeyField]
+        """
+        if relation_field is None or not relation_field.is_multi:
+            return False
+        return saves_instance or instance.__pk_only__
+
+    @staticmethod
     async def _upsert_model(
         instance: "Model",
         save_all: bool,
@@ -615,7 +626,20 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
 
         and instance is not __pk_only__.
 
-        If relation leading to instance is a ManyToMany also the through model is saved
+        If relation leading to instance is a ManyToMany also the through model is
+        saved, also for a key-only instance (given by its key or a dict with
+        it), which is linked with the through values it carries or the through
+        model defaults; the key-only instance itself is never written.
+        Called by ``save_related`` for every related model it walks.
+
+        Example::
+
+            post = Post(id=1, title="t", tags=[{"id": 1, "posttag": {"sort": 7}}, 2])
+            await post.save()
+            await post.save_related(save_all=True)  # -> 3
+            # Tags 1 and 2 are key-only, so they are not written (names stay),
+            # but PostTag rows link them: tag 1 with sort=7, tag 2 with defaults
+            await post.save_related()  # -> 0, both rows hold their values
 
         :param instance: current model to upsert
         :type instance: Model
@@ -627,29 +651,38 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :type previous_model: Model
         :param update_count: no of updated models
         :type update_count: int
-        :return: no of updated models
+        :return: no of updated models; a key-only instance counts when its
+            through row is inserted or its values change
         :rtype: int
         """
-        if (
-            save_all or not instance.pk or not instance.saved
-        ) and not instance.__pk_only__:
-            if not instance.ormar_config.view:
-                await instance.upsert(__force_save__=True)
-            if relation_field and relation_field.is_multi:
-                await instance._upsert_through_model(
-                    instance=instance,
-                    relation_field=relation_field,
-                    previous_model=cast("Model", previous_model),
-                )
-            update_count += 1
-        return update_count
+        saves_instance = instance._saves_related_instance(instance, save_all)
+        if saves_instance and not instance.ormar_config.view:
+            await instance.upsert(__force_save__=True)
+        linked = False
+        if instance._links_through_row(relation_field, instance, saves_instance):
+            linked = await instance._upsert_through_model(
+                instance=instance,
+                relation_field=relation_field,
+                previous_model=cast("Model", previous_model),
+            )
+        return update_count + int(saves_instance or linked)
 
     @staticmethod
     async def _upsert_through_model(
         instance: "Model", previous_model: "Model", relation_field: "ForeignKeyField"
-    ) -> None:
+    ) -> bool:
         """
-        Upsert through model for m2m relation.
+        Writes the through model row linking ``instance`` to ``previous_model``
+        in a many to many relation, with the through values the instance
+        carries, unless the row exists and holds those values already.
+
+        Example::
+
+            post = await Post(title="t", tags=[{"id": 1}]).save()
+            await Post._upsert_through_model(
+                instance=post.tags[0], previous_model=post, relation_field=field
+            )  # -> True, PostTag(post=post.id, tag=1) inserted
+            await Post._upsert_through_model(...)  # -> False, nothing to write
 
         :param instance: current model to upsert
         :type instance: Model
@@ -657,18 +690,13 @@ class SavePrepareMixin(RelationMixin, AliasMixin):
         :type relation_field: Optional[ForeignKeyField]
         :param previous_model: previous model from which method came
         :type previous_model: Model
+        :return: whether the through row was written
+        :rtype: bool
         """
-        through_name = previous_model.ormar_config.model_fields[
-            relation_field.name
-        ].through.get_name()
-        through = getattr(instance, through_name)
-        if through:
-            through_dict = through.model_dump(exclude=through.extract_related_names())
-        else:
-            through_dict = {}
-        await getattr(
-            previous_model, relation_field.name
-        ).queryset_proxy.upsert_through_instance(instance, **through_dict)
+        items = getattr(previous_model, relation_field.name)
+        return await items.queryset_proxy.link_through_instance(
+            child=instance, **items.through_values(item=instance)
+        )
 
     async def _update_relation_list(
         self,

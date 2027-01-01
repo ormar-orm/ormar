@@ -1,3 +1,5 @@
+from typing import Optional
+
 import pytest
 
 import ormar
@@ -27,7 +29,7 @@ class Comment(Model):
 
     test: int = ormar.Integer(primary_key=True, comment="primary key of comments")
     test_string: str = ormar.String(max_length=250, comment="test that it works")
-    author: Author = ormar.ForeignKey(Author, comment="author of the comment")
+    author: Optional[Author] = ormar.ForeignKey(Author, comment="author of the comment")
     tags = ormar.ManyToMany(Tag, comment="tags attached to the comment")
 
 

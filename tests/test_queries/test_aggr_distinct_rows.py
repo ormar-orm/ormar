@@ -301,7 +301,7 @@ SUM_AND_AVG_CASES = [
             bonus__isnull=True
         ),
         "bonus",
-        {"sum": None, "avg": None},
+        {"sum": 0, "avg": None},
         "only-null-values",
     ),
     case(
@@ -445,19 +445,18 @@ async def test_sum_and_avg_count_each_row_once_with_other_keys(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("func_name", ["sum", "avg", "max", "min"])
 @pytest.mark.parametrize(
-    "columns, expected",
-    [
-        ("rating", None),
-        (["rating", "articles__score"], {"rating": None, "articles__score": None}),
-    ],
-    ids=["one-column", "several-columns"],
+    "func_name, empty", [("sum", 0), ("avg", None), ("max", None), ("min", None)]
 )
-async def test_empty_results_are_none(func_name, columns, expected):
+@pytest.mark.parametrize(
+    "several", [False, True], ids=["one-column", "several-columns"]
+)
+async def test_empty_results_are_none_or_zero_sum(func_name, empty, several):
     async with base_ormar_config.database:
         await sample_data()
         queryset = Writer.objects.select_related("articles").filter(rating__gt=100)
+        columns = ["rating", "articles__score"] if several else "rating"
+        expected = {"rating": empty, "articles__score": empty} if several else empty
         assert await aggregate(queryset, func_name, columns) == expected
 
 

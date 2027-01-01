@@ -19,15 +19,15 @@ class OtherThing(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="other_things")
 
     id: UUID = ormar.UUID(primary_key=True, default=uuid4)
-    name: str = ormar.Text(default="")
-    ot_contents: str = ormar.Text(default="")
+    name: Optional[str] = ormar.Text(default="")
+    ot_contents: Optional[str] = ormar.Text(default="")
 
 
 class Thing(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="things")
 
     id: UUID = ormar.UUID(primary_key=True, default=uuid4)
-    name: str = ormar.Text(default="")
+    name: Optional[str] = ormar.Text(default="")
     js: Optional[pydantic.Json] = ormar.JSON(nullable=True)
     other_thing: Optional[OtherThing] = ormar.ForeignKey(OtherThing, nullable=True)
 

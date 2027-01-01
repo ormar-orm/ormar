@@ -1,4 +1,5 @@
 import uuid
+from typing import Optional
 
 import pytest
 
@@ -31,7 +32,7 @@ class Task(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100, default="")
-    user: User = ormar.ForeignKey(to=User)
+    user: Optional[User] = ormar.ForeignKey(to=User)
 
 
 class Task2(ormar.Model):
@@ -41,7 +42,7 @@ class Task2(ormar.Model):
         uuid_format="string", primary_key=True, default=uuid.uuid4
     )
     name: str = ormar.String(max_length=100, default="")
-    user: User2 = ormar.ForeignKey(to=User2)
+    user: Optional[User2] = ormar.ForeignKey(to=User2)
 
 
 create_test_database = init_tests(base_ormar_config)
