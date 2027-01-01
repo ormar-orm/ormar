@@ -912,9 +912,18 @@ class QuerySet(Generic[T]):
         will load second Model A but will never follow into Model X.
         Nested relations of those kind need to be loaded manually.
 
-        :param follow: flag to trigger deep save -
-        by default only directly related models are saved
-        with follow=True also related models of related models are saved
+        The relations are added to the ones the queryset already joins, e.g. for
+        a filter through a deeper relation.
+
+        Example::
+
+            # Track.album -> Album, Album.artist -> Artist
+            Track.objects.select_all()  # loads album
+            Track.objects.select_all(follow=True)  # loads album, album__artist
+            Track.objects.filter(album__artist__name="Queen").select_all()
+            # loads album and album__artist, which the filter joins
+
+        :param follow: load also related models of related models
         :type follow: bool
         :param max_depth: number of relations to follow at most with
             follow=True, forward foreign keys ``DEFAULT_FOLLOW_DEPTH`` (5) deep by
@@ -923,15 +932,15 @@ class QuerySet(Generic[T]):
         :param follow_reverse: number of first levels where follow=True also
             follows reverse and many to many relations, ``True`` = 1
         :type follow_reverse: Union[bool, int]
-        :return: reloaded Model
-        :rtype: Model
+        :return: queryset loading the relations
+        :rtype: QuerySet
         """
         relations = list(self.model.extract_related_names())
         if follow:
             relations = self.model._follow_relation_paths(
                 max_depth=max_depth, follow_reverse=follow_reverse
             )
-        return self.rebuild_self(select_related=relations)
+        return self.select_related(related=relations)
 
     def prefetch_related(
         self, related: Union[list, str, FieldAccessor, Prefetch]
