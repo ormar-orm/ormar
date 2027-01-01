@@ -9,7 +9,7 @@
     The check covers the names you set and the ones generated from the model name (`<model>s`). These relations raise now:
 
     * The name of a column. It raised `AttributeError` before.
-    * The name of a pydantic field of plain data (e.g. `Optional[str]`, `list[int]`), private attribute, computed field, method, property or other attribute of the related model, also one of ormar like `save` or `signals`. The reverse relation replaced it without a warning before. A model named `Signal` with a foreign key to `Author` generates `signals`, and adding to any relation of such an author failed.
+    * The name of a pydantic field of plain data (e.g. `Optional[str]`, `list[int]`), private attribute, computed field, method, property or other attribute of the related model, also one of ormar like `save` or `signals`. The reverse relation replaced it without a warning before. A model named `Signal` with a foreign key to `Author` generates `signals`, and adding to any relation of such an author failed. A later release can add such an attribute, so a distinctive name is the safer choice.
     * A `ManyToMany` named like a relation declared on the related model, e.g. two `ManyToMany` naming each other. Queries failed before, e.g. with `KeyError`.
     * Two relations of one model with the same name on the related model. The second one got no reverse relation before.
 
