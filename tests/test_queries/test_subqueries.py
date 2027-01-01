@@ -415,6 +415,66 @@ async def test_subqueries_in_an_aggregate_filter_of_a_subquery(library):
     assert await names(queryset=publishers) == ["North"]
 
 
+def publishers_counting(*groups, **kwargs):
+    return Publisher.objects.filter(Count("authors").filter(*groups, **kwargs) > 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "queryset, expected",
+    [
+        (
+            Author.objects.filter(Exists(publishers_counting(name=OuterRef("name")))),
+            ["Ann", "Bob"],
+        ),
+        (
+            Author.objects.filter(
+                Exists(
+                    publishers_counting(name__ne=OuterRef("name")).filter(
+                        id=OuterRef("publisher")
+                    )
+                )
+            ),
+            [],
+        ),
+        (
+            Author.objects.filter(
+                Exists(
+                    publishers_counting(
+                        Case(When(name=OuterRef("name"), then=1), default=0) == 1
+                    )
+                )
+            ),
+            ["Ann", "Bob"],
+        ),
+        (
+            Book.objects.filter(
+                Exists(publishers_counting(name=OuterRef("author__name")))
+            ),
+            ["a1", "a2", "b1"],
+        ),
+        (
+            Book.objects.filter(
+                Exists(
+                    Author.objects.filter(
+                        Exists(
+                            publishers_counting(name=OuterRef("name")).filter(
+                                name="North"
+                            )
+                        ),
+                        id=OuterRef("author"),
+                    )
+                )
+            ),
+            ["a1", "a2"],
+        ),
+    ],
+    ids=["field", "correlated subquery", "when", "relation", "nested subquery"],
+)
+async def test_outer_ref_in_an_aggregate_filter(library, queryset, expected):
+    assert await names(queryset=queryset) == expected
+
+
 @pytest.mark.asyncio
 async def test_delete_reads_the_written_table_in_a_nested_subquery(library):
     low_scored = Book.objects.filter(author=OuterRef("id"), score=1)
@@ -534,6 +594,10 @@ async def test_subqueries_of_one_shape_share_a_statement(library):
             "composite primary key",
         ),
         (lambda: Line.objects.filter(order__in=Order.objects), "several columns"),
+        (
+            lambda: Exists(Line.objects.filter(order=OuterRef("pk"))),
+            r"OuterRef\('pk'\)",
+        ),
     ],
 )
 def test_subquery_definition_errors(build, message):
@@ -590,7 +654,7 @@ def test_subquery_definition_errors(build, message):
         ),
         (
             lambda: Book.objects.filter(author__in=Author.objects.fields("nope")),
-            "'nope' of Author is not stored in one",
+            "Author has no field 'nope'",
         ),
         (
             lambda: Book.objects.filter(id__in=Book.objects.fields(["id", "score"])),
@@ -598,7 +662,7 @@ def test_subquery_definition_errors(build, message):
         ),
         (
             lambda: Book.objects.filter(title__in=Author.objects.fields("nope")),
-            "'nope' of Author is not stored in one",
+            "Author has no field 'nope'",
         ),
         (
             lambda: Book.objects.filter(title__in=Book.objects.fields("author__name")),
@@ -805,10 +869,11 @@ async def test_cached_statements_do_not_keep_values(library, build):
 async def test_subqueries_of_other_shapes_build_their_own_statement(
     library, first, second
 ):
-    assert (
-        first().build_select_template().statement
-        is not second().build_select_template().statement
-    )
+    statement = first().build_select_template().statement
+    other = second().build_select_template().statement
+    assert statement is not other
+    # SQLAlchemy keeps the compiled SQL by this key
+    assert statement._generate_cache_key() != other._generate_cache_key()
 
 
 @pytest.mark.asyncio

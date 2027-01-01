@@ -56,7 +56,6 @@ lookup methods of its own instead of ``Comparable``.
 
 import copy
 import decimal
-import functools
 import itertools
 import operator
 import re
@@ -1193,6 +1192,13 @@ class OuterRef(Comparable, Expression):
         """
         self._path = path
 
+    def __repr__(self) -> str:
+        """
+        :return: the expression as written, for error messages
+        :rtype: str
+        """
+        return f"OuterRef('{self._path}')"
+
 
 def stored_columns(field: "BaseField") -> tuple[str, ...]:
     """
@@ -1316,13 +1322,7 @@ class Subquery(Expression):
         :rtype: Subquery
         """
         model = self._queryset.model
-        names = self.kept_fields()
-        if not names:
-            names = list(model.ormar_config.pk.fields)
-            if relation is not None and model.ormar_config.table is (
-                relation.to.ormar_config.table
-            ):
-                names = list(relation.link.target_fields())
+        names = self.kept_fields() or self.default_fields(relation=relation)
         model_name = model.get_name(lower=False)
         if len(names) != 1:
             raise QueryDefinitionError(
@@ -1330,7 +1330,9 @@ class Subquery(Expression):
                 f"{model_name}: pick one with fields()"
             )
         field = model.ormar_config.model_fields.get(names[0])
-        if field is None or len(stored_columns(field=field)) != 1:
+        if field is None:
+            raise QueryDefinitionError(f"{model_name} has no field '{names[0]}'")
+        if len(stored_columns(field=field)) != 1:
             raise QueryDefinitionError(
                 f"A queryset read as a subquery selects one column, '{names[0]}' of "
                 f"{model_name} is not stored in one"
@@ -1343,6 +1345,29 @@ class Subquery(Expression):
                 f"'{names[0]}' of {model_name}"
             )
         return Subquery(queryset=self._queryset, column=field.column_aliases()[0])
+
+    def default_fields(self, relation: Optional["ForeignKeyField"]) -> list[str]:
+        """
+        Return the fields a queryset not narrowed by ``fields()`` gives: the
+        ones ``relation`` references when it leads to the queryset's model, else
+        the primary key.
+
+        Example::
+
+            # Author.country = ormar.ForeignKey(Country, to_field="iso")
+            countries = Subquery(queryset=Country.objects)
+            countries.default_fields(relation=country)  # -> ["iso"]
+            countries.default_fields(relation=None)  # -> ["id"]
+
+        :param relation: foreign key the subquery is compared with, if any
+        :type relation: Optional[ForeignKeyField]
+        :return: field names, several for a composite key
+        :rtype: list[str]
+        """
+        config = self._queryset.model.ormar_config
+        if relation is not None and config.table is relation.to.ormar_config.table:
+            return list(relation.link.target_fields())
+        return list(config.pk.fields)
 
     def kept_fields(self) -> list[str]:
         """
@@ -1408,33 +1433,74 @@ class Subquery(Expression):
 
 class OuterColumn(ColumnElement[Any]):
     """
-    Placeholder of an ``OuterRef`` in the SQL of a subquery, replaced by the
-    column of the enclosing query once the subquery is put into it (see
-    ``subquery_clause``). It has the type of that column, so operators and
-    literals next to it are built like next to the column itself.
+    Placeholder of an ``OuterRef`` while the filters of a subquery are built. It
+    has the type of the enclosing query's column, so operators and literals next
+    to it are built like next to the column itself. The column is no part the
+    traversals see, as the tables of the subquery are replaced first (see
+    ``SubqueryTables``), and in a query of one model in itself both read the
+    same table.
 
     Example::
 
-        column = OuterColumn(path="name", column_type=sqlalchemy.String())
+        column = OuterColumn(column=authors.c.name)
         column + "x"  # -> concatenation, not a sum of numbers
     """
 
-    inherit_cache = True
-    _traverse_internals = [
-        ("path", InternalTraversal.dp_string),
-        ("type", InternalTraversal.dp_type),
-    ]
+    inherit_cache = False
+    _traverse_internals = [("type", InternalTraversal.dp_type)]
 
-    def __init__(self, path: str, column_type: TypeEngine) -> None:
+    def __init__(self, column: ColumnElement[Any]) -> None:
         """
-        :param path: path of the ``OuterRef``, the key of the enclosing query's
-            column that replaces the placeholder
-        :type path: str
-        :param column_type: type of that column
-        :type column_type: TypeEngine
+        :param column: column of the enclosing query
+        :type column: ColumnElement[Any]
         """
-        self.path = path
-        self.type = column_type
+        self.column = column
+        self.type = column.type
+
+
+class CorrelatedColumn(ColumnElement[Any]):
+    """
+    Column of an enclosing query, rendered as the column. SQLAlchemy adds the
+    table of a plain column to the ``FROM`` of every select reading it, unless
+    the select right around it has the table; one in the filter of an aggregate
+    inside the subquery would be cross joined there. This element names no table,
+    so the select takes its tables from the joins only.
+
+    Example::
+
+        select(books_1.c.id).where(
+            books_1.c.author == CorrelatedColumn(column=authors.c.id)
+        )
+        # -> SELECT books_1.id FROM books AS books_1 WHERE books_1.author = authors.id
+    """
+
+    inherit_cache = True
+    _traverse_internals = [("column", InternalTraversal.dp_clauseelement)]
+
+    def __init__(self, column: ColumnElement[Any]) -> None:
+        """
+        :param column: column of the enclosing query
+        :type column: ColumnElement[Any]
+        """
+        self.column = column
+        self.type = column.type
+
+
+@compiles(CorrelatedColumn)
+def compile_correlated_column(
+    element: CorrelatedColumn, compiler: SQLCompiler, **kwargs: Any
+) -> str:
+    """
+    :param element: column of an enclosing query
+    :type element: CorrelatedColumn
+    :param compiler: SQLAlchemy compiler
+    :type compiler: SQLCompiler
+    :param kwargs: options of the compilation
+    :type kwargs: Any
+    :return: SQL of the column
+    :rtype: str
+    """
+    return compiler.process(element.column, **kwargs)
 
 
 # fields of the enclosing query by ``OuterRef`` path while the filters of a
@@ -1452,7 +1518,7 @@ def outer_column(node: OuterRef) -> OuterColumn:
     Example::
 
         # in the filters of Book.objects.filter(author=OuterRef("id"))
-        outer_column(node=OuterRef("id"))  # -> OuterColumn of type Integer
+        outer_column(node=OuterRef("id"))  # -> OuterColumn of authors.id
         # Book.objects.filter(author=OuterRef("id")).all()
         # raises QueryDefinitionError: OuterRef('id') reads the query
         # enclosing a subquery: ...
@@ -1461,7 +1527,7 @@ def outer_column(node: OuterRef) -> OuterColumn:
     :type node: OuterRef
     :raises QueryDefinitionError: if no subquery is being built, e.g. in a
         filter of the main query
-    :return: placeholder typed like the column
+    :return: placeholder of the column
     :rtype: OuterColumn
     """
     columns = outer_columns_var.get()
@@ -1470,7 +1536,7 @@ def outer_column(node: OuterRef) -> OuterColumn:
             f"OuterRef('{node._path}') reads the query enclosing a subquery: use it "
             f"in the filters of a queryset given to Exists() or to an __in filter"
         )
-    return OuterColumn(path=node._path, column_type=columns[node._path].column.type)
+    return OuterColumn(column=columns[node._path].aliased_column)
 
 
 #: aggregate expressions of ``QuerySet.sum()``, ``avg()``, ``min()`` and
@@ -2572,6 +2638,15 @@ class SubqueryTables:
             )
         return self.replaced[table]
 
+    def outer_column(self, element: OuterColumn) -> ColumnElement[Any]:
+        """
+        :param element: placeholder of an ``OuterRef``
+        :type element: OuterColumn
+        :return: the column of the enclosing query
+        :rtype: ColumnElement[Any]
+        """
+        return CorrelatedColumn(column=element.column)
+
     def replace(self, element: Any, **kwargs: Any) -> Any:
         """
         :param element: element of the subquery (see ``replacement_traverse``)
@@ -2583,6 +2658,8 @@ class SubqueryTables:
             derived table is kept as it is (see ``kept_element``)
         :rtype: Any
         """
+        if isinstance(element, OuterColumn):
+            return self.outer_column(element=element)
         if isinstance(element, sqlalchemy.Column):
             table = self.replacement(table=element.table)
             return None if table is None else table.c[element.name]
@@ -2610,6 +2687,16 @@ class AggregateTables(SubqueryTables):
         """
         super().__init__(parent=parent, derived=derived)
         self.root = root
+
+    def outer_column(self, element: OuterColumn) -> ColumnElement[Any]:
+        """
+        :param element: placeholder of an ``OuterRef``
+        :type element: OuterColumn
+        :return: the placeholder itself, as it reads the query around the
+            subquery this aggregate is in, whose tables are replaced later
+        :rtype: ColumnElement[Any]
+        """
+        return element
 
     def replacement(self, table: Any) -> Any:
         """
@@ -2720,35 +2807,6 @@ def paths_joined(
     return select_from
 
 
-def outer_ref_replaced(
-    element: Any, columns: Mapping[str, "SelectAction"], **kwargs: Any
-) -> Any:
-    """
-    Replace the ``OuterRef`` placeholders of a subquery by the columns of the
-    enclosing query, keeping its tables (see ``kept_element``).
-
-    Example::
-
-        columns = {"id": SelectAction(select_str="id", model_cls=Author)}
-        outer_ref_replaced(element=outer_column, columns=columns)  # -> authors.id
-        outer_ref_replaced(element=books_1, columns=columns)  # -> books_1
-        outer_ref_replaced(element=books_1.c.score == 5, columns=columns)  # -> None
-
-    :param element: element of the subquery (see ``replacement_traverse``)
-    :type element: Any
-    :param columns: fields of the enclosing query by ``OuterRef`` path
-    :type columns: Mapping[str, SelectAction]
-    :param kwargs: options of the traversal
-    :type kwargs: Any
-    :return: the enclosing query's column, a table itself, None to replace
-        inside another element
-    :rtype: Any
-    """
-    if isinstance(element, OuterColumn):
-        return columns[element.path].aliased_column
-    return kept_element(element=element)
-
-
 def subquery_clause(node: Subquery, slot: Optional[str]) -> Any:
     """
     Build the select of a resolved subquery (see ``resolve_subquery``), put
@@ -2762,13 +2820,12 @@ def subquery_clause(node: Subquery, slot: Optional[str]) -> Any:
         # -> SELECT books_1.id FROM books AS books_1
         #    WHERE books_1.author = authors.id
         #    AND books_1.score = :ormar_p0_s0_1
-        #    (FROM lists authors too until it is embedded)
 
     The selected column is read from the queryset's model, the tables of its
     filters are joined through foreign keys and its filter values named by a
     ``SlotBinder`` with the prefix ``{slot}_s{number}_``. Every table is then
     replaced (see ``SubqueryTables``) and each ``OuterRef`` by the column of
-    the enclosing query, whose tables SQLAlchemy leaves out of the ``FROM``.
+    the enclosing query (see ``CorrelatedColumn``).
 
     :param node: resolved subquery
     :type node: Subquery
@@ -2782,17 +2839,8 @@ def subquery_clause(node: Subquery, slot: Optional[str]) -> Any:
         parent=outer_config.table,
         derived=not outer_config.database.rules.subquery_reads_written_table,
     )
-    subquery = replacement_traverse(
-        obj=filtered_select(node=node, slot=slot), opts={}, replace=tables.replace
-    )
-    # a second pass: in a query of one model in itself a column of the enclosing
-    # query can be the same object as one of the subquery, and the traversal
-    # skips what it has inserted, so one pass would leave the subquery's own
-    # column unreplaced
     return replacement_traverse(
-        obj=subquery,
-        opts={},
-        replace=functools.partial(outer_ref_replaced, columns=node.outer_columns),
+        obj=filtered_select(node=node, slot=slot), opts={}, replace=tables.replace
     )
 
 
