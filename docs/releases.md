@@ -4,23 +4,26 @@
 
 ### 🆕 Features
 
-* **`order_by()` on expressions and raw SQL** ([#566](https://github.com/ormar-orm/ormar/issues/566))
+* **`order_by()` on expressions and raw SQL** ([#2134](https://github.com/ormar-orm/ormar/pull/2134))
 
-    `order_by()` takes expressions (`F`, `Func`, `Case`, arithmetic and aggregates of related rows), descending with `.desc()` and with `nulls_ordering`, and raw `sqlalchemy.text()`. An expression is computed like an annotation that is not returned. See [ordering by expressions](queries/filter-and-sort.md#ordering-by-expressions).
+    `order_by()` takes expressions: `F` arithmetic, `Func`, `Case` and aggregates of related rows, with `.desc()` for the descending order and `nulls_ordering` in `.asc()` and `.desc()`. An expression is computed like an annotation that is not returned. See [ordering by expressions](queries/filter-and-sort.md#ordering-by-expressions).
 
     ```python
     await Author.objects.order_by(ormar.Count("books").desc()).limit(10).all()
+    # the 10 authors with the most books
     ```
 
-    A raw `text()` order raises `QueryDefinitionError` where the main models are limited in a subquery: `select_related()` with `limit()`, `first()`, `last()`, `get()` or `get_or_none()`. Order by an expression there.
+    It also takes raw `sqlalchemy.text()` without bound parameters. Raw SQL cannot be reversed by `last()` and negative slices and cannot order a limited `select_related()`; both raise `QueryDefinitionError`, order by an expression there. See [ordering by raw SQL](queries/filter-and-sort.md#ordering-by-raw-sql).
 
-* **`sql()` and `explain()`**
+* **`sql()` and `explain()`** ([#2134](https://github.com/ormar-orm/ormar/pull/2134))
 
-    `sql()` returns the select of the queryset compiled for its database with the values written in; `await explain()` returns the rows of the database's `EXPLAIN` of it. See [sql](queries/read.md#sql) and [explain](queries/read.md#explain).
+    `sql()` returns the select `all()` runs, compiled for the connected database, with the values written in. `await explain()` returns the rows of the database's `EXPLAIN` of that select, which is not run. Both are also on relations, e.g. `author.books.explain()`. See [sql](queries/read.md#sql) and [explain](queries/read.md#explain).
 
 ### 🐛 Fixes
 
-* `nulls_ordering` of `order_by()` is kept when `select_related()` with `limit()` orders the main models in a subquery; on SQLite and MySQL the limited models ignored it.
+* `nulls_ordering` of `order_by()` also chooses the main models when `select_related()` is used with a limit or offset; the subquery limiting them ignored it ([#2134](https://github.com/ormar-orm/ormar/pull/2134)).
+* `sum()`, `avg()`, `min()` and `max()` of a queryset with a limit or offset ordered by an annotation read the rows that order chooses; the order was dropped, so they read the first rows by primary key ([#2134](https://github.com/ormar-orm/ormar/pull/2134)).
+* `order_by()` with a value that is no order, e.g. a condition, raises `QueryDefinitionError` instead of `AttributeError` ([#2134](https://github.com/ormar-orm/ormar/pull/2134)).
 
 ## 0.34.0
 

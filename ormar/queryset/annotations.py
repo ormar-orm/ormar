@@ -340,22 +340,6 @@ class Annotations(Mapping[str, Annotation]):
             if not annotation.hidden
         }
 
-    def names(self) -> list[str]:
-        """
-        Return the names of the returned annotations, without the ones only
-        ordering the rows (see ``visible``).
-
-        Example::
-
-            # Author.objects.annotate(book_count=Count("books"))
-            #     .order_by(F("name").desc())
-            annotations.names()  # -> ["book_count"]
-
-        :return: names of the returned annotations
-        :rtype: list[str]
-        """
-        return list(self.visible())
-
     def columns(self) -> list[Any]:
         """
         :return: the selected expressions, labelled with their names

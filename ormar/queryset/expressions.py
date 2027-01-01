@@ -182,7 +182,7 @@ class Expression:
         :type nulls_ordering: Optional[NullsOrdering]
         :raises ValueError: if ``nulls_ordering`` is not a ``NullsOrdering``
         :return: ascending order by the expression, for ``order_by()``
-        :rtype: ExpressionOrder
+        :rtype: Union[OrderAction, ExpressionOrder]
         """
         return self._order(descending=False, nulls_ordering=nulls_ordering)
 
@@ -204,7 +204,7 @@ class Expression:
         :type nulls_ordering: Optional[NullsOrdering]
         :raises ValueError: if ``nulls_ordering`` is not a ``NullsOrdering``
         :return: descending order by the expression, for ``order_by()``
-        :rtype: ExpressionOrder
+        :rtype: Union[OrderAction, ExpressionOrder]
         """
         return self._order(descending=True, nulls_ordering=nulls_ordering)
 

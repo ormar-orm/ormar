@@ -10,15 +10,21 @@ seen, and the wrapped statement is what gets cached.
 from typing import (
     Any,
     List,
+    Mapping,
     NamedTuple,
     Tuple,
 )
 
 import sqlalchemy
+from sqlalchemy.engine import Dialect
+from sqlalchemy.exc import CompileError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import Executable, visitors
 from sqlalchemy.sql.compiler import NO_LINTING, SQLCompiler
 from sqlalchemy.sql.elements import BindParameter, ClauseElement
+
+#: parameter styles of drivers that fill the SQL in with the % operator
+PERCENT_STYLES = ("format", "pyformat")
 
 
 class Explain(Executable, ClauseElement):
@@ -29,28 +35,17 @@ class Explain(Executable, ClauseElement):
 
     Example::
 
-        Explain(
-            select=Author.objects.filter(name="Ann").build_select_expression(),
-            prefix="EXPLAIN QUERY PLAN",
-        )
+        Explain(select=select, prefix="EXPLAIN QUERY PLAN")
         # -> EXPLAIN QUERY PLAN SELECT authors.id AS id, ... FROM authors
         #    WHERE authors.name = ? ORDER BY authors.id
     """
 
     inherit_cache = False
 
-    def __init__(self, select: sqlalchemy.sql.Select, prefix: str) -> None:
+    def __init__(self, select: Any, prefix: str) -> None:
         """
-        Keep the explained select and the keyword showing its plan; the
-        statement is compiled by ``compile_explain``.
-
-        Example::
-
-            statement = Explain(select=select, prefix="EXPLAIN")
-            (statement.select is select, statement.prefix)  # -> (True, "EXPLAIN")
-
         :param select: explained select
-        :type select: sqlalchemy.sql.Select
+        :type select: Any
         :param prefix: keyword showing the plan
         :type prefix: str
         """
@@ -67,12 +62,6 @@ def compile_explain(element: Explain, compiler: SQLCompiler, **kwargs: Any) -> s
     the database returns for the plan. The select is not linted for
     cartesian products: its joins are text conditions the linter cannot see.
 
-    Example::
-
-        str(Explain(select=select, prefix="EXPLAIN").compile(dialect=dialect))
-        # -> EXPLAIN SELECT authors.id AS id, ... FROM authors
-        #    WHERE authors.name = ? ORDER BY authors.id
-
     :param element: explained statement
     :type element: Explain
     :param compiler: compiler of the dialect
@@ -86,6 +75,88 @@ def compile_explain(element: Explain, compiler: SQLCompiler, **kwargs: Any) -> s
     select = compiler.process(element.select, **kwargs)
     compiler._result_columns = []
     return f"{element.prefix} {select}"
+
+
+class LiteralBinds(SQLCompiler):
+    """
+    Part of a compiler that writes every value into the SQL. The option of
+    SQLAlchemy, ``literal_binds``, misses the ``LIMIT -1`` SQLite needs before
+    an offset without a limit.
+    """
+
+    def visit_bindparam(  # type: ignore[override]
+        self, bindparam: BindParameter, **kwargs: Any
+    ) -> str:
+        """
+        :param bindparam: bound value
+        :type bindparam: BindParameter
+        :param kwargs: compiler options
+        :type kwargs: Any
+        :return: SQL literal of the value
+        :rtype: str
+        """
+        return super().visit_bindparam(  # type: ignore[no-untyped-call]
+            bindparam=bindparam, **{**kwargs, "literal_binds": True}
+        )
+
+
+def holds_bytes(value: Any) -> bool:
+    """
+    Tell whether a bound value is binary or a list holding binary values.
+
+    Example::
+
+        holds_bytes(value=b"a")  # -> True
+        holds_bytes(value=[b"a", b"b"])  # -> True
+        holds_bytes(value="a")  # -> False
+
+    :param value: bound value
+    :type value: Any
+    :return: the value has binary parts
+    :rtype: bool
+    """
+    if isinstance(value, (list, tuple)):
+        return any(holds_bytes(value=item) for item in value)
+    return isinstance(value, bytes)
+
+
+def statement_sql(statement: Any, params: Mapping[str, Any], dialect: Dialect) -> str:
+    """
+    Return the SQL of a statement template with its values written in, for
+    ``QuerySet.sql()``. A value SQLAlchemy cannot write as a literal (JSON)
+    or writes as text (binary) leaves all values as placeholders of the
+    driver, then the SQL is the text the driver gets.
+
+    Example::
+
+        statement_sql(statement=select, params={"ormar_p0": "O'Re"}, dialect=dialect)
+        # -> SELECT ... WHERE authors.name = 'O''Re'
+        statement_sql(statement=select, params={"ormar_p0": b"a"}, dialect=dialect)
+        # -> SELECT ... WHERE files.content = ?
+
+    :param statement: select with named bind parameters
+    :type statement: Any
+    :param params: values by bind parameter name
+    :type params: Mapping[str, Any]
+    :param dialect: dialect of the database
+    :type dialect: Dialect
+    :return: SQL of the statement
+    :rtype: str
+    """
+    bound = statement.params(**params)
+    if not holds_bytes(value=list(params.values())):
+        bases = (LiteralBinds, dialect.statement_compiler)
+        compiler = type("LiteralCompiler", bases, {})
+        try:
+            sql = str(compiler(dialect=dialect, statement=bound))
+        except (CompileError, NotImplementedError):
+            pass
+        else:
+            # drivers formatting with % get every % doubled and undo it
+            return sql % () if dialect.paramstyle in PERCENT_STYLES else sql
+    return str(
+        bound.compile(dialect=dialect, compile_kwargs={"render_postcompile": True})
+    )
 
 
 def exists_statement(select: sqlalchemy.sql.Select) -> Executable:

@@ -150,6 +150,87 @@ async def test_order_by_raw_sql_with_limited_select_related_raises(library) -> N
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "columns",
+    [
+        pytest.param(slice(-2, None), id="negative_slice"),
+        pytest.param(-1, id="negative_index"),
+    ],
+)
+async def test_negative_slice_of_raw_sql_order_raises(library, columns: Any) -> None:
+    with pytest.raises(QueryDefinitionError, match="cannot reverse"):
+        Author.objects.order_by(sqlalchemy.text("name"))[columns]
+
+
+@pytest.mark.asyncio
+async def test_last_of_raw_sql_order_raises(library) -> None:
+    with pytest.raises(QueryDefinitionError, match="cannot reverse"):
+        await Author.objects.order_by(sqlalchemy.text("name")).last()
+
+
+@pytest.mark.asyncio
+async def test_last_by_expression(library) -> None:
+    last = await Author.objects.order_by(Func("lower", F("name"))).last()
+    assert last.name == "Cy"
+
+
+@pytest.mark.asyncio
+async def test_raw_sql_order_does_not_share_the_statement_of_a_field(library) -> None:
+    by_field = Author.objects.order_by("name").sql()
+    by_text = Author.objects.order_by(sqlalchemy.text("name")).sql()
+    assert by_field.endswith("ORDER BY oex_authors.name")
+    assert by_text.endswith("ORDER BY name")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "queryset, expected",
+    [
+        pytest.param(
+            Author.objects.order_by(Count("books")).limit(2), 2, id="expression"
+        ),
+        pytest.param(
+            Author.objects.annotate(written=Count("books"))
+            .order_by("written")
+            .limit(2),
+            2,
+            id="annotation",
+        ),
+        pytest.param(
+            Author.objects.annotate(written=Count("books"))
+            .fields(["name"])
+            .order_by(sqlalchemy.text("written"))
+            .limit(2),
+            2,
+            id="raw_sql_and_fields",
+        ),
+        pytest.param(
+            Author.objects.order_by(Count("books").desc()).offset(1),
+            2,
+            id="offset",
+        ),
+        pytest.param(
+            Author.objects.annotate(written=Count("books")).order_by(
+                sqlalchemy.text("written")
+            ),
+            3,
+            id="raw_sql_without_limit",
+        ),
+    ],
+)
+async def test_aggregates_read_the_rows_the_order_chooses(
+    library, queryset: Any, expected: int
+) -> None:
+    assert await queryset.sum("rank") == expected
+    assert await queryset.exists()
+
+
+def test_order_by_condition_raises() -> None:
+    with pytest.raises(QueryDefinitionError, match="not FilterGroup"):
+        Author.objects.order_by(F("rank") > 1)  # type: ignore[arg-type]
+
+
 def test_order_by_raw_sql_with_parameters_raises() -> None:
     with pytest.raises(QueryDefinitionError, match="without bound parameters"):
         Author.objects.order_by(sqlalchemy.text("name = :name").bindparams(name="a"))
@@ -167,7 +248,7 @@ def test_order_by_expression_annotation_is_hidden() -> None:
         ._annotations
     )
     assert list(annotations) == ["written", "ormar_order_1"]
-    assert annotations.names() == ["written"]
+    assert list(annotations.visible()) == ["written"]
 
 
 @pytest.mark.asyncio

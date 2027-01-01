@@ -284,10 +284,10 @@ def checked_select_template(
         wrap=wrap,
     )
     # a wrapped statement of an annotated queryset or one choosing fields is
-    # built, and checked, by the call on the queryset without them
-    if ENABLED and not (
-        wrap is not None and (self._annotations or self._excludable.items)
-    ):
+    # built, and checked, by the call on the queryset without them, unless
+    # they choose the rows
+    projected = wrap is not None and (self._annotations or self._excludable.items)
+    if ENABLED and (not projected or self._without_projection() is self):
         fresh = self.build_select_expression(
             limit=limit, offset=offset, order_bys=order_bys
         )

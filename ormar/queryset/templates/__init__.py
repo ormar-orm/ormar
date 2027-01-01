@@ -68,6 +68,7 @@ from ormar.queryset.templates.reads import (
     count_statement,
     exists_statement,
     release_values,
+    statement_sql,
 )
 from ormar.queryset.templates.slots import (
     LIMIT_SLOT,
@@ -121,6 +122,7 @@ __all__ = [
     "iter_actions",
     "order_cache_key",
     "release_values",
+    "statement_sql",
     "template_cache_for",
     "template_params",
     "update_assignment_params",

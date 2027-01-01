@@ -34,6 +34,7 @@ from ormar.queryset.actions.order_action import (
     AnnotationOrderAction,
     OrderAction,
     RandomOrder,
+    RawOrderAction,
     expand_pk_orders,
 )
 from ormar.queryset.actions.query_action import join_paths
@@ -79,6 +80,7 @@ from ormar.queryset.templates import (
     insert_statement,
     order_cache_key,
     release_values,
+    statement_sql,
     template_cache_for,
     template_params,
     update_assignment_params,
@@ -527,29 +529,29 @@ class QuerySet(Generic[T]):
             Author.objects.filter(extra={"a": 1}).sql()
             # -> ... WHERE authors.extra = ? ORDER BY authors.id
 
-        It is meant for reading and debugging: values of types the dialect
-        cannot write as SQL literals (e.g. JSON) leave every value as a
-        placeholder of the driver, and the database runs the statement with
-        bound values. Building the select needs a connected database.
+        It is meant for reading and debugging, the database gets the values
+        as bound parameters. Nothing is run, but the database has to be
+        connected. With a JSON or binary value the SQL has the driver's
+        placeholders instead of the values (see ``statement_sql``).
 
+        :raises QueryDefinitionError: where ``all()`` raises it, e.g. for
+            ``select_for_update()`` outside a transaction
         :return: SQL of the select
         :rtype: str
         """
-        select = self.build_select_expression()
-        dialect = self.model_config.database.dialect
-        try:
-            return str(
-                select.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
-            )
-        except (sqlalchemy.exc.CompileError, NotImplementedError):
-            return str(select.compile(dialect=dialect))
+        template = self.build_select_template()
+        return statement_sql(
+            statement=template.statement,
+            params=template.params,
+            dialect=self.model_config.database.dialect,
+        )
 
     async def explain(self) -> list[dict[str, Any]]:
         """
         Return the plan the database makes for the select ``all()`` runs:
         the rows of ``EXPLAIN`` on PostgreSQL and MySQL, of ``EXPLAIN QUERY
         PLAN`` on SQLite, as dictionaries keyed by the columns the database
-        returns. Use it to check which indexes a query uses.
+        returns. The select itself is not run.
 
         Example::
 
@@ -558,15 +560,18 @@ class QuerySet(Generic[T]):
             #           "detail": "SCAN authors"}]
             # PostgreSQL: [{"QUERY PLAN": "Seq Scan on authors ..."}, ...]
 
+        :raises QueryDefinitionError: where ``all()`` raises it, e.g. for
+            ``select_for_update()`` outside a transaction
         :return: rows of the plan
         :rtype: list[dict[str, Any]]
         """
         database = self.model_config.database
+        template = self.build_select_template()
         statement = Explain(
-            select=self.build_select_expression(), prefix=database.rules.explain_prefix
+            select=template.statement, prefix=database.rules.explain_prefix
         )
         async with database.get_query_executor() as executor:
-            rows = await executor.fetch_all(statement)
+            rows = await executor.fetch_all(query=statement, params=template.params)
         return [dict(row) for row in rows]
 
     def build_select_template(
@@ -608,7 +613,7 @@ class QuerySet(Generic[T]):
         :param wrap: turns the built select into the executed statement
         :type wrap: Optional[Callable[[sqlalchemy.sql.Select], Any]]
         A wrapped statement returns no rows, so it is built without the
-        annotations and the orders by them.
+        annotations and the orders by them (see ``_without_projection``).
 
         :raises QueryDefinitionError: if a ``select_for_update`` queryset runs
             outside a transaction or as count, exists or an aggregate
@@ -616,13 +621,15 @@ class QuerySet(Generic[T]):
         :rtype: StatementTemplate
         """
         if wrap is not None and (self._annotations or self._excludable.items):
-            return self._without_projection().build_select_template(
-                variant=variant,
-                limit=limit,
-                offset=offset,
-                order_bys=order_bys,
-                wrap=wrap,
-            )
+            queryset = self._without_projection()
+            if queryset is not self:
+                return queryset.build_select_template(
+                    variant=variant,
+                    limit=limit,
+                    offset=offset,
+                    order_bys=order_bys,
+                    wrap=wrap,
+                )
         if self.row_lock:
             if wrap is not None:
                 raise QueryDefinitionError(
@@ -1251,7 +1258,8 @@ class QuerySet(Generic[T]):
         returned
 
         To sort by raw SQL provide ``sqlalchemy.text("...")``, written into
-        the query as it is, so never with values from users
+        the query as it is, so never with values from users; ``last()`` and
+        negative slices cannot reverse it
 
         Example::
 
@@ -1290,7 +1298,7 @@ class QuerySet(Generic[T]):
         queryset = self
         named = []
         for column in columns:
-            if isinstance(column, Expression) and not isinstance(column, Random):
+            if isinstance(column, Expression):
                 column = column.asc()
             if isinstance(column, ExpressionOrder):
                 queryset, column = queryset._order_by_expression(order=column)
@@ -1403,8 +1411,11 @@ class QuerySet(Generic[T]):
 
     def _without_projection(self) -> "QuerySet[T]":
         """
-        Copy of the queryset for statements that return no model rows, so
-        the columns chosen for the models do not limit what they read.
+        Queryset for statements that return no model rows, so the columns
+        chosen for the models do not limit what they read.
+
+        With a limit or offset, orders by annotations and raw SQL choose the
+        rows that are read, so they are kept together with the annotations.
 
         Example::
 
@@ -1413,24 +1424,39 @@ class QuerySet(Generic[T]):
             )
             queryset._without_projection()._annotations  # empty
             queryset._without_projection().order_bys  # [], the order was by total
+            queryset.limit(1)._without_projection().order_bys  # the order by total
             await Sale.objects.exclude_fields(columns="items").sum(columns="items")
             # 3
 
         :return: the queryset without annotations, the orders by them and
             the fields chosen with ``fields()`` / ``exclude_fields()``, for
             ``count()``, ``exists()`` and the aggregates, which return no rows
-            and read any column of the joined tables
+            and read any column of the joined tables; the queryset itself when
+            there is nothing to drop
         :rtype: QuerySet
         """
-        return self.rebuild_self(
-            annotations=NO_ANNOTATIONS,
-            excludable=ormar.ExcludableItems(),
-            order_bys=[
-                order
-                for order in self.order_bys
-                if not isinstance(order, AnnotationOrderAction)
-            ],
-        )
+        order_bys = [
+            order
+            for order in self.order_bys
+            if not isinstance(order, (AnnotationOrderAction, RawOrderAction))
+        ]
+        orders_choose_rows = self._reads_part_of_rows() and order_bys != self.order_bys
+        if not orders_choose_rows:
+            return self.rebuild_self(
+                annotations=NO_ANNOTATIONS,
+                excludable=ormar.ExcludableItems(),
+                order_bys=order_bys,
+            )
+        if not self._excludable.items:
+            return self
+        return self.rebuild_self(excludable=ormar.ExcludableItems())
+
+    def _reads_part_of_rows(self) -> bool:
+        """
+        :return: a limit or an offset is set, so the order chooses the rows
+        :rtype: bool
+        """
+        return self.limit_count is not None or bool(self.query_offset)
 
     async def values(
         self,
@@ -1541,7 +1567,7 @@ class QuerySet(Generic[T]):
             whether fields of the models are returned
         :rtype: tuple[QuerySet, list[str], bool]
         """
-        queryset, names, model_columns = self, self._annotations.names(), True
+        queryset, names, model_columns = self, list(self._annotations.visible()), True
         if fields:
             model_fields, names = self._annotations.split_fields(fields=fields)
             model_columns = model_fields is not None

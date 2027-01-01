@@ -21,16 +21,18 @@ from ormar.protocols.queryset_protocol import NumberT, ValueT
 from ormar.relations.utils import is_dead_proxy, required_key_error
 
 if TYPE_CHECKING:  # pragma no cover
+    from sqlalchemy import TextClause
+
     from ormar import (
         ForeignKeyField,
         ManyToManyField,
         OrderAction,
-        Random,
         RandomOrder,
         RelationType,
     )
     from ormar.models import Model, T
     from ormar.queryset import QuerySet
+    from ormar.queryset.expressions import Expression, ExpressionOrder
     from ormar.queryset.prefetch import Prefetch
     from ormar.relations import Relation
 else:
@@ -1385,7 +1387,16 @@ class QuerysetProxy(Generic[T]):
         return await self.queryset.explain()
 
     def order_by(
-        self, columns: Union[list, str, "OrderAction", "RandomOrder", "Random"]
+        self,
+        columns: Union[
+            list,
+            str,
+            "OrderAction",
+            "RandomOrder",
+            "Expression",
+            "ExpressionOrder",
+            "TextClause",
+        ],
     ) -> "QuerysetProxy[T]":
         """
         With `order_by()` you can order the results from database based on your
@@ -1414,6 +1425,8 @@ class QuerysetProxy(Generic[T]):
         To sort in descending order provide a hyphen in front of the field name
 
         To sort randomly provide ``"?"``, ``ormar.random()`` or ``ormar.Random()``
+
+        To sort by an expression or raw SQL see ``QuerySet.order_by()``
 
         Actual call delegated to QuerySet.
 
