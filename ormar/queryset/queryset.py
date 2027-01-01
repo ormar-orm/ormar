@@ -57,6 +57,7 @@ from ormar.queryset.expressions import (
 from ormar.queryset.prefetch import Prefetch
 from ormar.queryset.queries.prefetch_query import PrefetchQuery
 from ormar.queryset.queries.query import Query, matched_rows_clause
+from ormar.queryset.row_lock import RowLock, locked_paths
 from ormar.queryset.templates import (
     PKS_SLOT,
     AggregateColumn,
@@ -107,50 +108,9 @@ from ormar.queryset.write_statements import (
     forward_join_conditions,
     row_template,
 )
-from ormar.relations.aliases import alias_for, prefixed_table
 
 # rows built between yields to the event loop when materializing flat rows
 FLAT_ROWS_CHUNK = 500
-
-
-def locked_table(model: type["Model"], path: str) -> Any:
-    """
-    Resolve a relation of ``select_for_update(of=...)``. Only relations
-    reached through foreign keys required in the model and in the database
-    can be locked: they are joined with an inner join, which returns the same
-    rows as the outer join of ``select_related()`` only when the foreign key
-    cannot be ``NULL``.
-
-    Example::
-
-        # Track.album and Album.artist are required, Track.cover is optional
-        locked_table(model=Track, path="album__artist")
-        # -> artists AS <alias_for("album__artist")>_artists
-        locked_table(model=Track, path="cover")
-        # raises QueryDefinitionError: select_for_update(of=...) locks
-        # relations reached through foreign keys required in the model and
-        # the database, 'cover' is not one of Track
-
-    :param model: queried model
-    :type model: type[Model]
-    :param path: relation path, ``album`` or ``album__artist``
-    :type path: str
-    :raises QueryDefinitionError: if a step is not a relation or one that can
-        have no related row (see ``BaseField.always_has_related_row``)
-    :return: the table of the related model under the alias of its join
-    :rtype: Any
-    """
-    target = model
-    for name in str(path).split("__"):
-        field = target.ormar_config.model_fields.get(name)
-        if field is None or not field.always_has_related_row():
-            raise QueryDefinitionError(
-                f"select_for_update(of=...) locks relations reached through "
-                f"foreign keys required in the model and the database, '{path}' "
-                f"is not one of {model.get_name(lower=False)}"
-            )
-        target = field.to
-    return prefixed_table(alias=alias_for(path), table=target.ormar_config.table)
 
 
 def dump_for_save(obj: "Model") -> dict:
@@ -248,7 +208,7 @@ class QuerySet(Generic[T]):
         proxy_source_model: Optional[type["Model"]] = None,
         reverse_result: bool = False,
         prefetch_querysets: Optional[dict[str, "QuerySet"]] = None,
-        row_lock: Optional[dict[str, Any]] = None,
+        row_lock: Optional[RowLock] = None,
         annotations: Optional[Annotations] = None,
     ) -> None:
         self.proxy_source_model = proxy_source_model
@@ -266,7 +226,7 @@ class QuerySet(Generic[T]):
         self._prefetch_querysets: dict[str, "QuerySet"] = (
             {} if prefetch_querysets is None else prefetch_querysets
         )
-        self.row_lock = row_lock or {}
+        self.row_lock = row_lock
         self._annotations: Annotations = annotations or NO_ANNOTATIONS
 
     @property
@@ -307,7 +267,7 @@ class QuerySet(Generic[T]):
         proxy_source_model: Optional[type["Model"]] = None,
         reverse_result: Optional[bool] = None,
         prefetch_querysets: Optional[dict[str, "QuerySet"]] = None,
-        row_lock: Optional[dict[str, Any]] = None,
+        row_lock: Optional[RowLock] = None,
         annotations: Optional[Annotations] = None,
     ) -> "QuerySet":
         """
@@ -542,15 +502,11 @@ class QuerySet(Generic[T]):
             limit_count=limit if limit is not None else self.limit_count,
             binder=binder,
             annotations=self._annotations,
-            inner_joins=self._locked_joins() if self.row_lock else frozenset(),
+            inner_joins=self.row_lock.inner_joins() if self.row_lock else frozenset(),
         )
         exp = qry.build_select_expression()
         if self.row_lock:
-            options = dict(self.row_lock)
-            locked = [
-                locked_table(model=self.model, path=path) for path in options.pop("of")
-            ]
-            exp = exp.with_for_update(of=[self.table, *locked], **options)
+            exp = self.row_lock.apply(expr=exp, model=self.model)
         return exp
 
     def build_select_template(
@@ -831,7 +787,7 @@ class QuerySet(Generic[T]):
             self.limit_cache_key(limit=limit),
             bool(offset or self.query_offset),
             self.limit_sql_raw,
-            tuple(self.row_lock.items()),
+            self.row_lock,
             self._annotations.cache_key(),
         )
 
@@ -977,7 +933,7 @@ class QuerySet(Generic[T]):
             relations = self.model._follow_relation_paths(
                 max_depth=max_depth, follow_reverse=follow_reverse
             )
-        return self.rebuild_self(select_related=relations)
+        return self.select_related(related=relations)
 
     def prefetch_related(
         self, related: Union[list, str, FieldAccessor, Prefetch]
@@ -2061,7 +2017,7 @@ class QuerySet(Generic[T]):
         skip_locked: bool = False,
         read: bool = False,
         no_key: bool = False,
-        of: Union[str, list[str], None] = None,
+        of: Union[list, str, FieldAccessor, None] = None,
     ) -> "QuerySet[T]":
         """
         Lock the rows of the main model read by this queryset until the end of
@@ -2069,13 +2025,14 @@ class QuerySet(Generic[T]):
         inside a transaction; joined related models are not locked unless
         named in ``of`` and SQLite runs the query without locks.
 
-        ``of`` names relations reached through foreign keys required in the
-        model and the database whose rows are locked too, e.g.
-        ``of=["album", "album__artist"]``; each named relation is locked,
-        the queried rows always. They are joined like ``select_related()``,
-        with an inner join, as PostgreSQL cannot lock the optional side of an
-        outer join; a foreign key column that cannot be NULL matches a row
-        anyway.
+        ``of`` names relations whose rows are locked too, each step of a path
+        on its own: ``of=["album", "album__artist"]``. Every step has to be a
+        foreign key that always has a related row: required, with a ``NOT
+        NULL`` column and a database constraint. The relations are loaded like
+        with ``select_related()``, with an inner join, as PostgreSQL cannot
+        lock the optional side of an outer join.
+
+        A second call replaces the options of the first one, ``of`` included.
 
         Example::
 
@@ -2084,7 +2041,7 @@ class QuerySet(Generic[T]):
                 # SELECT ... FROM tracks WHERE tracks.position = :p ...
                 # FOR UPDATE OF tracks
                 tracks = await Track.objects.select_for_update(
-                    of=["album__artist"], nowait=True
+                    of=[Track.album.artist], nowait=True
                 ).all()
                 # SELECT ... FROM tracks JOIN albums ... JOIN artists ...
                 # FOR UPDATE OF tracks, <artists alias> NOWAIT
@@ -2099,51 +2056,25 @@ class QuerySet(Generic[T]):
             rows referencing the locked ones (``FOR NO KEY UPDATE`` /
             ``FOR KEY SHARE``)
         :type no_key: bool
-        :param of: relations whose rows are locked too
-        :type of: Union[str, list[str], None]
+        :param of: relations whose rows are locked too, names or field accessors
+        :type of: Union[list, str, FieldAccessor, None]
         :raises QueryDefinitionError: if both nowait and skip_locked are set,
-            or a relation of ``of`` is not reached through required foreign
-            keys
+            or the rows of a relation of ``of`` cannot be locked
         :return: QuerySet
         :rtype: QuerySet
         """
         if nowait and skip_locked:
             raise QueryDefinitionError("Use either nowait or skip_locked, not both.")
-        paths = [of] if isinstance(of, str) else list(of or ())
-        for path in paths:
-            locked_table(model=self.model, path=path)
-        queryset = self.select_related(related=paths) if paths else self
+        paths = locked_paths(model=self.model, of=of)
+        queryset = self.select_related(related=list(paths)) if paths else self
         return queryset.rebuild_self(
-            row_lock={
-                "nowait": nowait,
-                "skip_locked": skip_locked,
-                "read": read,
-                "key_share": no_key,
-                "of": tuple(paths),
-            }
-        )
-
-    def _locked_joins(self) -> frozenset[str]:
-        """
-        Return the relation paths joined with an inner join for
-        ``select_for_update(of=...)``: each locked relation and the relations
-        leading to it.
-
-        Example::
-
-            Track.objects.select_for_update(of=["album__artist"])._locked_joins()
-            # -> frozenset({"album", "album__artist"})
-            Track.objects.select_for_update()._locked_joins()  # -> frozenset()
-
-        :return: relation paths ``select_for_update(of=...)`` locks, with the
-            relations leading to them, all joined with an inner join
-        :rtype: frozenset[str]
-        """
-        parts = (path.split("__") for path in self.row_lock.get("of", ()))
-        return frozenset(
-            "__".join(names[:end])
-            for names in parts
-            for end in range(1, len(names) + 1)
+            row_lock=RowLock(
+                nowait=nowait,
+                skip_locked=skip_locked,
+                read=read,
+                key_share=no_key,
+                of=paths,
+            )
         )
 
     def limit(

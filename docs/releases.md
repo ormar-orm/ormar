@@ -6,7 +6,7 @@
 
 * **`select_for_update(of=[...])` locks related rows** ([#2138](https://github.com/ormar-orm/ormar/pull/2138))
 
-    `of` names relations reached through foreign keys required in the model and the database, whose rows are locked together with the queried rows (`FOR UPDATE OF tracks, <albums alias>`). They are loaded like with `select_related()` and joined with an inner join, as PostgreSQL cannot lock the nullable side of an outer join. See [locking related rows](transactions.md#locking-related-rows).
+    `of` names relations whose rows are locked together with the queried rows (`FOR UPDATE OF tracks, <alias>_albums`), as names or field accessors. Each step of a path has to be a foreign key required in the model and in the database, with a constraint: the relations are loaded like with `select_related()` but joined with an inner join, as PostgreSQL cannot lock the nullable side of an outer join. On PostgreSQL a row whose foreign key another transaction changes during the wait for the lock is missing from the result. See [locking related rows](transactions.md#locking-related-rows).
 
     ```python
     async with database.transaction():

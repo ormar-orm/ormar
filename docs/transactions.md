@@ -268,7 +268,7 @@ async with database.transaction():
     await account.update()
 ```
 
-Options (all default to `False`):
+Options (off by default):
 
 * `nowait=True` - raise a database error at once instead of waiting for rows locked by
   another transaction.
@@ -278,30 +278,43 @@ Options (all default to `False`):
 * `read=True` - a shared lock (`FOR SHARE`).
 * `no_key=True` - PostgreSQL's weaker `FOR NO KEY UPDATE` / `FOR KEY SHARE`, which don't
   block inserts of rows referencing the locked ones. MySQL ignores it.
-* `of=[...]` - relations whose rows are locked too, see below.
+* `of=[...]` - relations whose rows are locked too, see [below](#locking-related-rows).
 
 ### Locking related rows
 
-`of` names relations reached through required foreign keys, required in the model and in the database (`nullable=False` without `sql_nullable=True`).
-Their rows are locked together with the rows of the queried model.
-Each named relation is locked, so name every step of a path you want locked.
+`of` names relations whose rows are locked together with the rows of the queried model.
+It takes relation names or field accessors (`Track.album.artist`), one or a list of them.
+Only the named relations are locked, so name every step of a path you want locked.
 
 ```python
 async with database.transaction():
     track = await Track.objects.select_for_update(of=["album", "album__artist"]).get(id=1)
 # SELECT ... FROM tracks
-# JOIN albums AS t1_albums ON t1_albums.id = tracks.album
-# JOIN artists AS t2_artists ON t2_artists.id = t1_albums.artist
-# WHERE tracks.id = 1 FOR UPDATE OF tracks, t1_albums, t2_artists
+# JOIN albums AS <a>_albums ON <a>_albums.id = tracks.album
+# JOIN artists AS <b>_artists ON <b>_artists.id = <a>_albums.artist
+# WHERE tracks.id = 1 ... FOR UPDATE OF tracks, <a>_albums, <b>_artists
 ```
 
 `of=["album__artist"]` alone locks the artist and the track, not the album.
-The rows of the queried model are always locked, so `of` takes only relations and `"self"` raises `QueryDefinitionError`.
-
+The rows of the queried model are always locked, `of` does not name them.
 The relations are loaded like with `select_related()`.
+
 They are joined with an inner join, as PostgreSQL cannot lock the nullable side of an outer join.
-A foreign key column that cannot be `NULL` always matches a row, so the inner join returns the same rows.
-Optional foreign keys, foreign keys with a nullable column or `db_constraint=False`, reverse and many to many relations raise `QueryDefinitionError`.
+An inner join leaves out a row without a related one, so each step of a path has to be a foreign key that always has one:
+
+* required in the model and in the database (`nullable=False` without `sql_nullable=True`),
+* with a database constraint, so not with `db_constraint=False` and not declared on a [view](models/views.md).
+
+Other relations, also reverse and many to many ones, raise `QueryDefinitionError`.
+
+!!!warning
+    On PostgreSQL a row can be missing from the result after waiting for a lock.
+    If the other transaction changed the foreign key of the row, PostgreSQL compares the new key with the related row it read before the wait, and leaves the row out.
+    `get()` then raises `NoMatch` for a row that exists.
+    Run the query again in this case, or lock in two steps: the row with `select_for_update()`, then its related row with a query of its own.
+
+Rows written while the database did not check foreign keys (`PRAGMA foreign_keys=OFF`, MySQL's `foreign_key_checks=0`) can point to a missing related row.
+Such rows are left out too.
 
 With `skip_locked=True` a row is skipped also when one of its related rows named in `of` is locked by another transaction.
 
@@ -310,16 +323,16 @@ Things to know:
 * It raises `QueryDefinitionError` outside a transaction, and with `count()`, `exists()`
   and the aggregates (lock with `get_or_none()` or `limit(1).values_list("id")` instead).
   Tests using `force_rollback` run inside a transaction, so the lock works there.
-* Only rows of the queried model are locked, not the joined `select_related` ones
-  (PostgreSQL refuses to lock the nullable side of outer joins), unless named in
-  `of`. Rows loaded with
-  `prefetch_related` are not locked, and a `Prefetch` queryset can't use it.
+* Only rows of the queried model and of the relations named in `of` are locked, not
+  the other joined `select_related` ones. Rows loaded with `prefetch_related` are not
+  locked, and a `Prefetch` queryset can't use it.
+* A second `select_for_update()` replaces the options of the first one, `of` included.
 * `update()` and `delete()` ignore it, as the `UPDATE` / `DELETE` itself locks the rows.
 * With `skip_locked`, `select_related` and `limit()` the limit is applied before the
   locked rows are skipped, so fewer rows can come back; for queues query without
   `select_related` or use `limit(..., limit_raw_sql=True)`.
-* SQLite has no row locks, the query runs without them. MariaDB has no `OF`, it locks
-  the joined rows too.
+* SQLite has no row locks, the query runs without them. MariaDB and MySQL 5.7
+  have no `OF`, they lock all the joined rows, also the steps of a path not named in `of`.
 * Lock rows in a consistent `order_by()` to avoid deadlocks. On MySQL (REPEATABLE READ)
   `select_for_update().get_or_create()` of a missing row takes gap locks, so two racing
   calls can deadlock instead of one raising `IntegrityError`.
