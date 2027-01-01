@@ -3,6 +3,7 @@ import decimal
 import uuid
 from enum import Enum as E
 from enum import EnumMeta
+from functools import cached_property
 from typing import Any, Optional
 
 import pydantic
@@ -884,11 +885,138 @@ class IntegerEnum(sqlalchemy.types.TypeDecorator):
         return self.enum_class(value)
 
 
+def is_hashable(value: Any) -> bool:
+    """
+    Tells if a value can be a dictionary key. The value is hashed, as a tuple
+    has a hash only when its items have one.
+
+    Example::
+
+        is_hashable(value=(1, 2))  # -> True
+        is_hashable(value=([1], 2))  # -> False
+
+    :param value: checked value
+    :type value: Any
+    :return: whether the value has a hash
+    :rtype: bool
+    """
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
+
+
+class EnumField(BaseField):
+    """
+    Field of an enum column. Filters take a member, its name or its value::
+
+        Book.objects.filter(kind=Kind.POEM)  # the same as kind="POEM"
+    """
+
+    @cached_property
+    def members_by_value(self) -> dict[Any, E]:
+        """
+        Members by everything a filter may name them with. The same key may
+        name two members, the form the column stores wins, then the name, then
+        the value.
+
+        Example::
+
+            # class Kind(enum.Enum): POEM = "poem"
+            Book.ormar_config.model_fields["kind"].members_by_value
+            # -> {"poem": Kind.POEM, "POEM": Kind.POEM}
+
+        :return: members by value, name and stored form; a value with no hash
+            is left out
+        :rtype: dict[Any, E]
+        """
+        named = self.__type__.__members__
+        by_value = {
+            member.value: member
+            for member in self.__type__
+            if is_hashable(value=member.value)
+        }
+        return {**by_value, **named, **self.members_by_stored()}
+
+    def members_by_stored(self) -> dict[Any, E]:
+        """
+        Members by the strings a ``sqlalchemy.Enum`` column stores for them,
+        which are names, or values with ``store_values`` and
+        ``values_callable``.
+
+        Example::
+
+            # ormar.Enum(enum_class=Kind, store_values=True), Kind.POEM = "poem"
+            Book.ormar_config.model_fields["kind"].members_by_stored()
+            # -> {"poem": Kind.POEM}
+
+        :return: members by stored string, empty for an integer column
+        :rtype: dict[Any, E]
+        """
+        if isinstance(self.column_type, IntegerEnum):
+            return {}
+        named = self.__type__.__members__
+        members = [member for name, member in named.items() if member.name == name]
+        return dict(zip(self.column_type.enums, members))
+
+    def filter_value(self, value: Any) -> Any:
+        """
+        Replace the name, the value or the stored form of a member by the
+        member. A value no member has is bound as text, as the column stores
+        text, so it matches no row (PostgreSQL reports it, as it does for any
+        value its enum type lacks).
+
+        Example::
+
+            # class Size(enum.IntEnum): SMALL = 1
+            size = Book.ormar_config.model_fields["size"]
+            size.filter_value(value=1)  # -> Size.SMALL
+            size.filter_value(value="SMALL")  # -> Size.SMALL
+            size.filter_value(value=7)  # -> "7"
+
+        :param value: compared value
+        :type value: Any
+        :return: value to bind
+        :rtype: Any
+        """
+        if value is None or isinstance(value, self.__type__):
+            return value
+        try:
+            member = self.members_by_value.get(value)
+        except TypeError:  # a value with no hash, e.g. a list
+            member = next((kind for kind in self.__type__ if kind.value == value), None)
+        if member is not None:
+            return member
+        return value if isinstance(self.column_type, IntegerEnum) else str(value)
+
+    def filter_values(self, values: list) -> list:
+        """
+        Convert the values of an ``in`` filter, each like ``filter_value``. A
+        list of members only is returned as it is.
+
+        Example::
+
+            size = Book.ormar_config.model_fields["size"]
+            size.filter_values(values=[Size.SMALL])  # -> the same list
+            size.filter_values(values=[1, "LARGE"])  # -> [Size.SMALL, Size.LARGE]
+
+        :param values: compared values
+        :type values: list
+        :return: values to bind
+        :rtype: list
+        """
+        if set(map(type, values)) == {self.__type__}:
+            return values
+        return [self.filter_value(value=value) for value in values]
+
+
 class Enum(ModelFieldFactory):
     """
     Enum field factory that construct Field classes and populated their values.
     """
 
+    _bases = (EnumField,)
     _type = E
     _sample = None
 

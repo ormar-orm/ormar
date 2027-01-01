@@ -1,9 +1,11 @@
 import decimal
 import math
+import weakref
 from types import UnionType
 from typing import (
     TYPE_CHECKING,
     Any,
+    Collection,
     ForwardRef,
     Literal,
     Optional,
@@ -16,6 +18,7 @@ from typing import (
 )
 
 import sqlalchemy
+from pydantic import BaseModel
 from pydantic.fields import FieldInfo, _Unset
 from sqlalchemy.sql.naming import conv
 
@@ -30,6 +33,29 @@ from ormar.fields.sqlalchemy_encrypted import (
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel
+
+
+def holds_model(values: Collection[Any]) -> bool:
+    """
+    Tells if one of the values is a model, checking each distinct type once, so
+    a long list of plain keys costs one pass. Relation lists hold their models
+    as weak proxies, which count as models.
+
+    Example::
+
+        holds_model(values=[1, 2, 3])  # -> False
+        holds_model(values=[1, Album(id=2)])  # -> True
+        holds_model(values=list(artist.albums))  # -> True
+
+    :param values: values of an ``in`` filter
+    :type values: Collection[Any]
+    :return: whether one of the values is a pydantic model (an ormar model)
+    :rtype: bool
+    """
+    return any(
+        value_type in weakref.ProxyTypes or issubclass(value_type, BaseModel)
+        for value_type in set(map(type, values))
+    )
 
 
 class BaseField(FieldInfo):  # type: ignore[misc]
@@ -561,6 +587,48 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         """
         validated = self.encrypt_secret or self.pydantic_type_explicit
         return self.dumps_raw_value() and not validated
+
+    def filter_value(self, value: Any) -> Any:
+        """
+        Convert a value a filter compares the field with into the value the
+        column stores. A model is replaced by its primary key, other values
+        are bound as given. Fields storing something else override it.
+
+        Example::
+
+            title = Book.ormar_config.model_fields["title"]
+            title.filter_value(value="abc")  # -> "abc"
+            # Book.id, filter(id=book)
+            Book.ormar_config.model_fields["id"].filter_value(value=Book(id=1))
+            # -> 1
+
+        :param value: compared value
+        :type value: Any
+        :return: value to bind
+        :rtype: Any
+        """
+        return value.pk if isinstance(value, ormar.Model) else value
+
+    def filter_values(self, values: list) -> list:
+        """
+        Convert the values of an ``in`` filter, each like ``filter_value``. A
+        list with nothing to convert is returned as it is, checked by the types
+        of its items, so a long list of keys costs one pass.
+
+        Example::
+
+            author = Book.ormar_config.model_fields["author"]
+            author.filter_values(values=[1, 2])  # -> the same list
+            author.filter_values(values=[Author(id=1), 2])  # -> [1, 2]
+
+        :param values: compared values
+        :type values: list
+        :return: values to bind
+        :rtype: list
+        """
+        if not holds_model(values=values):
+            return values
+        return [self.filter_value(value=value) for value in values]
 
     def construct_table_constraints(self, table_name: str) -> list:
         """

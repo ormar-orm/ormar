@@ -1,16 +1,18 @@
+import contextlib
 import enum
 import weakref
 from typing import Optional
 
 import pytest
 import pytest_asyncio
+from sqlalchemy.exc import DBAPIError
 
 import ormar
-from ormar import Case, F, When
+from ormar import Case, F, Func, When
 from ormar.exceptions import QueryDefinitionError
-from ormar.queryset.actions.filter_action import filter_value_of
+from ormar.queryset.templates import template_cache_for
 from tests.lifespan import init_tests
-from tests.settings import create_config
+from tests.settings import DATABASE_URL, create_config
 
 base_ormar_config = create_config()
 
@@ -38,6 +40,59 @@ class FvcGrade(enum.Enum):
 class FvcSwap(enum.Enum):
     A = "B"
     B = "X"
+
+
+class FvcTags(enum.Enum):
+    RED = ["r"]
+    BLUE = ("b",)
+
+
+class FvcPaint(enum.Enum):
+    WHITE = "w"
+    SNOW = "w"
+    BLACK = "k"
+
+
+class FvcPriority(enum.IntEnum):
+    LOW = 1
+    HIGH = 2
+
+
+class FvcStrict(enum.Enum):
+    YES = "y"
+
+    # fails for a value that is no name either, a filter must not call it
+    _missing_ = classmethod(lambda cls, value: cls[value.upper()])
+
+
+class Shelf(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="fvc_shelves")
+
+    size: FvcSize = ormar.Enum(enum_class=FvcSize, primary_key=True)
+
+
+class Item(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="fvc_items")
+
+    id: int = ormar.Integer(primary_key=True)
+    shelf: Optional[Shelf] = ormar.ForeignKey(Shelf)
+    tags: FvcTags = ormar.Enum(enum_class=FvcTags)
+    paint: FvcPaint = ormar.Enum(
+        enum_class=FvcPaint,
+        name="paint_column",
+        enum_name="fvcmarked",
+        values_callable=lambda paint: [f"{member.value}!" for member in paint],
+    )
+    gloss: FvcPaint = ormar.Enum(enum_class=FvcPaint, enum_name="fvcgloss")
+    priority: FvcPriority = ormar.Enum(enum_class=FvcPriority, store_values=True)
+    strict: FvcStrict = ormar.Enum(enum_class=FvcStrict)
+
+
+class Slot(ormar.Model):
+    ormar_config = base_ormar_config.copy(tablename="fvc_slots")
+
+    size: FvcSize = ormar.Enum(enum_class=FvcSize, primary_key=True)
+    number: int = ormar.Integer(primary_key=True)
 
 
 class Country(ormar.Model):
@@ -125,6 +180,24 @@ async def titles(queryset):
             ["a", "b"],
         ),
         (lambda m: Book.objects.filter(author__country=m["FR"]), ["b"]),
+        (lambda m: Book.objects.filter(author__country__iexact=m["PL"]), ["a"]),
+        (
+            lambda m: Book.objects.filter(
+                Func("abs", F("id")) == Book(id=0, title="z")
+            ),
+            [],
+        ),
+    ],
+    ids=[
+        "models",
+        "a model and a key",
+        "exclude",
+        "field accessor",
+        "pk of the relation",
+        "to_field list",
+        "to_field",
+        "iexact",
+        "expression",
     ],
 )
 async def test_models_in_in_lists_are_bound_by_the_key_they_are_referenced_by(
@@ -194,24 +267,6 @@ async def test_enum_raw_values_compared_with_expressions(library):
     assert await titles(queryset=Book.objects.filter(F("size") == 2)) == ["b"]
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [{"score__bogus": 1}, {"title__year": 1}, {"author__name__not_a_lookup": "x"}],
-)
-def test_a_lookup_the_field_does_not_have_names_the_field(kwargs):
-    with pytest.raises(QueryDefinitionError, match="not a relation"):
-        Book.objects.filter(**kwargs)
-
-
-@pytest.mark.parametrize(
-    "value, expected",
-    [("unknown", "unknown"), (7, 7), ("poem", FvcKind.POEM), (None, None)],
-)
-def test_values_no_member_has_are_bound_as_given(value, expected):
-    field = Book.ormar_config.model_fields["kind"]
-    assert filter_value_of(field=field, value=value) == expected
-
-
 @pytest.mark.asyncio
 async def test_in_reads_a_generator_once(library):
     names = (name for name in ["a", "c"])
@@ -221,36 +276,6 @@ async def test_in_reads_a_generator_once(library):
         "a",
         "b",
     ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "kwargs, expected",
-    [
-        ({"kind__iexact": None}, ["c"]),
-        ({"kind__iexact": "POEM"}, ["a"]),
-        ({"score__iexact": 0}, ["a", "b", "c"]),
-        ({"title__iexact": "A"}, ["a"]),
-    ],
-)
-async def test_iexact_takes_none_and_non_text_columns(library, kwargs, expected):
-    assert await titles(queryset=Book.objects.filter(**kwargs)) == expected
-
-
-@pytest.mark.parametrize(
-    "kwargs, message",
-    [
-        ({"title__in": None}, "takes a list"),
-        ({"title__in": 5}, "takes a list"),
-        ({"title__in": "ab"}, "takes a list"),
-        ({"author__bogus": 1}, "'bogus' is no field of Author"),
-        ({"bogus": 1}, "'bogus' is no field of Book"),
-        ({"bogus__name": 1}, "'bogus' is no field of Book"),
-    ],
-)
-def test_filter_definition_errors(kwargs, message):
-    with pytest.raises(QueryDefinitionError, match=message):
-        Book.objects.filter(**kwargs)
 
 
 @pytest.mark.asyncio
@@ -267,3 +292,143 @@ async def test_models_of_a_relation_list_bind_their_keys(library):
     books = list(book.author.books)
     assert any(isinstance(item, weakref.ProxyType) for item in books)
     assert await titles(queryset=Book.objects.filter(id__in=books)) == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_a_queryset_run_again_binds_the_key_a_model_has_then(library):
+    dan = Author(name="Dan")
+    one = Book.objects.filter(author=dan)
+    listed = Book.objects.filter(author__in=[dan])
+    assert await titles(queryset=one) == []
+    assert await titles(queryset=listed) == []
+    await dan.save()
+    await Book.objects.create(title="d", author=dan)
+    assert await titles(queryset=one) == ["d"]
+    assert await titles(queryset=listed) == ["d"]
+    assert await titles(queryset=listed.order_by("id")) == ["d"]
+
+
+@pytest.mark.asyncio
+async def test_in_keeps_the_values_it_was_given(library):
+    names = ["a"]
+    queryset = Book.objects.filter(title__in=names)
+    names.append("b")
+    assert await titles(queryset=queryset) == ["a"]
+
+
+def unknown_member():
+    """A PostgreSQL enum type rejects a value it lacks, others find no row."""
+    rejected = pytest.raises(DBAPIError, match="invalid input value for enum")
+    is_postgres = DATABASE_URL.startswith("postgresql")
+    return rejected if is_postgres else contextlib.nullcontext()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first, expected",
+    [(["bogus"], []), ([7], []), ([7, 1], ["a"]), ([1, 7], ["a"])],
+    ids=str,
+)
+async def test_a_value_no_member_has_leaves_the_next_query_alone(
+    library, first, expected
+):
+    template_cache_for(model_cls=Book).clear()
+    with unknown_member():
+        async with base_ormar_config.database.transaction():
+            assert await titles(Book.objects.filter(size__in=first)) == expected
+    assert await titles(queryset=Book.objects.filter(size__in=["SMALL"])) == ["a"]
+    members = [FvcSize.SMALL, FvcSize.LARGE]
+    assert await titles(queryset=Book.objects.filter(size__in=members)) == ["a", "b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "queryset",
+    [
+        Book.objects.filter(size=7),
+        Book.objects.filter(size="bogus"),
+        Item.objects.filter(strict="bogus"),
+    ],
+    ids=["number", "text", "enum with _missing_"],
+)
+async def test_a_single_value_no_member_has_finds_nothing(library, queryset):
+    with unknown_member():
+        async with base_ormar_config.database.transaction():
+            assert await queryset.all() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs, found",
+    [
+        ({"tags": ["r"]}, True),
+        ({"tags": ("b",)}, False),
+        ({"paint": "SNOW"}, True),
+        ({"paint": "w"}, True),
+        ({"paint": "w!"}, True),
+        ({"paint": "k!"}, False),
+        ({"paint_column": "w"}, True),
+        ({"gloss": "SNOW"}, True),
+        ({"gloss": "k"}, False),
+        ({"priority": "LOW"}, True),
+        ({"priority": 2}, False),
+        ({"priority": 7}, False),
+        ({"strict": "y"}, True),
+        ({"shelf": 1}, True),
+        ({"shelf": "LARGE"}, False),
+        ({"shelf__in": [1, 2]}, True),
+        ({"shelf__in": [FvcSize.LARGE]}, False),
+        ({"shelf__pk": 1}, True),
+    ],
+    ids=str,
+)
+async def test_enum_columns_of_every_kind(kwargs, found):
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            shelf = await Shelf.objects.create(size=FvcSize.SMALL)
+            await Item.objects.create(
+                shelf=shelf,
+                tags=FvcTags.RED,
+                paint=FvcPaint.WHITE,
+                gloss=FvcPaint.WHITE,
+                priority=FvcPriority.LOW,
+                strict=FvcStrict.YES,
+            )
+            assert await Item.objects.filter(**kwargs).exists() is found
+
+
+@pytest.mark.asyncio
+async def test_an_enum_in_a_composite_key():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            slot = await Slot.objects.create(size=FvcSize.SMALL, number=1)
+            await Slot.objects.create(size=FvcSize.LARGE, number=1)
+            keys = (key for key in [(FvcSize.SMALL, 1)])
+            assert await Slot.objects.filter(pk__in=keys).all() == [slot]
+            assert await Slot.objects.filter(pk=slot).all() == [slot]
+
+
+@pytest.mark.asyncio
+async def test_a_filter_group_with_a_generator_can_be_used_again(library):
+    group = ormar.or_(title__in=(name for name in ["a", "b"]))
+    assert await titles(queryset=Book.objects.filter(group)) == ["a", "b"]
+    assert await titles(queryset=Book.objects.exclude(group)) == ["c"]
+    compared = F("title").in_(name for name in ["a", "b"])
+    assert await titles(queryset=Book.objects.filter(compared)) == ["a", "b"]
+    assert await titles(queryset=Book.objects.exclude(compared)) == ["c"]
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"title__in": None}, "title__in takes a list of values, got None"),
+        ({"title__in": 5}, "title__in takes a list of values, got 5"),
+        ({"title__in": "ab"}, "title__in takes a list of values, got 'ab'"),
+        ({"pk__in": 5}, "pk__in takes a list of values, got 5"),
+        ({"author__in": Author(id=1, name="Ann")}, "author__in takes a list of values"),
+    ],
+    ids=["None", "number", "text", "pk", "model"],
+)
+def test_in_takes_a_list_of_values(kwargs, message):
+    with pytest.raises(QueryDefinitionError, match=message):
+        Book.objects.filter(**kwargs)

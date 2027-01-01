@@ -17,7 +17,7 @@ from pydantic import BaseModel, ValidationError
 
 import ormar  # noqa I101
 from ormar.exceptions import ModelDefinitionError, RelationshipInstanceError
-from ormar.fields.base import BaseField
+from ormar.fields.base import BaseField, holds_model
 from ormar.fields.key_only import (
     KeyTypes,
     key_dict_type,
@@ -1993,6 +1993,57 @@ class ForeignKeyField(BaseField):  # type: ignore[misc]
         :rtype: Any
         """
         return self.link.values_for(related=related)[self.name]
+
+    def target_field(self) -> BaseField:
+        """
+        :return: the field of the related model this foreign key, stored in one
+            column, references: its ``to_field`` or its primary key
+        :rtype: BaseField
+        """
+        return self.to.ormar_config.model_fields[self.target_fields()[0]]
+
+    def filter_value(self, value: Any) -> Any:
+        """
+        Convert a value a filter compares the relation with into the value the
+        foreign key stores: a model is replaced by the key it is referenced by,
+        another value is converted like a value of the referenced field.
+
+        Example::
+
+            # Author.country = ormar.ForeignKey(Country, to_field="iso")
+            country = Author.ormar_config.model_fields["country"]
+            country.filter_value(value=Country(id=5, iso="PL"))  # -> "PL"
+            country.filter_value(value="DE")  # -> "DE"
+
+        :param value: compared value
+        :type value: Any
+        :return: value to bind
+        :rtype: Any
+        """
+        if isinstance(value, ormar.Model):
+            return self.target_value_of(related=value)
+        return self.target_field().filter_value(value=value)
+
+    def filter_values(self, values: list) -> list:
+        """
+        Convert the values of an ``in`` filter, each like ``filter_value``. A
+        list without models is converted by the referenced field at once.
+
+        Example::
+
+            # Book.author = ormar.ForeignKey(Author)
+            author = Book.ormar_config.model_fields["author"]
+            author.filter_values(values=[1, 2])  # -> the same list
+            author.filter_values(values=[Author(id=1), 2])  # -> [1, 2]
+
+        :param values: compared values
+        :type values: list
+        :return: values to bind
+        :rtype: list
+        """
+        if holds_model(values=values):
+            return super().filter_values(values=values)
+        return self.target_field().filter_values(values=values)
 
     def parent_key(self, parent: Any) -> Any:
         """
