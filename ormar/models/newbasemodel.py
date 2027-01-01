@@ -30,6 +30,7 @@ from pydantic_core import CoreSchema, PydanticUndefined, to_jsonable_python
 
 import ormar  # noqa I100
 from ormar.exceptions import (
+    ModelDefinitionError,
     ModelError,
     ModelPersistenceError,
     QueryDefinitionError,
@@ -55,11 +56,14 @@ from ormar.models.helpers.rebuild import (
     rebuild_pending_models,
     schema_snapshot,
 )
+from ormar.models.helpers.related_names_validation import (
+    verify_deferred_related_names,
+    verify_related_name,
+)
 from ormar.models.helpers.relations import (
     expand_reverse_relationship,
     reset_relation_caches,
     serialized_relation_value,
-    verify_deferred_related_names,
 )
 from ormar.models.helpers.sqlalchemy import (
     populate_config_sqlalchemy_table_if_required,
@@ -2182,13 +2186,20 @@ class NewBaseModel(pydantic.BaseModel, ModelTableProxy, metaclass=ModelMetaclass
         for field in fields_to_check.values():
             if field.has_unresolved_forward_refs():
                 field = cast(ForeignKeyField, field)
-                field.evaluate_forward_ref(globalns=globalns, localns=localns)
-                field.set_self_reference_flag()
+                unresolved = dict(field.__dict__)
+                try:
+                    field.evaluate_forward_ref(globalns=globalns, localns=localns)
+                    field.set_self_reference_flag()
+                    verify_related_name(model_field=field)
+                    verify_deferred_related_names(model_field=field)
+                except ModelDefinitionError:
+                    # the next call has to refuse the relation again
+                    field.__dict__ = unresolved
+                    raise
                 if field.is_multi and not field.through:
                     field = cast(ormar.ManyToManyField, field)
                     field.create_default_through_model()
                 set_relation_pydantic_field(model=cast(type["Model"], cls), field=field)
-                verify_deferred_related_names(model_field=field)
                 expand_reverse_relationship(model_field=field)
                 update_column_definition(model=cls, field=field)
         populate_config_sqlalchemy_table_if_required(config=cls.ormar_config)

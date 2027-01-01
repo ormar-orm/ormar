@@ -93,6 +93,26 @@ categories: Optional[Union[Category, list[Category]]] = ormar.ManyToMany(
     the `related_name` for you. Therefore, in that situation you **have to** provide `related_name`
     for all but one (one can be default and generated) or all related fields.
 
+The `related_name` has to be free on the related model, see [names that are taken](foreign-key.md#names-that-are-taken).
+
+A `ManyToMany` relation always needs its own reverse relation.
+So its `related_name` cannot be the name of a relation declared on the related model, even if that one leads back.
+
+```python
+class Post(ormar.Model):
+    ...
+    users = ormar.ManyToMany(ForwardRef("User"))
+
+
+class User(ormar.Model):
+    ...
+    posts = ormar.ManyToMany(Post, related_name="users")
+# ModelDefinitionError: related_name 'users' of relation User.posts collides
+# with the relation 'users' on model Post, set another related_name.
+```
+
+Declare the relation on one of the models only, or give each relation another `related_name`.
+
 
 ### Skipping reverse relation
 

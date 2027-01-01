@@ -23,6 +23,7 @@ Only tests that count built statements or constructed instances switch it off wi
 import re
 import sys
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from weakref import ProxyTypes
 
 import sqlalchemy
 from sqlalchemy.dialects.sqlite.base import SQLiteDialect
@@ -51,6 +52,7 @@ from ormar.queryset.write_statements import (
     WriteStatement,
     row_template,
 )
+from ormar.relations.utils import referent
 
 ENABLED = True
 
@@ -499,6 +501,9 @@ def copy_with_parents(model: Any, copies: Dict[int, Any]) -> Any:
     :return: detached copy
     :rtype: Any
     """
+    if type(model) in ProxyTypes:
+        # foreign keys naming each other hold the model they lead back to weakly
+        model = referent(value=model)
     copy = copies.get(id(model))
     if copy is not None:
         return copy
