@@ -633,7 +633,7 @@ await (
     .annotate(books=Count("id"))
     .values()
 )
-# one row per decade: [{"decade": 199, "books": 1}, {"decade": 200, "books": 3}, ...]
+# one row per decade: [{"decade": 199.0, "books": 1}, {"decade": 200.0, "books": 3}, ...]
 ```
 
 Without names `values()` returns the grouping fields, in the order of `group_by()`, and all annotations.
@@ -641,6 +641,8 @@ With names it returns only them, and the names can only be grouping fields and a
 
 `order_by()` takes grouping fields and annotations; without it the groups come in no particular order.
 `count()` returns the number of groups and `exists()` checks if there is one.
+`limit()`, `offset()` and `paginate()` apply to the groups, wherever they stand in the chain, and not to the rows before they are grouped.
+`fields()`, `exclude_fields()`, `flatten_fields()` and `prefetch_related()` do not change the groups.
 
 Rows without a value in a grouping field form one group, with `None`.
 
@@ -660,7 +662,7 @@ await (
 `group_by()` is called once per queryset and cannot be combined with `distinct()`: name all grouping fields in one call.
 
 The database decides which values are equal, see [distinct](./raw-data.md#distinct).
-Fields encrypted with `FERNET` cannot be grouped and raise `QueryDefinitionError`.
+Fields encrypted with `FERNET` raise `QueryDefinitionError`, unless the primary key of their model is grouped too.
 
 Grouped querysets return no models: `all()`, `get()`, `iterate()`, the aggregate methods, `update()` and `delete()` raise `QueryDefinitionError`.
 

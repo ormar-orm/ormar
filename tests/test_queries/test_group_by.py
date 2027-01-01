@@ -288,6 +288,109 @@ async def test_group_by_values(library, build: Any, expected: list) -> None:
     assert await build() == expected
 
 
+def totals() -> Any:
+    """Ann: 2 books of 4010 and 3.00 in all, Bob: 2 of 4010, Cid: 1 of 1991."""
+    return Book.objects.group_by("author__name").annotate(
+        books=Count("id"), years=Sum("year"), costs=Sum("cost"), mean=Avg("cost")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "conditions, groups",
+    [
+        pytest.param({"books__lt": 1.5}, 1, id="count_below_fraction"),
+        pytest.param({"books__gte": decimal.Decimal("1.5")}, 2, id="count_decimal"),
+        pytest.param({"books": 1.5}, 0, id="count_equal_fraction"),
+        pytest.param({"books__in": [1.5]}, 0, id="count_in_fraction"),
+        pytest.param({"books__in": [2, 1.5]}, 2, id="count_in_int_and_fraction"),
+        pytest.param(
+            {"books__in": [2.5, decimal.Decimal(1), None]}, 1, id="count_in_mixed"
+        ),
+        pytest.param({"books__lt": 3_000_000_000}, 3, id="count_below_big_int"),
+        pytest.param({"years__lt": 3_000_000_000}, 3, id="sum_below_big_int"),
+        pytest.param({"years__in": [3_000_000_000, 1991]}, 1, id="sum_in_big_int"),
+        pytest.param({"costs__lt": decimal.Decimal("1e9")}, 3, id="big_decimal"),
+        pytest.param(
+            {"costs__gt": decimal.Decimal("2.996"), "costs__lt": 3.004},
+            2,
+            id="finer_than_the_field",
+        ),
+        pytest.param({"costs__gt": decimal.Decimal("3.004")}, 0, id="not_rounded"),
+        pytest.param({"mean__gt": 1.4}, 3, id="average_of_decimals"),
+        pytest.param({"author__name__in": {"Ann", "Cid"}}, 2, id="in_a_set"),
+    ],
+)
+async def test_having_numbers(library, conditions: dict, groups: int) -> None:
+    assert await totals().having(**conditions).count() == groups
+
+
+@pytest.mark.asyncio
+async def test_having_compares_grouping_numbers_unrounded(library) -> None:
+    grouped = Book.objects.group_by(["year", "cost"])
+    assert await grouped.having(year__lt=3_000_000_000).count() == 4
+    assert await grouped.having(cost__lt=decimal.Decimal("1.504")).count() == 4
+
+
+@pytest.mark.asyncio
+async def test_count_of_groups_reads_each_row_once(library) -> None:
+    by_country = (
+        Author.objects.filter(books__year__gte=2000)
+        .group_by("country__code")
+        .annotate(authors=Count("id"))
+    )
+    assert await by_country.having(authors=1).count() == 2
+
+
+@pytest.mark.asyncio
+async def test_having_statement_is_not_shared_by_types(library) -> None:
+    assert await totals().having(books__lt=2).count() == 1
+    assert await totals().having(books__lt=2.5).count() == 3
+    assert await totals().having(books__in=[2]).count() == 2
+    assert await totals().having(books__in=[2.5]).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_sum_of_group_keeps_the_scale(library) -> None:
+    rows = await totals().order_by("author__name").values_list("costs", flatten=True)
+    assert [str(cost) for cost in rows] == ["3.00", "3.00", "1.50"]
+
+
+@pytest.mark.asyncio
+async def test_having_primary_key(library) -> None:
+    ann = library
+    by_author = Book.objects.group_by("author__pk").annotate(books=Count("id"))
+    assert await by_author.having(author__pk=ann.pk).values() == [
+        {"author__id": ann.pk, "books": 2}
+    ]
+    assert await Author.objects.group_by("pk").having(pk__in=[ann.pk]).count() == 1
+
+
+@pytest.mark.asyncio
+async def test_group_values_by_field_accessor(library) -> None:
+    grouped: Any = Book.objects.group_by("year").order_by("year").limit(1)
+    assert await grouped.values(Book.year) == [{"year": 1991}]
+    assert await grouped.values_list([Book.year]) == [(1991,)]
+    plain: Any = Book.objects.order_by("year").limit(1)
+    assert await plain.values_list(Book.year, flatten=True) == [1991]
+
+
+@pytest.mark.asyncio
+async def test_limit_before_group_by_limits_the_groups(library) -> None:
+    grouped = Book.objects.limit(2).group_by("author__name").annotate(n=Count("id"))
+    assert await grouped.order_by("author__name").values_list() == [
+        ("Ann", 2),
+        ("Bob", 2),
+    ]
+    assert await grouped.count() == 2
+
+
+@pytest.mark.asyncio
+async def test_order_before_group_by_of_another_field_raises(library) -> None:
+    with pytest.raises(QueryDefinitionError, match="not in group_by"):
+        await Book.objects.order_by("year").group_by("title").values()
+
+
 @pytest.mark.asyncio
 async def test_group_by_composite_primary_key(library) -> None:
     await Ticket.objects.create(row=1, seat=2, hall="a")
@@ -303,11 +406,16 @@ async def test_having_json_field_isnull(library) -> None:
 
 
 @pytest.mark.asyncio
-async def test_distinct_and_groups_of_fernet_encrypted_field_raise(library) -> None:
-    with pytest.raises(QueryDefinitionError, match="stores equal values differently"):
-        await Book.objects.distinct().values("code")
+async def test_groups_of_fernet_encrypted_field(library) -> None:
     with pytest.raises(QueryDefinitionError, match="stores equal values differently"):
         await Book.objects.group_by("code").values()
+    with pytest.raises(QueryDefinitionError, match="stores equal values differently"):
+        await (
+            Book.objects.group_by("year")
+            .annotate(codes=Count("code", distinct=True))
+            .values()
+        )
+    assert await Book.objects.group_by(["id", "code"]).count() == 5
 
 
 @pytest.mark.asyncio
@@ -414,7 +522,7 @@ async def test_group_by_rejects(library, read: Any) -> None:
             lambda: Author.objects.group_by("name").annotate(
                 written=Count("books__id")
             ),
-            "only through foreign keys",
+            "group the queryset of that model instead",
             id="reverse_relation",
         ),
         pytest.param(
@@ -502,6 +610,29 @@ async def test_group_by_rejects(library, read: Any) -> None:
             lambda: per_author().having(books__gt=F("year")),
             "not with an expression",
             id="having_expression",
+        ),
+        pytest.param(
+            lambda: per_author().having(author__name__in="Ann"),
+            "takes a list of values",
+            id="having_in_text",
+        ),
+        pytest.param(
+            lambda: per_author().having(books__in=2),
+            "takes a list of values",
+            id="having_in_number",
+        ),
+        pytest.param(
+            lambda: Ticket.objects.group_by("pk").having(pk=1),
+            "neither",
+            id="having_composite_primary_key",
+        ),
+        pytest.param(
+            lambda: Book.objects.group_by([{"author": "name"}]),
+            "takes field names",
+            id="group_by_dict",
+        ),
+        pytest.param(
+            lambda: Book.objects.group_by([None]), "takes field names", id="none"
         ),
         pytest.param(
             lambda: Book.objects.group_by("extra").having(extra={"y": 1}),

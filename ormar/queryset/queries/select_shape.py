@@ -1,24 +1,15 @@
 """
 Shape of a queryset's select beyond its columns, filters and orders: which
 rows it keeps (``distinct()``, ``distinct(on=...)``), how it groups them
-(``group_by()``, ``having()``) and, for ``values()``, which columns it
-returns. ``Query.build_select_expression`` is the one place turning a shape
-into SQL.
+(``group_by()``, ``having()``), and what one ``values()`` call on it returns.
+``Query.build_select_expression`` is the one place turning a shape into SQL.
 """
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional, Union
-
-import sqlalchemy
-from sqlalchemy.types import NullType
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional
 
 import ormar
 from ormar.exceptions import QueryDefinitionError
-from ormar.queryset.actions.filter_action import (
-    FilterAction,
-    comparison_clause,
-    split_filter_key,
-)
 from ormar.queryset.actions.order_action import (
     RANDOM_ORDER,
     AnnotationOrderAction,
@@ -26,7 +17,7 @@ from ormar.queryset.actions.order_action import (
     order_actions_for,
 )
 from ormar.queryset.actions.select_action import check_condition_path
-from ormar.queryset.expressions import Expression
+from ormar.queryset.having import HavingCondition, having_condition
 from ormar.queryset.templates.cache_keys import order_cache_key
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -34,11 +25,10 @@ if TYPE_CHECKING:  # pragma: no cover
 
 
 @dataclass(frozen=True)
-class ValuesRequest:
+class ValuesProjection:
     """
-    What ``values()`` returns, for a select projected to the returned columns
-    (see ``Query._project_values``). ``values()`` of a ``distinct()`` or
-    grouped queryset stores it in the ``SelectShape``.
+    What one ``values()`` call on a queryset with a ``SelectShape`` returns and
+    joins. It is a part of the key of the cached statement.
 
     Example::
 
@@ -47,7 +37,7 @@ class ValuesRequest:
             .distinct()
             .values(["name", "book_count"])
         )
-        # -> ValuesRequest(
+        # -> ValuesProjection(
         #        exclude_through=False,
         #        annotation_names=("book_count",),
         #        model_columns=True,
@@ -55,124 +45,25 @@ class ValuesRequest:
 
     :ivar exclude_through: through models of many to many relations are not
         returned
-    :ivar annotation_names: returned annotations, in order
+    :ivar annotation_names: returned annotations, in order; of a grouped
+        queryset the returned ``group_by()`` fields too
     :ivar model_columns: fields of the models are returned, not only
         annotations
-    :ivar group_paths: names a grouped queryset returns
+    :ivar joins: relations joined after the filters picked the rows, so the
+        ones only filters read do not repeat them; None to join all
     """
 
     exclude_through: bool
     annotation_names: tuple[str, ...]
     model_columns: bool
-    group_paths: tuple[str, ...] = ()
-
-
-#: operators ``having()`` takes, after ``__``
-HAVING_OPERATORS = ("exact", "ne", "gt", "gte", "lt", "lte", "in", "isnull")
-
-#: prefix of the slot names of ``having()`` values, ``ormar_h{i}``
-HAVING_SLOT_PREFIX = "ormar_h"
-
-
-@dataclass(frozen=True)
-class HavingCondition:
-    """
-    Condition of ``having()`` on a column of a grouped select. It compares
-    the column of the derived table holding the groups (see
-    ``Query._project_values``), named by its label.
-
-    Example::
-
-        Book.objects.group_by("author").annotate(books=Count("id")).having(books__gt=1)
-        # -> HavingCondition(label="books", operator="gt", value=1, slot="ormar_h0")
-
-    :ivar label: label of the column in the grouped select
-    :ivar operator: one of ``HAVING_OPERATORS``
-    :ivar value: compared value
-    :ivar slot: name of the bound value
-    """
-
-    label: str
-    operator: str
-    value: Any
-    slot: str
-
-    @property
-    def binds(self) -> bool:
-        """
-        Tell whether the value is bound as a parameter. ``isnull`` and
-        ``None`` are not, they compile to ``IS [NOT] NULL``.
-
-        Example::
-
-            # having(books__gt=1, author__isnull=False)
-            books.binds  # -> True
-            author.binds  # -> False
-
-        :return: the value is bound as a parameter
-        :rtype: bool
-        """
-        return self.operator != "isnull" and self.value is not None
-
-    def clause(self, column: Any) -> Any:
-        """
-        Return the condition on the column like ``filter()`` builds it, its
-        value bound under the condition's slot name.
-
-        Example::
-
-            condition = HavingCondition(
-                label="books", operator="gt", value=1, slot="ormar_h0"
-            )
-            condition.clause(column=derived.c.books)
-            # -> ormar_values.books > :ormar_h0
-
-        :param column: the column of the grouped select
-        :type column: Any
-        :return: the condition on the column
-        :rtype: Any
-        """
-        value = (
-            sqlalchemy.bindparam(
-                key=self.slot,
-                value=self.value,
-                type_=None if isinstance(column.type, NullType) else column.type,
-                expanding=self.operator == "in",
-            )
-            if self.binds
-            else self.value
-        )
-        return comparison_clause(
-            left=column, operator=self.operator, value=value, escape=None
-        )
-
-    def cache_key(self) -> tuple:
-        """
-        Return what changes the SQL of the condition: the label, the
-        operator and the type of the bound value, or an unbound value itself
-        (``IS NULL`` or ``IS NOT NULL``).
-
-        Example::
-
-            # having(books__gt=1, author__isnull=False)
-            books.cache_key()  # -> ("books", "gt", int)
-            author.cache_key()  # -> ("author", "isnull", False)
-
-        :return: what changes the SQL of the condition
-        :rtype: tuple
-        """
-        if not self.binds:
-            return self.label, self.operator, bool(self.value)
-        sample = next(iter(self.value), None) if self.operator == "in" else self.value
-        return self.label, self.operator, type(sample)
+    joins: Optional[tuple[str, ...]] = None
 
 
 @dataclass(frozen=True)
 class SelectShape:
     """
-    Rows and columns a select keeps, beyond its filters: ``distinct()``,
-    ``distinct(on=...)``, the groups of ``group_by()`` and ``having()`` and
-    the columns ``values()`` of a distinct or grouped queryset returns. A
+    Rows a select keeps, beyond its filters: ``distinct()``,
+    ``distinct(on=...)`` and the groups of ``group_by()`` and ``having()``. A
     queryset keeps it immutable and replaces it on each call.
 
     Example::
@@ -181,29 +72,18 @@ class SelectShape:
         # -> SelectShape(distinct=False, distinct_on=(OrderAction("author"),))
         Author.objects.distinct()._shape
         # -> SelectShape(distinct=True, distinct_on=())
-        Book.objects.group_by("author").having(author__in=[1, 2])._shape
-        # -> SelectShape(group_by=(OrderAction("author"),), having=(
-        #        HavingCondition(label="author", operator="in", value=[1, 2],
-        #            slot="ormar_h0"),))
 
     :ivar distinct: ``values()`` returns each combination of values once
     :ivar distinct_on: fields whose combination keeps one row, the first in
         the order of ``order_by()``
     :ivar group_by: fields and annotations grouping the rows
     :ivar having: conditions on the groups
-    :ivar values: what ``values()`` returns, set by it on a distinct or
-        grouped queryset only
-    :ivar values_joins: relations ``values()`` joins after the filters picked
-        the rows, the ones its fields, groups and orders read; None to join
-        all of them
     """
 
     distinct: bool = False
     distinct_on: tuple[OrderAction, ...] = ()
     group_by: tuple[OrderAction, ...] = ()
     having: tuple[HavingCondition, ...] = ()
-    values: Optional[ValuesRequest] = None
-    values_joins: Optional[tuple[str, ...]] = None
 
     def __bool__(self) -> bool:
         """
@@ -218,22 +98,7 @@ class SelectShape:
         :return: the shape changes the select
         :rtype: bool
         """
-        return self.distinct or bool(self.distinct_on) or self.grouped
-
-    @property
-    def grouped(self) -> bool:
-        """
-        Tell whether the rows are grouped with ``group_by()``.
-
-        Example::
-
-            Book.objects._shape.grouped  # -> False
-            Book.objects.group_by("author")._shape.grouped  # -> True
-
-        :return: the rows are grouped
-        :rtype: bool
-        """
-        return bool(self.group_by)
+        return self.distinct or bool(self.distinct_on or self.group_by)
 
     @property
     def group_paths(self) -> list[str]:
@@ -251,44 +116,6 @@ class SelectShape:
         """
         return [action.query_str for action in self.group_by]
 
-    def params(self) -> dict[str, Any]:
-        """
-        Return the values of the ``having()`` conditions to bind, by slot
-        name; ``isnull`` and ``None`` conditions bind nothing.
-
-        Example::
-
-            # .group_by("author__name").annotate(books=Count("id"))
-            # .having(author__name="Ann", books__gt=1, books__isnull=False)
-            shape.params()  # -> {"ormar_h0": "Ann", "ormar_h1": 1}
-
-        :return: values of the ``having()`` conditions, by slot name
-        :rtype: dict[str, Any]
-        """
-        return {
-            condition.slot: condition.value
-            for condition in self.having
-            if condition.binds
-        }
-
-    @property
-    def projects_values(self) -> bool:
-        """
-        Tell whether the select returns only the columns ``values()``
-        returns, which is the case for ``values()`` of a ``distinct()`` or
-        grouped queryset.
-
-        Example::
-
-            shape = SelectShape(distinct=True)
-            shape.projects_values  # -> False
-            shape.with_values(request=request).projects_values  # -> True
-
-        :return: the select returns only the columns ``values()`` returns
-        :rtype: bool
-        """
-        return self.values is not None
-
     def cache_key(self, order_bys: Iterable[OrderAction] = ()) -> tuple:
         """
         Return the part of the select's cache key (see
@@ -298,8 +125,7 @@ class SelectShape:
 
             shape = SelectShape().with_distinct(model_cls=Book, on="author")
             shape.cache_key(order_bys=Book.objects.order_by("-year").order_bys)
-            # -> (False, ("author",), (), (), None, None,
-            #     (("-year", "desc", "", None),))
+            # -> (False, ("author",), (), (), (("-year", "desc", "", None),))
 
         :param order_bys: orders ``distinct(on=...)`` picks the kept rows by
         :type order_bys: Iterable[OrderAction]
@@ -311,14 +137,10 @@ class SelectShape:
             tuple(action.query_str for action in self.distinct_on),
             tuple(self.group_paths),
             tuple(condition.cache_key() for condition in self.having),
-            self.values,
-            self.values_joins,
             order_cache_key(order_bys=order_bys) if self.distinct_on else (),
         )
 
-    def with_distinct(
-        self, model_cls: type["ormar.Model"], on: Union[str, Iterable[str], None]
-    ) -> "SelectShape":
+    def with_distinct(self, model_cls: type["ormar.Model"], on: Any) -> "SelectShape":
         """
         Return the shape of ``distinct()`` (no ``on``) or of
         ``distinct(on=...)``. Calling it again is allowed only with the same
@@ -338,16 +160,16 @@ class SelectShape:
         :type model_cls: type[Model]
         :param on: fields keeping one row per combination of their values,
             None for distinct values
-        :type on: Union[str, Iterable[str], None]
+        :type on: Union[str, list[str], None]
         :raises QueryDefinitionError: if a field is not a field of the model
             or of a model reached through foreign keys, there are none, or the
             queryset keeps distinct rows another way already
         :return: the shape keeping distinct rows
         :rtype: SelectShape
         """
-        if self.grouped:
+        if self.group_by:
             raise QueryDefinitionError(GROUPED_DISTINCT_ERROR)
-        names = [on] if isinstance(on, str) else list(on or ())
+        names = [] if on is None else as_names(names=on)
         if on is not None and not names:
             raise QueryDefinitionError(
                 "distinct(on=...) takes at least one field, call distinct() "
@@ -400,7 +222,7 @@ class SelectShape:
         :return: the shape grouping the rows by the fields and annotations
         :rtype: SelectShape
         """
-        if self.grouped:
+        if self.group_by:
             raise QueryDefinitionError(
                 "group_by() can be called once per queryset, name all the "
                 "grouping fields in one call"
@@ -417,7 +239,7 @@ class SelectShape:
             )
         actions: list[OrderAction] = []
         for name in names:
-            annotation = annotations.get(name)
+            annotation = annotations.get(name) if isinstance(name, str) else None
             if annotation is None:
                 actions += field_path_actions(
                     model_cls=model_cls, name=name, owner="group_by()"
@@ -438,21 +260,7 @@ class SelectShape:
     ) -> "SelectShape":
         """
         Return the shape with the ``having()`` conditions added after the
-        earlier ones. A name is a ``group_by()`` field of one column, its
-        value converted like in ``filter()``, or an annotation.
-
-        Example::
-
-            # Book.objects.group_by("author__name").annotate(books=Count("id"))
-            shape.with_having(
-                model_cls=Book,
-                conditions={"author__name": "Ann", "books__gt": 1},
-                annotations=annotations,
-            ).having
-            # -> (HavingCondition(label="t1feedee6f3_name", operator="exact",
-            #         value="Ann", slot="ormar_h0"),
-            #     HavingCondition(label="books", operator="gt", value=1,
-            #         slot="ormar_h1"))
+        earlier ones (see ``having_condition``).
 
         :param model_cls: queried model
         :type model_cls: type[Model]
@@ -460,99 +268,47 @@ class SelectShape:
         :type conditions: dict[str, Any]
         :param annotations: annotations of the queryset
         :type annotations: Mapping[str, Annotation]
-        :raises QueryDefinitionError: if the queryset is not grouped, a name
-            is not a grouping field or annotation, an operator is unknown or
-            a value is an expression
-        :return: the shape with the conditions added to the earlier ones
+        :raises QueryDefinitionError: if the queryset is not grouped or a
+            condition is not allowed
+        :return: the shape with the conditions
         :rtype: SelectShape
         """
-        if not self.grouped:
+        if not self.group_by:
             raise QueryDefinitionError("having() filters the groups of group_by()")
-        labels = {
-            **{action.query_str: action.result_labels() for action in self.group_by},
-            **{name: (name,) for name in annotations},
-        }
-        having = list(self.having)
-        for argument, value in conditions.items():
-            operator, parts = split_filter_key(key=argument)
-            name = "__".join(parts)
-            if operator not in HAVING_OPERATORS:
-                raise QueryDefinitionError(
-                    f"having({argument}=...): '{operator}' is not one of "
-                    f"{', '.join(HAVING_OPERATORS)}"
-                )
-            if len(labels.get(name, ())) != 1:
-                raise QueryDefinitionError(
-                    f"having({argument}=...): '{name}' is neither a group_by() "
-                    f"field of one column nor an annotation"
-                )
-            if isinstance(value, Expression):
-                raise QueryDefinitionError(
-                    f"having({argument}=...) compares with a value, not with an "
-                    f"expression"
-                )
-            if name not in annotations:
-                check_compared_field(
-                    model_cls=model_cls, name=name, operator=operator, value=value
-                )
-                value = field_value(model_cls=model_cls, name=name, value=value)
-            having.append(
-                HavingCondition(
-                    label=labels[name][0],
-                    operator=operator,
-                    value=list(value) if operator == "in" else value,
-                    slot=f"{HAVING_SLOT_PREFIX}{len(having)}",
-                )
+        fields = {action.query_str: action for action in self.group_by}
+        added = (
+            having_condition(
+                model_cls=model_cls,
+                argument=argument,
+                value=value,
+                fields=fields,
+                annotation_names=annotations,
+                slot=f"ormar_h{index}",
             )
-        return replace(self, having=tuple(having))
-
-    def with_values(self, request: ValuesRequest) -> "SelectShape":
-        """
-        Return the shape projecting the select to the columns ``values()``
-        returns, so ``DISTINCT`` and ``GROUP BY`` read only them. Only
-        ``distinct()`` and ``group_by()`` need it; other shapes return whole
-        rows and stay as they are.
-
-        Example::
-
-            request = ValuesRequest(
-                exclude_through=False, annotation_names=(), model_columns=True
+            for index, (argument, value) in enumerate(
+                conditions.items(), start=len(self.having)
             )
-            SelectShape(distinct=True).with_values(request=request)
-            # -> SelectShape(distinct=True, values=request)
-            plain = SelectShape()
-            plain.with_values(request=request) is plain  # -> True
+        )
+        return replace(self, having=(*self.having, *added))
 
-        :param request: what ``values()`` returns
-        :type request: ValuesRequest
-        :return: the shape projecting the select to the returned columns,
-            this shape if it keeps all columns
-        :rtype: SelectShape
-        """
-        if self.distinct or self.grouped:
-            return replace(self, values=request)
-        return self
 
-    def with_values_joins(self, read_paths: Iterable[str]) -> "SelectShape":
-        """
-        Return the shape with the relations ``values()`` joins after the
-        filters picked the rows: only the ones the returned fields, groups and
-        orders read, so relations joined only by filters do not repeat the
-        rows.
+def as_names(names: Any) -> list[Any]:
+    """
+    Return the names given to a queryset method as a list. Anything else than
+    a list, tuple or set is one name, rejected later if it is not a string.
 
-        Example::
+    Example::
 
-            shape = SelectShape().with_distinct(model_cls=Book, on="author")
-            shape.with_values_joins(read_paths={"author"})
-            # -> SelectShape(distinct_on=(...), values_joins=("author",))
+        as_names(names="author")  # -> ["author"]
+        as_names(names=("author", "year"))  # -> ["author", "year"]
+        as_names(names=5)  # -> [5]
 
-        :param read_paths: relations the returned fields, groups and orders
-            read
-        :type read_paths: Iterable[str]
-        :return: the shape joining in ``values()`` only the relations read
-        :rtype: SelectShape
-        """
-        return replace(self, values_joins=tuple(sorted(read_paths)))
+    :param names: one name or several
+    :type names: Any
+    :return: list of them
+    :rtype: list[Any]
+    """
+    return list(names) if isinstance(names, (list, tuple, set)) else [names]
 
 
 def field_path_actions(
@@ -623,65 +379,3 @@ GROUPED_DISTINCT_ERROR = (
 
 #: shape of a queryset without ``distinct()`` and ``group_by()``
 PLAIN_SHAPE = SelectShape()
-
-
-def check_compared_field(
-    model_cls: type["ormar.Model"], name: str, operator: str, value: Any
-) -> None:
-    """
-    Reject a ``having()`` comparison of a ``JSON`` field with a value: MySQL
-    compares it with a text and matches no group.
-
-    Example::
-
-        # Book.objects.group_by("extra")
-        having(extra__isnull=False)  # allowed
-        having(extra={"a": 1})  # raises QueryDefinitionError
-
-    :param model_cls: queried model
-    :type model_cls: type[Model]
-    :param name: path of the ``group_by()`` field
-    :type name: str
-    :param operator: operator of the condition
-    :type operator: str
-    :param value: compared value
-    :type value: Any
-    :raises QueryDefinitionError: if a ``JSON`` field is compared with a value
-    """
-    column = OrderAction(order_str=name, model_cls=model_cls).column
-    tests_null = operator == "isnull" or value is None
-    if isinstance(column.type, sqlalchemy.JSON) and not tests_null:
-        raise QueryDefinitionError(
-            f"having(): '{name}' is a JSON field, its groups can only be tested "
-            f"with {name}__isnull"
-        )
-
-
-def field_value(model_cls: type["ormar.Model"], name: str, value: Any) -> Any:
-    """
-    Convert a ``having()`` value of a ``group_by()`` field like ``filter()``
-    does: a model becomes the value its foreign key stores.
-
-    Example::
-
-        ann = await Author.objects.get(name="Ann")  # id 1
-        field_value(model_cls=Book, name="author", value=ann)  # -> 1
-        field_value(model_cls=Book, name="author", value=[ann, 2])  # -> [1, 2]
-        field_value(model_cls=Book, name="year", value=2000)  # -> 2000
-
-    :param model_cls: queried model
-    :type model_cls: type[Model]
-    :param name: field path
-    :type name: str
-    :param value: compared value, a list of them for ``in``
-    :type value: Any
-    :return: the value to compare
-    :rtype: Any
-    """
-    if isinstance(value, (list, tuple, set)):
-        return [
-            field_value(model_cls=model_cls, name=name, value=item) for item in value
-        ]
-    return FilterAction(
-        filter_str=f"{name}__exact", value=value, model_cls=model_cls
-    ).bound_value()

@@ -404,7 +404,7 @@ Call `distinct()` before `values()` or `values_list()` to get each combination o
 
 ```python
 await Author.objects.filter(books__year__gt=2000).values_list("name", flatten=True)
-# ["Ann", "Ann", "Bob"]
+# ["Ann", "Bob", "Bob"]
 
 await Author.objects.filter(books__year__gt=2000).distinct().values_list(
     "name", flatten=True
@@ -438,8 +438,9 @@ The database decides which values are equal:
 
 * MySQL compares text without regard to case by default, so `"Ann"` and `"ann"` are one value.
 * PostgreSQL cannot compare `json`, so `JSON` fields are compared as `jsonb`.
+* MySQL compares `JSON` fields by the text it stores, with the keys sorted, and orders them by it.
 * SQLite compares `JSON` fields as text, so the same keys in another order are another value.
-* Fields encrypted with `FERNET` are stored differently each time, so they cannot be compared and raise `QueryDefinitionError`.
+* Fields encrypted with `FERNET` are stored differently each time, so they raise `QueryDefinitionError` unless the primary key of their model is returned too.
 
 `select_for_update()` with the values of `distinct()` raises `QueryDefinitionError`, as they belong to no single row.
 

@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
 import sqlalchemy
@@ -15,7 +16,7 @@ from ormar.queryset.queries import FilterQuery, LimitQuery, OffsetQuery, OrderQu
 from ormar.queryset.queries.select_shape import (
     PLAIN_SHAPE,
     SelectShape,
-    ValuesRequest,
+    ValuesProjection,
 )
 from ormar.queryset.values_columns import values_column_map
 from ormar.relations.aliases import prefixed_columns
@@ -43,8 +44,11 @@ class Query:
     ``shape`` (see ``SelectShape``) keeps distinct rows: one row per
     combination of the ``distinct(on=...)`` fields, the first in the order of
     ``kept_order_bys``, or for ``values()`` of a ``distinct()`` queryset only
-    the returned columns, each combination once. For ``values()`` of a grouped
-    queryset it returns one row per group.
+    the columns of the ``projection``, each combination once, and for
+    ``group_by()`` one row per group.
+
+    ``row_condition`` keeps rows picked by another query (see
+    ``_narrowed_query``).
     """
 
     def __init__(  # noqa CFQ002
@@ -61,7 +65,9 @@ class Query:
         binder: Optional["SlotBinder"] = None,
         annotations: Optional["Annotations"] = None,
         shape: SelectShape = PLAIN_SHAPE,
+        projection: Optional[ValuesProjection] = None,
         kept_order_bys: Optional[list["OrderAction"]] = None,
+        row_condition: Optional[Any] = None,
     ) -> None:
         self.query_offset = offset
         self.limit_count = limit_count
@@ -85,8 +91,9 @@ class Query:
         self.binder = binder
         self.annotations = annotations or NO_ANNOTATIONS
         self.shape = shape
+        self.projection = projection
         self.kept_order_bys = kept_order_bys or []
-        self.row_condition: Optional[Any] = None
+        self.row_condition = row_condition
 
     def _init_sorted_orders(self) -> None:
         """
@@ -133,8 +140,27 @@ class Query:
             (self.limit_count or self.query_offset)
             and not self.limit_raw_sql
             and self._select_related
-            and not self.shape.projects_values
+            and not self._projects_values()
         )
+
+    def _projects_values(self) -> bool:
+        """
+        Tell whether the select returns only the columns of the projection
+        (see ``_project_values``), which ``distinct()`` compares and
+        ``group_by()`` computes for each group.
+
+        Example::
+
+            # Book.objects.distinct().values("year")
+            self._projects_values()  # -> True
+            # Book.objects.distinct(on="year").values("year")
+            self._projects_values()  # -> False, whole rows are selected
+
+        :return: only the columns of the projection are selected
+        :rtype: bool
+        """
+        picks_columns = self.shape.distinct or self.shape.group_by
+        return self.projection is not None and bool(picks_columns)
 
     def build_select_expression(self) -> sqlalchemy.sql.Select:
         """
@@ -152,18 +178,20 @@ class Query:
         self._join_related_models()
         if self.shape.distinct_on:
             self.row_condition = self._distinct_on_condition()
-        elif self.shape.values_joins is not None:
-            self.row_condition = matched_rows_clause(
-                model_cls=self.model_cls,
-                filter_clauses=self.filter_clauses,
-                exclude_clauses=self.exclude_clauses,
-                select_related=self._select_related,
-                binder=self.binder,
-            )
-        if self.shape.values_joins is not None:
-            self._join_values_relations(paths=self.shape.values_joins)
+        if self.projection is not None and self.projection.joins is not None:
+            if self.shape.group_by:
+                self.row_condition = matched_rows_clause(
+                    model_cls=self.model_cls,
+                    filter_clauses=self.filter_clauses,
+                    exclude_clauses=self.exclude_clauses,
+                    select_related=self._select_related,
+                    binder=self.binder,
+                )
+            return self._narrowed_query(
+                projection=self.projection, joins=self.projection.joins
+            ).build_select_expression()
         columns = [*self.columns, *self.annotations.columns()]
-        if self.shape.projects_values:
+        if self._projects_values():
             expr = self._project_values(columns=columns)
             self._reset_query_parameters()
             return expr
@@ -247,32 +275,48 @@ class Query:
             expr = expr.where(self.row_condition)
         return expr
 
-    def _join_values_relations(self, paths: tuple[str, ...]) -> None:
+    def _narrowed_query(
+        self, projection: ValuesProjection, joins: tuple[str, ...]
+    ) -> "Query":
         """
-        Join again only the relations ``values()`` of a ``distinct(on=...)``
-        or grouped queryset reads. ``row_condition`` applied the filters
-        already, so relations joined only by filters, e.g. reverse ones
-        repeating the rows, are left out with the filters.
+        Return the query of ``values()`` reading the rows ``row_condition``
+        keeps, joined only with the relations it reads. The condition applied
+        the filters already, so relations joined only by filters, e.g. reverse
+        ones repeating the rows, are left out with the filters.
 
         Example::
 
             # Book.objects.filter(author__tags__name="red")
             #     .distinct(on="author").values(["title", "author__name"])
-            self._join_values_relations(paths=("author",))
-            # the select joins authors only, not authors_tags and tags:
+            self._narrowed_query(projection=projection, joins=("author",))
+            # selects from books and authors only, not authors_tags and tags:
             # FROM books LEFT OUTER JOIN authors AS t1feedee6f3_authors
             #     ON t1feedee6f3_authors.id=books.author
+            # WHERE books.id IN (<kept rows>)
 
-        :param paths: relation paths the returned fields and orders read
-        :type paths: tuple[str, ...]
+        :param projection: what ``values()`` returns
+        :type projection: ValuesProjection
+        :param joins: relations it reads
+        :type joins: tuple[str, ...]
+        :return: query of the kept rows
+        :rtype: Query
         """
-        self._select_related = list(paths)
-        self.filter_clauses = []
-        self.exclude_clauses = []
-        self.used_aliases = []
-        self.sorted_orders = {}
-        self._init_sorted_orders()
-        self._join_related_models()
+        return Query(
+            model_cls=self.model_cls,
+            filter_clauses=[],
+            exclude_clauses=[],
+            select_related=list(joins),
+            limit_count=self.limit_count,
+            offset=self.query_offset,
+            excludable=self.excludable,
+            order_bys=self.order_columns,
+            limit_raw_sql=self.limit_raw_sql,
+            binder=self.binder,
+            annotations=self.annotations,
+            shape=replace(self.shape, distinct_on=()),
+            projection=replace(projection, joins=None),
+            row_condition=self.row_condition,
+        )
 
     def _distinct_on_condition(self) -> Any:
         """
@@ -302,11 +346,13 @@ class Query:
         ]
         rules = self.model_cls.ormar_config.database.rules
         row_number = sqlalchemy.func.row_number().over(
-            partition_by=[
-                rules.comparable_column(column=action.aliased_table.c[alias])
-                for action in self.shape.distinct_on
-                for alias in action.field_aliases
-            ],
+            partition_by=rules.comparable_columns(
+                columns=[
+                    action.aliased_table.c[alias]
+                    for action in self.shape.distinct_on
+                    for alias in action.field_aliases
+                ]
+            ),
             order_by=[*self._kept_row_order(), *pk_columns],
         )
         numbered = self._apply_filters(
@@ -349,7 +395,7 @@ class Query:
             orders += ormar.OrderAction.from_model_defaults(self.model_cls)
         return [order.window_clause() for order in orders]
 
-    def _returned_labels(self, request: ValuesRequest) -> list[str]:
+    def _returned_labels(self, projection: ValuesProjection) -> list[str]:
         """
         Return the labels of the columns ``values()`` returns.
 
@@ -357,42 +403,83 @@ class Query:
 
             # Book.objects.group_by(["year", "author__name"])
             #     .annotate(books=Count("id")).values(["author__name", "books"])
-            self._returned_labels(request=request)
+            self._returned_labels(projection=projection)
             # -> ["t1feedee6f3_name", "books"]
 
-        :param request: what ``values()`` returns
-        :type request: ValuesRequest
+        :param projection: what ``values()`` returns
+        :type projection: ValuesProjection
         :return: labels, each once
         :rtype: list[str]
         """
-        if self.shape.grouped:
-            fields = [
-                label
+        if self.shape.group_by:
+            labels = {
+                action.query_str: action.result_labels()
                 for action in self.shape.group_by
-                if action.query_str in request.group_paths
-                for label in action.result_labels()
-            ]
-            return list(dict.fromkeys([*fields, *request.annotation_names]))
+            }
+            return list(
+                dict.fromkeys(
+                    label
+                    for name in projection.annotation_names
+                    for label in labels.get(name, (name,))
+                )
+            )
         returned = values_column_map(
             model_cls=self.model_cls,
             select_related=self._select_related,
             excludable=self.excludable,
-            exclude_through=request.exclude_through,
+            exclude_through=projection.exclude_through,
             column_names=(
-                [column.key for column in self.columns] if request.model_columns else []
+                [column.key for column in self.columns]
+                if projection.model_columns
+                else []
             ),
-            annotation_names=request.annotation_names,
+            annotation_names=projection.annotation_names,
         )
         return list(dict.fromkeys(label for label, _ in returned.names))
 
+    def _grouped_select(self) -> sqlalchemy.sql.Select:
+        """
+        Select the ``group_by()`` columns and the annotations of each group.
+        The groups are named by the position of their columns: a name could be
+        the one of a column of a joined table.
+
+        Example::
+
+            # Book.objects.group_by("author").annotate(books=Count("id"))
+            self._grouped_select()
+            # -> SELECT books.author AS author, count(books.id) AS books
+            #    FROM books GROUP BY 1
+
+        :return: select of the groups, before the filters
+        :rtype: sqlalchemy.sql.selectable.Select
+        """
+        groups = {
+            column.key: column
+            for action in self.shape.group_by
+            for column in action.result_columns()
+        }
+        rules = self.model_cls.ormar_config.database.rules
+        return sqlalchemy.sql.select(
+            *rules.comparable_columns(columns=list(groups.values())),
+            *(
+                column
+                for column in self.annotations.columns()
+                if column.key not in groups
+            ),
+        ).group_by(
+            *(
+                sqlalchemy.literal_column(text=str(position))
+                for position in range(1, len(groups) + 1)
+            )
+        )
+
     def _project_values(self, columns: list[Any]) -> sqlalchemy.sql.Select:
         """
-        Select only the columns ``values()`` returns in a derived table, each
-        combination once for ``distinct()``, one row per group for
-        ``group_by()``. The conditions of ``having()``, the orders and the
-        limit are applied outside of it, where the columns are read by their
-        labels: a ``DISTINCT`` select can be ordered only by the selected
-        expressions and the aggregates are not repeated in ``HAVING``.
+        Select only the columns ``values()`` returns from a derived table, which
+        holds each combination once for ``distinct()`` and one row per group for
+        ``group_by()``. The conditions of ``having()``, the orders and the limit
+        read its columns by their labels: a ``DISTINCT`` select can be ordered
+        only by the selected expressions, and the aggregates are not repeated.
 
         Example::
 
@@ -423,51 +510,38 @@ class Query:
         :return: projected select
         :rtype: sqlalchemy.sql.selectable.Select
         """
-        labels = self._returned_labels(request=cast(ValuesRequest, self.shape.values))
+        labels = self._returned_labels(
+            projection=cast(ValuesProjection, self.projection)
+        )
         if not labels:
             raise QueryDefinitionError("distinct() values() returns no field")
-        group_columns = {
-            column.key: column
-            for action in self.shape.group_by
-            for column in action.result_columns()
-        }
-        by_label = {**{column.key: column for column in columns}, **group_columns}
-        inner_labels = (
-            list(dict.fromkeys([*group_columns, *self.annotations]))
-            if self.shape.grouped
-            else labels
-        )
-        rules = self.model_cls.ormar_config.database.rules
-        inner = sqlalchemy.sql.select(
-            *(rules.comparable_column(column=by_label[label]) for label in inner_labels)
-        )
-        inner = self._apply_row_filters(
-            inner.select_from(cast("FromClauseRole", self.select_from))
-        )
-        # by position: a name could be the one of a column of a joined table
-        inner = (
-            inner.group_by(
-                *(
-                    sqlalchemy.literal_column(text=str(position))
-                    for position, _ in enumerate(group_columns, start=1)
+        config = self.model_cls.ormar_config
+        if self.shape.group_by:
+            inner = self._grouped_select()
+        else:
+            by_label = {column.key: column for column in columns}
+            inner = sqlalchemy.sql.select(
+                *config.database.rules.comparable_columns(
+                    columns=[by_label[label] for label in labels]
                 )
-            )
-            if self.shape.grouped
-            else inner.distinct()
-        )
-        derived = inner.subquery(name="ormar_values")
+            ).distinct()
+        derived = self._apply_row_filters(
+            inner.select_from(cast("FromClauseRole", self.select_from))
+        ).subquery(name="ormar_values")
         expr = sqlalchemy.sql.select(*(derived.c[label] for label in labels))
         for condition in self.shape.having:
             expr = expr.where(condition.clause(column=derived.c[condition.label]))
-        source = self.model_cls.ormar_config.database.dialect.identifier_preparer.quote(
-            "ormar_values"
-        )
+        source = config.database.dialect.identifier_preparer.quote("ormar_values")
         for order in self.order_columns or []:
-            if any(label not in inner_labels for label in order.result_labels()):
+            if any(label not in derived.c for label in order.result_labels()):
                 raise QueryDefinitionError(
-                    f"order_by('{order.query_str}') orders by a field that is not "
-                    f"returned: distinct() values are ordered by the returned "
-                    f"fields only, groups by group_by() fields and annotations"
+                    f"order_by('{order.query_str}') orders the groups by a field "
+                    f"that is not in group_by(): order by its fields and the "
+                    f"annotations"
+                    if self.shape.group_by
+                    else f"distinct() values are ordered by the returned fields only, "
+                    f"not by '{order.query_str}' (without order_by() a negative "
+                    f"slice is ordered by the default order of the model)"
                 )
             expr = expr.order_by(order.projected_clause(source=source))
         expr = LimitQuery(limit_count=self.limit_count, binder=self.binder).apply(
@@ -608,7 +682,6 @@ class Query:
         self.select_from = []
         self.columns = []
         self.used_aliases = []
-        self.row_condition = None
 
 
 def matched_rows_clause(

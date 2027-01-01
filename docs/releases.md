@@ -21,6 +21,8 @@
     await Book.objects.group_by("author__name").annotate(books=Count("id")).having(books__gt=1).values()
     ```
 
+* `values()` and `values_list()` take field accessors: `await Book.objects.values_list([Book.title, Book.year])`. ([#2133](https://github.com/ormar-orm/ormar/pull/2133))
+
 ## 0.34.0
 
 ### ✨ Breaking changes

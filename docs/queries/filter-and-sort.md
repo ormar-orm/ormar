@@ -1177,7 +1177,8 @@ SELECT books.* FROM books WHERE books.id IN (
 `first()`, `last()`, `get()` and negative slices read the same kept rows, in their own order.
 
 The result keeps the order of `order_by()`, and `limit()`, `count()`, `exists()` and the aggregates read only the kept rows.
-`values()` with named fields joins only the relations those fields and the orders read, so a filter on a reverse or many to many relation does not repeat the kept rows.
+`values()` returns each kept row once when a reverse or many to many relation is joined only by a filter.
+When such a relation is returned or ordered by, `values()` gives a row for each related row matching the filters, like without `distinct()`.
 
 ```python
 await Book.objects.distinct(on="author").count()
@@ -1186,7 +1187,8 @@ await Book.objects.distinct(on="author").count()
 
 Rows without a value count as one combination, so the books without an author keep one book too.
 
-`update()` and `delete()` do not apply `distinct(on=...)` and raise `QueryDefinitionError`.
+`update()` and `delete()` of a queryset do not apply `distinct(on=...)` and raise `QueryDefinitionError`.
+`update()` of a relation, like `author.books.distinct(on="year").update(each=True, title="x")`, loads the related models and updates only the kept ones.
 A queryset takes one kind of `distinct()`: calling `distinct()` and `distinct(on=...)`, or `distinct(on=...)` with other fields, on the same queryset raises `QueryDefinitionError`.
 
 Values are compared by the database, see [distinct](./raw-data.md#distinct).

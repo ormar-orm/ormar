@@ -10,7 +10,6 @@ from typing import (
     Generic,
     Iterable,
     Literal,
-    NamedTuple,
     Optional,
     Sequence,
     TypeVar,
@@ -61,7 +60,8 @@ from ormar.queryset.queries.query import Query, matched_rows_clause
 from ormar.queryset.queries.select_shape import (
     PLAIN_SHAPE,
     SelectShape,
-    ValuesRequest,
+    ValuesProjection,
+    as_names,
 )
 from ormar.queryset.templates import (
     PKS_SLOT,
@@ -99,6 +99,7 @@ from ormar.queryset.utils import (
 from ormar.queryset.values_columns import (
     extract_values,
     field_positions,
+    joined_table_columns,
     values_column_map,
 )
 from ormar.queryset.write_statements import (
@@ -193,19 +194,25 @@ else:
     T = TypeVar("T", bound="Model")
 
 
-class ValuesQuery(NamedTuple):
-    """
-    Queryset run by ``values()`` with what it returns, see
-    ``QuerySet._values_query``.
-
-    :ivar queryset: queryset selecting the returned columns
-    :ivar annotation_names: returned annotations, in order
-    :ivar model_columns: fields of the models are returned
-    """
-
-    queryset: "QuerySet"
-    annotation_names: list[str]
-    model_columns: bool
+#: attributes of a queryset by the arguments of ``__init__`` and
+#: ``QuerySet.rebuild_self`` setting them
+QUERYSET_ATTRIBUTES = {
+    "filter_clauses": "filter_clauses",
+    "exclude_clauses": "exclude_clauses",
+    "select_related": "_select_related",
+    "limit_count": "limit_count",
+    "offset": "query_offset",
+    "excludable": "_excludable",
+    "order_bys": "order_bys",
+    "prefetch_related": "_prefetch_related",
+    "limit_raw_sql": "limit_sql_raw",
+    "proxy_source_model": "proxy_source_model",
+    "reverse_result": "_reverse_result",
+    "prefetch_querysets": "_prefetch_querysets",
+    "row_lock": "row_lock",
+    "annotations": "_annotations",
+    "shape": "_shape",
+}
 
 
 class QuerySet(Generic[T]):
@@ -296,43 +303,36 @@ class QuerySet(Generic[T]):
         """
         Method that returns new instance of queryset based on passed params,
         all not passed params are taken from current values.
+
+        Every chained call ends here, so the attributes are copied instead of
+        passed through ``__init__``; only a queryset class with an own
+        ``__init__`` is built by calling it.
+
+        Example::
+
+            Author.objects.rebuild_self(limit_count=5).limit_count  # -> 5
+
+        :return: changed copy of the queryset
+        :rtype: QuerySet
         """
-        overwrites = {
-            "select_related": "_select_related",
-            "offset": "query_offset",
-            "excludable": "_excludable",
-            "prefetch_related": "_prefetch_related",
-            "limit_raw_sql": "limit_sql_raw",
-            "reverse_result": "_reverse_result",
-            "prefetch_querysets": "_prefetch_querysets",
-            "annotations": "_annotations",
-            "shape": "_shape",
-        }
-        passed_args = locals()
-
-        def replace_if_none(arg_name: str) -> Any:
-            if passed_args.get(arg_name) is None:
-                return getattr(self, overwrites.get(arg_name, arg_name))
-            return passed_args.get(arg_name)
-
-        return self.__class__(
-            model_cls=self.model_cls,
-            filter_clauses=replace_if_none("filter_clauses"),
-            exclude_clauses=replace_if_none("exclude_clauses"),
-            select_related=replace_if_none("select_related"),
-            limit_count=replace_if_none("limit_count"),
-            offset=replace_if_none("offset"),
-            excludable=replace_if_none("excludable"),
-            order_bys=replace_if_none("order_bys"),
-            prefetch_related=replace_if_none("prefetch_related"),
-            limit_raw_sql=replace_if_none("limit_raw_sql"),
-            proxy_source_model=replace_if_none("proxy_source_model"),
-            reverse_result=replace_if_none("reverse_result"),
-            prefetch_querysets=replace_if_none("prefetch_querysets"),
-            row_lock=replace_if_none("row_lock"),
-            annotations=replace_if_none("annotations"),
-            shape=replace_if_none("shape"),
-        )
+        passed = locals()
+        state = self.__dict__.copy()
+        for argument, attribute in QUERYSET_ATTRIBUTES.items():
+            value = passed[argument]
+            if value is not None:
+                state[attribute] = value
+        queryset_class = self.__class__
+        if queryset_class.__init__ is not QuerySet.__init__:
+            return queryset_class(
+                model_cls=self.model_cls,
+                **{
+                    argument: state[attribute]
+                    for argument, attribute in QUERYSET_ATTRIBUTES.items()
+                },
+            )
+        rebuilt = queryset_class.__new__(queryset_class)
+        rebuilt.__dict__.update(state)
+        return rebuilt
 
     async def _prefetch_related_models(
         self, models: list["T"], rows: list
@@ -499,6 +499,7 @@ class QuerySet(Generic[T]):
         offset: Optional[int] = None,
         order_bys: Optional[list] = None,
         binder: Optional[SlotBinder] = None,
+        projection: Optional[ValuesProjection] = None,
     ) -> sqlalchemy.sql.Select:
         """
         Constructs the actual database query used in the QuerySet.
@@ -512,6 +513,8 @@ class QuerySet(Generic[T]):
         :type order_bys: list
         :param binder: names per-call values for statement templates, if given
         :type binder: Optional[SlotBinder]
+        :param projection: what ``values()`` of a distinct queryset returns
+        :type projection: Optional[ValuesProjection]
         :return: built sqlalchemy select expression
         :rtype: sqlalchemy.sql.selectable.Select
         """
@@ -528,6 +531,7 @@ class QuerySet(Generic[T]):
             binder=binder,
             annotations=self._annotations,
             shape=self._shape,
+            projection=projection,
             kept_order_bys=(
                 self._kept_order_bys() if self._shape.distinct_on else None
             ),
@@ -544,6 +548,7 @@ class QuerySet(Generic[T]):
         offset: Optional[int] = None,
         order_bys: Optional[list] = None,
         wrap: Optional[Callable[[sqlalchemy.sql.Select], Any]] = None,
+        projection: Optional[ValuesProjection] = None,
     ) -> StatementTemplate:
         """
         Return the read statement for this queryset from the model's template
@@ -575,6 +580,8 @@ class QuerySet(Generic[T]):
         :type order_bys: Optional[list]
         :param wrap: turns the built select into the executed statement
         :type wrap: Optional[Callable[[sqlalchemy.sql.Select], Any]]
+        :param projection: what ``values()`` of a distinct queryset returns
+        :type projection: Optional[ValuesProjection]
         A wrapped statement returns no rows, so it is built without the
         annotations and the orders by them.
 
@@ -583,18 +590,20 @@ class QuerySet(Generic[T]):
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
-        if self._shape.group_by and not self._shape.projects_values:
+        if self._shape.group_by and projection is None:
             raise QueryDefinitionError(
                 "group_by() querysets return their groups with values() and "
                 "values_list(), count() and exists(), not models or aggregates"
             )
-        if wrap is not None and self._has_projection():
-            return self._without_projection().build_select_template(
+        wrapped = self if wrap is None else self._without_projection()
+        if wrapped is not self:
+            return wrapped.build_select_template(
                 variant=variant,
                 limit=limit,
                 offset=offset,
                 order_bys=order_bys,
                 wrap=wrap,
+                projection=projection,
             )
         if self.row_lock:
             if wrap is not None:
@@ -602,7 +611,7 @@ class QuerySet(Generic[T]):
                     "select_for_update cannot lock count, exists or aggregates, "
                     "use get_or_none() / limit(1).values_list('id') instead."
                 )
-            if self._shape.projects_values:
+            if projection is not None and not self._shape.distinct_on:
                 raise QueryDefinitionError(
                     "select_for_update cannot lock the values of distinct() and "
                     "group_by(), which belong to no single row."
@@ -621,10 +630,15 @@ class QuerySet(Generic[T]):
         )
         if self._annotations:
             params.update(self._annotations.params())
-        if self._shape.having:
-            params.update(self._shape.params())
+        for condition in self._shape.having:
+            if condition.binds:
+                params[condition.slot] = condition.value
         key = self.select_cache_key(
-            variant=variant, limit=limit, offset=offset, order_bys=order_bys
+            variant=variant,
+            limit=limit,
+            offset=offset,
+            order_bys=order_bys,
+            projection=projection,
         )
         cache = template_cache_for(model_cls=self.model)
         statement = cache.get(key)
@@ -635,6 +649,7 @@ class QuerySet(Generic[T]):
                 offset=offset,
                 order_bys=order_bys,
                 wrap=wrap,
+                projection=projection,
             )
             cache.put(key=key, statement=statement)
         return StatementTemplate(statement=statement, params=params)
@@ -646,6 +661,7 @@ class QuerySet(Generic[T]):
         offset: Optional[int],
         order_bys: Optional[list],
         wrap: Optional[Callable[[sqlalchemy.sql.Select], Any]],
+        projection: Optional[ValuesProjection],
     ) -> Any:
         """
         Build the read statement of a new cache key with named value slots, the
@@ -667,12 +683,18 @@ class QuerySet(Generic[T]):
         :type order_bys: Optional[list]
         :param wrap: turns the built select into the executed statement
         :type wrap: Optional[Callable[[sqlalchemy.sql.Select], Any]]
+        :param projection: what ``values()`` of a distinct queryset returns
+        :type projection: Optional[ValuesProjection]
         :return: statement to execute
         :rtype: Any
         """
         binder = SlotBinder(actions=actions)
         select = self.build_select_expression(
-            limit=limit, offset=offset, order_bys=order_bys, binder=binder
+            limit=limit,
+            offset=offset,
+            order_bys=order_bys,
+            binder=binder,
+            projection=projection,
         )
         statement = wrap(select) if wrap is not None else select
         release_values(statement=statement)
@@ -709,7 +731,7 @@ class QuerySet(Generic[T]):
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
-        if self._shape.distinct_on or self._shape.grouped:
+        if self._shape.distinct_on or self._shape.group_by:
             raise QueryDefinitionError(
                 "update() and delete() do not apply distinct(on=...) and "
                 "group_by(), select the primary keys of the rows first and filter "
@@ -793,6 +815,7 @@ class QuerySet(Generic[T]):
         limit: Optional[int],
         offset: Optional[int],
         order_bys: Optional[list],
+        projection: Optional[ValuesProjection] = None,
     ) -> tuple:
         """
         Return the cache key of the statement ``build_select_expression`` would build
@@ -810,7 +833,8 @@ class QuerySet(Generic[T]):
         * ``limit_raw_sql`` - limit on raw rows instead of main models
         * ``row_lock`` - the ``select_for_update`` options
         * annotations - see ``Annotations.cache_key``
-        * distinct rows, groups and projected values - see ``SelectShape.cache_key``
+        * distinct rows and groups - see ``SelectShape.cache_key`` - and what their
+          ``values()`` return
 
         Any new queryset option that changes the built SQL has to be added
         here; the cross check of the test suite fails when one is missing.
@@ -823,6 +847,8 @@ class QuerySet(Generic[T]):
         :type offset: Optional[int]
         :param order_bys: order actions passed to ``build_select_expression``
         :type order_bys: Optional[list]
+        :param projection: what ``values()`` of a distinct queryset returns
+        :type projection: Optional[ValuesProjection]
         :return: hashable cache key of the statement
         :rtype: tuple
         """
@@ -841,7 +867,10 @@ class QuerySet(Generic[T]):
             (
                 ()
                 if self._shape is PLAIN_SHAPE
-                else self._shape.cache_key(order_bys=self._kept_order_bys())
+                else (
+                    self._shape.cache_key(order_bys=self._kept_order_bys()),
+                    projection,
+                )
             ),
         )
 
@@ -1299,7 +1328,7 @@ class QuerySet(Generic[T]):
         annotations = self._annotations.add(
             model=self.model,
             expressions=expressions,
-            group_paths=self._shape.group_paths if self._shape.grouped else None,
+            group_paths=self._shape.group_paths if self._shape.group_by else None,
         )
         select_related = join_paths(
             select_related=self._select_related,
@@ -1399,10 +1428,9 @@ class QuerySet(Generic[T]):
         :return: QuerySet
         :rtype: QuerySet
         """
-        names = extract_access_chains(columns)
         shape = self._shape.with_group_by(
             model_cls=self.model,
-            names=[names] if isinstance(names, str) else list(names),
+            names=as_names(names=extract_access_chains(columns)),
             annotations=self._annotations,
         )
         return self.rebuild_self(
@@ -1448,25 +1476,6 @@ class QuerySet(Generic[T]):
             )
         )
 
-    def _has_projection(self) -> bool:
-        """
-        Tell whether ``_without_projection`` leaves anything out.
-
-        Example::
-
-            Book.objects._has_projection()  # -> False
-            Book.objects.fields("title")._has_projection()  # -> True
-
-        :return: the queryset chooses fields or has annotations that
-            ``distinct(on=...)`` does not need, and returns no groups
-        :rtype: bool
-        """
-        if self._shape.projects_values:
-            return False
-        if self._excludable.items:
-            return True
-        return bool(self._annotations) and not self._shape.distinct_on
-
     def _without_projection(self) -> "QuerySet[T]":
         """
         Copy of the queryset for statements that return no model rows, so
@@ -1482,15 +1491,21 @@ class QuerySet(Generic[T]):
             await Sale.objects.exclude_fields(columns="items").sum(columns="items")
             # 3
 
-        ``distinct(on=...)`` keeps the annotations, as its order may read them.
+        ``distinct(on=...)`` keeps the annotations, as its order may read them,
+        and ``group_by()``, as it computes them.
 
         :return: the queryset without annotations, the orders by them and
             the fields chosen with ``fields()`` / ``exclude_fields()``, for
             ``count()``, ``exists()`` and the aggregates, which return no rows
-            and read any column of the joined tables
+            and read any column of the joined tables; this queryset if it has
+            none of them
         :rtype: QuerySet
         """
-        if self._shape.distinct_on:
+        shape = self._shape
+        keeps_annotations = not self._annotations or shape.distinct_on or shape.group_by
+        if keeps_annotations and not self._excludable.items:
+            return self
+        if keeps_annotations:
             return self.rebuild_self(excludable=ormar.ExcludableItems())
         return self.rebuild_self(
             annotations=NO_ANNOTATIONS,
@@ -1504,7 +1519,7 @@ class QuerySet(Generic[T]):
 
     async def values(
         self,
-        fields: Union[list, str, set, dict, None] = None,
+        fields: Union[list, str, set, dict, FieldAccessor, None] = None,
         exclude_through: bool = False,
         _as_dict: bool = True,
         _flatten: bool = False,
@@ -1551,21 +1566,42 @@ class QuerySet(Generic[T]):
         :rtype: list
         """
         if fields:
-            fields = translate_pk_paths(fields=fields, model_cls=self.model)
-        if self._shape.grouped:
-            fields = self._returned_groups(fields=fields)
-        projected, annotation_names, model_columns = self._values_query(
-            fields=fields, exclude_through=exclude_through
+            fields = translate_pk_paths(
+                fields=extract_access_chains(fields), model_cls=self.model
+            )
+        selecting, groups = self, []
+        if self._shape.group_by:
+            fields = groups = self._returned_groups(fields=fields)
+            selecting = self.rebuild_self(excludable=ormar.ExcludableItems())
+        queryset, annotation_names, model_columns = selecting._values_queryset(
+            fields=fields
         )
-        template = projected.build_select_template()
+        excludable = queryset._excludable.with_projection_exclusions(
+            source_model=self.model,
+            select_related=queryset._select_related,
+        )
+        projected = (
+            queryset
+            if excludable is queryset._excludable
+            else queryset.rebuild_self(excludable=excludable)
+        )
+        projection = None
+        if self._shape is not PLAIN_SHAPE:
+            projection = ValuesProjection(
+                exclude_through=exclude_through,
+                annotation_names=tuple(groups or annotation_names),
+                model_columns=model_columns,
+                joins=projected._values_joins(exclude_through=exclude_through),
+            )
+        template = projected.build_select_template(projection=projection)
         async with self.model_config.database.get_query_executor() as executor:
             rows = await executor.fetch_all(template.statement, template.params)
         if not rows:
             return []
         columns = values_column_map(
             model_cls=self.model,
-            select_related=projected._select_related,
-            excludable=projected._excludable,
+            select_related=queryset._select_related,
+            excludable=excludable,
             exclude_through=exclude_through,
             column_names=list(rows[0].keys()) if model_columns else [],  # type: ignore
             annotation_names=annotation_names,
@@ -1627,120 +1663,94 @@ class QuerySet(Generic[T]):
             )
         return returned
 
-    def _values_query(self, fields: Any, exclude_through: bool) -> ValuesQuery:
+    def _groups_projection(self) -> Optional[ValuesProjection]:
         """
-        Return the queryset ``values()`` runs, selecting only what it returns
-        (see ``ExcludableItems.with_projection_exclusions`` and
-        ``SelectShape.with_values``). Groups are not limited by ``fields()``
-        and ``exclude_fields()``.
+        Return the projection of all groups, which ``count()`` and ``exists()``
+        of a grouped queryset wrap, so they count groups.
 
         Example::
 
-            Book.objects._values_query(
-                fields=["title", "author__name"], exclude_through=False
-            ).queryset._select_related
-            # -> ["author"], joined for author__name
+            Book.objects._groups_projection()  # -> None
+            Book.objects.group_by("author")._groups_projection()
+            # -> ValuesProjection(..., annotation_names=("author",), joins=None)
 
-        :param fields: field name, list, set or dict of fields, None for all
-        :type fields: Any
+        :return: projection returning all names, None if nothing is grouped
+        :rtype: Optional[ValuesProjection]
+        """
+        if not self._shape.group_by:
+            return None
+        return ValuesProjection(
+            exclude_through=False,
+            annotation_names=tuple(self._returned_groups(fields=None)),
+            model_columns=True,
+            joins=self._values_joins(exclude_through=False),
+        )
+
+    def _values_joins(self, exclude_through: bool) -> Optional[tuple[str, ...]]:
+        """
+        Return the relations ``values()`` of a ``distinct(on=...)`` or grouped
+        queryset reads, when a reverse or many to many relation joined only by a
+        filter would repeat the rows. A returned or ordered relation of this
+        kind needs its filters, so then everything stays joined; groups never
+        read one.
+
+        Example::
+
+            red = Author.objects.filter(tags__name="red").distinct(on="name")
+            red.fields("country__code")._values_joins(exclude_through=True)
+            # -> ("country",), tags are joined only by the filter
+            red.fields("tags__name")._values_joins(exclude_through=True)
+            # -> None, only the red tags are returned
+
         :param exclude_through: through models are not returned
         :type exclude_through: bool
-        :return: the queryset and what it returns
-        :rtype: ValuesQuery
+        :return: relations to join after the filters picked the rows, None to
+            join all of them
+        :rtype: Optional[tuple[str, ...]]
         """
-        selecting = (
-            self.rebuild_self(excludable=ormar.ExcludableItems())
-            if self._shape.grouped
-            else self
-        )
-        queryset, annotation_names, model_columns = selecting._values_queryset(
-            fields=fields
-        )
-        excludable = queryset._excludable.with_projection_exclusions(
-            source_model=self.model,
-            select_related=queryset._select_related,
-        )
-        shape = queryset._shape
-        if shape is not PLAIN_SHAPE:
-            shape = shape.with_values(
-                request=ValuesRequest(
-                    exclude_through=exclude_through,
-                    annotation_names=tuple(annotation_names),
-                    model_columns=model_columns,
-                    group_paths=tuple(fields) if shape.grouped else (),
-                )
-            )
-            if queryset._picks_rows_first(fields=fields):
-                shape = shape.with_values_joins(
-                    read_paths=queryset._read_relation_paths()
-                )
-        if excludable is not queryset._excludable or shape is not queryset._shape:
-            queryset = queryset.rebuild_self(excludable=excludable, shape=shape)
-        return ValuesQuery(
-            queryset=queryset,
-            annotation_names=annotation_names,
-            model_columns=model_columns,
-        )
-
-    def _picks_rows_first(self, fields: Any) -> bool:
-        """
-        Tell whether ``values()`` picks the rows by primary key before it joins
-        the relations it reads, so relations joined only by filters do not
-        repeat the rows: for ``distinct(on=...)`` with named fields, and for
-        groups when a reverse or many to many relation is joined.
-
-        Example::
-
-            Book.objects.group_by("year")._picks_rows_first(fields=["year"])
-            # -> False
-            Author.objects.filter(books__year=2000).group_by("name")._picks_rows_first(
-                fields=["name"]
-            )
-            # -> True, an author with two books of 2000 is counted once
-
-        :param fields: ``fields`` of ``values()``
-        :type fields: Any
-        :return: the rows are picked before the joins
-        :rtype: bool
-        """
-        if self._shape.grouped:
-            return bool(
-                to_many_relation_paths(
-                    source_model=self.model, relation_paths=self._select_related
-                )
-            )
-        return bool(fields and self._shape.distinct_on)
-
-    def _read_relation_paths(self) -> set[str]:
-        """
-        Return the relation paths the selected fields, the groups, the orders
-        and the annotations of the queryset read, so ``values()`` can join only
-        those relations (see ``_picks_rows_first``).
-
-        Example::
-
-            Book.objects.select_related("author__country").fields(
-                ["title", "author__name"]
-            ).order_by("author__country__code")._read_relation_paths()
-            # -> {"author", "author__country"}
-
-        :return: relation paths the queryset reads
-        :rtype: set[str]
-        """
-        return {
-            *self._excludable.included_relation_paths(),
+        if self._shape.distinct or not self._reads_many(paths=self._select_related):
+            return None
+        actions = [
+            *self._shape.group_by,
+            *self.order_bys,
             *(
-                action.related_str
-                for action in (*self._shape.group_by, *self.order_bys)
-                if action.related_str
-            ),
-            *(
-                path.related_str
+                path
                 for annotation in self._annotations.values()
                 for path in annotation.paths()
-                if path.related_str
             ),
-        }
+        ]
+        read = {action.related_str for action in actions if action.related_str}
+        if self._shape.group_by:
+            return tuple(sorted(read))
+        tables = joined_table_columns(
+            model_cls=self.model,
+            select_related=self._select_related,
+            excludable=self._excludable,
+            exclude_through=exclude_through,
+        )
+        returned = [table for table in tables.values() if table.columns]
+        read.update(table.label for table in returned if not table.is_through)
+        returns_through = any(table.is_through for table in returned)
+        if returns_through or self._reads_many(paths=list(read)):
+            return None
+        return tuple(sorted(read))
+
+    def _reads_many(self, paths: list[str]) -> bool:
+        """
+        Tell whether a path follows a reverse or many to many relation.
+
+        Example::
+
+            Author.objects._reads_many(paths=["country", "tags"])  # -> True
+
+        :param paths: relation paths of the model
+        :type paths: list[str]
+        :return: a path can match many rows
+        :rtype: bool
+        """
+        return bool(
+            to_many_relation_paths(source_model=self.model, relation_paths=paths)
+        )
 
     def _values_queryset(self, fields: Any) -> tuple["QuerySet[T]", list[str], bool]:
         """
@@ -1773,7 +1783,7 @@ class QuerySet(Generic[T]):
 
     async def values_list(
         self,
-        fields: Union[list, str, set, dict, None] = None,
+        fields: Union[list, str, set, dict, FieldAccessor, None] = None,
         flatten: bool = False,
         exclude_through: bool = False,
     ) -> list:
@@ -1828,8 +1838,10 @@ class QuerySet(Generic[T]):
         :return: result of the check
         :rtype: bool
         """
-        template = self._grouped_or_self().build_select_template(
-            variant=("exists",), wrap=exists_statement
+        template = self.build_select_template(
+            variant=("exists",),
+            wrap=exists_statement,
+            projection=self._groups_projection(),
         )
         async with self.model_config.database.get_query_executor() as executor:
             result = await executor.fetch_val(
@@ -1854,42 +1866,21 @@ class QuerySet(Generic[T]):
         :return: number of rows
         :rtype: int
         """
-        queryset = self._grouped_or_self()
-        distinct = distinct and queryset is self
+        projection = self._groups_projection()
+        distinct = distinct and projection is None
         wrap = functools.partial(
             count_statement,
             distinct=distinct,
             pk_column_names=self.model_config.pk.column_aliases(),
         )
-        template = queryset.build_select_template(
-            variant=("count", distinct), wrap=wrap
+        template = self.build_select_template(
+            variant=("count", distinct), wrap=wrap, projection=projection
         )
         async with self.model_config.database.get_query_executor() as executor:
             result = await executor.fetch_val(
                 query=template.statement, params=template.params
             )
             return int(result) if result is not None else 0
-
-    def _grouped_or_self(self) -> "QuerySet[T]":
-        """
-        Return the queryset that ``count()`` and ``exists()`` wrap: for a
-        grouped queryset the one of its ``values()``, one row per group, so
-        they count groups.
-
-        Example::
-
-            Book.objects._grouped_or_self()  # -> the same queryset
-            Book.objects.group_by("author")._grouped_or_self()._shape.projects_values
-            # -> True
-
-        :return: queryset with one row per counted row
-        :rtype: QuerySet
-        """
-        if not self._shape.grouped:
-            return self
-        return self._values_query(
-            fields=self._returned_groups(fields=None), exclude_through=False
-        ).queryset
 
     async def _query_aggr_function(
         self, func_name: str, columns: Union[str, FieldAccessor, list]

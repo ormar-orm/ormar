@@ -749,7 +749,7 @@ class Aggregate(Comparable, Expression):
         self.source: Optional[AggregateSource] = None
         # field read from the rows of each group by an aggregate resolved
         # after ``group_by()``, which has no ``source``
-        self.group_target: Optional["QueryAction"] = None
+        self.group_target: Optional["SelectAction"] = None
 
     def filter(  # noqa: A003
         self: AggregateT, *args: "FilterGroup", **kwargs: Any
@@ -2024,8 +2024,38 @@ def grouped_clause(node: Aggregate, target: "QueryAction") -> Any:
     column = target.aliased_column
     if node._distinct:
         rules = target.source_model.ormar_config.database.rules
-        column = rules.comparable_column(column=column)
-    return node._measure(column=column)
+        column = rules.comparable_columns(columns=[column])[0]
+    measured = node._measure(column=column)
+    if isinstance(node, Sum):
+        measured.type = wide_number_type(column_type=measured.type)
+    return measured
+
+
+def wide_number_type(column_type: Any) -> Any:
+    """
+    Return the type binding and reading any number a sum of the column can
+    reach: PostgreSQL casts bound values to the type, so the one of the column
+    would overflow or round them.
+
+    Example::
+
+        wide_number_type(column_type=Integer())  # -> BigInteger()
+        wide_number_type(column_type=Numeric(precision=8, scale=2))
+        # -> Numeric(scale=2), NUMERIC of any size read with two decimals
+        wide_number_type(column_type=Float())  # -> Float(), unchanged
+
+    :param column_type: type of a column
+    :type column_type: Any
+    :return: wide type for an integer or decimal one, else the type itself
+    :rtype: Any
+    """
+    if isinstance(column_type, Integer):
+        return sqlalchemy.BigInteger()
+    if isinstance(column_type, sqlalchemy.Numeric) and not isinstance(
+        column_type, Float
+    ):
+        return sqlalchemy.Numeric(scale=column_type.scale)
+    return column_type
 
 
 class AggregateTables:

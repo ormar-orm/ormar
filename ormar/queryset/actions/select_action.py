@@ -1,6 +1,5 @@
 import copy
 import decimal
-import functools
 import itertools
 from typing import TYPE_CHECKING, Any, Iterator, Optional, cast
 
@@ -287,23 +286,37 @@ def resolve_branches(
     :return: resolved node
     :rtype: Any
     """
-    resolve = functools.partial(
-        resolve_branches,
-        model=model,
-        upsert=upsert,
-        update=update,
-        numbers=numbers,
-        grouped=grouped,
-    )
     if isinstance(node, Combined):
         combined = copy.copy(node)
-        combined._left = resolve(node=node._left)
-        combined._right = resolve(node=node._right)
+        combined._left = resolve_branches(
+            node=node._left,
+            model=model,
+            upsert=upsert,
+            update=update,
+            numbers=numbers,
+            grouped=grouped,
+        )
+        combined._right = resolve_branches(
+            node=node._right,
+            model=model,
+            upsert=upsert,
+            update=update,
+            numbers=numbers,
+            grouped=grouped,
+        )
         return combined
     if isinstance(node, Function):
         function = copy.copy(node)
         function._arguments = tuple(
-            resolve(node=argument) for argument in node._arguments
+            resolve_branches(
+                node=argument,
+                model=model,
+                upsert=upsert,
+                update=update,
+                numbers=numbers,
+                grouped=grouped,
+            )
+            for argument in node._arguments
         )
         return function
     if isinstance(node, Case):
@@ -319,7 +332,14 @@ def resolve_branches(
             )
             for when in node._whens
         ]
-        case._default = resolve(node=node._default)
+        case._default = resolve_branches(
+            node=node._default,
+            model=model,
+            upsert=upsert,
+            update=update,
+            numbers=numbers,
+            grouped=grouped,
+        )
         return case
     if isinstance(node, Aggregate):
         return resolve_aggregate(
@@ -497,7 +517,12 @@ def grouped_target(aggregate: Aggregate, model: type["Model"]) -> SelectAction:
         )
     target = cast(
         SelectAction,
-        aggregated_target(aggregate=aggregate, root=model, path=path[0].split("__")),
+        aggregated_target(
+            aggregate=aggregate,
+            root=model,
+            path=path[0].split("__"),
+            hint=": group the queryset of that model instead",
+        ),
     )
     if isinstance(aggregate, Count):
         return target
@@ -518,7 +543,7 @@ def grouped_target(aggregate: Aggregate, model: type["Model"]) -> SelectAction:
 
 
 def aggregated_target(
-    aggregate: Aggregate, root: type["Model"], path: list[str]
+    aggregate: Aggregate, root: type["Model"], path: list[str], hint: str = ""
 ) -> Optional[SelectAction]:
     """
     Resolve the field an aggregate reads from the aggregated rows: it is
@@ -537,6 +562,8 @@ def aggregated_target(
     :type root: type[Model]
     :param path: steps from it to the aggregated field
     :type path: list[str]
+    :param hint: appended to the error of a reverse or many to many relation
+    :type hint: str
     :raises QueryDefinitionError: see ``aggregate_source``
     :return: aggregated column, None to count the rows
     :rtype: Optional[SelectAction]
@@ -560,7 +587,7 @@ def aggregated_target(
             raise QueryDefinitionError(
                 f"{name}('{aggregate._path}') continues from "
                 f"{root.get_name(lower=False)} only through foreign keys, '{part}' "
-                f"is a reverse or many to many relation"
+                f"is a reverse or many to many relation{hint}"
             )
         target_model = field.to
     if not isinstance(aggregate, Count):

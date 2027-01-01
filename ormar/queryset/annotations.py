@@ -49,7 +49,8 @@ class Annotation(NamedTuple):
 
     :ivar name: name of the annotation, the label of its column
     :ivar node: resolved expression (see ``resolve_expression``)
-    :ivar columns: fields the expression reads by path
+    :ivar columns: fields the expression reads by path, the ones its aggregates
+        read from the rows of each group included
     :ivar slot: slot name of its bound values, ``ormar_a{i}``
     :ivar key: name and expression shape, its part of the select cache key
     :ivar params: values it binds, by slot name (see ``expression_params``)
@@ -75,18 +76,10 @@ class Annotation(NamedTuple):
     def paths(self) -> list[QueryAction]:
         """
         :return: the relation paths the expression joins (see
-            ``expression_paths``), the ones of the fields its aggregates read
-            from the rows of each group included
+            ``expression_paths``)
         :rtype: list[QueryAction]
         """
-        return [
-            *expression_paths(node=self.node, columns=self.columns),
-            *(
-                aggregate.group_target
-                for aggregate, _ in expression_aggregates(node=self.node)
-                if aggregate.group_target is not None
-            ),
-        ]
+        return expression_paths(node=self.node, columns=self.columns)
 
     def value(self, value: Any) -> Any:
         """
@@ -196,6 +189,13 @@ def resolve_annotation(
         check_group_value(
             name=name, node=node, columns=columns, group_paths=group_paths
         )
+        targets = (
+            aggregate.group_target for aggregate, _ in expression_aggregates(node=node)
+        )
+        columns = {
+            **columns,
+            **{target.query_str: target for target in targets if target is not None},
+        }
     slot = f"{ANNOTATION_SLOT_PREFIX}{index}"
     return Annotation(
         name=name,
