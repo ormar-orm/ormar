@@ -12,7 +12,6 @@ Rules only build statements and answer questions about the dialect. Running
 statements and reading results stays with the driver adapters.
 """
 
-import json
 import sqlite3
 from typing import (
     Any,
@@ -23,6 +22,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Type,
     Union,
@@ -31,11 +31,14 @@ from typing import (
 import sqlalchemy
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import Executable, operators
-from sqlalchemy.sql.elements import BinaryExpression, BindParameter
+from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.elements import BinaryExpression, BindParameter, ColumnElement
 from sqlalchemy.sql.sqltypes import TupleType
-from sqlalchemy.sql.visitors import replacement_traverse
+from sqlalchemy.sql.visitors import InternalTraversal, iterate, replacement_traverse
 
+from ormar.databases.json_containment import SQLITE_JSON_CONTAINS, json_contains
 from ormar.exceptions import QueryDefinitionError
 
 # MySQL server error ER_DUP_ENTRY: an insert hit an existing unique key
@@ -300,109 +303,81 @@ def update_assignment(
     return sqlalchemy.text(f"SET {assignments}").bindparams(*binds)
 
 
-# name of the SQLite function of JSON containment (see ``json_contains``)
-SQLITE_JSON_CONTAINS = "ormar_json_contains"
-
-
-def json_value_contains(target: Any, candidate: Any) -> bool:
+class LiteralCondition(ColumnElement[bool]):
     """
-    Containment of decoded JSON values, as PostgreSQL's ``jsonb @>``, the
-    Python side of ``contains`` on ``ormar.JSON`` fields on SQLite.
+    Condition rendered with its values in the SQL instead of bind parameters,
+    as ``CREATE INDEX`` renders it. ``conflict_index_where`` wraps the
+    condition of a partial index in it: PostgreSQL stops matching the index
+    once it plans the prepared upsert without the values.
 
     Example::
 
-        json_value_contains(target={"a": 1, "b": 2}, candidate={"a": 1})  # True
-        json_value_contains(target=[1, 2, 3], candidate=[3, 1])  # True
-        json_value_contains(target=["a", "b"], candidate="a")  # True
-        json_value_contains(target=[1, [2, 3]], candidate=[3])  # False
-        json_value_contains(target={"a": ["x"]}, candidate={"a": "x"})  # False
-
-    A scalar candidate of an array target is read as an array of it, at the
-    top level only; then the values compare strictly (see
-    ``json_strictly_contains``).
-
-    :param target: value searched in
-    :type target: Any
-    :param candidate: value searched for
-    :type candidate: Any
-    :return: whether the target contains the candidate
-    :rtype: bool
+        condition = LiteralCondition(condition=column("status") == "live")
+        str(condition.compile(dialect=postgresql.dialect()))
+        # -> "status = 'live'"
     """
-    if isinstance(target, list) and not isinstance(candidate, (dict, list)):
-        candidate = [candidate]
-    return json_strictly_contains(target=target, candidate=candidate)
 
+    inherit_cache = True
+    _traverse_internals = [
+        ("condition", InternalTraversal.dp_clauseelement),
+        ("values", InternalTraversal.dp_plain_obj),
+    ]
 
-def json_strictly_contains(target: Any, candidate: Any) -> bool:
-    """
-    An object contains an object whose keys it has, with values containing
-    the candidate's values; an array contains an array whose every item some
-    of its items contains; scalars contain equal values of the same JSON type
-    (``true`` is no ``1``). Values of different kinds contain nothing.
-    Unlike ``json_value_contains`` a scalar is never read as an array.
+    def __init__(self, *, condition: Any) -> None:
+        """
+        Keep the condition and its values, which are part of the SQL and so
+        of the statement cache key.
 
-    Example::
-
-        json_strictly_contains(
-            target={"a": {"b": 1, "c": 2}}, candidate={"a": {"b": 1}}
+        :param condition: condition of a partial index
+        :type condition: Any
+        :return: None
+        :rtype: None
+        """
+        self.condition = condition
+        self.values = tuple(
+            repr(element.value)
+            for element in iterate(condition)
+            if isinstance(element, BindParameter)
         )
+
+
+@compiles(LiteralCondition)
+def compile_literal_condition(
+    element: LiteralCondition, compiler: SQLCompiler, **kwargs: Any
+) -> str:
+    """Render the condition with its values in the SQL."""
+    return compiler.process(obj=element.condition, **{**kwargs, "literal_binds": True})
+
+
+def is_unique_on(*, index: sqlalchemy.Index, columns: Sequence[str]) -> bool:
+    """
+    Tell whether the index is unique on exactly the given columns, in any
+    order. An index with an SQL expression, e.g. ``lower(title)``, never is.
+    Used by ``conflict_index_where`` to find the index of an upsert target.
+
+    Example::
+
+        # IndexColumns("child", "title", unique=True)
+        is_unique_on(index=index, columns=("title", "child"))
         # -> True
-        json_strictly_contains(target=["a", "b"], candidate="a")  # -> False
-        json_strictly_contains(target=[True], candidate=[1])  # -> False
-        json_strictly_contains(target=1, candidate=1)  # -> True
 
-    :param target: value searched in
-    :type target: Any
-    :param candidate: value searched for
-    :type candidate: Any
-    :return: whether the target contains the candidate
+        is_unique_on(index=index, columns=("child",))
+        # -> False
+
+    :param index: index of the written table
+    :type index: sqlalchemy.Index
+    :param columns: column names
+    :type columns: Sequence[str]
+    :return: the index is a unique key of the columns
     :rtype: bool
     """
-    if isinstance(target, dict):
-        return isinstance(candidate, dict) and all(
-            key in target
-            and json_strictly_contains(target=target[key], candidate=value)
-            for key, value in candidate.items()
-        )
-    if isinstance(target, list):
-        return isinstance(candidate, list) and all(
-            any(
-                json_strictly_contains(target=item, candidate=wanted) for item in target
-            )
-            for wanted in candidate
-        )
-    return (
-        not isinstance(candidate, (dict, list))
-        and isinstance(target, bool) == isinstance(candidate, bool)
-        and target == candidate
-    )
-
-
-def json_contains(target: Optional[str], candidate: Optional[str]) -> Optional[bool]:
-    """
-    SQLite function of JSON containment, ``ormar_json_contains(x, :value)``
-    (see ``json_value_contains``), registered on every SQLite connection. It
-    decodes both JSON texts and returns NULL when either is NULL, like SQL.
-
-    Example::
-
-        json_contains(target='{"a": 1, "b": 2}', candidate='{"a": 1}')  # -> True
-        json_contains(target="[1]", candidate="[2]")  # -> False
-        json_contains(target=None, candidate="1")  # -> None
-
-    :param target: JSON text searched in, NULL for none
-    :type target: Optional[str]
-    :param candidate: JSON text searched for, NULL for none
-    :type candidate: Optional[str]
-    :return: whether the target contains the candidate, NULL when either is
-        NULL
-    :rtype: Optional[bool]
-    """
-    if target is None or candidate is None:
-        return None
-    return json_value_contains(
-        target=json.loads(target), candidate=json.loads(candidate)
-    )
+    names = [
+        expression.name
+        for expression in index.expressions
+        if isinstance(expression, sqlalchemy.Column)
+    ]
+    only_columns = len(names) == len(index.expressions)
+    return index.unique and only_columns and sorted(names) == sorted(columns)
 
 
 class DialectRules:
@@ -424,8 +399,6 @@ class DialectRules:
     execute_many_with_trailing_binds: ClassVar[bool] = True
     #: foreign keys may reference a table in another schema
     cross_schema_foreign_keys: ClassVar[bool] = True
-    #: connections run ``PRAGMA foreign_keys=ON`` when opened
-    foreign_keys_pragma: ClassVar[bool] = False
     #: transactions send an explicit ``BEGIN`` so a released savepoint does
     #: not commit
     explicit_begin: ClassVar[bool] = False
@@ -448,6 +421,12 @@ class DialectRules:
     #: an open read blocks writes of other connections, so ``iterate()``
     #: outside a transaction reads all rows before it yields the first one
     buffered_iterate: ClassVar[bool] = False
+    #: indexes take a ``WHERE`` condition (``IndexColumns(where=)``)
+    partial_indexes: ClassVar[bool] = True
+    #: unique keys take ``NULLS NOT DISTINCT`` (``nulls_not_distinct=True``)
+    nulls_not_distinct: ClassVar[bool] = False
+    #: index methods of ``IndexColumns(method=)`` the backend builds
+    index_methods: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -458,13 +437,12 @@ class DialectRules:
 
     def prepare_connection(self, *, dbapi_connection: Any) -> None:
         """
-        Prepare a connection the pool opens, before its first statement. The
-        base rules need nothing; a backend overrides it (SQLite registers
-        its functions).
+        Prepare a connection the pool opened, before its first statement. Most
+        databases need nothing.
 
         Example::
 
-            DialectRules(backend_name="postgresql").prepare_connection(
+            PostgresRules(backend_name="postgresql").prepare_connection(
                 dbapi_connection=raw
             )  # does nothing
 
@@ -537,6 +515,7 @@ class DialectRules:
         if on_conflict == "update":
             statement = statement.on_conflict_do_update(
                 index_elements=target,
+                index_where=self.conflict_index_where(table=table, target=target),
                 set_=conflict_updates(
                     table=table,
                     inserted=statement.excluded,
@@ -551,6 +530,67 @@ class DialectRules:
         if not returning:
             return statement
         return statement.returning(*(table.c[name] for name in returning))
+
+    def conflict_index_where(
+        self, *, table: sqlalchemy.Table, target: Tuple[str, ...]
+    ) -> Optional[Any]:
+        """
+        Return the condition ``ON CONFLICT`` has to repeat to use the partial
+        unique index on exactly the ``target`` columns, as PostgreSQL and
+        SQLite pick the index by it. A full unique key (primary key, unique
+        constraint or unique index) on the same columns is used without a
+        condition.
+
+        Example::
+
+            # constraints=[
+            #     IndexColumns("code_hash", unique=True, where="used_at IS NULL")
+            # ]
+            table = Code.ormar_config.table
+            rules.conflict_index_where(table=table, target=("code_hash",))
+            # LiteralCondition of "used_at IS NULL", so the upsert reads
+            # ON CONFLICT (code_hash) WHERE used_at IS NULL DO UPDATE ...
+            rules.conflict_index_where(table=table, target=("id",))
+            # None, the primary key
+
+        :raises QueryDefinitionError: if several partial unique indexes have
+            the ``target`` columns
+        :param table: written table
+        :type table: sqlalchemy.Table
+        :param target: conflicting column names
+        :type target: Tuple[str, ...]
+        :return: index condition, None for a full unique key or no index
+        :rtype: Optional[Any]
+        """
+        wanted = sorted(target)
+        if any(
+            sorted(constraint.columns.keys()) == wanted
+            for constraint in table.constraints
+            if isinstance(
+                constraint,
+                (sqlalchemy.UniqueConstraint, sqlalchemy.PrimaryKeyConstraint),
+            )
+        ):
+            return None
+        conditions = []
+        for index in table.indexes:
+            if not is_unique_on(index=index, columns=target):
+                continue
+            where = index.dialect_options[self.backend_name]["where"]
+            if where is None:
+                return None
+            conditions.append((index.name, where))
+        if len(conditions) > 1:
+            raise QueryDefinitionError(
+                f"conflict_target {list(target)} matches several partial unique "
+                f"indexes: {sorted(str(name) for name, _ in conditions)}"
+            )
+        if not conditions:
+            return None
+        where = conditions[0][1]
+        return LiteralCondition(
+            condition=sqlalchemy.text(where) if isinstance(where, str) else where
+        )
 
     def is_duplicate_key(self, *, error: IntegrityError) -> bool:
         """
@@ -608,7 +648,6 @@ class SqliteRules(DialectRules):
 
     autocommit_engine = True
     cross_schema_foreign_keys = False
-    foreign_keys_pragma = True
     explicit_begin = True
     subquery_reads_updated_rows = True
     buffered_iterate = True
@@ -617,21 +656,22 @@ class SqliteRules(DialectRules):
 
     def prepare_connection(self, *, dbapi_connection: Any) -> None:
         """
-        Register the SQL functions ormar's filters call on SQLite: JSON
-        containment (see ``json_contains``).
+        Turn on the foreign key checks, which SQLite leaves off, and register the
+        SQL function of JSON containment, which SQLite lacks.
 
         Example::
 
             SqliteRules(backend_name="sqlite").prepare_connection(dbapi_connection=raw)
-            # -> raw.create_function(
-            #        "ormar_json_contains", 2, json_contains, deterministic=True
-            #    )
+            # SELECT ormar_json_contains('[1, 2]', '1')  -> 1
 
         :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
         :type dbapi_connection: Any
         :return: None
         :rtype: None
         """
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
         dbapi_connection.create_function(
             SQLITE_JSON_CONTAINS, 2, json_contains, deterministic=True
         )
@@ -651,6 +691,9 @@ class PostgresRules(DialectRules):
     PostgreSQL: ``ON CONFLICT`` inserts and ``bool_or`` to order by booleans,
     which ``min`` and ``max`` do not take.
     """
+
+    nulls_not_distinct = True
+    index_methods = frozenset({"gin", "gist", "brin"})
 
     def make_insert(self, *, table: sqlalchemy.Table) -> postgresql.Insert:
         """
@@ -690,6 +733,8 @@ class MysqlRules(DialectRules):
     random_order = "rand()"
     subquery_reads_written_table = False
     unbuffered_streams = True
+    partial_indexes = False
+    index_methods = frozenset({"fulltext"})
 
     def conflict_insert(
         self,

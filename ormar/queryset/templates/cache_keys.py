@@ -17,6 +17,7 @@ from typing import (
     Tuple,
 )
 
+from ormar.queryset.actions.filter_action import LIST_OPERATORS
 from ormar.queryset.expressions import Expression, expression_key
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -35,8 +36,8 @@ def value_cache_key(action: "FilterAction") -> Any:
         filter(title__isnull=True)  # -> ("isnull", True)   IS NULL
         filter(title=None)  # -> ("literal", None)  IS NULL
         filter(score=True)  # -> ("literal", True)  literal true
-        filter(score__in=[1, 2])  # -> "in"  IN (expanding)
-        filter(score__not_in=[1])  # -> "not_in"  NOT IN (expanding)
+        filter(score__in=[1, 2])  # -> ("in", int)  IN (expanding)
+        filter(score__not_in=[1])  # -> ("not_in", int)  NOT IN (expanding)
         filter(score__range=(1, 2))  # -> ("range", int, int)
         filter(title="a")  # -> ("value", str)  = :ormar_p0
         filter(score__lt=F("id") + 1)
@@ -44,7 +45,7 @@ def value_cache_key(action: "FilterAction") -> Any:
 
     Values written into the SQL text are part of the key as they are. For a
     bound value only its type is kept, so values of different types never
-    share a statement.
+    share a statement. A list is bound with the type of its first value.
 
     :param action: filter action
     :type action: FilterAction
@@ -56,8 +57,8 @@ def value_cache_key(action: "FilterAction") -> Any:
         return ("expr", expression_key(node=value))
     if action.operator == "isnull":
         return ("isnull", bool(value))
-    if action.operator in ("in", "not_in"):
-        return action.operator
+    if action.operator in LIST_OPERATORS:
+        return (action.operator, type(value[0] if value else None))
     if action.operator == "range":
         return ("range", *(type(item) for item in value))
     if not action.binds_slot():

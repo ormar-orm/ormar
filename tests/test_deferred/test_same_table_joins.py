@@ -21,7 +21,7 @@ class SchoolClass(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
-    department: Optional[Department] = ormar.ForeignKey(Department, nullable=False)
+    department: Department = ormar.ForeignKey(Department, nullable=False)
 
 
 class Category(ormar.Model):

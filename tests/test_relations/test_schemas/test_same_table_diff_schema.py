@@ -5,6 +5,7 @@ import pytest
 import ormar
 from tests.lifespan import init_tests
 from tests.settings import create_config
+from tests.worker_database import worker_name
 
 from .dialect import requires_schemas
 
@@ -14,14 +15,18 @@ base_ormar_config = create_config()
 
 
 class HrPerson(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="people", schema="dept_hr")
+    ormar_config = base_ormar_config.copy(
+        tablename="people", schema=worker_name(name="dept_hr")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
 
 
 class FinancePerson(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="people", schema="dept_fin")
+    ormar_config = base_ormar_config.copy(
+        tablename="people", schema=worker_name(name="dept_fin")
+    )
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
@@ -32,8 +37,8 @@ create_test_database = init_tests(base_ormar_config)
 
 def test_metadata_keys_are_schema_qualified():  # pragma: no cover
     keys = set(base_ormar_config.metadata.tables.keys())
-    assert "dept_hr.people" in keys
-    assert "dept_fin.people" in keys
+    assert f"{worker_name(name='dept_hr')}.people" in keys
+    assert f"{worker_name(name='dept_fin')}.people" in keys
 
 
 @pytest.mark.asyncio

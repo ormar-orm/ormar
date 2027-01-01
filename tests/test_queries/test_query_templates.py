@@ -43,10 +43,12 @@ class Event(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="template_events")
 
     id: int = ormar.Integer(primary_key=True)
-    data: dict = ormar.JSON(default={})
-    day: datetime.date = ormar.Date(default=datetime.date(2020, 6, 1))
-    at: datetime.datetime = ormar.DateTime(default=datetime.datetime(2020, 6, 1, 12, 0))
-    moment: datetime.time = ormar.Time(default=datetime.time(10, 0))
+    data: Optional[dict] = ormar.JSON(default={})
+    day: Optional[datetime.date] = ormar.Date(default=datetime.date(2020, 6, 1))
+    at: Optional[datetime.datetime] = ormar.DateTime(
+        default=datetime.datetime(2020, 6, 1, 12, 0)
+    )
+    moment: Optional[datetime.time] = ormar.Time(default=datetime.time(10, 0))
     flag: bool = ormar.Boolean(default=True)
 
 

@@ -1,0 +1,160 @@
+"""
+JSON containment in Python: the SQL function ormar registers on SQLite, which has
+none of its own, for ``contains`` and ``contained_by`` filters of ``ormar.JSON``
+fields. It finds the rows ``jsonb @>`` of PostgreSQL finds.
+"""
+
+import json
+from typing import Any, Optional, Union
+
+# name of the SQLite function (see ``json_contains``)
+SQLITE_JSON_CONTAINS = "ormar_json_contains"
+
+
+def is_container(value: Any) -> bool:
+    """
+    Tells if a decoded JSON value is an object or an array.
+
+    Example::
+
+        is_container(value={"a": 1})  # -> True
+        is_container(value="a")  # -> False
+
+    :param value: decoded JSON value
+    :type value: Any
+    :return: whether the value holds other values
+    :rtype: bool
+    """
+    return isinstance(value, (dict, list))
+
+
+def scalar_key(value: Any) -> tuple[bool, Any]:
+    """
+    Return what two scalars are compared by. Python takes ``True`` for ``1``, JSON
+    does not.
+
+    Example::
+
+        scalar_key(value=1) == scalar_key(value=1.0)  # -> True
+        scalar_key(value=1) == scalar_key(value=True)  # -> False
+
+    :param value: decoded JSON scalar
+    :type value: Any
+    :return: whether it is a boolean, and the scalar
+    :rtype: tuple[bool, Any]
+    """
+    return isinstance(value, bool), value
+
+
+def array_contains(items: list, wanted: list) -> bool:
+    """
+    Tells if every wanted item is contained in one of the items of an array. The
+    order and the number of equal items do not matter.
+
+    Example::
+
+        array_contains(items=[1, 2, 3], wanted=[3, 1, 1])  # -> True
+        array_contains(items=[{"a": 1, "b": 2}], wanted=[{"a": 1}])  # -> True
+        array_contains(items=[1, [2]], wanted=[2])  # -> False
+
+    :param items: items of the array searched in
+    :type items: list
+    :param wanted: items searched for
+    :type wanted: list
+    :return: whether all of them are found
+    :rtype: bool
+    """
+    scalars = {scalar_key(value=item) for item in items if not is_container(value=item)}
+    containers = [item for item in items if is_container(value=item)]
+    return all(
+        any(json_value_contains(target=item, candidate=value) for item in containers)
+        if is_container(value=value)
+        else scalar_key(value=value) in scalars
+        for value in wanted
+    )
+
+
+def json_value_contains(target: Any, candidate: Any) -> bool:
+    """
+    Tells if a decoded JSON value contains another one of the same kind: an object
+    the keys of the other one with values containing its values, an array every
+    item of the other one (see ``array_contains``), a scalar an equal scalar of
+    the same JSON type.
+
+    Example::
+
+        json_value_contains(target={"a": {"b": 1, "c": 2}}, candidate={"a": {"b": 1}})
+        # -> True
+        json_value_contains(target=1, candidate=1.0)  # -> True
+        json_value_contains(target=[True], candidate=[1])  # -> False
+        json_value_contains(target=["a", "b"], candidate="a")  # -> False
+
+    :param target: value searched in
+    :type target: Any
+    :param candidate: value searched for
+    :type candidate: Any
+    :return: whether the target contains the candidate
+    :rtype: bool
+    """
+    if isinstance(target, dict):
+        return isinstance(candidate, dict) and all(
+            key in target and json_value_contains(target=target[key], candidate=value)
+            for key, value in candidate.items()
+        )
+    if isinstance(target, list):
+        return isinstance(candidate, list) and array_contains(
+            items=target, wanted=candidate
+        )
+    return not is_container(value=candidate) and (
+        scalar_key(value=target) == scalar_key(value=candidate)
+    )
+
+
+def decoded_json(stored: Union[str, int, float]) -> Any:
+    """
+    Decode a value of a JSON column. SQLite keeps a number in it as a number, not
+    as text.
+
+    Example::
+
+        decoded_json(stored='{"a": [1]}')  # -> {"a": [1]}
+        decoded_json(stored=1)  # -> 1
+
+    :param stored: JSON text, or the number SQLite keeps for the text of one
+    :type stored: Union[str, int, float]
+    :return: decoded value
+    :rtype: Any
+    """
+    return json.loads(stored) if isinstance(stored, str) else stored
+
+
+def json_contains(
+    target: Optional[Union[str, int, float]],
+    candidate: Optional[Union[str, int, float]],
+) -> Optional[bool]:
+    """
+    SQL function ``ormar_json_contains(target, candidate)`` of SQLite. A scalar is
+    also contained in an array holding it, on the top level only, like on
+    PostgreSQL.
+
+    Example::
+
+        json_contains(target='{"a": 1, "b": 2}', candidate='{"a": 1}')  # -> True
+        json_contains(target='["a", "b"]', candidate='"a"')  # -> True
+        json_contains(target='{"a": ["b"]}', candidate='{"a": "b"}')  # -> False
+        json_contains(target=None, candidate="1")  # -> None
+
+    :param target: JSON searched in (see ``decoded_json``), None for NULL
+    :type target: Optional[Union[str, int, float]]
+    :param candidate: JSON searched for (see ``decoded_json``), None for NULL
+    :type candidate: Optional[Union[str, int, float]]
+    :return: whether the target contains the candidate, None (NULL) when either
+        is NULL
+    :rtype: Optional[bool]
+    """
+    if target is None or candidate is None:
+        return None
+    container, value = decoded_json(stored=target), decoded_json(stored=candidate)
+    if isinstance(container, list) and not is_container(value=value):
+        value = [value]
+    return json_value_contains(target=container, candidate=value)

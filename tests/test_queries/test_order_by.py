@@ -45,7 +45,7 @@ class Toy(ormar.Model):
 
     id: int = ormar.Integer(primary_key=True)
     name: str = ormar.String(max_length=100)
-    owner: Owner = ormar.ForeignKey(Owner)
+    owner: Optional[Owner] = ormar.ForeignKey(Owner)
 
 
 class Factory(ormar.Model):

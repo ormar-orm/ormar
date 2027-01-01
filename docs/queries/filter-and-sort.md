@@ -48,7 +48,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     name: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python
@@ -72,11 +72,8 @@ A trailing operator name is always the operator, filter a field named like one
        * can be written as`album__name__ne='Malibu'`
        * rows with `NULL` in the column never match, include them with
          `ormar.or_(x__ne=v, x__isnull=True)`
-*  **iexact** - exact match ignoring case, sql `lower(column) = lower(<VALUE>)`
+*  **iexact** - exact match sql `column = <VALUE>` (case insensitive)
       * can be written as`album__name__iexact='malibu'`
-      * `%` and `_` match themselves, and an index on `lower(column)` can serve it
-      * on MySQL it follows the column's collation, e.g. `STRASSE` matches `straße`
-      * `None` reads `column IS NULL`
 *  **contains** - sql `column LIKE '%<VALUE>%'`
        * can be written as`album__name__contains='Mal'`
        * on an `ormar.JSON` field JSON containment, see [JSON containment](#json-containment)
@@ -86,16 +83,19 @@ A trailing operator name is always the operator, filter a field named like one
        * can be written as`album__name__icontains='mal'`
 *  **in** - sql ` column IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__in=['Malibu', 'Barclay']`
-       * `None` in the list is left out, as it matches no row; filter `NULL` with `isnull`
+       * `None` in the list matches no row, filter `NULL` with `isnull`; `exclude()` with a `None` in the list finds no rows, as `x NOT IN (1, NULL)` is never true
+       * numbers of several types, `[2, 1.5]`, are compared as the widest of them
        * or with a queryset, `album__in=Album.objects.filter(year=1990)`, see [subqueries](#subqueries)
 *  **not_in** - sql ` column NOT IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as`album__name__not_in=['Malibu', 'Barclay']`, or with a queryset
        * rows with `NULL` in the column never match, like with `ne`
-       * `None` in the list is left out, as with `in`; an empty list matches every row, `NULL` ones too
+       * `None` or an unsaved model in the list raises `QueryDefinitionError`, filter `NULL` with `isnull`
+       * an empty list matches every row, `NULL` ones too, like `exclude(album__name__in=[])`; check the list first when you `delete()` with it
+       * a composite key takes no `not_in`, use `exclude(pk__in=[(1, 7)])`
        * a subquery that selects a `NULL` makes `NOT IN` match no row at all, filter the `NULL`s out of the queryset
-*  **range** - sql `column BETWEEN <LOW> AND <HIGH>`, both ends included
+*  **range** - sql `column >= <LOW> AND column <= <HIGH>`, both ends included, like `BETWEEN`
        * can be written as`position__range=(1, 3)`
-       * reversed ends, `(3, 1)`, match nothing
+       * reversed ends, `(3, 1)`, match nothing; `None` or an unsaved model as an end raises `QueryDefinitionError`
        * on a datetime field date ends stop at midnight of the last day, use `played_at__date__range=(start, end)` for whole days
 *  **regex** - the column matches a regular expression, sql `column ~ <PATTERN>`
        * can be written as`album__name__regex=r'^Mal'`, see [regular expressions](#regular-expressions)
@@ -142,6 +142,19 @@ await Album.objects.filter(genre=1).all()
 await Album.objects.filter(genre__in=["ROCK", 2]).all()
 ```
 
+A name or a value no member has matches no row, or raises an error where the column
+cannot be compared with it: an enum type of PostgreSQL, an integer column of an `int`
+enum given a text, a field with `validate_strings=True`.
+
+`gt`, `lt` and the other comparisons of an enum column compare what it stores: the
+names, or with `store_values=True` the values as text. PostgreSQL uses the order of
+the members. Only an `int` enum with `store_values=True` is compared as numbers, so
+use one for an enum you filter by range.
+
+`in` takes a list, a tuple, a set or a generator, and keeps the values it was given.
+A single value, e.g. `name__in="Malibu"` or `name__in=None`, raises
+`QueryDefinitionError`.
+
 Some samples:
 
 ```python
@@ -166,11 +179,14 @@ Product.objects.filter(
       * can be written as `Track.album.name != 'Malibu'`
       * rows with `NULL` in the column never match, include them with
         `ormar.or_(Track.album.name != 'Malibu', Track.album.name.isnull(True))`
-*  **iexact** - exact match ignoring case, sql `lower(column) = lower(<VALUE>)`
+*  **iexact** - exact match sql `column = <VALUE>` (case insensitive)
       * can be written as `Track.album.name.iexact('malibu')`
 *  **contains** - sql `column LIKE '%<VALUE>%'`
        * can be written as `Track.album.name % 'Mal')`
        * can be written as `Track.album.name.contains('Mal')`
+       * on an `ormar.JSON` field [JSON containment](#json-containment): `Album.info.contains({'genre': 'rock'})`
+*  **contained_by** - JSON containment of an `ormar.JSON` field in the value
+       * can be written as `Album.info.contained_by({'genre': 'rock', 'year': 1990})`
 *  **icontains** - sql `column LIKE '%<VALUE>%'` (case insensitive)
        * can be written as `Track.album.name.icontains('mal')`
 *  **in** - sql ` column IN (<VALUE1>, <VALUE2>, ...)`
@@ -178,7 +194,7 @@ Product.objects.filter(
        * can be written as `Track.album.name.in_(['Malibu', 'Barclay'])`
 *  **not_in** - sql ` column NOT IN (<VALUE1>, <VALUE2>, ...)`
        * can be written as `Track.album.name.not_in(['Malibu', 'Barclay'])`
-*  **range** - sql `column BETWEEN <LOW> AND <HIGH>`
+*  **range** - sql `column >= <LOW> AND column <= <HIGH>`
        * can be written as `Track.position.range(1, 3)`
 *  **regex** / **iregex** - the column matches a regular expression
        * can be written as `Track.album.name.regex(r'^Mal')` or `.iregex(r'^mal')`
@@ -287,9 +303,9 @@ await Track.objects.filter(play_count__gt=Greatest(F("position"), 10)).all()
 ### Filtering on expressions
 
 `F()`, arithmetic and functions can also be the filtered side. Compare them with
-`==`, `!=`, `<`, `<=`, `>`, `>=` or the lookup methods `in_()`, `iexact()`,
-`contains()`, `icontains()`, `startswith()`, `istartswith()`, `endswith()`,
-`iendswith()` and `isnull()`. Each comparison is a filter group, like
+`==`, `!=`, `<`, `<=`, `>`, `>=` or the lookup methods `in_()`, `not_in()`,
+`iexact()`, `contains()`, `icontains()`, `startswith()`, `istartswith()`,
+`endswith()`, `iendswith()` and `isnull()`. Each comparison is a filter group, like
 `ormar.and_()`: pass it to `filter()`, `exclude()`, `get()` and the other
 methods taking filters, or combine it with `ormar.or_()`, `&`, `|` and `~`.
 
@@ -336,7 +352,7 @@ escaped in SQL (`replace(value, '%', '!%')` and so on, with `ESCAPE '!'`), so
 `name__contains=F("code")` with a code `a_c` matches `xa_cx` but not `abc`. A
 value that is not text (e.g. an integer column) is cast to text first.
 
-`in_()` takes a list of literals and `isnull()` a bool, neither takes an
+`in_()` and `not_in()` take a list of literals and `isnull()` a bool, none takes an
 expression.
 
 A literal value is bound with the type of the filtered expression. A `Func`
@@ -477,46 +493,59 @@ only: it cannot be the target of `update()`, which writes whole columns.
 On an `ormar.JSON` field `contains` matches when the stored JSON contains the value, and `contained_by` when the value contains the stored JSON:
 
 ```python
+# malibu: {"genre": "rock", "tags": ["live", "remaster"]}
+# barclay: {"genre": "jazz", "tags": []}
+
 # PostgreSQL: WHERE CAST(albums.info AS JSONB) @> CAST('{"genre": "rock"}' AS JSONB)
 await Album.objects.filter(info__contains={"genre": "rock"}).all()
-
-# arrays contain every listed item, in any order
-await Album.objects.filter(info__contains={"tags": ["live"]}).all()
-
-# a scalar is contained in an array holding it
-await Album.objects.filter(tags__contains="live").all()
-
-await Album.objects.filter(info__contained_by={"genre": "rock", "year": 1990}).all()
-await Album.objects.filter(Album.info.contains({"genre": "rock"})).all()
+# -> [malibu]
+await Album.objects.filter(Album.info.contains({"tags": ["live"]})).all()
+# -> [malibu]
+await Album.objects.filter(
+    info__contained_by={"genre": "jazz", "tags": [], "year": 1990}
+).all()
+# -> [barclay]
 ```
 
-An object contains the keys of the value with values containing the value's values.
-An array contains every item of an array value in one of its items.
-Scalars match equal values of the same JSON type, so `true` does not match `1`.
-A `NULL` column matches neither lookup.
+An object contains another one when it has its keys, with values that contain its values.
+An array contains another one when each item of the other one is contained in some item. The order and the number of equal items do not matter.
+Scalars have to be equal and of the same JSON type: `1` matches `1.0`, but neither `true` nor `"1"`.
+
+A scalar is also contained in an array holding it:
+
+```python
+# Album.labels holds ["live", "remaster"]
+await Album.objects.filter(labels__contains="live").all()
+```
+
+A text is a JSON string, not JSON to parse: `labels__contains='["live"]'` looks for that text. Give a list or a dict.
+
+Rows with `NULL` in the column never match, neither in `filter()` nor in `exclude()`. `None` as the value raises `QueryDefinitionError`, filter missing values with `isnull` and a JSON `null` in an array with `[None]`.
+An encrypted field raises `QueryDefinitionError` too, as the database cannot read it.
 
 | | PostgreSQL | MySQL | SQLite |
 |---|---|---|---|
 | `contains` | `CAST(x AS JSONB) @> CAST(v AS JSONB)` | `JSON_CONTAINS(x, v)` | `ormar_json_contains(x, v)` |
 | `contained_by` | `CAST(v AS JSONB) @> CAST(x AS JSONB)` | `JSON_CONTAINS(v, x)` | `ormar_json_contains(v, x)` |
 
-SQLite has no JSON containment, so ormar registers the `ormar_json_contains` function on its connections.
-MySQL searches arrays at any depth: a value is contained in an array when any of its items, at any depth, contains it.
-So on MySQL `[1, [2, 3]]` contains `[3]` and `3`, `{"a": ["x", "y"]}` contains `{"a": "x"}` and `[{"a": 1}]` contains `{"a": 1}`, while PostgreSQL and SQLite find none of them.
+SQLite has no JSON containment, so ormar registers the function `ormar_json_contains`, written in Python, on its connections. It finds the same rows as PostgreSQL.
 
-`icontains`, `startswith`, `endswith` and their case insensitive forms stay `LIKE` on the JSON text (SQLite and MySQL; PostgreSQL has no `LIKE` on `json`).
-For a substring search of the text with `contains`, compare an expression: `F("info").contains("liv")`.
+!!!warning
+    MySQL searches arrays at any depth, so it finds more rows. There `[1, [2, 3]]` contains `3` and `[3]`, `{"a": ["x", "y"]}` contains `{"a": "x"}`, and `[{"a": 1}]` contains `{"a": 1}`. PostgreSQL and SQLite find none of these. To search for an object in an array on every database give a list: `[{"a": 1}]`.
+
+PostgreSQL cannot convert JSON text with `\u0000` to `jsonb`, so a stored text with a null character makes the query raise an error.
+
+`icontains`, `startswith`, `endswith` and their case-insensitive forms are still `LIKE` on the JSON text, on SQLite and MySQL (PostgreSQL has no `LIKE` for `json`). For `contains` on the text filter an expression: `F("info").contains("liv")`.
 
 ### Date parts
 
-A filter on a date, time or datetime field can read a part of it, compared with any operator:
+A filter on a date, time or datetime field can read a part of it, compared with `=`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `range` or `isnull`:
 
 ```python
 # WHERE albums.released >= '1990-01-01' AND albums.released < '1991-01-01'
 await Album.objects.filter(released__year=1990).all()
 
 # WHERE EXTRACT(month FROM albums.released) IN (6, 7, 8)
-
 await Album.objects.filter(released__month__in=[6, 7, 8]).all()
 await Album.objects.filter(released__year__range=(1990, 1999)).all()
 await Track.objects.filter(album__released__week_day=1).all()
@@ -525,7 +554,7 @@ await Track.objects.filter(album__released__week_day=1).all()
 await Play.objects.filter(played_at__date=datetime.date(2024, 5, 1)).all()
 ```
 
-The parts are integers, `date` is a date:
+The parts are integers and compared with numbers, `date` is a date and compared with dates; a text like `"1990"` raises `QueryDefinitionError`:
 
 * a date field has `year`, `month`, `day`, `week_day` and `iso_week_day`;
 * a time field has `hour`, `minute` and `second`;
@@ -536,6 +565,10 @@ The parts are integers, `date` is a date:
 `second` drops the fraction of a second.
 PostgreSQL reads the parts of a datetime with a time zone in the time zone of the session.
 SQLite and MySQL store the wall-clock time without its offset, so the parts are those of the stored time.
+The parts of an encrypted field cannot be read, filtering them raises `QueryDefinitionError`.
+
+PostgreSQL stores the last and the first day there are, 9999-12-31 and 0001-01-01, as `infinity` and `-infinity`, which have no parts: `released__year=9999` does not find them.
+Some time zones put the clocks back at midnight, so one midnight comes twice. There `date` compared with `=` on a PostgreSQL column with a time zone may miss the first of the two hours after midnight; `date__in=[day]` reads the date itself and finds them.
 
 `year` compared with `=`, `gt`, `gte`, `lt` or `lte`, and `date` compared with `=`, are written as bounds of the column itself, so an index on the column serves them.
 The other parts and operators read the part with a function, which an index on the column cannot serve; index the expression when such a filter has to be fast.
@@ -558,11 +591,19 @@ Simple expressions read the same on all three, these do not:
 | `[[:upper:]]` class | yes | yes | no, `[A-Z]` |
 | word boundary | `\y` (`\b` is a backspace) | `\b` | `\b` |
 | `.` matches a newline | yes | no | no |
+| `$` matches before a last newline | no | yes | yes |
+| `\Z` | the very end | the end or before a last newline (`\z` is the very end) | the very end |
+| empty pattern | matches every text | error | matches every text |
 | invalid pattern | error | error | error ("user-defined function raised exception") |
 
 On SQLite the `regexp()` function comes from SQLAlchemy, which registers it on every connection.
 MySQL needs version 8 (`REGEXP_LIKE`); MariaDB is not supported for these lookups.
-A pattern of `None` raises `QueryDefinitionError`, filter missing values with `isnull`.
+The fields are `String`, `Text` and `UUID` ones, which are matched as they are stored; a filter on another or an encrypted field raises `QueryDefinitionError`.
+The pattern is a string, anything else, like `None` or an expression, raises `QueryDefinitionError`.
+Filter missing values with `isnull`.
+
+!!!warning
+    Do not pass patterns written by your users. On SQLite they run in Python's `re`, where a pattern like `^(a+)+$` can take seconds or hours, and no other task of the event loop runs meanwhile.
 
 | | PostgreSQL | MySQL | SQLite |
 |---|---|---|---|
@@ -571,13 +612,22 @@ A pattern of `None` raises `QueryDefinitionError`, filter missing values with `i
 
 ### Subqueries
 
-An `__in` filter takes a queryset, read as a subquery in the same statement.
+An `__in` or `__not_in` filter takes a queryset, read as a subquery in the same statement.
 A foreign key is compared with the column it references, so the queryset is one of the related model:
 
 ```python
 # WHERE tracks.album IN (SELECT albums_1.id FROM albums AS albums_1
 #                        WHERE albums_1.year = 1990)
 await Track.objects.filter(album__in=Album.objects.filter(year=1990)).all()
+```
+
+A queryset narrowed to a foreign key to the same column is taken too:
+
+```python
+# tracks of the albums that have a hit
+# WHERE tracks.album IN (SELECT tracks_1.album FROM tracks AS tracks_1
+#                        WHERE tracks_1.hit = true)
+await Track.objects.filter(album__in=Track.objects.filter(hit=True).fields("album")).all()
 ```
 
 Any other field is compared with the primary key of the queryset's model, or with the one field `fields()` and `exclude_fields()` keep.
@@ -612,21 +662,27 @@ await Album.objects.filter(
 ```
 
 `OuterRef` names a field or a foreign key of the enclosing query's model, also of a related model (`OuterRef("band__name")`), which is joined there; `pk` names the primary key (`OuterRef("pk")`).
-A relation of an instance is a queryset too: `Exists(album.tracks.filter(length__gt=300))`.
+A reverse relation of an instance is a queryset too once it is filtered: `Exists(album.tracks.filter(length__gt=300))`.
+Without `filter()` the relation is a plain list of the models loaded so far, which may be none.
+`track__in=album.tracks` compares with those, `track__in=album.tracks.filter()` with all tracks of the album in the database.
+A many to many relation of an instance is no queryset, as it is read through another table.
 A subquery nested in a subquery reads the query one level up.
 Subqueries work in `filter()`, `exclude()`, `get()`, `count()`, `exists()`, `delete()`, the filters of `update()` and in `When()` conditions and aggregate filters of reads.
 
 Some limits keep the SQL portable:
 
 * the queryset's filters read related models through foreign keys only; for a reverse or many to many relation, nest another `Exists()`;
-* the queryset takes no `limit()` or `offset()`, and its ordering is not used;
-* a subquery selects one column, so a composite primary key is compared part by part;
+* the queryset takes no `limit()`, `offset()` or `select_for_update()`, and its ordering is not used;
+* the queryset's model is in the same database;
+* a subquery selects one column of the queryset's own model, so `fields(["id", "name"])` raises `QueryDefinitionError`;
+* a composite primary key is compared part by part, e.g. `tenant_id__in=Order.objects.fields("tenant_id")`;
 * `update()` values and upserts take no subqueries in their `When()` conditions; filter the updated rows instead.
 
 On MySQL a subquery reads the enclosing query's table from a derived table, as MySQL rejects a `delete()` or `update()` reading the table it writes (error 1093).
 MySQL merges it back into the query of a read, so reads pay nothing; a `delete()` or `update()` materializes it.
+MySQL still refuses (error 1093, nothing is written) an `update()` or `delete()` which joins a related model, reads the written table in a subquery and has a condition that is always false, such as an empty `in` list.
 
-`exclude(album__in=queryset)` is `NOT IN`: when the queryset selects a `NULL`, no row matches, as `x NOT IN (1, NULL)` is never true.
+`exclude(album__in=queryset)` and `filter(album__not_in=queryset)` are `NOT IN`: when the queryset selects a `NULL`, no row matches, as `x NOT IN (1, NULL)` is never true.
 Exclude the `NULL`s in the queryset, e.g. `Album.objects.filter(label__isnull=False).fields("label")`, or use `exclude(Exists(...))`.
 
 ### exclude
@@ -663,7 +719,7 @@ class Track(ormar.Model):
     album: Optional[Album] = ormar.ForeignKey(Album)
     name: str = ormar.String(max_length=100)
     position: int = ormar.Integer()
-    play_count: int = ormar.Integer(nullable=True)
+    play_count: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 ```python
@@ -711,7 +767,7 @@ class Book(ormar.Model):
     id: int = ormar.Integer(primary_key=True)
     author: Optional[Author] = ormar.ForeignKey(Author)
     title: str = ormar.String(max_length=100)
-    year: int = ormar.Integer(nullable=True)
+    year: Optional[int] = ormar.Integer(nullable=True)
 ```
 
 Let's create some sample data:

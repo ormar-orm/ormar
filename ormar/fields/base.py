@@ -1,9 +1,26 @@
 import decimal
 import math
-from typing import TYPE_CHECKING, Any, Literal, Optional, Union, overload
+import weakref
+from types import NoneType, UnionType
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Collection,
+    ForwardRef,
+    Literal,
+    Optional,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    overload,
+)
 
 import sqlalchemy
+from pydantic import BaseModel
 from pydantic.fields import FieldInfo, _Unset
+from sqlalchemy.sql.naming import conv
 
 import ormar  # noqa I101
 from ormar import ModelDefinitionError
@@ -16,6 +33,101 @@ from ormar.fields.sqlalchemy_encrypted import (
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar.models import Model, NewBaseModel
+
+
+def is_model_type(value_type: type) -> bool:
+    """
+    Tells if values of a type are models, given as such or as weak proxies.
+
+    Example::
+
+        is_model_type(Album)  # -> True
+        is_model_type(int)  # -> False
+
+    :param value_type: type of a value
+    :type value_type: type
+    :return: whether it is a type of models
+    :rtype: bool
+    """
+    return value_type in weakref.ProxyTypes or issubclass(value_type, BaseModel)
+
+
+# types of numbers, each holding the values of the ones before it
+NUMBER_TYPES: tuple[type, ...] = (bool, int, float, decimal.Decimal)
+
+
+def number_of_type(value: Any, number_type: type) -> Any:
+    """
+    Convert a number, a float to the decimal it is written as.
+
+    Example::
+
+        number_of_type(value=2, number_type=float)  # -> 2.0
+        number_of_type(value=0.1, number_type=Decimal)  # -> Decimal("0.1")
+
+    :param value: number
+    :type value: Any
+    :param number_type: one of ``NUMBER_TYPES``, not before the type of the value
+    :type number_type: type
+    :return: number of the type
+    :rtype: Any
+    """
+    from_float = isinstance(value, float) and number_type is decimal.Decimal
+    return number_type(repr(value) if from_float else value)
+
+
+def values_of_one_type(values: list, value_types: set[type]) -> list:
+    """
+    Prepare a list of values of several types for ``IN``, which binds all of
+    them with the type of the first one. Mixed numbers get the widest of their
+    types and ``None``, which has no type, goes last.
+
+    Example::
+
+        values_of_one_type(values=[2, 1.5], value_types={int, float})
+        # -> [2.0, 1.5], PostgreSQL would read 1.5 as the integer 1
+        values_of_one_type(values=[None, 1], value_types={NoneType, int})
+        # -> [1, None]
+        values_of_one_type(values=["a", 1], value_types={str, int})  # -> ["a", 1]
+
+    :param values: values to bind
+    :type values: list
+    :param value_types: types of the values
+    :type value_types: set[type]
+    :return: values to bind, the first one of the type of all numbers
+    :rtype: list
+    """
+    missing = [None] if NoneType in value_types else []
+    known = [value for value in values if value is not None]
+    known_types = value_types - {NoneType}
+    if len(known_types) > 1 and known_types.issubset(NUMBER_TYPES):
+        widest = max(known_types, key=NUMBER_TYPES.index)
+        known = [number_of_type(value=value, number_type=widest) for value in known]
+    return [*known, *missing]
+
+
+def holds_model(values: Collection[Any]) -> bool:
+    """
+    Tells if one of the values is a model, checking each distinct type once, so
+    a long list of plain keys costs one pass. Relation lists hold their models
+    as weak proxies, which count as models.
+
+    Example::
+
+        holds_model(values=[1, 2, 3])  # -> False
+        holds_model(values=[1, Album(id=2)])  # -> True
+        holds_model(values=list(artist.albums))  # -> True
+
+    :param values: values of an ``in`` filter
+    :type values: Collection[Any]
+    :raises QueryDefinitionError: if a value cannot be bound (see
+        ``bindable_types``)
+    :return: whether one of the values is a pydantic model (an ormar model)
+    :rtype: bool
+    """
+    return any(
+        map(is_model_type, ormar.queryset.expressions.bindable_types(values=values))
+    )
 
 
 class BaseField(FieldInfo):  # type: ignore[misc]
@@ -46,6 +158,7 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         self.sql_nullable: bool = kwargs.pop("sql_nullable", False)
         self.nullable_explicit: bool = kwargs.pop("nullable_explicit", False)
         self.sql_nullable_explicit: bool = kwargs.pop("sql_nullable_explicit", False)
+        self.pydantic_type_explicit: bool = kwargs.pop("pydantic_type_explicit", False)
         self.index: bool = kwargs.pop("index", False)
         self.unique: bool = kwargs.pop("unique", False)
 
@@ -58,6 +171,11 @@ class BaseField(FieldInfo):  # type: ignore[misc]
             "is_relation", None
         )  # ForeignKeyField + subclasses
         self.is_through: bool = kwargs.pop("is_through", False)  # ThroughFields
+        # annotation written on the model class
+        self.declared_annotation: Any = None
+        # the only values the column takes, limited by a CHECK constraint: of a
+        # Literal annotation, or of an int enum stored by value
+        self.checked_values: tuple = kwargs.pop("checked_values", ())
         # reverse relations: name of the not nullable foreign key on the related
         # model that leads back here, set when the reverse field is registered
         self.required_back_reference: Optional[str] = kwargs.pop(
@@ -269,6 +387,175 @@ class BaseField(FieldInfo):  # type: ignore[misc]
             self.server_default is not None and use_server
         )
 
+    def nullable_by_server_default(self) -> bool:
+        """
+        Checks if the field is nullable only because of its ``server_default``.
+
+        :return: result of the check
+        :rtype: bool
+        """
+        return (
+            self.server_default is not None
+            and self.ormar_default is None
+            and not self.nullable_explicit
+        )
+
+    def has_comparable_annotation(self) -> bool:
+        """
+        Checks if the annotation written on the model can be compared with
+        ``nullable``: not for primary keys, many to many and reverse relations,
+        nor when it does not tell, e.g. ``Any`` or one written as a string.
+
+        :return: result of the check
+        :rtype: bool
+        """
+        annotation = self.declared_annotation
+        return (
+            not self.primary_key
+            and self.is_valid_uni_relation()
+            and annotation not in (None, Any)
+            and not isinstance(annotation, (str, ForwardRef, TypeVar))
+        )
+
+    def annotation_allows_none(self) -> bool:
+        """
+        Checks if the annotation written on the model allows None.
+
+        :return: result of the check
+        :rtype: bool
+        """
+        # pydantic takes the type out of ``Annotated``
+        info = FieldInfo.from_annotation(self.declared_annotation)
+        members = get_args(info.annotation)
+        return type(None) in members or None in members
+
+    def annotation_disagrees(self) -> bool:
+        """
+        Checks if the field is annotated ``Optional`` but NOT NULL, or without
+        None but nullable.
+
+        Example::
+
+            # year: int = ormar.Integer(nullable=True)
+            Album.ormar_config.model_fields["year"].annotation_disagrees()
+            # -> True
+
+        :return: result of the check
+        :rtype: bool
+        """
+        if not self.has_comparable_annotation() or self.nullable_by_server_default():
+            return False
+        return self.annotation_allows_none() != self.nullable
+
+    def literal_values(self) -> tuple:
+        """
+        Gives the values of a ``Literal`` annotation, ``Optional`` or not.
+
+        Example::
+
+            # status: Optional[Literal["draft", "done"]] = ormar.String(...)
+            Album.ormar_config.model_fields["status"].literal_values()
+            # -> ("draft", "done")
+
+        :return: the values without None, empty for any other annotation
+        :rtype: tuple
+        """
+        # pydantic takes the type out of ``Annotated``
+        inner = FieldInfo.from_annotation(self.declared_annotation).annotation
+        if get_origin(inner) in (Union, UnionType):
+            members = [member for member in get_args(inner) if member is not type(None)]
+            inner = members[0] if len(members) == 1 else None
+        if get_origin(inner) is not Literal:
+            return ()
+        return tuple(value for value in get_args(inner) if value is not None)
+
+    def keeps_literal(self) -> bool:
+        """
+        Checks if a ``Literal`` annotation becomes the type of the field: of a
+        string or integer field without an explicit ``overwrite_pydantic_type``.
+
+        :return: result of the check
+        :rtype: bool
+        """
+        return (
+            self.__type__ in (str, int)
+            and not self.is_relation
+            and not self.pydantic_type_explicit
+        )
+
+    def can_store(self, value: Any) -> bool:
+        """
+        Checks if a string or integer field can store a ``Literal`` value.
+
+        :param value: value of the ``Literal`` annotation
+        :type value: Any
+        :return: whether the value has the type and the length of the field
+        :rtype: bool
+        """
+        if isinstance(value, bool) or not isinstance(value, self.__type__):
+            return False
+        max_length = getattr(self, "max_length", None)
+        return max_length is None or len(cast(str, value)) <= max_length
+
+    def default_outside(self, values: tuple) -> bool:
+        """
+        Checks if the default written in the field is none of the given values.
+        Functions and SQL expressions are not known in advance, so they pass.
+
+        :param values: values the field takes
+        :type values: tuple
+        :return: whether the default, or the ``server_default``, is another value
+        :rtype: bool
+        """
+        default = self.ormar_default
+        if default is not None and not callable(default):
+            return default not in values
+        server_default = self.server_default
+        return isinstance(server_default, str) and server_default not in map(
+            str, values
+        )
+
+    def apply_literal_annotation(self) -> None:
+        """
+        Keeps a ``Literal`` annotation of a string or integer field as its
+        pydantic type, and its values for the CHECK constraint of the column.
+        Enum members among the values count as the strings or integers they are.
+
+        Example::
+
+            # status: Literal["draft", "published"] = ormar.String(max_length=10)
+            Album.ormar_config.model_fields["status"].checked_values
+            # -> ("draft", "published")
+            Album(status="archived")
+            # -> ValidationError
+
+        :raises ModelDefinitionError: if a value does not fit the field, or the
+            default is none of the values
+        :return: None
+        :rtype: None
+        """
+        given = self.literal_values()
+        if not given or not self.keeps_literal():
+            return
+        if not all(self.can_store(value=value) for value in given):
+            raise ModelDefinitionError(
+                f"Literal annotation of field {self.name} has values {given!r} that "
+                f"do not fit the field: a string field takes str values up to its "
+                f"max_length, an integer field takes int values."
+            )
+        # enum members become the strings or integers they are stored as
+        values = tuple(
+            str.__str__(value) if isinstance(value, str) else int(value)
+            for value in given
+        )
+        if self.default_outside(values=values):
+            raise ModelDefinitionError(
+                f"The default of field {self.name} is not one of the values of its "
+                f"Literal annotation: {values!r}."
+            )
+        self.checked_values = values
+        self.__pydantic_type__ = Literal[values]  # type: ignore[assignment]
+
     def has_on_update(self) -> bool:
         """
         Checks if the field has an on_update value or callable configured.
@@ -324,12 +611,161 @@ class BaseField(FieldInfo):  # type: ignore[misc]
         """
         return (self.get_alias(),)
 
-    def construct_table_constraints(self) -> list:
+    def dumps_raw_value(self) -> bool:
         """
-        :return: table-level constraints of the field, none for plain fields
+        Tells if ``model_dump()`` gives the value of the field as the model holds
+        it. A ``Literal`` pydantic type changes no value. Used by
+        ``Model.dumps_raw_values()``.
+
+        Example::
+
+            # name: str = ormar.String(max_length=100)
+            Album.ormar_config.model_fields["name"].dumps_raw_value()
+            # -> True
+
+            # cover: bytes = ormar.LargeBinary(represent_as_base64_str=True, ...)
+            Album.ormar_config.model_fields["cover"].dumps_raw_value()
+            # -> False
+
+        :return: whether the dumped value is the value of the field
+        :rtype: bool
+        """
+        if self.is_relation:
+            return True
+        if self.represent_as_base64_str:
+            return False
+        pydantic_type = self.__pydantic_type__
+        return pydantic_type is self.__type__ or get_origin(pydantic_type) is Literal
+
+    def takes_row_values(self) -> bool:
+        """
+        Tells if the values the column type gives for a database row are set
+        on the model as they are. A ``Literal`` annotation changes no value, so
+        such a field takes them too, also a value outside of the ``Literal``.
+        Used by ``trusted_row_construction()``.
+
+        Example::
+
+            # status: Literal["draft", "published"] = ormar.String(max_length=10)
+            Album.ormar_config.model_fields["status"].takes_row_values()
+            # -> True
+
+            # secret: str = ormar.String(max_length=100, encrypt_secret="x", ...)
+            Album.ormar_config.model_fields["secret"].takes_row_values()
+            # -> False
+
+        :return: whether rows need no validation of the field
+        :rtype: bool
+        """
+        validated = self.encrypt_secret or self.pydantic_type_explicit
+        return self.dumps_raw_value() and not validated
+
+    def filter_value(self, value: Any) -> Any:
+        """
+        Convert a value a filter compares the field with into the value the
+        column stores. A model is replaced by its primary key, other values
+        are bound as given. Fields storing something else override it.
+
+        Example::
+
+            title = Book.ormar_config.model_fields["title"]
+            title.filter_value(value="abc")  # -> "abc"
+            # Book.id, filter(id=book)
+            Book.ormar_config.model_fields["id"].filter_value(value=Book(id=1))
+            # -> 1
+
+        :param value: compared value
+        :type value: Any
+        :return: value to bind
+        :rtype: Any
+        """
+        return value.pk if isinstance(value, ormar.Model) else value
+
+    def filter_values(self, values: list) -> list:
+        """
+        Convert the values of an ``in`` or ``not_in`` filter, each like
+        ``filter_value``. The values are checked by their types, so a long list
+        of keys costs one pass.
+
+        Example::
+
+            author = Book.ormar_config.model_fields["author"]
+            author.filter_values(values=[1, 2])  # -> the same list
+            author.filter_values(values=[Author(id=1), 2])  # -> [1, 2]
+
+        :param values: compared values
+        :type values: list
+        :return: values to bind
         :rtype: list
         """
-        return []
+        value_types = ormar.queryset.expressions.bindable_types(values=values)
+        return self.converted_values(values=values, value_types=value_types)
+
+    def converted_values(self, values: list, value_types: set[type]) -> list:
+        """
+        Convert the values of a list. One without models whose values have one
+        type is returned as it is (see ``values_of_one_type``).
+        A boolean field keeps the numbers, as it does not compare with them on
+        PostgreSQL.
+
+        Example::
+
+            score = Book.ormar_config.model_fields["score"]
+            score.converted_values(values=[1, 2], value_types={int})
+            # -> the same list
+            score.converted_values(values=[1, 2.5], value_types={int, float})
+            # -> [1.0, 2.5]
+
+        :param values: compared values
+        :type values: list
+        :param value_types: types of the values
+        :type value_types: set[type]
+        :return: values to bind
+        :rtype: list
+        """
+        if any(map(is_model_type, value_types)):
+            values = [self.filter_value(value=value) for value in values]
+            value_types = set(map(type, values))
+        if len(value_types) < 2 or self.__type__ is bool:
+            return values
+        return values_of_one_type(values=values, value_types=value_types)
+
+    def construct_table_constraints(self, table_name: str) -> list:
+        """
+        Builds the table-level constraints a field adds to its table. For a
+        plain field that is the CHECK limiting a ``Literal`` annotated column,
+        or an int enum stored by value, to its values; subclasses add their
+        own (unsigned integers, foreign keys of several columns). Called when
+        the model's table is built.
+
+        Example::
+
+            # status: Literal["draft", "published"] = ormar.String(max_length=10)
+            field = Album.ormar_config.model_fields["status"]
+            field.construct_table_constraints(table_name="albums")
+            # [CheckConstraint named "ck_albums_status_in"], in DDL:
+            # CONSTRAINT ck_albums_status_in CHECK (status IN ('draft', 'published'))
+            # name: str = ormar.String(max_length=10)
+            name_field = Album.ormar_config.model_fields["name"]
+            name_field.construct_table_constraints(table_name="albums")  # []
+
+        :param table_name: name of the table of the field, which named
+            constraints include as MySQL needs their names unique per schema
+        :type table_name: str
+        :return: table-level constraints of the field: the CHECK limiting a
+            column to its ``checked_values`` (not for encrypted columns, which
+            store ciphertext), none otherwise
+        :rtype: list
+        """
+        if not self.checked_values or self.encrypt_secret:
+            return []
+        column: sqlalchemy.ColumnClause = sqlalchemy.column(self.get_alias())
+        return [
+            sqlalchemy.CheckConstraint(
+                column.in_(self.checked_values),
+                name=conv(f"ck_{table_name}_{self.get_alias()}_in"),
+            )
+        ]
 
     def get_column(self, name: str) -> sqlalchemy.Column:
         """
@@ -437,7 +873,7 @@ class BaseField(FieldInfo):  # type: ignore[misc]
                 encrypt_backend=self.encrypt_backend,
                 encrypt_custom_backend=self.encrypt_custom_backend,
             ),
-            nullable=self.nullable,
+            nullable=self.sql_nullable,
             index=self.index,
             unique=self.unique,
             default=self.ormar_default,

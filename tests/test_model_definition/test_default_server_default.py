@@ -1,7 +1,9 @@
 import decimal
 import enum
 import uuid
+from typing import Optional
 
+import pydantic
 import pytest
 import sqlalchemy
 from sqlalchemy.dialects import mysql, postgresql, sqlite
@@ -61,23 +63,23 @@ class Excluded(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="default_excluded")
 
     id: int = ormar.Integer(primary_key=True)
-    notes: str = ormar.Text(default="note")
-    payload: dict = ormar.JSON(default={"key": 1})
-    data: bytes = ormar.LargeBinary(max_length=10, default=b"bytes")
-    color: Color = ormar.Enum(enum_class=Color, default=Color.RED)
-    shade: str = ormar.String(max_length=10, default=Color.BLUE)
-    token: uuid.UUID = ormar.UUID(default=uuid.uuid4)
-    counter: int = ormar.Integer(default=lambda: 1)
-    flag_as_int: bool = ormar.Boolean(default=0)
-    number_as_str: int = ormar.Integer(default="5")
-    number_as_enum: int = ormar.Integer(default=Level.LOW)
-    number_as_bool: int = ormar.Integer(default=True)
-    huge_ratio: float = ormar.Float(default=10**400)
-    not_a_number: float = ormar.Float(default=float("nan"))
-    infinite_price: decimal.Decimal = ormar.Decimal(
+    notes: Optional[str] = ormar.Text(default="note")
+    payload: Optional[dict] = ormar.JSON(default={"key": 1})
+    data: Optional[bytes] = ormar.LargeBinary(max_length=10, default=b"bytes")
+    color: Optional[Color] = ormar.Enum(enum_class=Color, default=Color.RED)
+    shade: Optional[str] = ormar.String(max_length=10, default=Color.BLUE)
+    token: Optional[uuid.UUID] = ormar.UUID(default=uuid.uuid4)
+    counter: Optional[int] = ormar.Integer(default=lambda: 1)
+    flag_as_int: Optional[bool] = ormar.Boolean(default=0)
+    number_as_str: Optional[int] = ormar.Integer(default="5")
+    number_as_enum: Optional[int] = ormar.Integer(default=Level.LOW)
+    number_as_bool: Optional[int] = ormar.Integer(default=True)
+    huge_ratio: Optional[float] = ormar.Float(default=10**400)
+    not_a_number: Optional[float] = ormar.Float(default=float("nan"))
+    infinite_price: Optional[decimal.Decimal] = ormar.Decimal(
         default=decimal.Decimal("Infinity"), max_digits=10, decimal_places=2
     )
-    secret: str = ormar.String(
+    secret: Optional[str] = ormar.String(
         max_length=200,
         default="hidden",
         encrypt_secret="secret123",
@@ -102,7 +104,7 @@ class Membership(ormar.Model):
     ormar_config = base_ormar_config.copy(tablename="default_memberships")
 
     id: int = ormar.Integer(primary_key=True)
-    account: Account = ormar.ForeignKey(
+    account: Optional[Account] = ormar.ForeignKey(
         Account,
         columns={"tenant_id": "tenant_id", "login": "account_login"},
         related_name="memberships",
@@ -117,6 +119,7 @@ class Explicit(ormar.Model):
     count: int = ormar.Integer(default=1, server_default=sqlalchemy.text("2"))
     flag: bool = ormar.Boolean(default=False, nullable=False)
     strict_flag: bool = ormar.Boolean(default=True, sql_nullable=False)
+    loose_count: Optional[int] = ormar.Integer(default=7, nullable=True)
 
 
 create_test_database = init_tests(base_ormar_config)
@@ -318,7 +321,7 @@ def test_explicit_server_default_and_nullable_win(dialect, expected_defaults):
         == expected_defaults["active"]
     )
     assert not columns["strict_flag"].nullable
-    assert Explicit.ormar_config.model_fields["strict_flag"].nullable
+    assert not Explicit.ormar_config.model_fields["strict_flag"].nullable
 
 
 def test_field_server_default_stays_unset():
@@ -326,8 +329,8 @@ def test_field_server_default_stays_unset():
         field = Gadget.ormar_config.model_fields[field_name]
         assert field.server_default is None
         assert field.has_default(use_server=False)
-        assert field.nullable
-        assert Gadget.ormar_config.table.columns[field_name].nullable
+        assert not field.nullable
+        assert not Gadget.ormar_config.table.columns[field_name].nullable
     assert not Gadget.ormar_config.model_fields["label"].has_default()
 
 
@@ -336,13 +339,28 @@ def test_field_server_default_stays_unset():
     [
         (
             sqlite.dialect(),
-            ["flag BOOLEAN DEFAULT false", "ratio FLOAT DEFAULT (0.5)"],
+            [
+                "flag BOOLEAN DEFAULT false NOT NULL",
+                "ratio FLOAT DEFAULT (0.5) NOT NULL",
+                "name VARCHAR(20) DEFAULT 'it''s' NOT NULL",
+            ],
         ),
         (
             postgresql.dialect(),
-            ["flag BOOLEAN DEFAULT false", "ratio FLOAT DEFAULT 0.5"],
+            [
+                "flag BOOLEAN DEFAULT false NOT NULL",
+                "ratio FLOAT DEFAULT 0.5 NOT NULL",
+                "name VARCHAR(20) DEFAULT 'it''s' NOT NULL",
+            ],
         ),
-        (mysql.dialect(), ["flag BOOL DEFAULT false", "count INTEGER DEFAULT 5"]),
+        (
+            mysql.dialect(),
+            [
+                "flag BOOL NOT NULL DEFAULT false",
+                "count INTEGER NOT NULL DEFAULT 5",
+                "name VARCHAR(20) NOT NULL DEFAULT 'it''s'",
+            ],
+        ),
     ],
 )
 def test_create_table_ddl(dialect, expected_fragments):
@@ -350,29 +368,40 @@ def test_create_table_ddl(dialect, expected_fragments):
     excluded_ddl = str(
         CreateTable(Excluded.ormar_config.table).compile(dialect=dialect)
     )
-    for fragment in [*expected_fragments, "name VARCHAR(20) DEFAULT 'it''s'"]:
+    for fragment in expected_fragments:
         assert fragment in gadget_ddl
     assert "notes TEXT," in excluded_ddl
     assert "DEFAULT" not in excluded_ddl
 
 
 @pytest.mark.asyncio
-async def test_saving_keeps_runtime_defaults_and_explicit_none():
+async def test_saving_keeps_runtime_defaults():
     async with base_ormar_config.database:
         async with base_ormar_config.database.transaction(force_rollback=True):
             with_defaults = await Gadget(label="defaults").save()
-            explicit_none = await Gadget(label="none", flag=None, count=None).save()
 
             loaded = await Gadget.objects.get(label="defaults")
             for field_name, value in DERIVED_DEFAULTS.items():
                 assert getattr(with_defaults, field_name) == value
                 assert getattr(loaded, field_name) == value
 
-            loaded_none = await Gadget.objects.get(label="none")
-            assert explicit_none.flag is None
-            assert loaded_none.flag is None
-            assert loaded_none.count is None
-            assert loaded_none.ratio == 0.5
+
+@pytest.mark.asyncio
+async def test_explicit_none_is_saved_as_null_on_a_nullable_literal_default():
+    async with base_ormar_config.database:
+        async with base_ormar_config.database.transaction(force_rollback=True):
+            explicit_none = await Explicit(loose_count=None).save()
+            with_default = await Explicit().save()
+
+            assert Explicit.ormar_config.table.columns["loose_count"].nullable
+            assert explicit_none.loose_count is None
+            assert (await Explicit.objects.get(id=explicit_none.id)).loose_count is None
+            assert (await Explicit.objects.get(id=with_default.id)).loose_count == 7
+
+
+def test_explicit_none_is_rejected_for_a_literal_default():
+    with pytest.raises(pydantic.ValidationError):
+        Gadget(label="none", flag=None)
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,5 @@
 import abc
 import copy
-import logging
 from abc import abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence, Union, cast
@@ -21,8 +20,6 @@ if TYPE_CHECKING:  # pragma: no cover
     from ormar.fields.link import RelationLink
     from ormar.models.excludable import ExcludableItems
     from ormar.queryset import FilterAction, OrderAction, QuerySet
-
-logger = logging.getLogger(__name__)
 
 UniqueList = ormar_rust_utils.UniqueList
 
@@ -242,13 +239,6 @@ class LoadNode(Node):
                 limit_raw_sql=False,
             )
             expr = qry.build_select_expression()
-            logger.debug(
-                expr.compile(
-                    dialect=self.source_model.ormar_config.database.dialect,
-                    compile_kwargs={"literal_binds": True},
-                )
-            )
-
             async with query_target.ormar_config.database.get_query_executor() as exctr:
                 self.rows = await exctr.fetch_all(expr)
 
@@ -437,14 +427,18 @@ class LoadNode(Node):
         also include the through model - hence full rows are unique, but related
         models without through models can be not unique).
         """
-        fields_to_exclude = self.relation_field.to.get_names_to_exclude(
-            excludable=self.excludable, alias=self.exclude_prefix
-        )
         # ``self.table_prefix`` and ``self.exclude_prefix`` can differ, so the
         # plan is built from the sub-query excludable and only amortizes the
-        # column mapping work — exclude set is reused from above.
+        # column mapping work; the rows hold the related model only, so the
+        # fields excluded for it and the ones the plan does not read are not
+        # loaded.
         row_plan = self.relation_field.to.build_row_extraction_plan(
             self.table_prefix, self.query_excludable
+        )
+        fields_to_exclude = row_plan.not_read_field_names.union(
+            self.relation_field.to.get_names_to_exclude(
+                excludable=self.excludable, alias=self.exclude_prefix
+            )
         )
         parsed_rows: dict[tuple, "Model"] = {}
         for row in self.rows:
@@ -452,10 +446,16 @@ class LoadNode(Node):
             hashable_item = self._hash_item(item)
             instance = parsed_rows.get(hashable_item)
             if instance is None:
-                instance = self.relation_field.to._construct_with_excluded(
-                    fields_to_exclude, **item
+                self.relation_field.to.build_multi_column_keys(values=item)
+                instance = cast(
+                    "Model",
+                    self.relation_field.to.construct_row_instance(
+                        plan=row_plan, item=item, excluded=fields_to_exclude
+                    ),
                 )
                 instance.set_persisted(persisted=instance.pk is not None)
+                # loaded from the database: nothing to save yet
+                instance.set_save_status(True)
                 parsed_rows[hashable_item] = instance
             self.models.append(instance)
 
@@ -486,10 +486,13 @@ class LoadNode(Node):
         """
         Populate parent node models with own child models from grouped dictionary
         """
-        link = self.relation_field.link
+        field = self.relation_field
+        link = field.link
         for model in self.parent.models:
             for child in self.grouped_models.get(link.key_of(model=model), []):
-                setattr(model, self.relation_field.name, child)
+                # loaded rows: registered without the checks and the save status
+                # changes of an assignment by the user
+                field.expand_relationship(value=child, child=model)
 
 
 @dataclass

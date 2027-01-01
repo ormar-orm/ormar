@@ -19,10 +19,50 @@ Each of the `Fields` has assigned both `sqlalchemy` column class and python type
         regex: str = None,)` has a required `max_length` parameter.  
 
 * Sqlalchemy column: `sqlalchemy.String`  
-* Type (used for pydantic): `str` 
+* Type (used for pydantic): `str`, or the `Literal` of the annotation (see below)
 
 !!!tip
     For explanation of other parameters check [pydantic](https://pydantic-docs.helpmanual.io/usage/schema/#field-customisation) documentation.
+
+#### Literal values
+
+Annotate a `String` or `Text` field with a `Literal` of strings, or an `Integer`, `SmallInteger` or
+`BigInteger` field with a `Literal` of ints, to limit it to those values. The model validates the
+value and the column gets a `CHECK` constraint, so rows written outside ormar are limited too.
+
+```python
+class Account(ormar.Model):
+    ormar_config = base_ormar_config.copy()
+
+    id: int = ormar.Integer(primary_key=True)
+    mode: Literal["user", "admin"] = ormar.String(max_length=10)
+    # mode VARCHAR(10) NOT NULL, CHECK (mode IN ('user', 'admin'))
+    level: Optional[Literal[1, 2, 3]] = ormar.SmallInteger(nullable=True)
+    # level SMALLINT, CHECK (level IN (1, 2, 3))
+
+
+Account(mode="guest")  # ValidationError
+```
+
+* The OpenAPI schema of the field lists the values as an `enum`.
+* Unlike `ormar.Enum`, the column stays a `VARCHAR` / integer, so adding a value only changes the
+  `CHECK`. Alembic autogenerate does not detect `CHECK` changes: add
+  `op.drop_constraint(...)` and `op.create_check_constraint(...)` to the migration yourself.
+* Values that do not fit the field (`Literal[1]` on a `String`, `Literal[True]` on an `Integer`, a
+  value longer than `max_length`), and a default that is none of the values, raise
+  `ModelDefinitionError`. A `Literal` on other field types is ignored, as any other annotation.
+* An annotation written as a string is ignored too, so `Literal` does nothing in a module with
+  `from __future__ import annotations`.
+* Members of a `str` or `int` enum count as the plain values they are: `Literal[Priority.HIGH]` is
+  `Literal[2]`. Use `ormar.Enum` to get members back.
+* Rows of the database are read as they are, also with a value outside of the `Literal` that was
+  stored before the `CHECK` existed. A model with validators refuses such a row.
+* An explicit `overwrite_pydantic_type` wins over the annotation and adds no `CHECK`; an encrypted
+  field validates the values but gets no `CHECK`.
+* The `CHECK` is named `ck_<table>_<column>_in`. The name is final: a `ck` naming convention does
+  not reformat it, and a name longer than the database's identifier limit is truncated with a hash.
+* Type checkers accept the `Literal` annotation: `String`, `Text` and the integer fields are typed
+  to return the annotated type.
 
 ### Text
 
@@ -140,7 +180,7 @@ You can use either `length` and `precision` parameters or `max_digits` and `deci
 
 You can pass `timezone=True` for timezone aware database column.
 
-* Sqlalchemy column: `sqlalchemy.Time`  
+* Sqlalchemy column: `sqlalchemy.Time`, `TIME(6)` on MySQL and MariaDB  
 * Type (used for pydantic): `datetime.time` 
 
 ### DateTime
@@ -149,8 +189,18 @@ You can pass `timezone=True` for timezone aware database column.
 
 You can pass `timezone=True` for timezone aware database column.
 
-* Sqlalchemy column: `sqlalchemy.DateTime`  
+* Sqlalchemy column: `sqlalchemy.DateTime`, `DATETIME(6)` on MySQL and MariaDB  
 * Type (used for pydantic): `datetime.datetime` 
+
+`DateTime` and `Time` keep microseconds on every database.
+MySQL and MariaDB need the precision in the column type (`DATETIME(6)`), without it they round the value to whole seconds.
+For a server default of the current time:
+
+* `func.now()` works on every database (MySQL from 8.0.13), but on MySQL and SQLite the default value has no microseconds.
+* `text("CURRENT_TIMESTAMP(6)")` keeps microseconds on MySQL, MariaDB and PostgreSQL; SQLite rejects it. `func.now(6)` does the same on MySQL and MariaDB only.
+* `text("CURRENT_TIMESTAMP")` fails to create the table on MySQL (MariaDB accepts it).
+
+MySQL and SQLite store no time zone, so `timezone=True` gives back a naive datetime there.
 
 ### JSON
 
@@ -162,6 +212,8 @@ You can pass `timezone=True` for timezone aware database column.
 Values inside a JSON field can be filtered on and read in `update()` values with
 `F("field")["key"].as_string()` and the other casts, see
 [filtering on JSON fields](../queries/filter-and-sort.md#filtering-on-json-fields).
+Whole values are compared by JSON containment, e.g. `filter(info__contains={"genre": "rock"})`, see
+[JSON containment](../queries/filter-and-sort.md#json-containment).
 
 ### LargeBinary
 
@@ -272,6 +324,24 @@ country: Country = ormar.Enum(enum_class=Country, store_values=True)
 * Any other enum gets `sqlalchemy.Enum` of its values as strings, the same as `values_callable` above.
 
 `store_values` and `values_callable` can't be used together.
+
+On PostgreSQL the column is a database enum type named after the enum class (`Color` gets the type `color`), and all columns of the type share it.
+Columns of one metadata that store other values under one type name raise `ModelDefinitionError` when the model is defined.
+That happens when one enum class is stored by names in one column and by values in another, or when two enum classes have the same name.
+Pass `enum_name` to give a column its own type:
+
+```python
+class Color(str, Enum):
+    RED = "r"
+    BLUE = "b"
+
+by_name: Color = ormar.Enum(enum_class=Color)  # type color: RED, BLUE
+by_value: Color = ormar.Enum(
+    enum_class=Color, store_values=True, enum_name="color_values"
+)  # type color_values: r, b
+```
+
+MySQL and SQLite have no named enum types and ignore `enum_name`.
 
 !!!note
     Alembic autogenerate does not detect changes in check constraints, so adding a member to an `int` enum stored with `store_values=True` needs a hand-written migration that replaces the constraint.

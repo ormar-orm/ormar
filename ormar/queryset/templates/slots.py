@@ -226,7 +226,7 @@ class SlotBinder:
             key=self.slots[id(action)],
             value=value,
             operator=action.operator,
-            compared_type=action.compared_type(),
+            compared_type=action.compared_type,
         )
 
     def bind_key_in(
