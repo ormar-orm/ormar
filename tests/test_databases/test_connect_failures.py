@@ -68,13 +68,20 @@ async def connect_with(failure: ConnectFailure, database: DatabaseConnection) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode, error",
-    [("raise", ConnectionError), ("stall", TimeoutError)],
+    "mode, error, message",
+    [
+        ("raise", ConnectionError, "rejected SSL upgrade"),
+        ("stall", TimeoutError, "^$"),
+    ],
     ids=["failing-connection", "cancelled-while-a-connection-stalls"],
 )
 @pytest.mark.parametrize("failing_call", [1, 2, POOL_SIZE])
 async def test_failed_connect_leaves_nothing_open(
-    monkeypatch: pytest.MonkeyPatch, mode: str, error: type, failing_call: int
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    error: type,
+    message: str,
+    failing_call: int,
 ) -> None:
     failure = ConnectFailure(mode=mode, failing_call=failing_call)
     failure.patch(monkeypatch=monkeypatch)
@@ -88,7 +95,7 @@ async def test_failed_connect_leaves_nothing_open(
     monkeypatch.setattr(
         connection_module, "create_async_engine", recording_create_async_engine
     )
-    with pytest.raises(error):
+    with pytest.raises(error, match=message):
         await connect_with(failure=failure, database=database)
     assert not database.is_connected
     assert database.native_backend is None
