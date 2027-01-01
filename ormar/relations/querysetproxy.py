@@ -1116,17 +1116,17 @@ class QuerysetProxy(Generic[T]):
         will load second Model A but will never follow into Model X.
         Nested relations of those kind need to be loaded manually.
 
-        :param follow: flag to trigger deep save -
-        by default only directly related models are saved
-        with follow=True also related models of related models are saved
+        The relations are added to the ones the queryset already joins.
+
+        :param follow: load also related models of related models
         :type follow: bool
         :param max_depth: number of relations to follow at most with follow=True
         :type max_depth: Optional[int]
         :param follow_reverse: number of first levels where follow=True also
             follows reverse and many to many relations, ``True`` = 1
         :type follow_reverse: Union[bool, int]
-        :return: reloaded Model
-        :rtype: Model
+        :return: queryset loading the relations
+        :rtype: QuerysetProxy
         """
         queryset = self.queryset.select_all(
             follow=follow, max_depth=max_depth, follow_reverse=follow_reverse

@@ -149,6 +149,7 @@ That's why `select_all()` was introduced, so by default load all relations of a 
 (so kind of opposite as with `all()` approach).
 
 By default adds only directly related models of a parent model (from which the query is run).
+The relations are added to the ones the query already joins, e.g. by `select_related()` or by a filter through a deeper relation.
 
 If `follow=True` is set it adds also related models of related models:
 
