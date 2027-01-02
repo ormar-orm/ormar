@@ -31,10 +31,10 @@ from ormar.models.row_registry import RowRegistry
 from ormar.protocols.queryset_protocol import NumberT, ValueT
 from ormar.queryset import FieldAccessor, SelectAction
 from ormar.queryset.actions.order_action import (
+    ANNOTATION_ORDERS,
     AnnotationOrderAction,
     OrderAction,
     RandomOrder,
-    RawOrderAction,
     expand_pk_orders,
 )
 from ormar.queryset.actions.query_action import join_paths
@@ -620,16 +620,14 @@ class QuerySet(Generic[T]):
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
-        if wrap is not None and (self._annotations or self._excludable.items):
-            queryset = self._without_projection()
-            if queryset is not self:
-                return queryset.build_select_template(
-                    variant=variant,
-                    limit=limit,
-                    offset=offset,
-                    order_bys=order_bys,
-                    wrap=wrap,
-                )
+        if wrap is not None and self._has_projection():
+            return self._without_projection().build_select_template(
+                variant=variant,
+                limit=limit,
+                offset=offset,
+                order_bys=order_bys,
+                wrap=wrap,
+            )
         if self.row_lock:
             if wrap is not None:
                 raise QueryDefinitionError(
@@ -1409,13 +1407,43 @@ class QuerySet(Generic[T]):
         )
         return self.rebuild_self(annotations=annotations, select_related=select_related)
 
+    def _annotations_choose_rows(self) -> bool:
+        """
+        Tell whether an order by an annotation, or raw SQL that may name one,
+        decides which rows are read, as it does with a limit or an offset.
+
+        Example::
+
+            queryset = Author.objects.annotate(written=Count("books")).order_by(
+                "written"
+            )
+            queryset._annotations_choose_rows()  # -> False
+            queryset.limit(1)._annotations_choose_rows()  # -> True
+
+        :return: the annotations are needed to read the right rows
+        :rtype: bool
+        """
+        limited = self.limit_count is not None or bool(self.query_offset)
+        return limited and any(
+            isinstance(order, ANNOTATION_ORDERS) for order in self.order_bys
+        )
+
+    def _has_projection(self) -> bool:
+        """
+        Tell whether ``_without_projection`` leaves anything out.
+
+        :return: the queryset chooses fields or has annotations that do not
+            choose its rows
+        :rtype: bool
+        """
+        if self._excludable.items:
+            return True
+        return bool(self._annotations) and not self._annotations_choose_rows()
+
     def _without_projection(self) -> "QuerySet[T]":
         """
-        Queryset for statements that return no model rows, so the columns
-        chosen for the models do not limit what they read.
-
-        With a limit or offset, orders by annotations and raw SQL choose the
-        rows that are read, so they are kept together with the annotations.
+        Copy of the queryset for statements that return no model rows, so
+        the columns chosen for the models do not limit what they read.
 
         Example::
 
@@ -1424,39 +1452,27 @@ class QuerySet(Generic[T]):
             )
             queryset._without_projection()._annotations  # empty
             queryset._without_projection().order_bys  # [], the order was by total
-            queryset.limit(1)._without_projection().order_bys  # the order by total
             await Sale.objects.exclude_fields(columns="items").sum(columns="items")
             # 3
 
         :return: the queryset without annotations, the orders by them and
             the fields chosen with ``fields()`` / ``exclude_fields()``, for
             ``count()``, ``exists()`` and the aggregates, which return no rows
-            and read any column of the joined tables; the queryset itself when
-            there is nothing to drop
+            and read any column of the joined tables; annotations that choose
+            the rows are kept (see ``_annotations_choose_rows``)
         :rtype: QuerySet
         """
-        order_bys = [
-            order
-            for order in self.order_bys
-            if not isinstance(order, (AnnotationOrderAction, RawOrderAction))
-        ]
-        orders_choose_rows = self._reads_part_of_rows() and order_bys != self.order_bys
-        if not orders_choose_rows:
-            return self.rebuild_self(
-                annotations=NO_ANNOTATIONS,
-                excludable=ormar.ExcludableItems(),
-                order_bys=order_bys,
-            )
-        if not self._excludable.items:
-            return self
-        return self.rebuild_self(excludable=ormar.ExcludableItems())
-
-    def _reads_part_of_rows(self) -> bool:
-        """
-        :return: a limit or an offset is set, so the order chooses the rows
-        :rtype: bool
-        """
-        return self.limit_count is not None or bool(self.query_offset)
+        if self._annotations_choose_rows():
+            return self.rebuild_self(excludable=ormar.ExcludableItems())
+        return self.rebuild_self(
+            annotations=NO_ANNOTATIONS,
+            excludable=ormar.ExcludableItems(),
+            order_bys=[
+                order
+                for order in self.order_bys
+                if not isinstance(order, ANNOTATION_ORDERS)
+            ],
+        )
 
     async def values(
         self,

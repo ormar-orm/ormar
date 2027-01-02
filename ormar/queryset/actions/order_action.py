@@ -87,21 +87,18 @@ class OrderAction(QueryAction):
         Used in limit sub queries where you need to use aggregated functions
         in order to order by columns not included in group by. For postgres bool
         field it's using bool_or function as aggregates does not work with this type
-        of columns. ``nulls_ordering`` is applied to the aggregate like to the
-        column (see ``_build_order_expression``).
+        of columns. Nulls are placed like in ``get_text_clause``.
 
         Example::
 
             # Author.objects.select_related("books")
             #     .order_by(Author.city.desc(nulls_ordering=NullsOrdering.LAST))
-            #     .limit(2), in the limited sub query
-            city_order.get_min_or_max()  # -> max(authors.city) desc nulls last
-            books_id_order.get_min_or_max()  # -> min(t75e414b1b9_books.id)
+            city_order.get_min_or_max()
+            # -> max(authors.city) desc nulls last
 
         :return: min or max function to order
         :rtype: sqlalchemy.sql.elements.TextClause
         """
-        prefix = f"{self.table_prefix}_" if self.table_prefix else ""
         config = self.target_model.ormar_config
         function = config.database.rules.ordering_aggregate(
             field_type=config.model_fields[self.field_name].__type__,
@@ -109,12 +106,28 @@ class OrderAction(QueryAction):
         )
         return text(
             ", ".join(
-                self._build_order_expression(
-                    f"{function}({prefix}{self.table.name}.{alias})"
-                )
-                for alias in self.field_aliases
+                self._build_order_expression(f"{function}({column})")
+                for column in self._quoted_columns()
             )
         )
+
+    def _quoted_columns(self) -> list[str]:
+        """
+        Return the ordered columns as written into the SQL, quoted where the
+        database needs it.
+
+        Example::
+
+            # Item.objects.order_by("position"), a field with name="order"
+            position_order._quoted_columns()  # -> ['items."order"']
+
+        :return: qualified names of the ordered columns
+        :rtype: list[str]
+        """
+        quoter = self.target_model.ormar_config.database.dialect.identifier_preparer
+        prefix = f"{self.table_prefix}_" if self.table_prefix else ""
+        table_name = quoter.quote(f"{prefix}{self.table.name}")
+        return [f"{table_name}.{quoter.quote(alias)}" for alias in self.field_aliases]
 
     def get_text_clause(self) -> sqlalchemy.sql.expression.TextClause:
         """
@@ -125,15 +138,8 @@ class OrderAction(QueryAction):
         :return: complied and escaped clause
         :rtype: sqlalchemy.sql.elements.TextClause
         """
-        dialect = self.target_model.ormar_config.database.dialect
-        quoter = dialect.identifier_preparer.quote
-        prefix = f"{self.table_prefix}_" if self.table_prefix else ""
-        table_name = quoter(f"{prefix}{self.table.name}")
         return order_text_clause(
-            ", ".join(
-                self._build_order_expression(f"{table_name}.{quoter(alias)}")
-                for alias in self.field_aliases
-            )
+            ", ".join(map(self._build_order_expression, self._quoted_columns()))
         )
 
     def _build_order_expression(self, full_column: str) -> str:
@@ -453,6 +459,10 @@ class AnnotationOrderAction(OrderAction):
         :rtype: bool
         """
         return False
+
+
+#: orders reading annotations, raw SQL may name them
+ANNOTATION_ORDERS = (AnnotationOrderAction, RawOrderAction)
 
 
 class RandomOrder:
