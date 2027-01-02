@@ -63,10 +63,12 @@ from ormar.queryset.templates.cache_keys import (
 )
 from ormar.queryset.templates.reads import (
     AggregateColumn,
+    Explain,
     aggregate_statement,
     count_statement,
     exists_statement,
     release_values,
+    statement_sql,
 )
 from ormar.queryset.templates.slots import (
     LIMIT_SLOT,
@@ -95,6 +97,7 @@ from ormar.queryset.templates.writes import (
 
 __all__ = [
     "AggregateColumn",
+    "Explain",
     "LIMIT_SLOT",
     "OFFSET_SLOT",
     "PK_SLOT",
@@ -119,6 +122,7 @@ __all__ = [
     "iter_actions",
     "order_cache_key",
     "release_values",
+    "statement_sql",
     "template_cache_for",
     "template_params",
     "update_assignment_params",

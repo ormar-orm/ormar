@@ -3,6 +3,8 @@ Unit tests of the dialect rules. They need no database, so every backend's
 rules run in every test run.
 """
 
+import datetime
+
 import pytest
 from sqlalchemy.exc import IntegrityError
 
@@ -120,3 +122,16 @@ def test_ordering_aggregate(rules, field_type, descending, expected):
         rules.ordering_aggregate(field_type=field_type, descending=descending)
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    "rules, expected",
+    [
+        (PostgresRules(backend_name="postgresql"), "2020-01-02 03:04:05+00:00"),
+        (MysqlRules(backend_name="mysql"), "2020-01-02 03:04:05"),
+    ],
+    ids=["postgresql", "mysql"],
+)
+def test_driver_datetime(rules, expected):
+    value = datetime.datetime(2020, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    assert str(rules.driver_datetime(value=value)) == expected

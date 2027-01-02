@@ -49,9 +49,10 @@ are correlated subqueries, computed per row of the queried model::
     User.objects.update(each=True, booked=Count("bookings"))
 
 ``Model.field`` accessors are expressions themselves, ``F("path")`` names a
-field by its path. ``Expression`` defines only dunders and underscored names,
-so it never shadows a field reached through a ``FieldAccessor``, which has
-lookup methods of its own instead of ``Comparable``.
+field by its path. ``Expression`` defines only dunders, underscored names and
+``asc()`` / ``desc()``, which ``FieldAccessor`` has too, so it never shadows a
+field reached through one. Accessors have lookup methods of their own instead
+of ``Comparable``.
 """
 
 import copy
@@ -91,9 +92,10 @@ from ormar.exceptions import QueryDefinitionError
 if TYPE_CHECKING:  # pragma: no cover
     from ormar import ForeignKeyField, ManyToManyField, Model
     from ormar.queryset.actions.filter_action import FilterAction
+    from ormar.queryset.actions.order_action import OrderAction
     from ormar.queryset.actions.query_action import QueryAction
     from ormar.queryset.actions.select_action import SelectAction
-    from ormar.queryset.clause import FilterGroup
+    from ormar.queryset.clause import FilterGroup, NullsOrdering
     from ormar.queryset.templates import SlotBinder
 
 AggregateT = TypeVar("AggregateT", bound="Aggregate")
@@ -160,6 +162,114 @@ class Expression:
     def __mul__(self, other: Any) -> "Combined":
         """SQL ``expression * other``"""
         return self._combine(op=operator.mul, other=other)
+
+    def asc(
+        self, nulls_ordering: Optional["NullsOrdering"] = None
+    ) -> Union["OrderAction", "ExpressionOrder"]:
+        """
+        Order ascending by the expression, for ``order_by()``. A plain
+        expression given to ``order_by()`` is ordered ascending too.
+
+        Example::
+
+            # cities: Ann Krakow, Bob None, Cid Krakow
+            await Author.objects.order_by(
+                F("city").asc(nulls_ordering=NullsOrdering.FIRST)
+            ).values_list("name", flatten=True)
+            # -> ["Bob", "Ann", "Cid"]
+
+        :param nulls_ordering: optional nulls placement, ``NullsOrdering.FIRST``
+            or ``NullsOrdering.LAST``
+        :type nulls_ordering: Optional[NullsOrdering]
+        :raises ValueError: if ``nulls_ordering`` is not a ``NullsOrdering``
+        :return: ascending order by the expression, for ``order_by()``
+        :rtype: Union[OrderAction, ExpressionOrder]
+        """
+        return self._order(descending=False, nulls_ordering=nulls_ordering)
+
+    def desc(
+        self, nulls_ordering: Optional["NullsOrdering"] = None
+    ) -> Union["OrderAction", "ExpressionOrder"]:
+        """
+        Order descending by the expression, for ``order_by()``.
+
+        Example::
+
+            await Author.objects.order_by(Func("lower", F("name")).desc()).values_list(
+                "name", flatten=True
+            )
+            # -> ["Cid", "Bob", "Ann"]
+
+        :param nulls_ordering: optional nulls placement, ``NullsOrdering.FIRST``
+            or ``NullsOrdering.LAST``
+        :type nulls_ordering: Optional[NullsOrdering]
+        :raises ValueError: if ``nulls_ordering`` is not a ``NullsOrdering``
+        :return: descending order by the expression, for ``order_by()``
+        :rtype: Union[OrderAction, ExpressionOrder]
+        """
+        return self._order(descending=True, nulls_ordering=nulls_ordering)
+
+    def _order(
+        self, descending: bool, nulls_ordering: Optional["NullsOrdering"]
+    ) -> "ExpressionOrder":
+        """
+        :param descending: descending order
+        :type descending: bool
+        :param nulls_ordering: optional nulls placement
+        :type nulls_ordering: Optional[NullsOrdering]
+        :return: order by the expression
+        :rtype: ExpressionOrder
+        """
+        return ExpressionOrder(
+            expression=self._node(),
+            descending=descending,
+            nulls_ordering=coerce_nulls_ordering(nulls_ordering=nulls_ordering),
+        )
+
+
+def coerce_nulls_ordering(nulls_ordering: Optional["NullsOrdering"]) -> Optional[str]:
+    """
+    Check the nulls placement of an order and turn it into the string
+    ``OrderAction`` takes.
+
+    Example::
+
+        coerce_nulls_ordering(nulls_ordering=NullsOrdering.FIRST)  # -> "first"
+        coerce_nulls_ordering(nulls_ordering="first")  # raises ValueError
+
+    :param nulls_ordering: nulls placement of an order
+    :type nulls_ordering: Optional[NullsOrdering]
+    :raises ValueError: if the value is not a ``NullsOrdering``
+    :return: ``"first"``, ``"last"`` or None
+    :rtype: Optional[str]
+    """
+    if nulls_ordering is None:
+        return None
+    if not isinstance(nulls_ordering, ormar.queryset.clause.NullsOrdering):
+        raise ValueError("Invalid option for ordering nulls values.")
+    return nulls_ordering.value
+
+
+class ExpressionOrder(NamedTuple):
+    """
+    Order by an expression, made by ``Expression.asc()`` and ``desc()``;
+    ``order_by()`` turns it into an annotation that is not returned.
+
+    Example::
+
+        F("year").desc(nulls_ordering=NullsOrdering.LAST)
+        # -> ExpressionOrder(
+        #        expression=F("year"), descending=True, nulls_ordering="last"
+        #    )
+
+    :ivar expression: ordered expression
+    :ivar descending: descending order
+    :ivar nulls_ordering: ``"first"``, ``"last"`` or None
+    """
+
+    expression: Expression
+    descending: bool
+    nulls_ordering: Optional[str] = None
 
 
 class ExpressionFilter(NamedTuple):

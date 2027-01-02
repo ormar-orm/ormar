@@ -4,7 +4,12 @@ from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.actions import OrderAction
 from ormar.queryset.actions.filter_action import METHODS_TO_OPERATORS
 from ormar.queryset.clause import FilterGroup, NullsOrdering
-from ormar.queryset.expressions import Expression, F, JsonPath
+from ormar.queryset.expressions import (
+    Expression,
+    F,
+    JsonPath,
+    coerce_nulls_ordering,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar import BaseField, Model
@@ -320,7 +325,7 @@ class FieldAccessor(Expression):
         :return: OrderGroup for operator
         :rtype: ormar.queryset.actions.OrderGroup
         """
-        nulls_value = self._coerce_nulls_ordering(nulls_ordering)
+        nulls_value = coerce_nulls_ordering(nulls_ordering=nulls_ordering)
         return OrderAction(
             order_str=self._access_chain,
             model_cls=self._source_model,
@@ -338,22 +343,12 @@ class FieldAccessor(Expression):
         :return: OrderGroup for operator
         :rtype: ormar.queryset.actions.OrderGroup
         """
-        nulls_value = self._coerce_nulls_ordering(nulls_ordering)
+        nulls_value = coerce_nulls_ordering(nulls_ordering=nulls_ordering)
         return OrderAction(
             order_str="-" + self._access_chain,
             model_cls=self._source_model,
             nulls_ordering=nulls_value,
         )
-
-    @staticmethod
-    def _coerce_nulls_ordering(
-        nulls_ordering: Optional[NullsOrdering],
-    ) -> Optional[str]:
-        if nulls_ordering is None:
-            return None
-        if not isinstance(nulls_ordering, NullsOrdering):
-            raise ValueError("Invalid option for ordering nulls values.")
-        return nulls_ordering.value
 
 
 def key_accessor(

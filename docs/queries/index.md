@@ -51,6 +51,8 @@ To read more about any specific section or function please refer to the details 
 * `first() -> Model`
 * `all(**kwargs) -> list[Optional[Model]]`
 * `select_for_update(nowait = False, skip_locked = False, read = False, no_key = False) -> QuerySet`
+* `sql() -> str`
+* `explain() -> list[dict]`
 
 
 * `Model`
@@ -63,6 +65,8 @@ To read more about any specific section or function please refer to the details 
     * `QuerysetProxy.get_or_create(_defaults: Optional[dict[str, Any]] = None, **kwargs)` method
     * `QuerysetProxy.first()` method
     * `QuerysetProxy.all(**kwargs)` method
+    * `QuerysetProxy.sql()` method
+    * `QuerysetProxy.explain()` method
 
 !!!tip
     To read more about any or all of those functions visit [read](./read.md) section.

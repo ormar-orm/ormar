@@ -1108,9 +1108,55 @@ users = (
     (`"-active"`) that is not a field, column or annotation of the queried model
     raises `QueryDefinitionError`. Before, the query failed only when it ran.
 
+#### Ordering by expressions
+
+`order_by()` takes expressions: fields computed with `F`, functions, `Case` and aggregates of related rows.
+`.desc()` on an expression orders descending.
+
+```python
+await Author.objects.order_by(ormar.Func("lower", ormar.F("name"))).all()
+# ORDER BY lower(authors.name)
+
+await Author.objects.order_by(ormar.Count("books").desc()).limit(10).all()
+# the 10 authors with the most books
+
+await Book.objects.order_by([(ormar.F("price") * ormar.F("qty")).desc(), "title"]).all()
+```
+
+The expression is computed like an [annotation](./aggregations.md#annotations) that is not returned: `values()` and `ormar.annotations_of()` leave it out.
+Fields of related models are joined like in `filter()`.
+A condition like `F("price") > 10` is not an order, wrap it in `Case(When(...), default=...)`.
+Order by the primary key with the names `"pk"` and `"-pk"`: `F("pk")` is not supported.
+
+#### Ordering by raw SQL
+
+`sqlalchemy.text()` is written into the `ORDER BY` clause as it is.
+
+```python
+import sqlalchemy
+
+await Author.objects.order_by(sqlalchemy.text("length(authors.name) DESC")).all()
+```
+
+!!!danger
+    Raw SQL is not escaped: never build it from values given by users.
+    Text with bound parameters (`text(...).bindparams(...)`) raises `QueryDefinitionError`.
+
+Name the columns of the database, not the fields, and no `pk`.
+Joined tables have aliases, so do not prefix the columns of a related model with its table name.
+
+!!!warning
+    A raw order cannot be reversed: `last()` and negative slices raise `QueryDefinitionError`.
+
+    A raw order cannot order a limited query that joins a relation, as it limits the main models in a subquery.
+    Relations are joined by `select_related()`, by filters and orders on related models and by the queryset of a relation (`author.books`).
+    Queries are limited by `limit()`, `offset()`, `paginate()`, slicing, `first()`, and `get()` and `get_or_none()` without filters.
+    Such queries raise `QueryDefinitionError`.
+    Order by an expression instead, e.g. `order_by(Func("length", F("name")).desc())`, which works everywhere.
+
 #### Controlling NULL placement with `nulls_ordering`
 
-Both `.asc()` and `.desc()` accept an optional `nulls_ordering` argument so you can
+Both `.asc()` and `.desc()`, of fields and of expressions, accept an optional `nulls_ordering` argument so you can
 decide whether `NULL` values come first or last in the result:
 
 ```python

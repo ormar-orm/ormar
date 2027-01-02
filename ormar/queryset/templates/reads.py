@@ -7,16 +7,180 @@ The ``*_statement`` helpers are the ``wrap`` callables of
 seen, and the wrapped statement is what gets cached.
 """
 
+import decimal
+import math
 from typing import (
+    TYPE_CHECKING,
     Any,
     List,
+    Mapping,
     NamedTuple,
     Tuple,
 )
 
 import sqlalchemy
+from sqlalchemy.exc import CompileError
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import Executable, visitors
-from sqlalchemy.sql.elements import BindParameter
+from sqlalchemy.sql.compiler import NO_LINTING, SQLCompiler
+from sqlalchemy.sql.elements import BindParameter, ClauseElement
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ormar.databases.connection import DatabaseConnection
+    from ormar.databases.dialects import DialectRules
+
+#: parameter styles of drivers that fill the SQL in with the % operator
+PERCENT_STYLES = ("format", "pyformat")
+
+
+class Explain(Executable, ClauseElement):
+    """
+    The plan of a select: ``EXPLAIN <select>``, ``EXPLAIN QUERY PLAN`` on
+    SQLite (see ``DialectRules.explain_prefix``), run by
+    ``QuerySet.explain()``.
+    """
+
+    inherit_cache = False
+
+    def __init__(self, select: Any, prefix: str) -> None:
+        """
+        :param select: explained select
+        :type select: Any
+        :param prefix: keyword showing the plan
+        :type prefix: str
+        """
+        self.select = select
+        self.prefix = prefix
+
+
+@compiles(Explain)
+def compile_explain(element: Explain, compiler: SQLCompiler, **kwargs: Any) -> str:
+    """
+    Compile the select after the prefix. The select's result columns are
+    dropped, which forces the SQLAlchemy fallback of native execution (a
+    statement without result columns), so the rows are keyed by the columns
+    the database returns for the plan. The select is not linted for
+    cartesian products: its joins are text conditions the linter cannot see.
+
+    :param element: explained statement
+    :type element: Explain
+    :param compiler: compiler of the dialect
+    :type compiler: SQLCompiler
+    :param kwargs: compiler options
+    :type kwargs: Any
+    :return: SQL of the statement
+    :rtype: str
+    """
+    compiler.linting = NO_LINTING
+    select = compiler.process(element.select, **kwargs)
+    compiler._result_columns = []
+    return f"{element.prefix} {select}"
+
+
+class LiteralBinds(SQLCompiler):
+    """
+    Part of a compiler that writes every value into the SQL. The option of
+    SQLAlchemy, ``literal_binds``, misses the ``LIMIT -1`` SQLite needs before
+    an offset without a limit.
+    """
+
+    rules: "DialectRules"
+
+    def visit_bindparam(  # type: ignore[override]
+        self, bindparam: BindParameter, **kwargs: Any
+    ) -> str:
+        """
+        :param bindparam: bound value
+        :type bindparam: BindParameter
+        :param kwargs: compiler options
+        :type kwargs: Any
+        :return: SQL literal of the value
+        :rtype: str
+        """
+        return super().visit_bindparam(  # type: ignore[no-untyped-call]
+            bindparam=bindparam, **{**kwargs, "literal_binds": True}
+        )
+
+    def render_literal_value(self, value: Any, type_: Any) -> str:
+        """
+        :param value: bound value
+        :type value: Any
+        :param type_: SQLAlchemy type of the value
+        :type type_: Any
+        :return: SQL literal of the value as the driver writes it
+        :rtype: str
+        """
+        if value is not None and isinstance(type_, sqlalchemy.DateTime):
+            value = self.rules.driver_datetime(value=value)
+        return super().render_literal_value(value=value, type_=type_)
+
+
+def needs_placeholders(value: Any) -> bool:
+    """
+    Tell whether a bound value, or one in a list, cannot be written into SQL:
+    SQLAlchemy writes binary values as text and infinity as a name.
+
+    Example::
+
+        needs_placeholders(value=[b"a", b"b"])  # -> True
+        needs_placeholders(value=float("inf"))  # -> True
+        needs_placeholders(value="a")  # -> False
+
+    :param value: bound value
+    :type value: Any
+    :return: the value has no SQL literal
+    :rtype: bool
+    """
+    if isinstance(value, (list, tuple)):
+        return any(needs_placeholders(value=item) for item in value)
+    if isinstance(value, (float, decimal.Decimal)):
+        return not math.isfinite(value)
+    return isinstance(value, bytes)
+
+
+def statement_sql(
+    statement: Any, params: Mapping[str, Any], database: "DatabaseConnection"
+) -> str:
+    """
+    Return the SQL of a statement template with its values written in, for
+    ``QuerySet.sql()``. A value without an SQL literal (see
+    ``needs_placeholders``, and JSON) leaves all values as placeholders of the
+    driver, then the SQL is the text the driver gets.
+
+    Example::
+
+        statement_sql(statement=select, params={"ormar_p0": "O'Re"}, database=database)
+        # -> SELECT ... WHERE authors.name = 'O''Re'
+        statement_sql(statement=select, params={"ormar_p0": b"a"}, database=database)
+        # -> SELECT ... WHERE files.content = ?
+
+    :param statement: select with named bind parameters
+    :type statement: Any
+    :param params: values by bind parameter name
+    :type params: Mapping[str, Any]
+    :param database: connected database
+    :type database: DatabaseConnection
+    :return: SQL of the statement
+    :rtype: str
+    """
+    dialect = database.dialect
+    bound = statement.params(**params)
+    if not needs_placeholders(value=list(params.values())):
+        compiler = type(
+            "LiteralCompiler",
+            (LiteralBinds, dialect.statement_compiler),
+            {"rules": database.rules},
+        )
+        try:
+            sql = str(compiler(dialect=dialect, statement=bound))
+        except CompileError:
+            pass
+        else:
+            # drivers formatting with % get every % doubled and undo it
+            return sql % () if dialect.paramstyle in PERCENT_STYLES else sql
+    return str(
+        bound.compile(dialect=dialect, compile_kwargs={"render_postcompile": True})
+    )
 
 
 def exists_statement(select: sqlalchemy.sql.Select) -> Executable:
