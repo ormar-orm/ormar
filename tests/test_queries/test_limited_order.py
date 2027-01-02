@@ -27,10 +27,11 @@ class Author(ormar.Model):
 
 
 class Book(ormar.Model):
-    ormar_config = base_ormar_config.copy(tablename="lor_books")
+    ormar_config = base_ormar_config.copy(tablename="lor books")
 
     id: int = ormar.Integer(primary_key=True)
     title: str = ormar.String(max_length=20)
+    year: Optional[int] = ormar.Integer(nullable=True)
     author: Optional[Author] = ormar.ForeignKey(Author, related_name="books")
 
 
@@ -39,6 +40,7 @@ create_test_database = init_tests(base_ormar_config)
 FIRST, LAST = NullsOrdering.FIRST, NullsOrdering.LAST
 CITY: Any = Author.city
 AUTHOR: Any = Book.author
+BOOKS: Any = Author.books  # type: ignore[attr-defined]
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -162,3 +164,27 @@ async def test_order_by_annotation_chooses_rows_of_aggregates(
     assert await queryset.sum("position") == expected
     assert await queryset.exists()
     assert await queryset.count() == len(await queryset.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "order, expected",
+    [
+        pytest.param(BOOKS.year.asc(FIRST), ["bob", "cid"], id="asc_first"),
+        pytest.param(BOOKS.year.desc(FIRST), ["bob", "ann"], id="desc_first"),
+        pytest.param(BOOKS.year.asc(LAST), ["cid", "bob"], id="asc_last"),
+        pytest.param(BOOKS.year.desc(LAST), ["ann", "bob"], id="desc_last"),
+    ],
+)
+async def test_one_null_among_related_rows_places_the_model(
+    order: Any, expected: list
+) -> None:
+    for title, year in (
+        *(("ann0", 9), ("ann1", 8), ("cid0", 1)),
+        *(("bob0", 3), ("bob1", 5)),  # bob2 has no year
+    ):
+        await Book.objects.filter(title=title).update(year=year)
+    queryset = Author.objects.select_related("books").order_by(order)
+    everyone = list(dict.fromkeys(await names(queryset)))
+    assert everyone[:2] == expected
+    assert await names(queryset.limit(2)) == expected
