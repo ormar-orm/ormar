@@ -82,6 +82,8 @@ from ormar.queryset.templates import (
     value_params,
 )
 from ormar.queryset.utils import (
+    created_values,
+    exact_filters,
     extract_access_chains,
     get_or_create_with_retry,
     get_relationship_alias_model_and_str,
@@ -808,6 +810,11 @@ class QuerySet(Generic[T]):
         *  contains - like `album__name__contains='Mal'` (sql like)
         *  icontains - like `album__name__icontains='mal'` (sql like case insensitive)
         *  in - like `album__name__in=['Malibu', 'Barclay']` (sql in)
+        *  not_in - like `album__name__not_in=['Malibu']` (sql not in)
+        *  range - like `position__range=(1, 3)` (both ends included)
+        *  regex, iregex - like `album__name__regex='^Mal'` (regular expression)
+        *  year, month, day, week_day, iso_week_day, hour, minute, second,
+           date - parts of dates, like `released__year__gte=1990`
         *  isnull - like `album__name__isnull=True` (sql is null)
            (isnotnull `album__name__isnull=False` (sql is not null))
         *  gt - like `position__gt=3` (sql >)
@@ -820,6 +827,20 @@ class QuerySet(Generic[T]):
         *  iendswith - like `album__name__iendswith='IBU'` (case insensitive)
 
         Note that you can also use python style filters - check the docs!
+
+        Example::
+
+            # Album "Malibu" (released 1994) has tracks "The Bird" (1),
+            # "Heart" (2) and "Mal x" (3)
+            await Track.objects.filter(album__name="Malibu", position__gt=1).all()
+            # -> ["Heart", "Mal x"]
+            await Track.objects.filter(
+                position__range=(1, 2), album__released__year__gte=1990
+            ).all()
+            # -> ["The Bird", "Heart"]
+            await Track.objects.filter(title__regex="^The").all()  # -> ["The Bird"]
+            await Track.objects.filter(Track.position.range(2, 3)).all()
+            # -> ["Heart", "Mal x"]
 
         :param _exclude: flag if it should be exclude or filter
         :type _exclude: bool
@@ -2320,11 +2341,12 @@ class QuerySet(Generic[T]):
         :return: model instance and a boolean
         :rtype: tuple("T", bool)
         """
-        _defaults = _defaults or {}
         return await get_or_create_with_retry(
             database=self.model_config.database,
             get=lambda: self.get(*args, **kwargs),
-            create=lambda: self.create(**{**kwargs, **_defaults}),
+            create=lambda: self.create(
+                **created_values(filters=kwargs, defaults=_defaults)
+            ),
         )
 
     async def update_or_create(self, **kwargs: Any) -> "T":
@@ -2346,7 +2368,7 @@ class QuerySet(Generic[T]):
         if lookup is None:
             return await self.create(**kwargs)
         try:
-            model = await self.get(**lookup)
+            model = await self.get(**exact_filters(values=lookup))
         except NoMatch:
             return await self.create(**kwargs)
         return await model.update(_partial=True, **kwargs)

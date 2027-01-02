@@ -526,3 +526,14 @@ def test_only_list_filters_read_a_set_into_a_list():
     assert value(F("score") == {1}) == {1}
     assert value(score__in={1}) == value(ormar.and_(score__in={1})) == [1]
     assert value(F("score").in_({1})) == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_not_in_group_with_a_generator_can_be_used_again(library):
+    for group in (
+        ormar.and_(title__not_in=(name for name in ["a", "b"])),
+        F("title").not_in(name for name in ["a", "b"]),
+    ):
+        assert await titles(queryset=Book.objects.filter(group)) == ["c"]
+        assert await titles(queryset=Book.objects.filter(group)) == ["c"]
+        assert await Book.objects.exclude(group).count() == 2

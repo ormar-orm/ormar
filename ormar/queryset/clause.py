@@ -12,6 +12,7 @@ import ormar  # noqa I100
 from ormar.exceptions import QueryDefinitionError
 from ormar.fields.base import holds_model
 from ormar.queryset.actions.filter_action import (
+    LIST_OPERATORS,
     ExpressionFilterAction,
     FilterAction,
     KeyInFilterAction,
@@ -445,11 +446,13 @@ def pk_filter_actions(
         (part,) = key_parts_of(key=key, value=value)
         return [
             FilterAction(
-                filter_str=f"{prefix}{key.fields[0]}", value=part, model_cls=model_cls
+                filter_str=f"{prefix}{key.fields[0]}__exact",
+                value=part,
+                model_cls=model_cls,
             )
         ]
     if not key.is_composite:
-        if operator == "in" and not isinstance(value, Expression):
+        if operator in LIST_OPERATORS and not isinstance(value, Expression):
             value = listed_values(name=name, value=value)
             # only models need converting; the key field converts other keys
             if holds_model(values=value):
@@ -560,6 +563,7 @@ def takes_list(key: str) -> bool:
     Example::
 
         takes_list(key="author__in")  # -> True
+        takes_list(key="author__not_in")  # -> True
         takes_list(key="author")  # -> False
 
     :param key: filter key
@@ -567,7 +571,7 @@ def takes_list(key: str) -> bool:
     :return: whether the value of the filter is a list of values
     :rtype: bool
     """
-    return key.endswith("__in")
+    return key.endswith(("__in", "__not_in"))
 
 
 def reusable_value(value: Any) -> Any:

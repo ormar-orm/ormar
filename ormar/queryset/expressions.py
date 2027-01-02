@@ -298,7 +298,7 @@ class Comparable:
         :return: group holding the comparison
         :rtype: FilterGroup
         """
-        if operator == "in":
+        if operator in ("in", "not_in"):
             value = ormar.queryset.clause.reusable_value(value=value)
         return ormar.queryset.clause.FilterGroup(
             _expression_filters=[
@@ -337,6 +337,22 @@ class Comparable:
     def in_(self, other: Any) -> "FilterGroup":
         """SQL ``expression IN (<values>)``"""
         return self._compare(operator="in", value=other)
+
+    def not_in(self, other: Any) -> "FilterGroup":
+        """
+        SQL ``expression NOT IN (<values>)``, the opposite of ``in_()``.
+
+        Example::
+
+            await Track.objects.filter(F("position").not_in([1, 2])).all()
+            # WHERE tracks.position NOT IN (?, ?)  (1 and 2 bound)
+
+        :param other: values, or a queryset read as a subquery
+        :type other: Any
+        :return: group holding the comparison
+        :rtype: FilterGroup
+        """
+        return self._compare(operator="not_in", value=other)
 
     def iexact(self, other: Any) -> "FilterGroup":
         """SQL ``expression = other`` case-insensitive"""
@@ -2177,10 +2193,10 @@ def expression_literals(node: Any) -> list[Any]:
     ]
 
 
-def slot_literals(literals: list[Any], slot: str) -> dict[str, Any]:
+def slot_literals(literals: Iterable[Any], slot: str) -> dict[str, Any]:
     """
     :param literals: bound literals in build order
-    :type literals: list[Any]
+    :type literals: Iterable[Any]
     :param slot: name of the slot
     :type slot: str
     :return: literals named ``{slot}_{k}``

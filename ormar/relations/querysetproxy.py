@@ -156,8 +156,8 @@ class QuerysetProxy(Generic[T]):
 
     def _get_through_link_kwargs(self, child_pk: Any) -> dict[str, Any]:
         """
-        Returns filter kwargs matching the through model rows linking the owner
-        with the child of given primary key.
+        Returns the values of the through model row linking the owner with the
+        child of given primary key.
 
         Example::
 
@@ -171,6 +171,25 @@ class QuerysetProxy(Generic[T]):
         """
         owner_column, child_column = self._get_through_columns()
         return {owner_column: self._owner.pk, child_column: child_pk}
+
+    def _get_through_link_filters(self, child_pk: Any) -> dict[str, Any]:
+        """
+        Returns the filters matching the through model rows linking the owner
+        with the child of given primary key.
+
+        Example::
+
+            post.tags.queryset_proxy._get_through_link_filters(child_pk=2)
+            # -> {"post__exact": 1, "tag__exact": 2}, post.pk == 1
+
+        :param child_pk: primary key of the child
+        :type child_pk: Any
+        :return: filters by the through columns
+        :rtype: dict[str, Any]
+        """
+        return ormar.queryset.utils.exact_filters(
+            values=self._get_through_link_kwargs(child_pk=child_pk)
+        )
 
     async def create_through_instance(self, child: "T", **kwargs: Any) -> None:
         """
@@ -203,7 +222,7 @@ class QuerysetProxy(Generic[T]):
         """
         model_cls = self.relation.through
         through_model = await model_cls.objects.get(
-            **self._get_through_link_kwargs(child_pk=child.pk)
+            **self._get_through_link_filters(child_pk=child.pk)
         )
         if kwargs:
             await through_model.update(_partial=True, **kwargs)
@@ -248,7 +267,7 @@ class QuerysetProxy(Generic[T]):
         """
         try:
             through_model = await self.relation.through.objects.get(
-                **self._get_through_link_kwargs(child_pk=child.pk)
+                **self._get_through_link_filters(child_pk=child.pk)
             )
         except NoMatch:
             await self.create_through_instance(child=child, **kwargs)
@@ -281,7 +300,7 @@ class QuerysetProxy(Generic[T]):
         """
         model_cls = self.relation.through
         links = await model_cls.objects.filter(
-            **self._get_through_link_kwargs(child_pk=child_pk)
+            **self._get_through_link_filters(child_pk=child_pk)
         ).all()
         for link_instance in links:
             await link_instance.delete()
@@ -489,11 +508,11 @@ class QuerysetProxy(Generic[T]):
         else:
             queryset = ormar.QuerySet(model_cls=self.relation.to)  # type: ignore
             owner_column = self.related_field_name
-        kwargs = {owner_column: self._owner}
+        filters = ormar.queryset.utils.exact_filters(values={owner_column: self._owner})
         if keep_reversed and self.type_ == ormar.RelationType.REVERSE:
             if (
                 not self.related_field.nullable
-                and await queryset.filter(_exclude=False, **kwargs).exists()
+                and await queryset.filter(_exclude=False, **filters).exists()
             ):
                 raise required_key_error(
                     children=f"the {self.to.get_name()} rows",
@@ -501,11 +520,11 @@ class QuerysetProxy(Generic[T]):
                     field_name=owner_column,
                 )
             update_kwrgs = {f"{owner_column}": None}
-            result = await queryset.filter(_exclude=False, **kwargs).update(
+            result = await queryset.filter(_exclude=False, **filters).update(
                 each=False, **update_kwrgs
             )
         else:
-            result = await queryset.delete(**kwargs)  # type: ignore
+            result = await queryset.delete(**filters)  # type: ignore
         self._unlink_cleared(keep_reversed=keep_reversed)
         return result
 
@@ -1001,11 +1020,14 @@ class QuerysetProxy(Generic[T]):
         :return: model instance and a boolean
         :rtype: tuple("T", bool)
         """
-        _defaults = _defaults or {}
         return await ormar.queryset.utils.get_or_create_with_retry(
             database=self.queryset.model_config.database,
             get=lambda: self.get(*args, **kwargs),
-            create=lambda: self.create(**{**kwargs, **_defaults}),
+            create=lambda: self.create(
+                **ormar.queryset.utils.created_values(
+                    filters=kwargs, defaults=_defaults
+                )
+            ),
         )
 
     async def update_or_create(self, **kwargs: Any) -> "T":
@@ -1034,7 +1056,9 @@ class QuerysetProxy(Generic[T]):
         if lookup is None:
             return await self.create(**kwargs)
         try:
-            model = await self.queryset.get(**lookup)
+            model = await self.queryset.get(
+                **ormar.queryset.utils.exact_filters(values=lookup)
+            )
         except NoMatch:
             return await self.create(**kwargs)
         return await model.update(_partial=True, **kwargs)
@@ -1053,6 +1077,11 @@ class QuerysetProxy(Generic[T]):
         *  contains - like `album__name__contains='Mal'` (sql like)
         *  icontains - like `album__name__icontains='mal'` (sql like case insensitive)
         *  in - like `album__name__in=['Malibu', 'Barclay']` (sql in)
+        *  not_in - like `album__name__not_in=['Malibu']` (sql not in)
+        *  range - like `position__range=(1, 3)` (both ends included)
+        *  regex, iregex - like `album__name__regex='^Mal'` (regular expression)
+        *  year, month, day, week_day, iso_week_day, hour, minute, second,
+           date - parts of dates, like `released__year__gte=1990`
         *  isnull - like `album__name__isnull=True` (sql is null)
            (isnotnull `album__name__isnull=False` (sql is not null))
         *  gt - like `position__gt=3` (sql >)
@@ -1065,6 +1094,12 @@ class QuerysetProxy(Generic[T]):
         *  iendswith - like `album__name__iendswith='IBU'` (case insensitive)
 
         Actual call delegated to QuerySet.
+
+        Example::
+
+            # Album "Malibu" has tracks "The Bird" (1), "Heart" (2), "Mal x" (3)
+            await malibu.tracks.filter(position__gte=2).all()  # -> ["Heart", "Mal x"]
+            await malibu.tracks.filter(title__iregex="^h").all()  # -> ["Heart"]
 
         :param kwargs: fields names and proper value types
         :type kwargs: Any

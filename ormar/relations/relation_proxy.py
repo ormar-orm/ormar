@@ -1410,7 +1410,7 @@ class RelationProxy(Generic[T], list[T]):
         key = self._owner.ormar_config.pk
         self._check_if_model_saved()
         kwargs = {
-            f"{related_field_name}__{alias}": part
+            f"{related_field_name}__{alias}__exact": part
             for alias, part in zip(
                 key.column_aliases(), key.flat_parts(value=self._owner.pk)
             )
@@ -2087,7 +2087,8 @@ class RelationProxy(Generic[T], list[T]):
         :rtype: QuerySet
         """
         return ormar.QuerySet(model_cls=self._to).filter(
-            pk=pk, **{self.related_field_name: referent(value=self._owner)}
+            pk=pk,
+            **{f"{self.related_field_name}__exact": referent(value=self._owner)},
         )
 
     async def add(self, item: Union["T", dict[str, Any], Any], **kwargs: Any) -> None:

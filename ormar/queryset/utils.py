@@ -11,6 +11,7 @@ from typing import (
     Callable,
     Iterable,
     Iterator,
+    Mapping,
     Optional,
     TypeVar,
     Union,
@@ -734,6 +735,47 @@ def resolve_implicit_through_relation(
         return None
     related_parts[through_index] = relation_name
     return relation_name
+
+
+def exact_filters(values: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Turn values by field name into filters comparing the fields with them. The
+    operator is written, as a field may be named like one.
+
+    Example::
+
+        exact_filters(values={"id": 1, "range": 5})
+        # -> {"id__exact": 1, "range__exact": 5}
+
+    :param values: values by field name
+    :type values: Mapping[str, Any]
+    :return: keyword arguments of ``filter()`` and ``get()``
+    :rtype: dict[str, Any]
+    """
+    return {f"{name}__exact": value for name, value in values.items()}
+
+
+def created_values(
+    filters: Mapping[str, Any], defaults: Optional[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """
+    Return the values ``get_or_create()`` creates a model with. A field named
+    like an operator is given as ``range__exact=5``.
+
+    Example::
+
+        created_values(filters={"range__exact": 5, "id": 1}, defaults={"id": 2})
+        # -> {"range": 5, "id": 2}
+
+    :param filters: keyword arguments looking up the row
+    :type filters: Mapping[str, Any]
+    :param defaults: values by field name, replacing the ones of the filters
+    :type defaults: Optional[Mapping[str, Any]]
+    :return: values by field name
+    :rtype: dict[str, Any]
+    """
+    values = {name.removesuffix("__exact"): value for name, value in filters.items()}
+    return {**values, **(defaults or {})}
 
 
 async def get_or_create_with_retry(

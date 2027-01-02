@@ -7,16 +7,23 @@
 * `in` filters take a collection of values: `filter(name__in="abc")`, which looked for the single characters, and `filter(name__in=None)`, which raised or found no rows, raise `QueryDefinitionError`. The values are read when the filter is created, so changing the list later does not change the filter. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 * `gt`, `gte`, `lt` and `lte` filters on an `ormar.Enum` field given a raw value, e.g. `size__gt=1`, compare with what the column stores for that member, like for the member itself. That is its name, or its value as text with `store_values=True`, and PostgreSQL follows the order of the members; only an `int` enum with `store_values=True` is stored and compared as numbers. MySQL compared the position of the member, SQLite returned every row for `gt` and `gte` and none for `lt` and `lte`, PostgreSQL raised an error. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 
+* `not_in`, `range`, `regex` and `iregex` at the end of a filter key are operators now. A field with such a name is filtered with an explicit operator: `filter(range__exact=5)`, `filter(sensor__range__exact=5)`, also in `get_or_create(range__exact=5)`. Without it the filter raises `QueryDefinitionError`. `Model.relation.range` is the method, so such a field of a related model is not reached through the accessor; a field of the model itself, `Model.range`, still is. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
+
 ### 🆕 Features
 
 * A filter on an `ormar.Enum` field takes a member, its name or its value: `filter(size=1)`, `filter(size__in=["SMALL", 2])`, also in `When()` conditions and for a relation to a model whose key is an enum. The value of an enum stored by name found no rows on SQLite and failed on PostgreSQL, and MySQL compared a number with the position of the member; only the value of a `str` enum and of an `int` enum with `store_values=True` worked. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 
 * Subqueries in filters: `__in` takes a queryset (`filter(author__in=Author.objects.filter(name__startswith="A"))`, `filter(title__in=Author.objects.fields("name"))`), and `ormar.Exists(queryset)` with `ormar.OuterRef("field")` filters by a correlated `EXISTS`, negated by `exclude()` or `~`; a reverse relation of an instance (`author.books.filter(...)`) is taken as a queryset too. See [subqueries](queries/filter-and-sort.md#subqueries). ([#2135](https://github.com/ormar-orm/ormar/pull/2135))
 
+* New lookups `not_in` (`score__not_in=[1, 2]`, also with a queryset), `range` (`score__range=(1, 5)`, both ends included), `regex` and `iregex`, also as methods of the field accessors: `Model.score.not_in([1, 2])`, `Model.score.range(1, 5)`, `Model.name.regex("^The")`. Expressions have `not_in()`: `F("score").not_in([1, 2])`. See [regular expressions](queries/filter-and-sort.md#regular-expressions). ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
+
+* Filters read parts of date, time and datetime fields: `year`, `month`, `day`, `week_day` (1 is Sunday), `iso_week_day` (1 is Monday), `hour`, `minute`, `second` and `date`, alone or with an operator: `released__year=1990`, `released__month__in=[6, 7]`. `=`, `gt`, `gte`, `lt` and `lte` of `year` and `=` of `date` compare the column itself, so its index can be used. See [date parts](queries/filter-and-sort.md#date-parts). ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
+
 ### 🐛 Fixes
 
 * `filter(author__in=[ann, bob])`, also in `exclude()`, `Model.field.in_()` and `When()` conditions, binds the keys the relation stores; it raised a driver error, and on MySQL found no rows. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 * `in` takes a generator, a set and a dictionary view; they could raise `TypeError: 'generator' object is not subscriptable`. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
+* `update_or_create()`, `load()`, the relation methods and `pk=` work for models whose key field, or the field they are looked up by, is named like an operator, e.g. `gt` or `in`. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
 * A queryset given as a filter value, e.g. `filter(author__in=Author.objects.filter(...))`, hung forever: querysets were iterable through their slicing. `list(queryset)` and `x in queryset` now raise `TypeError`. ([#2135](https://github.com/ormar-orm/ormar/pull/2135))
 
 ## 0.34.0
