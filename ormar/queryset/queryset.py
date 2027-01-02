@@ -1307,7 +1307,10 @@ class QuerySet(Generic[T]):
         )
 
         # the first of equal orders counts
-        order_bys = list(dict.fromkeys(self.order_bys + orders_by))
+        order_bys = [*self.order_bys]
+        for order in orders_by:
+            if order not in order_bys:
+                order_bys.append(order)
         return queryset.rebuild_self(order_bys=order_bys)
 
     def _annotate_orders(self, columns: list) -> tuple["QuerySet[T]", list]:
