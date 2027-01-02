@@ -58,7 +58,8 @@ class FilterGroup:
         self._resolved = False
         self.is_source_model_filter = False
         self._kwargs_dict = {
-            name: reusable_value(value=value) for name, value in kwargs.items()
+            name: reusable_value(value=value) if takes_list(key=name) else value
+            for name, value in kwargs.items()
         }
         self._expression_filters = _expression_filters or []
         self.actions: list[FilterAction] = []
@@ -204,6 +205,24 @@ class FilterGroup:
         return clause
 
 
+def takes_list(key: str) -> bool:
+    """
+    Tells if a filter key ends with an operator whose value is a list of values,
+    which is read when the filter is created (see ``reusable_value``).
+
+    Example::
+
+        takes_list(key="author__in")  # -> True
+        takes_list(key="author")  # -> False
+
+    :param key: filter key
+    :type key: str
+    :return: whether the value of the filter is a list of values
+    :rtype: bool
+    """
+    return key.endswith("__in")
+
+
 def reusable_value(value: Any) -> Any:
     """
     Read a generator, a set or a dictionary view given to a filter into a list
@@ -314,7 +333,7 @@ class QueryClause:
         select_related = list(self._select_related)
 
         for key, given in kwargs.items():
-            value = reusable_value(value=given)
+            value = reusable_value(value=given) if takes_list(key=key) else given
             actions = (
                 pk_filter_actions(model_cls=self.model_cls, name=key, value=value)
                 or multi_column_filter_actions(
