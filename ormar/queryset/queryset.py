@@ -1306,7 +1306,8 @@ class QuerySet(Generic[T]):
             annotations=queryset._annotations and queryset._annotations.visible(),
         )
 
-        order_bys = self.order_bys + [x for x in orders_by if x not in self.order_bys]
+        # the first of equal orders counts
+        order_bys = list(dict.fromkeys(self.order_bys + orders_by))
         return queryset.rebuild_self(order_bys=order_bys)
 
     def _annotate_orders(self, columns: list) -> tuple["QuerySet[T]", list]:

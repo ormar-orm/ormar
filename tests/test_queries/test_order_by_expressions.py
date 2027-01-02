@@ -248,6 +248,18 @@ def test_expression_ordered_twice_is_computed_once(again: Any, computed: int) ->
     assert len(queryset.order_by(again)._annotations) == computed
 
 
+@pytest.mark.asyncio
+async def test_first_order_by_the_same_expression_counts(library) -> None:
+    rank = F("rank") * 2
+    ordered = Author.objects.order_by(
+        [
+            rank.asc(nulls_ordering=ormar.NullsOrdering.LAST),
+            rank.asc(nulls_ordering=ormar.NullsOrdering.FIRST),
+        ]
+    )
+    assert await names(ordered) == ["Cy", "ann", "Bobby"]
+
+
 def test_order_by_expression_does_not_show_the_hidden_name() -> None:
     queryset = Author.objects.order_by([Count("books").desc(), F("rank") * 2])
     assert [order.query_str for order in queryset.order_bys] == [
