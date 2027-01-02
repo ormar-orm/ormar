@@ -162,15 +162,12 @@ async def test_filter_groups_take_a_weakly_held_model(readings):
         assert await Reading.objects.filter(condition).count() == 1
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "condition", [{"score": {1}}, {"score__exact": {1}}], ids=["plain", "exact"]
-)
-async def test_a_set_is_no_single_value(readings, condition):
-    for refused in (ormar.and_(**condition), F("score") == {1}):
-        with pytest.raises((TypeError, DBAPIError, LookupError)):
-            async with base_ormar_config.database.transaction():
-                await Reading.objects.exclude(refused).delete()
-    with pytest.raises((TypeError, DBAPIError, LookupError)):
-        async with base_ormar_config.database.transaction():
-            await Reading.objects.exclude(**condition).delete()
+def test_only_list_filters_read_a_set_into_a_list():
+    def value(*groups, **kwargs):
+        (clause,) = Reading.objects.filter(*groups, **kwargs).filter_clauses
+        return (clause.actions[0] if groups else clause).filter_value
+
+    assert value(score={1}) == value(ormar.and_(score={1})) == {1}
+    assert value(F("score") == {1}) == {1}
+    assert value(score__in={1}) == value(ormar.and_(score__in={1})) == [1]
+    assert value(F("score").in_({1})) == [1]
