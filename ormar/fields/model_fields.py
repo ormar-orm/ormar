@@ -1018,7 +1018,8 @@ class EnumField(BaseField):
         :return: values to bind
         :rtype: list
         """
-        if set(map(type, values)) == {self.__type__}:
+        value_types = ormar.queryset.expressions.bindable_types(values=values)
+        if value_types == {self.__type__}:
             return values
         return [self.filter_value(value=value) for value in values]
 

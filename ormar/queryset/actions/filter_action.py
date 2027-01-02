@@ -23,6 +23,7 @@ from ormar.queryset.expressions import (
     F,
     Func,
     Function,
+    Subquery,
     condition_params,
     expression_clause,
     expression_key,
@@ -35,7 +36,7 @@ from ormar.queryset.expressions import (
 )
 
 if TYPE_CHECKING:  # pragma: nocover
-    from ormar import Model
+    from ormar import ForeignKeyField, Model
     from ormar.queryset.templates import SlotBinder
 
 FILTER_OPERATORS = {
@@ -305,14 +306,30 @@ def comparison_clause(
     left: Any, operator: str, value: Any, escape: Optional[str]
 ) -> Any:
     """
-    Compare an SQL expression with a value by a filter operator.
+    Compare an SQL expression with a value by a filter operator, the last
+    step of every filter's SQL. ``isnull`` and ``exists`` have their own SQL,
+    the other operators call the column operator of ``FILTER_OPERATORS``.
+
+    Example::
+
+        columns = Book.ormar_config.table.columns
+        comparison_clause(left=columns.score, operator="gt", value=3, escape=None)
+        # -> books.score > :score_1
+        comparison_clause(
+            left=columns.score, operator="isnull", value=True, escape=None
+        )
+        # -> books.score IS NULL
+        comparison_clause(
+            left=columns.title, operator="contains", value="%ab%", escape=None
+        )
+        # -> books.title LIKE :title_1
 
     :param left: filtered column or expression
     :type left: Any
     :param operator: filter operator
     :type operator: str
     :param value: compared value or bind parameter; for ``isnull`` whether the
-        expression is null
+        expression is null; for ``exists`` (``left`` is a subquery) True
     :type value: Any
     :param escape: ``ESCAPE`` character of the ``LIKE`` wildcards in the
         value, None when nothing is escaped
@@ -322,6 +339,8 @@ def comparison_clause(
     """
     if operator == "isnull":
         return left.is_(None) if value else left.isnot(None)
+    if operator == "exists":
+        return left.exists()
     clause = getattr(left, FILTER_OPERATORS[operator])(value)
     if escape is not None:
         clause.modifiers["escape"] = escape
@@ -385,19 +404,89 @@ class FilterAction(QueryAction):
         self.expression_columns: dict[str, SelectAction] = {}
         self._bound_value: Any = None
         self._bound_once = False
-        if self.operator in LIST_OPERATORS and not isinstance(value, Expression):
-            value = listed_values(name=filter_str, value=value)
         if isinstance(value, Expression):
-            if self.operator not in EXPRESSION_VALUE_OPERATORS:
-                raise QueryDefinitionError(
-                    f"Expression values take comparison and like filters, not "
-                    f"'{self.operator}': in takes a list of values, isnull a bool"
-                )
             value, self.expression_columns = resolve_expression(
-                node=value._node(), model=model_cls, upsert=upsert
+                node=self.compared_expression(value=value),
+                model=model_cls,
+                upsert=upsert,
             )
+        elif self.operator in LIST_OPERATORS:
+            value = listed_values(name=filter_str, value=value)
         self.filter_value = value
         self._escape_characters_in_clause()
+
+    def compared_expression(self, value: Expression) -> Any:
+        """
+        Check that the operator takes the expression and return the node to
+        resolve: for a subquery the one selecting the column the filtered field
+        is compared with (see ``Subquery.selecting``).
+
+        Example::
+
+            Book.objects.filter(score__gt=F("pages"))  # -> F("pages")
+            Book.objects.filter(author__in=Author.objects)  # -> Subquery
+            Book.objects.filter(author=Author.objects)  # QueryDefinitionError
+            Book.objects.filter(score__in=F("pages"))  # QueryDefinitionError
+
+        :param value: expression value of the filter
+        :type value: Expression
+        :raises QueryDefinitionError: if the operator takes no such expression
+        :return: expression node to resolve
+        :rtype: Any
+        """
+        if isinstance(value, Subquery):
+            if self.operator not in LIST_OPERATORS:
+                raise QueryDefinitionError(
+                    f"A queryset is compared by __in, not by '{self.operator}'"
+                )
+            return value.selecting(relation=self.compared_relation())
+        if self.operator not in EXPRESSION_VALUE_OPERATORS:
+            raise QueryDefinitionError(
+                f"Expression values take comparison and like filters, not "
+                f"'{self.operator}': in takes a list of values or a "
+                f"queryset, isnull a bool"
+            )
+        return value._node()
+
+    def compared_relation(self) -> Optional["ForeignKeyField"]:
+        """
+        Return the foreign key a subquery is compared with.
+
+        Example::
+
+            Book.objects.filter(author__in=Author.objects)  # -> Book.author
+            Book.objects.filter(title__in=Book.objects.fields("title"))  # -> None
+            Author.objects.filter(books__in=Book.objects)  # QueryDefinitionError
+
+        :raises QueryDefinitionError: for a reverse or many to many relation
+        :return: the filtered foreign key, None for another field
+        :rtype: Optional[ForeignKeyField]
+        """
+        field = self.filtered_field()
+        if not field.is_relation:
+            return None
+        if not field.kind.holds_columns:
+            raise QueryDefinitionError(
+                f"{self.query_str} compares a reverse or many to many relation "
+                f"with a queryset: compare its key, e.g. "
+                f"{self.field_name}__id__in=<queryset>"
+            )
+        return cast("ForeignKeyField", field)
+
+    def compared_nodes(self) -> tuple[Any, ...]:
+        """
+        Return the expressions and values the filter compares, read to find
+        what they hold (subqueries, aggregates, ``OuterRef`` fields).
+
+        Example::
+
+            Book.objects.filter(score__gt=F("pages"))  # -> (F("pages"),)
+            Book.objects.filter(F("score") > 1)  # -> (F("score"), 1)
+
+        :return: the value, for a filtered expression both sides
+        :rtype: tuple[Any, ...]
+        """
+        return (self.filter_value,)
 
     def value_paths(self) -> list[QueryAction]:
         """
@@ -405,6 +494,8 @@ class FilterAction(QueryAction):
             conditions included, each resolving one relation path
         :rtype: list[QueryAction]
         """
+        if not isinstance(self.filter_value, Expression):
+            return []
         return expression_paths(node=self.filter_value, columns=self.expression_columns)
 
     def path_actions(self) -> list[QueryAction]:
@@ -529,10 +620,10 @@ class FilterAction(QueryAction):
         :return: the value converted by the filtered field, see ``bound_value``
         :rtype: Any
         """
-        if self.operator in LIST_OPERATORS:
-            return self.filtered_field().filter_values(values=self.filter_value)
         if self.binds_as_given():
             return self.filter_value
+        if self.operator in LIST_OPERATORS:
+            return self.filtered_field().filter_values(values=self.filter_value)
         return self.filtered_field().filter_value(value=self.filter_value)
 
     def compares_model(self) -> bool:
@@ -747,6 +838,16 @@ class ExpressionFilterAction(FilterAction):
             return PLAIN_FIELD
         column = self.lhs_columns[self.lhs._path]
         return column.target_model.ormar_config.model_fields[column.field_name]
+
+    def compared_relation(self) -> None:
+        """An expression is no foreign key, a subquery selects what it gives."""
+
+    def compared_nodes(self) -> tuple[Any, ...]:
+        """
+        :return: the filtered expression and the value
+        :rtype: tuple[Any, ...]
+        """
+        return (self.lhs, self.filter_value)
 
     def path_actions(self) -> list[QueryAction]:
         """

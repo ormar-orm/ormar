@@ -208,11 +208,15 @@ def release_values(statement: Executable) -> None:
 
     SQLAlchemy may have cloned the bind parameters while wrapping the select
     (for example into a subquery), so the whole statement is walked instead of
-    clearing only the parameters ``SlotBinder`` created.
+    clearing only the parameters ``SlotBinder`` created. A clone refers to the
+    parameter it was made from (``in`` makes one), whose value is dropped too.
 
     :param statement: built template statement
     :type statement: Executable
     """
     for element in visitors.iterate(statement):  # type: ignore[arg-type]
         if isinstance(element, BindParameter) and str(element.key).startswith("ormar_"):
-            element.value = None
+            parameter: Any = element
+            while parameter is not None:
+                parameter.value = None
+                parameter = parameter._is_clone_of

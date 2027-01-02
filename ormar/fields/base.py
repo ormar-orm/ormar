@@ -49,12 +49,14 @@ def holds_model(values: Collection[Any]) -> bool:
 
     :param values: values of an ``in`` filter
     :type values: Collection[Any]
+    :raises QueryDefinitionError: if a value cannot be bound (see
+        ``bindable_types``)
     :return: whether one of the values is a pydantic model (an ormar model)
     :rtype: bool
     """
     return any(
         value_type in weakref.ProxyTypes or issubclass(value_type, BaseModel)
-        for value_type in set(map(type, values))
+        for value_type in ormar.queryset.expressions.bindable_types(values=values)
     )
 
 

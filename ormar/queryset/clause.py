@@ -1,6 +1,7 @@
 import copy
 from collections.abc import Iterator, Set, ValuesView
 from enum import Enum
+from types import CoroutineType
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union, cast
 
 import sqlalchemy
@@ -18,13 +19,18 @@ from ormar.queryset.actions.filter_action import (
     listed_values,
     split_filter_key,
 )
-from ormar.queryset.expressions import Expression
+from ormar.queryset.expressions import (
+    Expression,
+    ExpressionFilter,
+    Subquery,
+    unbindable_error,
+)
+from ormar.relations.querysetproxy import QuerysetProxy
 from ormar.relations.utils import is_proxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import ForeignKeyField, Model
     from ormar.models.primary_key import PrimaryKey
-    from ormar.queryset.expressions import ExpressionFilter
     from ormar.queryset.templates import SlotBinder
 
 
@@ -129,7 +135,7 @@ class FilterGroup:
             action = ExpressionFilterAction(
                 lhs=expression_filter.lhs,
                 operator=expression_filter.operator,
-                value=expression_filter.value,
+                value=compared_value(value=expression_filter.value),
                 model_cls=model_cls,
                 upsert=upsert,
             )
@@ -206,6 +212,69 @@ class FilterGroup:
         if self.exclude:
             clause = sqlalchemy.sql.not_(clause)
         return clause
+
+
+class Exists(FilterGroup):
+    """
+    Condition holding when a queryset finds a row, SQL ``EXISTS``, taken by
+    ``filter()``, ``exclude()`` and ``get()``, composed with ``ormar.and_()``,
+    ``ormar.or_()`` and ``~`` and usable as a ``When()`` condition. The
+    queryset's filters compare with fields of the enclosing query through
+    ``OuterRef``.
+
+    Example::
+
+        # authors with a book scored 5
+        await Author.objects.filter(
+            ormar.Exists(Book.objects.filter(author=ormar.OuterRef("id"), score=5))
+        ).all()
+        # -> WHERE (EXISTS (SELECT books_1.id FROM books AS books_1
+        #                   WHERE books_1.author = authors.id
+        #                   AND books_1.score = ?))
+        # authors without books
+        await Author.objects.exclude(
+            ormar.Exists(Book.objects.filter(author=ormar.OuterRef("pk")))
+        ).all()
+        # -> WHERE (EXISTS (...)) = 0  (PostgreSQL: WHERE NOT (EXISTS (...)))
+    """
+
+    def __init__(self, queryset: Any) -> None:
+        """
+        Wrap the queryset in a ``Subquery`` selecting the first primary key
+        column (any column will do for ``EXISTS``) and hold it as the one
+        expression filter of the group, with the ``exists`` operator.
+
+        Example::
+
+            ormar.Exists(Book.objects.filter(author=ormar.OuterRef("id")))
+            # -> FilterGroup with ExpressionFilter(lhs=Subquery(column="id"),
+            #    operator="exists", value=True)
+            ormar.Exists(Book)
+            # raises QueryDefinitionError: Exists() takes a queryset, ...
+
+        :param queryset: the queryset whose rows are looked for (also of a
+            relation, ``author.books.filter(...)``); its filters read related
+            models through foreign keys only, it takes no limit or offset
+        :type queryset: QuerySet
+        :raises QueryDefinitionError: if the argument is not a queryset
+        """
+        read = queryset_of(value=queryset)
+        if read is None:
+            raise QueryDefinitionError(
+                f"Exists() takes a queryset, e.g. Model.objects.filter(...), got "
+                f"{type(queryset).__name__}"
+            )
+        # any column will do, the first of the primary key
+        column = read.model.ormar_config.pk.column_aliases()[0]
+        super().__init__(
+            _expression_filters=[
+                ExpressionFilter(
+                    lhs=Subquery(queryset=read, column=column),
+                    operator="exists",
+                    value=True,
+                )
+            ]
+        )
 
 
 def or_(*args: FilterGroup, **kwargs: Any) -> FilterGroup:
@@ -293,7 +362,8 @@ class QueryClause:
         own_filter_clauses = []
         select_related = list(self._select_related)
 
-        for key, value in kwargs.items():
+        for key, given_value in kwargs.items():
+            value = compared_value(value=given_value)
             actions = (
                 pk_filter_actions(model_cls=self.model_cls, name=key, value=value)
                 or multi_column_filter_actions(
@@ -361,6 +431,11 @@ def pk_filter_actions(
             )
         target = field.to
     key = target.ormar_config.pk
+    if key.is_composite and isinstance(value, Subquery):
+        raise QueryDefinitionError(
+            f"{name} compares the composite primary key of {target.__name__} with "
+            f"a queryset: subqueries select one column, compare its parts"
+        )
     if key.is_composite and operator in ("", "exact"):
         key_value = key_parts_of(key=key, value=value)
         return [
@@ -452,9 +527,9 @@ def multi_column_filter_actions(
                 columns=relation_field.link.source_columns(),
             )
         ]
-    if operator not in ("exact", "in"):
+    if operator not in ("exact", "in") or isinstance(value, Subquery):
         raise QueryDefinitionError(
-            f"Only =, __in and __isnull lookups are supported on "
+            f"Only =, __in and __isnull lookups with values are supported on "
             f"{'__'.join(path)}, a foreign key stored in several columns."
         )
     items = [value] if operator == "exact" else listed_values(name=name, value=value)
@@ -514,6 +589,52 @@ def reusable_value(value: Any) -> Any:
     # a weak proxy to a model passes for an iterator
     is_collection = isinstance(value, (list, Iterator, Set, ValuesView))
     return list(value) if is_collection and not is_proxy(value=value) else value
+
+
+def queryset_of(value: Any) -> Any:
+    """
+    Return a queryset, for a filtered relation of an instance the one it runs.
+
+    Example::
+
+        queryset_of(value=Book.objects)  # -> Book.objects
+        queryset_of(value=ann.books.filter(score=5))  # -> its queryset
+        queryset_of(value="ann")  # -> None
+
+    :param value: value of a filter or argument of ``Exists``
+    :type value: Any
+    :return: the queryset, None for other values
+    :rtype: Any
+    """
+    if isinstance(value, QuerysetProxy):
+        return value.queryset
+    return value if isinstance(value, ormar.QuerySet) else None
+
+
+def compared_value(value: Any) -> Any:
+    """
+    Wrap a queryset given as a filter value in the ``Subquery`` reading it, so
+    the actions of every kind of filter take it as an expression, and reject a
+    value that cannot be bound.
+
+    Example::
+
+        compared_value(value=Author.objects.filter(name="Ann"))  # -> Subquery
+        compared_value(value="ann")  # -> "ann"
+        compared_value(value=Author.objects.all())  # QueryDefinitionError
+
+    :param value: value of a filter
+    :type value: Any
+    :raises QueryDefinitionError: for a coroutine or a condition
+    :return: subquery of a queryset, other values as given
+    :rtype: Any
+    """
+    queryset = queryset_of(value=value)
+    if queryset is not None:
+        return Subquery(queryset=queryset)
+    if isinstance(value, (CoroutineType, FilterGroup)):
+        raise unbindable_error(value=value)
+    return value
 
 
 def key_parts_of(key: "PrimaryKey", value: Any) -> tuple[Any, ...]:

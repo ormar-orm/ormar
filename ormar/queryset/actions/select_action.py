@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Optional, cast
 
 import sqlalchemy
 
+import ormar  # noqa: I100
 from ormar.exceptions import QueryDefinitionError  # noqa: I202
 from ormar.queryset.actions.query_action import QueryAction
 from ormar.queryset.expressions import (
@@ -18,15 +19,21 @@ from ormar.queryset.expressions import (
     Inserted,
     JsonPath,
     MatchedRows,
+    OuterRef,
+    Subquery,
     When,
+    compared_nodes,
+    condition_holders,
     expression_leaves,
     expression_whens,
+    nested_holders,
+    stored_columns,
 )
 from ormar.queryset.utils import relation_steps
 from ormar.relations.aliases import alias_for, prefixed_column_name
 
 if TYPE_CHECKING:  # pragma: no cover
-    from ormar import ForeignKeyField, Model
+    from ormar import ForeignKeyField, Model, QuerySet
     from ormar.queryset.actions.filter_action import FilterAction
     from ormar.queryset.clause import FilterGroup
 
@@ -160,18 +167,7 @@ def expression_columns(
             )
         if isinstance(leaf, (F, Inserted, JsonPath)) and leaf._path not in columns:
             name = type(leaf._field if isinstance(leaf, JsonPath) else leaf).__name__
-            try:
-                column = SelectAction(select_str=leaf._path, model_cls=model)
-                field = column.target_model.ormar_config.model_fields.get(
-                    column.field_name
-                )
-            except (KeyError, AttributeError):
-                field = None
-            if field is None or field.is_relation:
-                raise QueryDefinitionError(
-                    f"{name}('{leaf._path}') has to name a non-relation field, "
-                    f"after the relations leading to its model if any."
-                )
+            column = field_column(path=leaf._path, model=model, name=name)
             if upsert and column.related_parts:
                 raise QueryDefinitionError(
                     f"{name}('{leaf._path}') reads a related model: update_values "
@@ -181,6 +177,57 @@ def expression_columns(
         if isinstance(leaf, JsonPath):
             check_json_path(leaf=leaf, column=columns[leaf._path])
     return columns
+
+
+def field_column(
+    path: str, model: type["Model"], name: str, foreign_key: bool = False
+) -> SelectAction:
+    """
+    Resolve the path of a field an expression or a subquery reads (``F``,
+    ``OuterRef``, ``fields()`` of the queryset) to the model and the table
+    alias it is read from, and check that it names a column: a non-relation
+    field or, with ``foreign_key``, a foreign key stored in one column.
+
+    Example::
+
+        field_column(path="author__name", model=Book, name="OuterRef")
+        # -> SelectAction of Author.name, its aliased_column
+        #    <alias_for("author")>_authors.name
+        field_column(path="author", model=Book, name="OuterRef", foreign_key=True)
+        # -> SelectAction of Book.author, aliased_column books.author
+        field_column(path="author", model=Book, name="OuterRef")
+        # raises QueryDefinitionError: OuterRef('author') has to name a
+        # non-relation field, ...
+
+    :param path: field name, prefixed by its relation path if any
+    :type path: str
+    :param model: model the path starts from
+    :type model: type[Model]
+    :param name: name of the expression reading the field, for errors
+    :type name: str
+    :param foreign_key: also accept a foreign key stored in one column
+    :type foreign_key: bool
+    :raises QueryDefinitionError: if the path does not lead to a non-relation
+        field (or such a foreign key)
+    :return: the field resolved to the model and table alias it is read from
+    :rtype: SelectAction
+    """
+    try:
+        column = SelectAction(select_str=path, model_cls=model)
+        field = column.target_model.ormar_config.model_fields.get(column.field_name)
+    except (KeyError, AttributeError):
+        field = None
+    if (
+        field is None
+        or (field.is_relation and not foreign_key)
+        or len(stored_columns(field=field)) != 1
+    ):
+        raise QueryDefinitionError(
+            f"{name}('{path}') has to name a non-relation field"
+            f"{' or a foreign key' if foreign_key else ''}, after the relations "
+            f"leading to its model if any."
+        )
+    return column
 
 
 def check_json_path(leaf: JsonPath, column: SelectAction) -> None:
@@ -318,6 +365,10 @@ def resolve_branches(
         return resolve_aggregate(
             aggregate=node, model=model, upsert=upsert, numbers=numbers
         )
+    if isinstance(node, Subquery):
+        return resolve_subquery(
+            subquery=node, model=model, upsert=upsert, numbers=numbers
+        )
     return node
 
 
@@ -399,6 +450,176 @@ def resolve_aggregate(
             owner=f"{name}() filters",
         )
     return duplicate
+
+
+def resolve_subquery(
+    subquery: Subquery,
+    model: type["Model"],
+    upsert: bool,
+    numbers: Iterator[int],
+) -> Subquery:
+    """
+    Copy a subquery with its queryset's filter actions, in the order its
+    select builds them, and its ``OuterRef`` fields resolved from ``model``,
+    the enclosing query's model. It runs once per query that holds the
+    subquery, the given one is not changed.
+
+    Example::
+
+        subquery = Subquery(
+            queryset=Book.objects.filter(author=OuterRef("id"), score=5),
+            column="id",
+        )
+        resolved = resolve_subquery(
+            subquery=subquery, model=Author, upsert=False, numbers=count()
+        )
+        resolved.number  # -> 0
+        [action.query_str for action in resolved.actions]  # -> ["author", "score"]
+        resolved.outer_columns  # -> {"id": SelectAction of Author.id}
+
+    :param subquery: subquery as given
+    :type subquery: Subquery
+    :param model: model of the enclosing query
+    :type model: type[Model]
+    :param upsert: the expression is a value of an upsert's ``update_values``
+    :type upsert: bool
+    :param numbers: numbers of the branches, aggregates and subqueries
+    :type numbers: Iterator[int]
+    :raises QueryDefinitionError: if the subquery is in an upsert, its
+        queryset cannot be read there (see ``check_subquery_source``), or its
+        filters read related models through a reverse or many to many relation
+    :return: resolved subquery
+    :rtype: Subquery
+    """
+    if upsert:
+        raise QueryDefinitionError(
+            "Subqueries are not allowed in update_values of an upsert"
+        )
+    queryset = subquery._queryset
+    check_subquery_source(queryset=queryset, model=model)
+    duplicate = copy.copy(subquery)
+    duplicate.number = next(numbers)
+    duplicate.actions = ormar.queryset.templates.canonical_actions(
+        filter_clauses=queryset.filter_clauses,
+        exclude_clauses=queryset.exclude_clauses,
+    )
+    for action in duplicate.actions:
+        for path in action.path_actions():
+            check_condition_path(
+                model=queryset.model,
+                path=path.related_parts,
+                upsert=False,
+                owner="Filters of a subquery",
+                hint=", filter it in a nested Exists() instead",
+            )
+    duplicate.outer_model = model
+    duplicate.outer_columns = {
+        path: field_column(
+            path=pk_path(path=path, model=model),
+            model=model,
+            name="OuterRef",
+            foreign_key=True,
+        )
+        for path in outer_ref_paths(actions=duplicate.actions)
+    }
+    return duplicate
+
+
+def check_subquery_source(queryset: "QuerySet", model: type["Model"]) -> None:
+    """
+    Check that a queryset can be read inside a query from ``model``.
+
+    Example::
+
+        check_subquery_source(queryset=Book.objects, model=Author)  # -> None
+        check_subquery_source(queryset=Book.objects.limit(1), model=Author)
+        # raises QueryDefinitionError: ... takes no limit() ...
+
+    :param queryset: queryset read as a subquery
+    :type queryset: QuerySet
+    :param model: model of the enclosing query
+    :type model: type[Model]
+    :raises QueryDefinitionError: if it has a limit, an offset or a row lock, or
+        its model is in another database
+    """
+    sliced = queryset.limit_count is not None or queryset.query_offset is not None
+    if sliced or queryset.row_lock:
+        raise QueryDefinitionError(
+            "A queryset read as a subquery takes no limit(), offset() or "
+            "select_for_update()"
+        )
+    if queryset.model.ormar_config.database.url != model.ormar_config.database.url:
+        raise QueryDefinitionError(
+            f"A query of {model.get_name(lower=False)} cannot read "
+            f"{queryset.model.get_name(lower=False)}, which is in another database: "
+            f"read its values first, e.g. by values_list()"
+        )
+
+
+def pk_path(path: str, model: type["Model"]) -> str:
+    """
+    Replace a trailing ``pk`` of a field path by the name of the primary key
+    field of the model the path ends at, so ``OuterRef("pk")`` resolves like
+    a field. Other paths are returned as given.
+
+    Example::
+
+        pk_path(path="pk", model=Book)  # -> "id"
+        pk_path(path="author__pk", model=Book)  # -> "author__id"
+        pk_path(path="title", model=Book)  # -> "title"
+
+    :param path: field path, ``pk`` naming the primary key of the model it
+        ends at (``OuterRef("pk")``, ``OuterRef("author__pk")``)
+    :type path: str
+    :param model: model the path starts from
+    :type model: type[Model]
+    :raises QueryDefinitionError: if ``pk`` names a primary key of several
+        columns
+    :return: the path with ``pk`` replaced by the primary key field
+    :rtype: str
+    """
+    *relations, last = path.split("__")
+    if last != "pk":
+        return path
+    target = model
+    for relation in relations:
+        field = target.ormar_config.model_fields.get(relation)
+        if field is None or not field.is_relation:
+            return path
+        target = field.to
+    key = target.ormar_config.pk
+    if key.is_composite:
+        raise QueryDefinitionError(
+            f"OuterRef('{path}') names the composite primary key of "
+            f"{target.get_name(lower=False)}: name one of its fields"
+        )
+    return "__".join([*relations, key.fields[0]])
+
+
+def outer_ref_paths(actions: list["FilterAction"]) -> Iterator[str]:
+    """
+    Yield the paths of the ``OuterRef`` fields filter actions read, the ones
+    in their ``When`` conditions and aggregate filters included, but not in
+    nested subqueries, whose ``OuterRef`` fields read the query enclosing
+    them. ``resolve_subquery`` resolves each path from the enclosing model.
+
+    Example::
+
+        # actions of Book.objects.filter(author=OuterRef("id"), score=5)
+        list(outer_ref_paths(actions=resolved.actions))  # -> ["id"]
+
+    :param actions: resolved filter actions of a subquery
+    :type actions: list[FilterAction]
+    :return: paths, possibly repeated
+    :rtype: Iterator[str]
+    """
+    for node in compared_nodes(actions=actions):
+        for leaf in expression_leaves(node=node):
+            if isinstance(leaf, OuterRef):
+                yield leaf._path
+        for holder in condition_holders(node=node):
+            if not isinstance(holder, Subquery):
+                yield from outer_ref_paths(actions=holder.actions)
 
 
 def aggregate_source(aggregate: Aggregate, model: type["Model"]) -> AggregateSource:
@@ -541,6 +762,23 @@ def resolve_when(
     or the default, like in a select, instead of being skipped by the join of
     the update.
 
+    Example::
+
+        when = When(F("author__name") == "Ann", then=1)
+        resolve_when(when=when, model=Book, upsert=False, update=False, numbers=count())
+        # -> copy with number 0, one ExpressionFilterAction, matched_rows None
+        resolve_when(when=when, model=Book, upsert=False, update=True, numbers=count())
+        # -> matched_rows MatchedRows(model=Book, select_related=["author"])
+        resolve_when(
+            when=When(author__in=Author.objects.filter(name="A"), then=1),
+            model=Book,
+            upsert=False,
+            update=True,
+            numbers=count(),
+        )
+        # raises QueryDefinitionError: When() conditions of update() values
+        # take no subqueries ...
+
     :param when: branch
     :type when: When
     :param model: queried model
@@ -553,7 +791,7 @@ def resolve_when(
     :type numbers: Iterator[int]
     :raises QueryDefinitionError: if the condition reads a related model
         through a reverse or many to many relation, or in an upsert any related
-        model
+        model, or it holds a subquery in ``update()``
     :return: resolved branch
     :rtype: When
     """
@@ -565,6 +803,14 @@ def resolve_when(
         upsert=upsert,
         owner="When() conditions",
     )
+    if update and any(
+        isinstance(holder, Subquery)
+        for holder, _ in nested_holders(nodes=compared_nodes(actions=duplicate.actions))
+    ):
+        raise QueryDefinitionError(
+            "When() conditions of update() values take no subqueries (Exists() "
+            "or __in=<queryset>): filter the updated rows with them instead"
+        )
     if update and joins:
         duplicate.matched_rows = MatchedRows(model=model, select_related=joins)
     duplicate.then = resolve_branches(
@@ -631,10 +877,20 @@ def check_condition_path(
 def expression_paths(node: Any, columns: dict[str, SelectAction]) -> list[QueryAction]:
     """
     Return the actions resolving the relation paths an expression reads, the
-    tables an update joins: its fields and the fields of its ``When``
+    tables an update joins: its fields, the fields of its ``When``
     conditions, but not of the conditions an update matches in a subquery
-    (see ``When.matched_rows``). Aggregates read related models in their
-    own subqueries, so they add no paths.
+    (see ``When.matched_rows``), and the ``OuterRef`` fields of its
+    subqueries. Aggregates read related models in their own subqueries, so
+    they add no paths.
+
+    Example::
+
+        # filter(score=Case(When(author__name="Ann", then=F("score")), default=0))
+        expression_paths(node=action.filter_value, columns=action.expression_columns)
+        # -> [SelectAction "score", FilterAction "author__name"]
+        # filter(author__in=Author.objects.filter(
+        #     country__iso=OuterRef("author__country__iso")))
+        # -> [SelectAction "author__country__iso"], joined by the outer query
 
     :param node: resolved expression node or a value
     :type node: Any
@@ -651,5 +907,11 @@ def expression_paths(node: Any, columns: dict[str, SelectAction]) -> list[QueryA
             if when.matched_rows is None
             for action in when.actions
             for path in action.path_actions()
+        ),
+        *(
+            column
+            for holder in condition_holders(node=node)
+            if isinstance(holder, Subquery)
+            for column in holder.outer_columns.values()
         ),
     ]

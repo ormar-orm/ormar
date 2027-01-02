@@ -11,11 +11,13 @@
 
 * A filter on an `ormar.Enum` field takes a member, its name or its value: `filter(size=1)`, `filter(size__in=["SMALL", 2])`, also in `When()` conditions and for a relation to a model whose key is an enum. The value of an enum stored by name found no rows on SQLite and failed on PostgreSQL, and MySQL compared a number with the position of the member; only the value of a `str` enum and of an `int` enum with `store_values=True` worked. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 
+* Subqueries in filters: `__in` takes a queryset (`filter(author__in=Author.objects.filter(name__startswith="A"))`, `filter(title__in=Author.objects.fields("name"))`), and `ormar.Exists(queryset)` with `ormar.OuterRef("field")` filters by a correlated `EXISTS`, negated by `exclude()` or `~`; a reverse relation of an instance (`author.books.filter(...)`) is taken as a queryset too. See [subqueries](queries/filter-and-sort.md#subqueries). ([#2135](https://github.com/ormar-orm/ormar/pull/2135))
+
 ### 🐛 Fixes
 
-* A queryset given to `in`, e.g. `filter(id__in=Author.objects)`, never finished; it raises `QueryDefinitionError`. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 * `filter(author__in=[ann, bob])`, also in `exclude()`, `Model.field.in_()` and `When()` conditions, binds the keys the relation stores; it raised a driver error, and on MySQL found no rows. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 * `in` takes a generator, a set and a dictionary view; they could raise `TypeError: 'generator' object is not subscriptable`. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
+* A queryset given as a filter value, e.g. `filter(author__in=Author.objects.filter(...))`, hung forever: querysets were iterable through their slicing. `list(queryset)` and `x in queryset` now raise `TypeError`. ([#2135](https://github.com/ormar-orm/ormar/pull/2135))
 
 ## 0.34.0
 
