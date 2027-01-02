@@ -12,6 +12,7 @@ Rules only build statements and answer questions about the dialect. Running
 statements and reading results stays with the driver adapters.
 """
 
+import datetime
 import sqlite3
 from typing import (
     Any,
@@ -430,8 +431,6 @@ class DialectRules:
     index_methods: ClassVar[frozenset[str]] = frozenset()
     #: keyword showing the plan of a statement, see ``QuerySet.explain``
     explain_prefix: ClassVar[str] = "EXPLAIN"
-    #: the drivers write an aware datetime without its time zone
-    driver_drops_time_zone: ClassVar[bool] = False
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -607,6 +606,18 @@ class DialectRules:
         """
         return "max" if descending else "min"
 
+    def driver_datetime(self, *, value: datetime.datetime) -> datetime.datetime:
+        """
+        Return a datetime as the database gets it from the driver, for
+        ``QuerySet.sql()``.
+
+        :param value: bound value
+        :type value: datetime.datetime
+        :return: the value itself
+        :rtype: datetime.datetime
+        """
+        return value
+
     def nulls_order(
         self, *, full_column: str, ordered: str, nulls_ordering: str
     ) -> str:
@@ -701,7 +712,6 @@ class MysqlRules(DialectRules):
     random_order = "rand()"
     subquery_reads_written_table = False
     unbuffered_streams = True
-    driver_drops_time_zone = True
     partial_indexes = False
     index_methods = frozenset({"fulltext"})
 
@@ -758,6 +768,20 @@ class MysqlRules(DialectRules):
         return error.orig is not None and error.orig.args[:1] == (
             MYSQL_DUPLICATE_ENTRY_ERROR,
         )
+
+    def driver_datetime(self, *, value: datetime.datetime) -> datetime.datetime:
+        """
+        Return a datetime without its time zone, which the MySQL drivers do not
+        write::
+
+            2020-01-02 03:04:05+02:00 -> 2020-01-02 03:04:05
+
+        :param value: bound value
+        :type value: datetime.datetime
+        :return: the naive value
+        :rtype: datetime.datetime
+        """
+        return value.replace(tzinfo=None)
 
     def nulls_order(
         self, *, full_column: str, ordered: str, nulls_ordering: str

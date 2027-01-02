@@ -27,6 +27,7 @@ from sqlalchemy.sql.elements import BindParameter, ClauseElement
 
 if TYPE_CHECKING:  # pragma: no cover
     from ormar.databases.connection import DatabaseConnection
+    from ormar.databases.dialects import DialectRules
 
 #: parameter styles of drivers that fill the SQL in with the % operator
 PERCENT_STYLES = ("format", "pyformat")
@@ -83,8 +84,7 @@ class LiteralBinds(SQLCompiler):
     an offset without a limit.
     """
 
-    #: the driver writes an aware datetime without its time zone
-    drops_time_zone = False
+    rules: "DialectRules"
 
     def visit_bindparam(  # type: ignore[override]
         self, bindparam: BindParameter, **kwargs: Any
@@ -110,9 +110,8 @@ class LiteralBinds(SQLCompiler):
         :return: SQL literal of the value as the driver writes it
         :rtype: str
         """
-        has_time = value is not None and isinstance(type_, sqlalchemy.DateTime)
-        if has_time and self.drops_time_zone:
-            value = value.replace(tzinfo=None)
+        if value is not None and isinstance(type_, sqlalchemy.DateTime):
+            value = self.rules.driver_datetime(value=value)
         return super().render_literal_value(value=value, type_=type_)
 
 
@@ -170,7 +169,7 @@ def statement_sql(
         compiler = type(
             "LiteralCompiler",
             (LiteralBinds, dialect.statement_compiler),
-            {"drops_time_zone": database.rules.driver_drops_time_zone},
+            {"rules": database.rules},
         )
         try:
             sql = str(compiler(dialect=dialect, statement=bound))
