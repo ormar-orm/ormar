@@ -7,7 +7,10 @@ The ``*_statement`` helpers are the ``wrap`` callables of
 seen, and the wrapped statement is what gets cached.
 """
 
+import decimal
+import math
 from typing import (
+    TYPE_CHECKING,
     Any,
     List,
     Mapping,
@@ -16,12 +19,14 @@ from typing import (
 )
 
 import sqlalchemy
-from sqlalchemy.engine import Dialect
 from sqlalchemy.exc import CompileError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import Executable, visitors
 from sqlalchemy.sql.compiler import NO_LINTING, SQLCompiler
 from sqlalchemy.sql.elements import BindParameter, ClauseElement
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ormar.databases.connection import DatabaseConnection
 
 #: parameter styles of drivers that fill the SQL in with the % operator
 PERCENT_STYLES = ("format", "pyformat")
@@ -32,12 +37,6 @@ class Explain(Executable, ClauseElement):
     The plan of a select: ``EXPLAIN <select>``, ``EXPLAIN QUERY PLAN`` on
     SQLite (see ``DialectRules.explain_prefix``), run by
     ``QuerySet.explain()``.
-
-    Example::
-
-        Explain(select=select, prefix="EXPLAIN QUERY PLAN")
-        # -> EXPLAIN QUERY PLAN SELECT authors.id AS id, ... FROM authors
-        #    WHERE authors.name = ? ORDER BY authors.id
     """
 
     inherit_cache = False
@@ -84,6 +83,9 @@ class LiteralBinds(SQLCompiler):
     an offset without a limit.
     """
 
+    #: the driver writes an aware datetime without its time zone
+    drops_time_zone = False
+
     def visit_bindparam(  # type: ignore[override]
         self, bindparam: BindParameter, **kwargs: Any
     ) -> str:
@@ -99,57 +101,80 @@ class LiteralBinds(SQLCompiler):
             bindparam=bindparam, **{**kwargs, "literal_binds": True}
         )
 
+    def render_literal_value(self, value: Any, type_: Any) -> str:
+        """
+        :param value: bound value
+        :type value: Any
+        :param type_: SQLAlchemy type of the value
+        :type type_: Any
+        :return: SQL literal of the value as the driver writes it
+        :rtype: str
+        """
+        has_time = value is not None and isinstance(type_, sqlalchemy.DateTime)
+        if has_time and self.drops_time_zone:
+            value = value.replace(tzinfo=None)
+        return super().render_literal_value(value=value, type_=type_)
 
-def holds_bytes(value: Any) -> bool:
+
+def needs_placeholders(value: Any) -> bool:
     """
-    Tell whether a bound value is binary or a list holding binary values.
+    Tell whether a bound value, or one in a list, cannot be written into SQL:
+    SQLAlchemy writes binary values as text and infinity as a name.
 
     Example::
 
-        holds_bytes(value=b"a")  # -> True
-        holds_bytes(value=[b"a", b"b"])  # -> True
-        holds_bytes(value="a")  # -> False
+        needs_placeholders(value=[b"a", b"b"])  # -> True
+        needs_placeholders(value=float("inf"))  # -> True
+        needs_placeholders(value="a")  # -> False
 
     :param value: bound value
     :type value: Any
-    :return: the value has binary parts
+    :return: the value has no SQL literal
     :rtype: bool
     """
     if isinstance(value, (list, tuple)):
-        return any(holds_bytes(value=item) for item in value)
+        return any(needs_placeholders(value=item) for item in value)
+    if isinstance(value, (float, decimal.Decimal)):
+        return not math.isfinite(value)
     return isinstance(value, bytes)
 
 
-def statement_sql(statement: Any, params: Mapping[str, Any], dialect: Dialect) -> str:
+def statement_sql(
+    statement: Any, params: Mapping[str, Any], database: "DatabaseConnection"
+) -> str:
     """
     Return the SQL of a statement template with its values written in, for
-    ``QuerySet.sql()``. A value SQLAlchemy cannot write as a literal (JSON)
-    or writes as text (binary) leaves all values as placeholders of the
+    ``QuerySet.sql()``. A value without an SQL literal (see
+    ``needs_placeholders``, and JSON) leaves all values as placeholders of the
     driver, then the SQL is the text the driver gets.
 
     Example::
 
-        statement_sql(statement=select, params={"ormar_p0": "O'Re"}, dialect=dialect)
+        statement_sql(statement=select, params={"ormar_p0": "O'Re"}, database=database)
         # -> SELECT ... WHERE authors.name = 'O''Re'
-        statement_sql(statement=select, params={"ormar_p0": b"a"}, dialect=dialect)
+        statement_sql(statement=select, params={"ormar_p0": b"a"}, database=database)
         # -> SELECT ... WHERE files.content = ?
 
     :param statement: select with named bind parameters
     :type statement: Any
     :param params: values by bind parameter name
     :type params: Mapping[str, Any]
-    :param dialect: dialect of the database
-    :type dialect: Dialect
+    :param database: connected database
+    :type database: DatabaseConnection
     :return: SQL of the statement
     :rtype: str
     """
+    dialect = database.dialect
     bound = statement.params(**params)
-    if not holds_bytes(value=list(params.values())):
-        bases = (LiteralBinds, dialect.statement_compiler)
-        compiler = type("LiteralCompiler", bases, {})
+    if not needs_placeholders(value=list(params.values())):
+        compiler = type(
+            "LiteralCompiler",
+            (LiteralBinds, dialect.statement_compiler),
+            {"drops_time_zone": database.rules.driver_drops_time_zone},
+        )
         try:
             sql = str(compiler(dialect=dialect, statement=bound))
-        except (CompileError, NotImplementedError):
+        except CompileError:
             pass
         else:
             # drivers formatting with % get every % doubled and undo it

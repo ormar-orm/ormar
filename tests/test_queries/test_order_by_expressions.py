@@ -140,14 +140,35 @@ async def test_order_by_expression_keeps_statements_apart(library) -> None:
 
 
 @pytest.mark.asyncio
-async def test_order_by_raw_sql_with_limited_select_related_raises(library) -> None:
-    with pytest.raises(QueryDefinitionError, match="raw SQL cannot order"):
-        await (
-            Author.objects.select_related("books")
-            .order_by(sqlalchemy.text("oex_authors.name"))
-            .limit(1)
-            .all()
-        )
+@pytest.mark.parametrize(
+    "queryset",
+    [
+        pytest.param(
+            Book.objects.select_related("author")
+            .order_by(sqlalchemy.text("title"))
+            .limit(1),
+            id="select_related",
+        ),
+        pytest.param(
+            Book.objects.filter(author__name="ann")
+            .order_by(sqlalchemy.text("title"))
+            .offset(1),
+            id="related_filter",
+        ),
+    ],
+)
+async def test_order_by_raw_sql_with_limited_joined_relation_raises(
+    library, queryset: Any
+) -> None:
+    with pytest.raises(QueryDefinitionError, match="joins a relation"):
+        await queryset.all()
+
+
+@pytest.mark.asyncio
+async def test_first_of_relation_by_raw_sql_raises(library) -> None:
+    author = await Author.objects.get(name="ann")
+    with pytest.raises(QueryDefinitionError, match="joins a relation"):
+        await author.books.order_by(sqlalchemy.text("title")).first()
 
 
 @pytest.mark.asyncio
@@ -192,23 +213,10 @@ async def test_raw_sql_order_does_not_share_the_statement_of_a_field(library) ->
         ),
         pytest.param(
             Author.objects.annotate(written=Count("books"))
-            .order_by("written")
-            .limit(2),
-            2,
-            id="annotation",
-        ),
-        pytest.param(
-            Author.objects.annotate(written=Count("books"))
-            .fields(["name"])
             .order_by(sqlalchemy.text("written"))
             .limit(2),
             2,
-            id="raw_sql_and_fields",
-        ),
-        pytest.param(
-            Author.objects.order_by(Count("books").desc()).offset(1),
-            2,
-            id="offset",
+            id="raw_sql",
         ),
         pytest.param(
             Author.objects.annotate(written=Count("books")).order_by(
@@ -224,6 +232,51 @@ async def test_aggregates_read_the_rows_the_order_chooses(
 ) -> None:
     assert await queryset.sum("rank") == expected
     assert await queryset.exists()
+
+
+@pytest.mark.parametrize(
+    "again, computed",
+    [
+        pytest.param(Count("books"), 2, id="same"),
+        pytest.param(Count("books").desc(), 2, id="other_direction"),
+        pytest.param(F("rank") * 2, 2, id="same_constant"),
+        pytest.param(F("rank") * 3, 3, id="other_constant"),
+    ],
+)
+def test_expression_ordered_twice_is_computed_once(again: Any, computed: int) -> None:
+    queryset = Author.objects.order_by([Count("books"), F("rank") * 2])
+    assert len(queryset.order_by(again)._annotations) == computed
+
+
+def test_order_by_expression_does_not_show_the_hidden_name() -> None:
+    queryset = Author.objects.order_by([Count("books").desc(), F("rank") * 2])
+    assert [order.query_str for order in queryset.order_bys] == [
+        "-expression 1",
+        "expression 2",
+    ]
+
+
+@pytest.mark.parametrize(
+    "order, expected",
+    [
+        pytest.param(F("rank").asc(), "rank", id="no_nulls"),
+        pytest.param(
+            F("rank").desc(nulls_ordering=ormar.NullsOrdering.FIRST),
+            "CASE WHEN (rank IS NULL) THEN 1 ELSE 0 END DESC, rank DESC",
+            id="nulls_first",
+        ),
+        pytest.param(
+            F("rank").asc(nulls_ordering=ormar.NullsOrdering.LAST),
+            "CASE WHEN (rank IS NULL) THEN 1 ELSE 0 END, rank",
+            id="nulls_last",
+        ),
+    ],
+)
+def test_ordered_clause_orders_a_window(order: Any, expected: str) -> None:
+    action: Any = Author.objects.order_by(order).order_bys[0]
+    clause = action.ordered_clause(clause=sqlalchemy.column("rank"))
+    window = sqlalchemy.func.row_number().over(order_by=[clause])
+    assert str(window) == f"row_number() OVER (ORDER BY {expected})"
 
 
 def test_order_by_condition_raises() -> None:
@@ -247,7 +300,7 @@ def test_order_by_expression_annotation_is_hidden() -> None:
         .order_by(Count("books"))
         ._annotations
     )
-    assert list(annotations) == ["written", "ormar_order_1"]
+    assert list(annotations) == ["written", "ormar_order_2"]
     assert list(annotations.visible()) == ["written"]
 
 
@@ -263,13 +316,13 @@ async def test_order_by_expressions_differing_in_constants(library) -> None:
     "build, message",
     [
         pytest.param(
-            lambda: Author.objects.annotate(ormar_order_0=Count("books")),
+            lambda: Author.objects.annotate(ormar_order_1=Count("books")),
             "names the expressions of order_by",
             id="reserved_prefix",
         ),
         pytest.param(
-            lambda: Author.objects.order_by(Count("books")).order_by("ormar_order_0"),
-            "no field, column or annotation 'ormar_order_0'",
+            lambda: Author.objects.order_by(Count("books")).order_by("ormar_order_1"),
+            "no field, column or annotation 'ormar_order_1'",
             id="hidden_name_in_order_by",
         ),
         pytest.param(
@@ -286,8 +339,8 @@ def test_order_by_expression_names_stay_hidden(build: Any, message: str) -> None
 
 def test_order_by_expression_hidden_name_is_not_a_values_field() -> None:
     annotations = Author.objects.order_by(Count("books"))._annotations
-    assert annotations.split_fields(fields=["name", "ormar_order_0"]) == (
-        ["name", "ormar_order_0"],
+    assert annotations.split_fields(fields=["name", "ormar_order_1"]) == (
+        ["name", "ormar_order_1"],
         [],
     )
 

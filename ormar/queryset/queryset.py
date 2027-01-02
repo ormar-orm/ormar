@@ -195,6 +195,10 @@ else:
     T = TypeVar("T", bound="Model")
 
 
+#: types of the expressions ``order_by()`` orders by as annotations
+ORDERED_EXPRESSIONS = (Expression, ExpressionOrder)
+
+
 class QuerySet(Generic[T]):
     """
     Main class to perform database queries, exposed on each model as objects attribute.
@@ -531,8 +535,8 @@ class QuerySet(Generic[T]):
 
         It is meant for reading and debugging, the database gets the values
         as bound parameters. Nothing is run, but the database has to be
-        connected. With a JSON or binary value the SQL has the driver's
-        placeholders instead of the values (see ``statement_sql``).
+        connected. Some values leave the driver's placeholders in the SQL
+        instead of all values (see ``needs_placeholders``).
 
         :raises QueryDefinitionError: where ``all()`` raises it, e.g. for
             ``select_for_update()`` outside a transaction
@@ -543,7 +547,7 @@ class QuerySet(Generic[T]):
         return statement_sql(
             statement=template.statement,
             params=template.params,
-            dialect=self.model_config.database.dialect,
+            database=self.model_config.database,
         )
 
     async def explain(self) -> list[dict[str, Any]]:
@@ -1279,9 +1283,9 @@ class QuerySet(Generic[T]):
             )
             # -> ["Cid", "Bob", "Ann"]
             await Author.objects.order_by(
-                sqlalchemy.text("length(city) DESC, name")
+                sqlalchemy.text("length(name), name DESC")
             ).values_list("name", flatten=True)
-            # -> ["Ann", "Cid", "Bob"]
+            # -> ["Cid", "Bob", "Ann"]
 
         :param columns: columns by which models should be sorted
         :type columns: Union[list, str]
@@ -1294,35 +1298,48 @@ class QuerySet(Generic[T]):
         if not isinstance(columns, list):
             columns = [columns]
         queryset = self
-        named = []
-        for column in columns:
-            if isinstance(column, Expression):
-                column = column.asc()
-            if isinstance(column, ExpressionOrder):
-                queryset, column = queryset._order_by_expression(order=column)
-            named.append(column)
+        if [1 for column in columns if isinstance(column, ORDERED_EXPRESSIONS)]:
+            queryset, columns = self._annotate_orders(columns=columns)
         orders_by = expand_pk_orders(
             model_cls=self.model,
-            columns=named,
-            annotations=queryset._annotations.visible(),
+            columns=columns,
+            annotations=queryset._annotations and queryset._annotations.visible(),
         )
 
         order_bys = self.order_bys + [x for x in orders_by if x not in self.order_bys]
         return queryset.rebuild_self(order_bys=order_bys)
 
-    def _order_by_expression(self, order: ExpressionOrder) -> tuple["QuerySet[T]", Any]:
+    def _annotate_orders(self, columns: list) -> tuple["QuerySet[T]", list]:
         """
-        Order by an expression through an annotation that only orders the
-        rows and is not returned (see ``Annotations.add``), named
-        ``ormar_order_<i>``.
+        Turn the expressions of ``order_by()`` into orders by annotations that
+        are not returned, named ``ormar_order_<number>``. An expression ordered
+        by twice is computed once.
 
         Example::
 
-            queryset, order = Author.objects._order_by_expression(
-                order=Func("lower", F("name")).desc()
+            queryset, orders = Author.objects._annotate_orders(
+                columns=["city", Func("lower", F("name")).desc()]
             )
-            list(queryset._annotations)  # -> ["ormar_order_0"]
-            order.query_str  # -> "-ormar_order_0"
+            list(queryset._annotations)  # -> ["ormar_order_1"]
+            orders  # -> ["city", AnnotationOrderAction("-expression 1")]
+
+        :param columns: columns given to ``order_by()``
+        :type columns: list
+        :return: the queryset with the annotations and the columns with the
+            orders by them in place of the expressions
+        :rtype: tuple[QuerySet, list]
+        """
+        queryset, orders = self, []
+        for column in columns:
+            order = column.asc() if isinstance(column, Expression) else column
+            if isinstance(order, ExpressionOrder):
+                queryset, order = queryset._annotate_order(order=order)
+            orders.append(order)
+        return queryset, orders
+
+    def _annotate_order(self, order: ExpressionOrder) -> tuple["QuerySet[T]", Any]:
+        """
+        Add the annotation of one expression of ``_annotate_orders``.
 
         :param order: ordered expression and direction
         :type order: ExpressionOrder
@@ -1332,12 +1349,16 @@ class QuerySet(Generic[T]):
         """
         if isinstance(order.expression, Random):
             return self, order.expression
-        name = f"{ORDER_ANNOTATION_PREFIX}{len(self._annotations)}"
+        name = f"{ORDER_ANNOTATION_PREFIX}{len(self._annotations) + 1}"
         queryset = self._annotate(expressions={name: order.expression}, hidden=True)
         annotation = queryset._annotations[name]
+        for known in self._annotations.values():
+            if known.orders_like(other=annotation):
+                queryset, annotation = self, known
+        label = annotation.name.replace(ORDER_ANNOTATION_PREFIX, "expression ")
         return queryset, AnnotationOrderAction(
             annotation=annotation,
-            order_str=f"-{annotation.name}" if order.descending else annotation.name,
+            order_str=f"-{label}" if order.descending else label,
             model_cls=self.model,
             nulls_ordering=order.nulls_ordering,
         )
@@ -1378,17 +1399,6 @@ class QuerySet(Generic[T]):
         """
         Add annotations and join the relations they read, for
         ``annotate()`` and for the hidden annotations of ``order_by()``.
-
-        Example::
-
-            Book.objects._annotate(
-                expressions={"author_name": F("author__name")}, hidden=False
-            )._select_related
-            # -> ["author"]
-            Author.objects._annotate(
-                expressions={"ormar_order_0": Count("books")}, hidden=True
-            )._annotations["ormar_order_0"].hidden
-            # -> True
 
         :param expressions: expressions by annotation name
         :type expressions: dict[str, Any]

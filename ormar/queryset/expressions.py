@@ -49,9 +49,10 @@ are correlated subqueries, computed per row of the queried model::
     User.objects.update(each=True, booked=Count("bookings"))
 
 ``Model.field`` accessors are expressions themselves, ``F("path")`` names a
-field by its path. ``Expression`` defines only dunders and underscored names,
-so it never shadows a field reached through a ``FieldAccessor``, which has
-lookup methods of its own instead of ``Comparable``.
+field by its path. ``Expression`` defines only dunders, underscored names and
+``asc()`` / ``desc()``, which ``FieldAccessor`` has too, so it never shadows a
+field reached through one. Accessors have lookup methods of their own instead
+of ``Comparable``.
 """
 
 import copy
@@ -212,16 +213,6 @@ class Expression:
         self, descending: bool, nulls_ordering: Optional["NullsOrdering"]
     ) -> "ExpressionOrder":
         """
-        Build the order of ``asc()`` and ``desc()`` from the expression's
-        node, the direction and the checked nulls placement.
-
-        Example::
-
-            F("year")._order(descending=True, nulls_ordering=NullsOrdering.LAST)
-            # -> ExpressionOrder(
-            #        expression=F("year"), descending=True, nulls_ordering="last"
-            #    )
-
         :param descending: descending order
         :type descending: bool
         :param nulls_ordering: optional nulls placement
@@ -238,13 +229,12 @@ class Expression:
 
 def coerce_nulls_ordering(nulls_ordering: Optional["NullsOrdering"]) -> Optional[str]:
     """
-    Check the nulls placement of an expression order and turn it into its
-    string value, which ``OrderAction`` takes.
+    Check the nulls placement of an order and turn it into the string
+    ``OrderAction`` takes.
 
     Example::
 
         coerce_nulls_ordering(nulls_ordering=NullsOrdering.FIRST)  # -> "first"
-        coerce_nulls_ordering(nulls_ordering=None)  # -> None
         coerce_nulls_ordering(nulls_ordering="first")  # raises ValueError
 
     :param nulls_ordering: nulls placement of an order

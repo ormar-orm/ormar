@@ -13,11 +13,11 @@
     # the 10 authors with the most books
     ```
 
-    It also takes raw `sqlalchemy.text()` without bound parameters. Raw SQL cannot be reversed by `last()` and negative slices and cannot order a limited `select_related()`; both raise `QueryDefinitionError`, order by an expression there. See [ordering by raw SQL](queries/filter-and-sort.md#ordering-by-raw-sql).
+    It also takes raw `sqlalchemy.text()` without bound parameters. Raw SQL cannot be reversed by `last()` and negative slices and cannot order a limited query that joins a relation; both raise `QueryDefinitionError`, order by an expression there. See [ordering by raw SQL](queries/filter-and-sort.md#ordering-by-raw-sql).
 
 * **`sql()` and `explain()`** ([#2134](https://github.com/ormar-orm/ormar/pull/2134))
 
-    `sql()` returns the select `all()` runs, compiled for the connected database, with the values written in; with a JSON or binary value it has the driver's placeholders instead. `await explain()` returns the rows of the database's `EXPLAIN` of that select, which is not run. Both are also on relations, e.g. `author.books.explain()`. See [sql](queries/read.md#sql) and [explain](queries/read.md#explain).
+    `sql()` returns the select `all()` runs, compiled for the connected database, with the values written in; with a JSON, binary or infinite value it has the driver's placeholders instead. `await explain()` returns the rows of the database's `EXPLAIN` of that select, which is not run. Both are also on relations, e.g. `author.books.explain()`. See [sql](queries/read.md#sql) and [explain](queries/read.md#explain).
 
 ### 🐛 Fixes
 

@@ -430,6 +430,8 @@ class DialectRules:
     index_methods: ClassVar[frozenset[str]] = frozenset()
     #: keyword showing the plan of a statement, see ``QuerySet.explain``
     explain_prefix: ClassVar[str] = "EXPLAIN"
+    #: the drivers write an aware datetime without its time zone
+    driver_drops_time_zone: ClassVar[bool] = False
 
     def __init__(self, *, backend_name: str) -> None:
         """
@@ -699,6 +701,7 @@ class MysqlRules(DialectRules):
     random_order = "rand()"
     subquery_reads_written_table = False
     unbuffered_streams = True
+    driver_drops_time_zone = True
     partial_indexes = False
     index_methods = frozenset({"fulltext"})
 

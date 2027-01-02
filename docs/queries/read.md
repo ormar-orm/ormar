@@ -379,7 +379,7 @@ print(Track.objects.filter(album__name="Malibu").order_by("-position").limit(5).
 It is meant for reading and debugging, the database gets the values as bound parameters.
 Nothing is run, but the database has to be connected.
 
-With a JSON or binary value the SQL has the placeholders of the driver instead of all values.
+With a JSON or binary value or an infinite number the SQL has the placeholders of the driver instead of all values.
 
 Related models loaded with `prefetch_related()` are read by other selects, which are not shown.
 
@@ -403,6 +403,7 @@ await Track.objects.filter(name="The Bird").explain()
 ```
 
 Both methods raise `QueryDefinitionError` for a `select_for_update()` queryset outside a transaction, like `all()`.
+On PostgreSQL `explain()` of such a queryset takes the `ROW SHARE` lock of the table until the transaction ends, but locks no rows.
 
 !!!note
     MySQL adds a note with the select and its values to every `EXPLAIN`.

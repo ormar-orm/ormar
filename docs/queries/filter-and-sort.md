@@ -1126,6 +1126,7 @@ await Book.objects.order_by([(ormar.F("price") * ormar.F("qty")).desc(), "title"
 The expression is computed like an [annotation](./aggregations.md#annotations) that is not returned: `values()` and `ormar.annotations_of()` leave it out.
 Fields of related models are joined like in `filter()`.
 A condition like `F("price") > 10` is not an order, wrap it in `Case(When(...), default=...)`.
+Order by the primary key with the names `"pk"` and `"-pk"`: `F("pk")` is not supported.
 
 #### Ordering by raw SQL
 
@@ -1141,13 +1142,15 @@ await Author.objects.order_by(sqlalchemy.text("length(authors.name) DESC")).all(
     Raw SQL is not escaped: never build it from values given by users.
     Text with bound parameters (`text(...).bindparams(...)`) raises `QueryDefinitionError`.
 
-Name the columns of the database, not the fields.
+Name the columns of the database, not the fields, and no `pk`.
 Joined tables have aliases, so do not prefix the columns of a related model with its table name.
 
 !!!warning
     A raw order cannot be reversed: `last()` and negative slices raise `QueryDefinitionError`.
 
-    A raw order cannot order a query that limits the main models in a subquery: `select_related()` with `limit()`, `offset()`, `paginate()`, slicing, `first()`, or `get()` and `get_or_none()` without filters.
+    A raw order cannot order a limited query that joins a relation, as it limits the main models in a subquery.
+    Relations are joined by `select_related()`, by filters and orders on related models and by the queryset of a relation (`author.books`).
+    Queries are limited by `limit()`, `offset()`, `paginate()`, slicing, `first()`, and `get()` and `get_or_none()` without filters.
     Such queries raise `QueryDefinitionError`.
     Order by an expression instead, e.g. `order_by(Func("length", F("name")).desc())`, which works everywhere.
 

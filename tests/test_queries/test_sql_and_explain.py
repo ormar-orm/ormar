@@ -33,6 +33,8 @@ class Author(ormar.Model):
     )
     born: Optional[datetime.date] = ormar.Date(nullable=True)
     seen: Optional[datetime.datetime] = ormar.DateTime(nullable=True)
+    signed: Optional[datetime.datetime] = ormar.DateTime(timezone=True, nullable=True)
+    score: Optional[float] = ormar.Float(nullable=True)
     token: Optional[uuid.UUID] = ormar.UUID(nullable=True)
     mood: Optional[Mood] = ormar.Enum(enum_class=Mood, nullable=True)
     active: bool = ormar.Boolean(default=True)
@@ -59,6 +61,9 @@ VALUES: dict[str, Any] = {
     "fee": decimal.Decimal("-12.30"),
     "born": datetime.date(2001, 2, 3),
     "seen": datetime.datetime(2001, 2, 3, 4, 5, 6),
+    "signed": datetime.datetime(
+        2001, 2, 3, 4, tzinfo=datetime.timezone(datetime.timedelta(hours=2))
+    ),
     "token": uuid.UUID("0123456789abcdef0123456789abcdef"),
     "mood": Mood.loud,
     "active": False,
@@ -139,6 +144,7 @@ async def test_sql_of_queryset_runs(library, queryset: Any) -> None:
         pytest.param({"extra": {"a": 1}}, id="json"),
         pytest.param({"photo": b"abc"}, id="bytes"),
         pytest.param({"photo__in": [b"abc", b"d"]}, id="bytes_list"),
+        pytest.param({"score__lt": float("inf")}, id="infinity"),
     ],
 )
 async def test_sql_keeps_placeholders_of_values_it_cannot_write(
@@ -174,6 +180,12 @@ async def test_explain_returns_plan_rows(library) -> None:
         "mysql": "select_type",
     }
     assert columns[DATABASE_URL.split(":")[0]] in rows[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("error::sqlalchemy.exc.SAWarning")
+async def test_explain_does_not_warn_of_cartesian_products(library) -> None:
+    assert await Author.objects.select_related("books").limit(1).explain()
 
 
 @pytest.mark.asyncio
