@@ -104,12 +104,14 @@ class OrderAction(QueryAction):
             field_type=config.model_fields[self.field_name].__type__,
             descending=bool(self.direction),
         )
-        return text(
-            ", ".join(
-                self._build_order_expression(f"{function}({column})")
-                for column in self._quoted_columns()
-            )
-        )
+        orders = []
+        for column in self._quoted_columns():
+            if self.nulls_ordering == "first":
+                # min() and max() skip NULLs, and one related row with NULL is
+                # enough to put its model first
+                orders.append(f"max(case when {column} is null then 1 else 0 end) desc")
+            orders.append(self._build_order_expression(f"{function}({column})"))
+        return text(", ".join(orders))
 
     def _quoted_columns(self) -> list[str]:
         """
