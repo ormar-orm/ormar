@@ -106,7 +106,7 @@ as the returned value is parsed to corresponding python type.
 !!!warning
     Note that in `FERNET` backend you loose `filter`ing possibility altogether as part of the encrypted value is a timestamp.
     The same goes for `order_by` as encrypted strings are compared so you cannot reliably order by. 
-    `distinct()` of such a field raises `QueryDefinitionError`, unless the primary key is returned too.
+    `distinct()` and `group_by()` of such a field raise `QueryDefinitionError`, unless the primary key is returned or grouped too.
 
 ```python
 class Filter(ormar.Model):
@@ -151,7 +151,7 @@ class DummyBackend(ormar.fields.EncryptBackend):
 ```
 
 Set `deterministic = False` on a backend that encrypts equal values to different text, like `FERNET` or AES with a random nonce.
-`distinct()` of its fields then raises `QueryDefinitionError` instead of returning equal values several times.
+`distinct()` and `group_by()` of its fields then raise `QueryDefinitionError` instead of returning equal values several times.
 The default is `True`, for backends like hashes that always give the same text for the same value.
 
 ```python

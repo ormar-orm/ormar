@@ -624,8 +624,8 @@ class DialectRules:
     def comparable_columns(self, *, columns: Sequence[Any]) -> List[Any]:
         """
         Return selected columns the database can compare together for equality
-        (see ``comparable_column``), for ``DISTINCT`` and the window of
-        ``distinct(on=...)``.
+        (see ``comparable_column``), for ``DISTINCT``, ``GROUP BY`` and the
+        window of ``distinct(on=...)``.
 
         A field encrypted with a backend storing equal values differently, like
         ``FERNET``, is compared only together with the primary key of its

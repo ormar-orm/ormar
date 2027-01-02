@@ -13,6 +13,16 @@
     await Book.objects.distinct(on="author").order_by("-year").all()
     ```
 
+* **`group_by()` and `having()`** ([#2133](https://github.com/ormar-orm/ormar/pull/2133))
+
+    `group_by()` groups the rows by fields and annotations for `values()` and `values_list()`, which return one row per group. Aggregates given to `annotate()` after it (`Count`, `Sum`, `Avg`, `Min`, `Max`) aggregate the rows of each group, each row once, and `having()` keeps the groups matching its conditions. `count()` returns the number of groups. Reading models, `sum()` and the other aggregate methods, `update()` and `delete()` raise `QueryDefinitionError` on a grouped queryset. See [grouping](queries/aggregations.md#grouping).
+
+    ```python
+    await Book.objects.group_by("author__name").annotate(books=Count("id")).having(books__gt=1).values()
+    ```
+
+* `values()` and `values_list()` take field accessors: `await Book.objects.values_list([Book.title, Book.year])`. ([#2133](https://github.com/ormar-orm/ormar/pull/2133))
+
 ## 0.34.0
 
 ### ✨ Breaking changes

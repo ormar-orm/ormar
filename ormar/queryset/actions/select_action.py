@@ -10,6 +10,7 @@ from ormar.queryset.actions.query_action import QueryAction
 from ormar.queryset.expressions import (
     Aggregate,
     AggregateSource,
+    Avg,
     Case,
     Combined,
     Count,
@@ -18,11 +19,12 @@ from ormar.queryset.expressions import (
     Inserted,
     JsonPath,
     MatchedRows,
+    Sum,
     When,
     expression_leaves,
     expression_whens,
 )
-from ormar.queryset.utils import relation_steps
+from ormar.queryset.utils import pk_field_names, relation_steps
 from ormar.relations.aliases import alias_for, prefixed_column_name
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -210,6 +212,7 @@ def resolve_expression(
     upsert: bool = False,
     update: bool = False,
     first_branch: int = 0,
+    grouped: bool = False,
 ) -> tuple[Any, dict[str, SelectAction]]:
     """
     Resolve an expression for a query from ``model``: the fields it reads (see
@@ -234,6 +237,9 @@ def resolve_expression(
     :type update: bool
     :param first_branch: number of the first ``When`` branch or aggregate
     :type first_branch: int
+    :param grouped: aggregates aggregate the rows of each group of
+        ``group_by()`` instead of related rows
+    :type grouped: bool
     :raises QueryDefinitionError: if a field is not allowed (see
         ``expression_columns``) or a condition reads a related model through a
         reverse or many to many relation, or in an upsert any related model,
@@ -247,6 +253,7 @@ def resolve_expression(
         upsert=upsert,
         update=update,
         numbers=itertools.count(start=first_branch),
+        grouped=grouped,
     )
     return resolved, expression_columns(node=resolved, model=model, upsert=upsert)
 
@@ -257,6 +264,7 @@ def resolve_branches(
     upsert: bool,
     update: bool,
     numbers: Iterator[int],
+    grouped: bool,
 ) -> Any:
     """
     Copy the nodes of an expression down to its ``When`` branches and
@@ -273,16 +281,28 @@ def resolve_branches(
     :type update: bool
     :param numbers: numbers of the branches
     :type numbers: Iterator[int]
+    :param grouped: aggregates aggregate the rows of each group
+    :type grouped: bool
     :return: resolved node
     :rtype: Any
     """
     if isinstance(node, Combined):
         combined = copy.copy(node)
         combined._left = resolve_branches(
-            node=node._left, model=model, upsert=upsert, update=update, numbers=numbers
+            node=node._left,
+            model=model,
+            upsert=upsert,
+            update=update,
+            numbers=numbers,
+            grouped=grouped,
         )
         combined._right = resolve_branches(
-            node=node._right, model=model, upsert=upsert, update=update, numbers=numbers
+            node=node._right,
+            model=model,
+            upsert=upsert,
+            update=update,
+            numbers=numbers,
+            grouped=grouped,
         )
         return combined
     if isinstance(node, Function):
@@ -294,6 +314,7 @@ def resolve_branches(
                 upsert=upsert,
                 update=update,
                 numbers=numbers,
+                grouped=grouped,
             )
             for argument in node._arguments
         )
@@ -302,7 +323,12 @@ def resolve_branches(
         case = copy.copy(node)
         case._whens = [
             resolve_when(
-                when=when, model=model, upsert=upsert, update=update, numbers=numbers
+                when=when,
+                model=model,
+                upsert=upsert,
+                update=update,
+                numbers=numbers,
+                grouped=grouped,
             )
             for when in node._whens
         ]
@@ -312,11 +338,12 @@ def resolve_branches(
             upsert=upsert,
             update=update,
             numbers=numbers,
+            grouped=grouped,
         )
         return case
     if isinstance(node, Aggregate):
         return resolve_aggregate(
-            aggregate=node, model=model, upsert=upsert, numbers=numbers
+            aggregate=node, model=model, upsert=upsert, numbers=numbers, grouped=grouped
         )
     return node
 
@@ -363,6 +390,7 @@ def resolve_aggregate(
     model: type["Model"],
     upsert: bool,
     numbers: Iterator[int],
+    grouped: bool,
 ) -> Aggregate:
     """
     Copy an aggregate with its rows resolved from ``model`` (see
@@ -377,6 +405,8 @@ def resolve_aggregate(
     :type upsert: bool
     :param numbers: numbers of the branches and aggregates
     :type numbers: Iterator[int]
+    :param grouped: aggregate the rows of each group of ``group_by()``
+    :type grouped: bool
     :raises QueryDefinitionError: if the aggregate is in an upsert, its path
         is not allowed (see ``aggregate_source``) or its filter reads a
         related model through a reverse or many to many relation
@@ -390,6 +420,9 @@ def resolve_aggregate(
         )
     duplicate = copy.copy(aggregate)
     duplicate.number = next(numbers)
+    if grouped:
+        duplicate.group_target = grouped_target(aggregate=aggregate, model=model)
+        return duplicate
     duplicate.source = aggregate_source(aggregate=aggregate, model=model)
     if aggregate.condition is not None:
         duplicate.condition, duplicate.actions, _ = resolve_condition(
@@ -439,10 +472,105 @@ def aggregate_source(aggregate: Aggregate, model: type["Model"]) -> AggregateSou
             f"{name}('{aggregate._path}') starts with a through model, name its "
             f"many to many relation instead"
         )
-    relation_field = cast("ForeignKeyField", relation)
-    root = relation.to
+    return AggregateSource(
+        parent=model,
+        relation=cast("ForeignKeyField", relation),
+        root=relation.to,
+        target=aggregated_target(aggregate=aggregate, root=relation.to, path=rest),
+    )
+
+
+def grouped_target(aggregate: Aggregate, model: type["Model"]) -> SelectAction:
+    """
+    Resolve the path of an aggregate given to ``annotate()`` after
+    ``group_by()``: a field of the grouped model or of a model reached from it
+    through foreign keys.
+
+    Example::
+
+        grouped_target(aggregate=Sum("author__fee"), model=Book)
+        # -> SelectAction("author__fee")
+        grouped_target(aggregate=Sum("title"), model=Book)
+        # raises QueryDefinitionError, a title cannot be summed
+
+    :param aggregate: aggregate as given
+    :type aggregate: Aggregate
+    :param model: grouped model
+    :type model: type[Model]
+    :raises QueryDefinitionError: if the aggregate has a filter, its path is
+        not allowed (see ``aggregated_target``) or the database cannot
+        aggregate the values of the field
+    :return: aggregated column
+    :rtype: SelectAction
+    """
+    name = type(aggregate).__name__
+    if aggregate.condition is not None:
+        raise QueryDefinitionError(
+            f"{name}('{aggregate._path}') after group_by() aggregates the rows "
+            f"of each group, filter the queryset instead of the aggregate"
+        )
+    path = pk_field_names(model_cls=model, path=aggregate._path)
+    if aggregate._distinct and len(path) > 1:
+        raise QueryDefinitionError(
+            f"{name}('{aggregate._path}', distinct=True) counts a primary key of "
+            f"several columns: count a field instead"
+        )
+    target = cast(
+        SelectAction,
+        aggregated_target(
+            aggregate=aggregate,
+            root=model,
+            path=path[0].split("__"),
+            hint=": group the queryset of that model instead",
+        ),
+    )
+    if isinstance(aggregate, Count):
+        return target
+    if hasattr(target.column.type, "backend"):
+        raise QueryDefinitionError(
+            f"{name}('{aggregate._path}') cannot read an encrypted field"
+        )
+    if isinstance(aggregate, (Sum, Avg)) and not target.is_numeric:
+        raise QueryDefinitionError(
+            f"{name}('{aggregate._path}') takes a field holding numbers"
+        )
+    if isinstance(target.column.type, (sqlalchemy.Boolean, sqlalchemy.JSON)):
+        raise QueryDefinitionError(
+            f"{name}('{aggregate._path}') takes a field whose values have an order, "
+            f"not a Boolean or JSON one"
+        )
+    return target
+
+
+def aggregated_target(
+    aggregate: Aggregate, root: type["Model"], path: list[str], hint: str = ""
+) -> Optional[SelectAction]:
+    """
+    Resolve the field an aggregate reads from the aggregated rows: it is
+    reached through foreign keys only, so each row has one value.
+
+    Example::
+
+        aggregated_target(aggregate=Sum("books__year"), root=Book, path=["year"])
+        # -> SelectAction("year")
+        aggregated_target(aggregate=Count("books"), root=Book, path=[])
+        # -> None, counts the rows
+
+    :param aggregate: aggregate as given
+    :type aggregate: Aggregate
+    :param root: model of the aggregated rows
+    :type root: type[Model]
+    :param path: steps from it to the aggregated field
+    :type path: list[str]
+    :param hint: appended to the error of a reverse or many to many relation
+    :type hint: str
+    :raises QueryDefinitionError: see ``aggregate_source``
+    :return: aggregated column, None to count the rows
+    :rtype: Optional[SelectAction]
+    """
+    name = type(aggregate).__name__
     target_model = root
-    for position, part in enumerate(rest):
+    for position, part in enumerate(path):
         field = target_model.ormar_config.model_fields.get(part)
         if field is None:
             raise QueryDefinitionError(
@@ -450,33 +578,23 @@ def aggregate_source(aggregate: Aggregate, model: type["Model"]) -> AggregateSou
                 f"has no field '{part}'"
             )
         if not field.is_relation:
-            if position != len(rest) - 1:
+            if position != len(path) - 1:
                 raise QueryDefinitionError(
                     f"{name}('{aggregate._path}'): '{part}' is not a relation"
                 )
-            return AggregateSource(
-                parent=model,
-                relation=relation_field,
-                root=root,
-                target=SelectAction(select_str="__".join(rest), model_cls=root),
-            )
+            return SelectAction(select_str="__".join(path), model_cls=root)
         if field.is_multi or field.virtual or field.is_through:
             raise QueryDefinitionError(
-                f"{name}('{aggregate._path}') continues after its first relation "
-                f"only through foreign keys, '{part}' is a reverse or many to many "
-                f"relation"
+                f"{name}('{aggregate._path}') continues from "
+                f"{root.get_name(lower=False)} only through foreign keys, '{part}' "
+                f"is a reverse or many to many relation{hint}"
             )
         target_model = field.to
     if not isinstance(aggregate, Count):
         raise QueryDefinitionError(
             f"{name}('{aggregate._path}') has to end in a non-relation field"
         )
-    return AggregateSource(
-        parent=model,
-        relation=relation_field,
-        root=root,
-        target=counted_relation(aggregate=aggregate, root=root, rest=rest),
-    )
+    return counted_relation(aggregate=aggregate, root=root, rest=path)
 
 
 def counted_relation(
@@ -529,6 +647,7 @@ def resolve_when(
     upsert: bool,
     update: bool,
     numbers: Iterator[int],
+    grouped: bool,
 ) -> When:
     """
     Copy a ``When`` with its condition resolved into filter actions, in the
@@ -551,6 +670,8 @@ def resolve_when(
     :type update: bool
     :param numbers: numbers of the branches
     :type numbers: Iterator[int]
+    :param grouped: aggregates of the value aggregate the rows of each group
+    :type grouped: bool
     :raises QueryDefinitionError: if the condition reads a related model
         through a reverse or many to many relation, or in an upsert any related
         model
@@ -568,7 +689,12 @@ def resolve_when(
     if update and joins:
         duplicate.matched_rows = MatchedRows(model=model, select_related=joins)
     duplicate.then = resolve_branches(
-        node=when.then, model=model, upsert=upsert, update=update, numbers=numbers
+        node=when.then,
+        model=model,
+        upsert=upsert,
+        update=update,
+        numbers=numbers,
+        grouped=grouped,
     )
     return duplicate
 

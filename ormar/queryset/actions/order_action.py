@@ -147,6 +147,26 @@ class OrderAction(QueryAction):
         prefix = f"{self.table_prefix}_" if self.table_prefix else ""
         return tuple(f"{prefix}{alias}" for alias in self.field_aliases)
 
+    def result_columns(self) -> list[Any]:
+        """
+        Return the columns under the labels of ``result_labels``, which
+        ``group_by()`` groups by.
+
+        Example::
+
+            # Book.objects.group_by(["year", "author__name"])
+            year_order.result_columns()  # -> [books.year AS year]
+            name_order.result_columns()
+            # -> [t1feedee6f3_authors.name AS t1feedee6f3_name]
+
+        :return: labelled columns
+        :rtype: list[Any]
+        """
+        return [
+            self.aliased_table.c[alias].label(label)
+            for alias, label in zip(self.field_aliases, self.result_labels())
+        ]
+
     def projected_clause(self, source: str) -> sqlalchemy.sql.expression.TextClause:
         """
         Return this order reading the columns of a derived table instead of
@@ -412,6 +432,20 @@ class AnnotationOrderAction(OrderAction):
         :rtype: tuple[str, ...]
         """
         return (self.annotation.name,)
+
+    def result_columns(self) -> list[Any]:
+        """
+        Return the annotated expression under the name of the annotation.
+
+        Example::
+
+            book_count_order.result_columns()
+            # -> [coalesce((SELECT count(*) ...), 0) AS book_count]
+
+        :return: the labelled expression
+        :rtype: list[Any]
+        """
+        return [self.annotation.clause().label(self.annotation.name)]
 
     def window_clause(self) -> Any:
         """

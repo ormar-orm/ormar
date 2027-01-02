@@ -747,6 +747,9 @@ class Aggregate(Comparable, Expression):
         self.number = 0
         self.actions: list["FilterAction"] = []
         self.source: Optional[AggregateSource] = None
+        # field read from the rows of each group by an aggregate resolved
+        # after ``group_by()``, which has no ``source``
+        self.group_target: Optional["SelectAction"] = None
 
     def filter(  # noqa: A003
         self: AggregateT, *args: "FilterGroup", **kwargs: Any
@@ -889,7 +892,7 @@ class Aggregate(Comparable, Expression):
             aggregate (see ``_field_result_type``), None when it counts rows
         :rtype: Optional[Callable[[Any], Any]]
         """
-        target = cast(AggregateSource, self.source).target
+        target = self.group_target or cast(AggregateSource, self.source).target
         if target is None:
             return None
         return self._field_result_type(
@@ -1948,6 +1951,12 @@ def aggregate_clause(node: Aggregate, slot: Optional[str]) -> Any:
     relation correlates the subquery with the queried row. ``Count`` is
     wrapped in ``coalesce(..., 0)``.
 
+    An aggregate of the rows of each group reads the queried tables, without
+    a subquery::
+
+        Book.objects.group_by("author").annotate(total=Sum("year"))
+        # -> sum(books.year)
+
     :param node: resolved aggregate
     :type node: Aggregate
     :param slot: slot name of a statement template, if built for one
@@ -1955,6 +1964,8 @@ def aggregate_clause(node: Aggregate, slot: Optional[str]) -> Any:
     :return: SQL scalar subquery
     :rtype: Any
     """
+    if node.group_target is not None:
+        return grouped_clause(node=node, target=node.group_target)
     source = cast(AggregateSource, node.source)
     root_table = source.root.ormar_config.table
     parent_table = source.parent.ormar_config.table
@@ -1990,6 +2001,61 @@ def aggregate_clause(node: Aggregate, slot: Optional[str]) -> Any:
     if isinstance(node, Count):
         return coalesce(subquery, sqlalchemy.literal_column(text="0", type_=Integer()))
     return subquery
+
+
+def grouped_clause(node: Aggregate, target: "QueryAction") -> Any:
+    """
+    Build an aggregate of the rows of each group, of a comparable column for a
+    distinct count (see ``DialectRules.comparable_column``).
+
+    Example::
+
+        # Book.objects.group_by("year").annotate(fees=Sum("author__fee"))
+        grouped_clause(node=fees, target=fees.group_target)
+        # -> sum(t1feedee6f3_authors.fee)
+
+    :param node: resolved aggregate of a grouped queryset
+    :type node: Aggregate
+    :param target: field it aggregates
+    :type target: QueryAction
+    :return: SQL aggregate function
+    :rtype: Any
+    """
+    column = target.aliased_column
+    if node._distinct:
+        rules = target.source_model.ormar_config.database.rules
+        column = rules.comparable_columns(columns=[column])[0]
+    measured = node._measure(column=column)
+    if isinstance(node, Sum):
+        measured.type = wide_number_type(column_type=measured.type)
+    return measured
+
+
+def wide_number_type(column_type: Any) -> Any:
+    """
+    Return the type binding and reading any number a sum of the column can
+    reach: PostgreSQL casts bound values to the type, so the one of the column
+    would overflow or round them.
+
+    Example::
+
+        wide_number_type(column_type=Integer())  # -> BigInteger()
+        wide_number_type(column_type=Numeric(precision=8, scale=2))
+        # -> Numeric(scale=2), NUMERIC of any size read with two decimals
+        wide_number_type(column_type=Float())  # -> Float(), unchanged
+
+    :param column_type: type of a column
+    :type column_type: Any
+    :return: wide type for an integer or decimal one, else the type itself
+    :rtype: Any
+    """
+    if isinstance(column_type, Integer):
+        return sqlalchemy.BigInteger()
+    if isinstance(column_type, sqlalchemy.Numeric) and not isinstance(
+        column_type, Float
+    ):
+        return sqlalchemy.Numeric(scale=column_type.scale)
+    return column_type
 
 
 class AggregateTables:
