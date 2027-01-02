@@ -249,24 +249,21 @@ class Query:
         """
         pk_aliases = self.model_cls.ormar_config.pk.column_aliases()
         pk_aliased_names = tuple(f"{self.table.name}.{alias}" for alias in pk_aliases)
-        qry_texts = [sqlalchemy.text(name) for name in pk_aliased_names]
-        maxes = {}
-        for order in list(self.sorted_orders.keys()):
-            if (
-                order is not None
-                and order.get_field_name_text() not in pk_aliased_names
-            ):
-                aliased_col = order.get_field_name_text()
-                maxes[aliased_col] = order.get_min_or_max()
-            elif order.get_field_name_text() in pk_aliased_names:
-                maxes[order.get_field_name_text()] = order.get_text_clause()
+        quote = self.model_cls.ormar_config.database.dialect.identifier_preparer.quote
+        table_name = quote(self.table.name)
+        quoted_aliases = [quote(alias) for alias in pk_aliases]
+        qry_texts = [sqlalchemy.text(f"{table_name}.{name}") for name in quoted_aliases]
+        orders = [
+            order.get_text_clause()
+            if order.get_field_name_text() in pk_aliased_names
+            else order.get_min_or_max()
+            for order in self.sorted_orders
+        ]
 
         limit_qry: Select[Any] = sqlalchemy.sql.select(*qry_texts)
         limit_qry = limit_qry.select_from(self.select_from)  # type: ignore
         limit_qry = self._apply_filters(limit_qry)
-        limit_qry = limit_qry.group_by(*qry_texts)
-        for order_by in maxes.values():
-            limit_qry = limit_qry.order_by(order_by)
+        limit_qry = limit_qry.group_by(*qry_texts).order_by(*orders)
         limit_qry = LimitQuery(limit_count=self.limit_count, binder=self.binder).apply(
             expr=limit_qry
         )
@@ -276,7 +273,7 @@ class Query:
         limit_qry = limit_qry.alias("limit_query")  # type: ignore
         on_clause = sqlalchemy.text(
             " AND ".join(
-                f"limit_query.{alias}={self.table.name}.{alias}" for alias in pk_aliases
+                f"limit_query.{name}={table_name}.{name}" for name in quoted_aliases
             )
         )
         return limit_qry, on_clause  # type: ignore
