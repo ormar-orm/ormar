@@ -115,6 +115,22 @@ async def test_first_of_opposite_orders_chooses_limited_models(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first, second, expected",
+    [
+        pytest.param(FIRST, LAST, "bob", id="nulls_first"),
+        pytest.param(LAST, FIRST, "cid", id="nulls_last"),
+    ],
+)
+async def test_first_nulls_ordering_of_one_field_counts(
+    first: NullsOrdering, second: NullsOrdering, expected: str
+) -> None:
+    queryset = Author.objects.order_by([CITY.asc(first), CITY.asc(second)])
+    assert (await queryset.first()).name == expected
+    assert (await queryset.select_related("books").first()).name == expected
+
+
+@pytest.mark.asyncio
 async def test_limited_models_ordered_by_column_that_needs_quoting() -> None:
     queryset = Author.objects.select_related("books").order_by("position")
     assert await names(queryset.limit(2)) == ["bob", "cid"]

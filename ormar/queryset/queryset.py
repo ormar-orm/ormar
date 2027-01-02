@@ -1187,7 +1187,8 @@ class QuerySet(Generic[T]):
             model_cls=self.model, columns=columns, annotations=self._annotations
         )
 
-        order_bys = self.order_bys + [x for x in orders_by if x not in self.order_bys]
+        # the first of equal orders counts
+        order_bys = list(dict.fromkeys(self.order_bys + orders_by))
         return self.rebuild_self(order_bys=order_bys)
 
     def annotate(self, **expressions: Any) -> "QuerySet[T]":
