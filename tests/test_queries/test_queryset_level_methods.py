@@ -85,6 +85,7 @@ class CountingQuerySet(QuerySet):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.filters_count = len(self.filter_clauses)
+        self.arguments = set(kwargs)
 
 
 class Visit(ormar.Model):
@@ -764,9 +765,17 @@ def test_queryset_class_with_own_init_is_built_by_it() -> None:
     assert queryset.limit_count == 5
 
 
-def test_chained_call_copies_attributes_set_on_the_queryset() -> None:
+def test_chained_call_of_a_subclass_starts_without_its_own_state() -> None:
     queryset: Any = Customer.objects.filter(name="a")
-    queryset.note = "kept"
+    queryset.rows = ["fetched"]
     changed = queryset.limit(2)
     assert isinstance(changed, QuerySetCls)
-    assert vars(changed) == {**vars(queryset), "limit_count": 2}
+    assert changed.limit_count == 2
+    assert changed.filter_clauses == queryset.filter_clauses
+    assert not hasattr(changed, "rows")
+
+
+def test_subclass_listing_the_arguments_it_knows_is_built() -> None:
+    queryset: Any = Visit.objects.filter(id=1)
+    assert "shape" not in queryset.limit(5).arguments
+    assert "shape" in queryset.distinct().arguments

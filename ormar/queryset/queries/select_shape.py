@@ -352,11 +352,13 @@ def field_path_actions(
         )
     try:
         actions = order_actions_for(order_str=name, model_cls=model_cls)
-    except KeyError as error:
+    except KeyError:
+        actions = []
+    if not actions or actions[0].target_model is None:
         raise QueryDefinitionError(
             f"{owner}: '{name}' follows no relation of "
-            f"{model_cls.get_name(lower=False)} ({error})"
-        ) from error
+            f"{model_cls.get_name(lower=False)}"
+        )
     for action in actions:
         if action.field_name not in action.target_model.ormar_config.model_fields:
             raise QueryDefinitionError(

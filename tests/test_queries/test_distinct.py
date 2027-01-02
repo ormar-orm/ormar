@@ -1,4 +1,6 @@
+import copy
 import os
+import pickle
 from typing import Any, Optional
 
 import pytest
@@ -8,7 +10,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy.dialects import mysql, postgresql
 
 import ormar
-from ormar import Count, F
+from ormar import Coalesce, Count, F
 from ormar.databases.dialects import MysqlRules, PostgresRules
 from ormar.exceptions import QueryDefinitionError
 from ormar.fields.sqlalchemy_encrypted import EncryptBackend
@@ -851,3 +853,34 @@ def test_mysql_compares_json_by_its_text() -> None:
     assert str(compared.compile(dialect=mysql.dialect())) == "CAST(extra AS BINARY)"
     name = sqlalchemy.column("name", type_=sqlalchemy.String()).label("name")
     assert rules.comparable_column(column=name) is name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "copied",
+    [copy.deepcopy, lambda queryset: pickle.loads(pickle.dumps(queryset))],
+    ids=["deepcopy", "pickle"],
+)
+async def test_values_of_a_copied_queryset_keep_its_filters(library, copied):
+    for queryset in (
+        Author.objects.filter(books__year=2005),
+        Author.objects.exclude(tags__name="red"),
+        Author.objects.filter(books__year=2005).distinct(on="id"),
+    ):
+        ids = await queryset.order_by("id").values_list("id", flatten=True)
+        assert 0 < len(set(ids)) < await Author.objects.count()
+        again = copied(queryset).order_by("id").values_list("id", flatten=True)
+        assert await again == ids
+
+
+@pytest.mark.parametrize("name", ["year__gt", "id__", "author__name__x"])
+def test_distinct_on_a_path_after_a_field_raises(name):
+    with pytest.raises(QueryDefinitionError, match="follows no relation of Book"):
+        Book.objects.distinct(on=name)
+
+
+@pytest.mark.asyncio
+async def test_expression_of_an_encrypted_field_is_named_by_its_label(library):
+    queryset = Tag.objects.annotate(shown=Coalesce(F("secret"), F("secret")))
+    with pytest.raises(QueryDefinitionError, match="'shown' is encrypted with"):
+        await queryset.distinct().values("shown")
