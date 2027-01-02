@@ -546,14 +546,14 @@ class QuerySet(Generic[T]):
         :param wrap: turns the built select into the executed statement
         :type wrap: Optional[Callable[[sqlalchemy.sql.Select], Any]]
         A wrapped statement returns no rows, so it is built without the
-        annotations and the orders by them.
+        annotations and the orders by them (see ``_without_projection``).
 
         :raises QueryDefinitionError: if a ``select_for_update`` queryset runs
             outside a transaction or as count, exists or an aggregate
         :return: statement and values to bind
         :rtype: StatementTemplate
         """
-        if wrap is not None and (self._annotations or self._excludable.items):
+        if wrap is not None and self._has_projection():
             return self._without_projection().build_select_template(
                 variant=variant,
                 limit=limit,
@@ -1187,7 +1187,11 @@ class QuerySet(Generic[T]):
             model_cls=self.model, columns=columns, annotations=self._annotations
         )
 
-        order_bys = self.order_bys + [x for x in orders_by if x not in self.order_bys]
+        # the first of equal orders counts
+        order_bys = [*self.order_bys]
+        for order in orders_by:
+            if order not in order_bys:
+                order_bys.append(order)
         return self.rebuild_self(order_bys=order_bys)
 
     def annotate(self, **expressions: Any) -> "QuerySet[T]":
@@ -1227,6 +1231,39 @@ class QuerySet(Generic[T]):
         )
         return self.rebuild_self(annotations=annotations, select_related=select_related)
 
+    def _annotations_choose_rows(self) -> bool:
+        """
+        Tell whether an order by an annotation decides which rows are read, as
+        it does with a limit or an offset.
+
+        Example::
+
+            queryset = Author.objects.annotate(written=Count("books")).order_by(
+                "written"
+            )
+            queryset._annotations_choose_rows()  # -> False
+            queryset.limit(1)._annotations_choose_rows()  # -> True
+
+        :return: the annotations are needed to read the right rows
+        :rtype: bool
+        """
+        limited = self.limit_count is not None or bool(self.query_offset)
+        return limited and any(
+            isinstance(order, AnnotationOrderAction) for order in self.order_bys
+        )
+
+    def _has_projection(self) -> bool:
+        """
+        Tell whether ``_without_projection`` leaves anything out.
+
+        :return: the queryset chooses fields or has annotations that do not
+            choose its rows
+        :rtype: bool
+        """
+        if self._excludable.items:
+            return True
+        return bool(self._annotations) and not self._annotations_choose_rows()
+
     def _without_projection(self) -> "QuerySet[T]":
         """
         Copy of the queryset for statements that return no model rows, so
@@ -1245,9 +1282,12 @@ class QuerySet(Generic[T]):
         :return: the queryset without annotations, the orders by them and
             the fields chosen with ``fields()`` / ``exclude_fields()``, for
             ``count()``, ``exists()`` and the aggregates, which return no rows
-            and read any column of the joined tables
+            and read any column of the joined tables; annotations that choose
+            the rows are kept (see ``_annotations_choose_rows``)
         :rtype: QuerySet
         """
+        if self._annotations_choose_rows():
+            return self.rebuild_self(excludable=ormar.ExcludableItems())
         return self.rebuild_self(
             annotations=NO_ANNOTATIONS,
             excludable=ormar.ExcludableItems(),
