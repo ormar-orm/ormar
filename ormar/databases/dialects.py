@@ -644,18 +644,21 @@ class DialectRules:
         :return: the columns in a comparable form
         :rtype: List[Any]
         """
-        elements = {
-            column.element if isinstance(column, sqlalchemy.Label) else column
+        names = {
+            column.element if isinstance(column, sqlalchemy.Label) else column: (
+                getattr(column, "name", "the value")
+            )
             for column in columns
         }
-        for element in elements:
+        elements = set(names)
+        for element, name in names.items():
             backend = getattr(element.type, "backend", None)
             if backend is None or backend.deterministic:
                 continue
             table = getattr(element, "table", None)
             if table is None or not elements.issuperset(table.primary_key):
                 raise QueryDefinitionError(
-                    f"'{element.name}' is encrypted with {type(backend).__name__}, "
+                    f"'{name}' is encrypted with {type(backend).__name__}, "
                     f"which stores equal values differently, so they cannot be "
                     f"compared without the primary key of the row"
                 )

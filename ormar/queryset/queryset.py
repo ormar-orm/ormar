@@ -304,8 +304,8 @@ class QuerySet(Generic[T]):
         all not passed params are taken from current values.
 
         Every chained call ends here, so the attributes are copied instead of
-        passed through ``__init__``; only a queryset class with an own
-        ``__init__`` is built by calling it.
+        passed through ``__init__``. A subclass is built by calling it, as it may
+        keep state of its own that belongs to one queryset, e.g. fetched rows.
 
         Example::
 
@@ -315,23 +315,40 @@ class QuerySet(Generic[T]):
         :rtype: QuerySet
         """
         passed = locals()
-        state = self.__dict__.copy()
+        if self.__class__ is not QuerySet:
+            return self._rebuild_subclass(passed=passed)
+        rebuilt = QuerySet.__new__(QuerySet)
+        state = rebuilt.__dict__
+        state.update(self.__dict__)
         for argument, attribute in QUERYSET_ATTRIBUTES.items():
             value = passed[argument]
             if value is not None:
                 state[attribute] = value
-        queryset_class = self.__class__
-        if queryset_class.__init__ is not QuerySet.__init__:
-            return queryset_class(
-                model_cls=self.model_cls,
-                **{
-                    argument: state[attribute]
-                    for argument, attribute in QUERYSET_ATTRIBUTES.items()
-                },
-            )
-        rebuilt = queryset_class.__new__(queryset_class)
-        rebuilt.__dict__.update(state)
         return rebuilt
+
+    def _rebuild_subclass(self, passed: dict[str, Any]) -> "QuerySet":
+        """
+        Build a changed copy of a queryset of a subclass by calling the class.
+
+        Example::
+
+            # class Cached(QuerySet): rows = None
+            Cached(model_cls=Author)._rebuild_subclass(passed={"limit_count": 5})
+            # -> Cached with limit_count 5 and rows None
+
+        :param passed: changed arguments of ``__init__``, None for unchanged ones
+        :type passed: dict[str, Any]
+        :return: changed copy of the queryset
+        :rtype: QuerySet
+        """
+        arguments = {}
+        for argument, attribute in QUERYSET_ATTRIBUTES.items():
+            value = passed.get(argument)
+            arguments[argument] = getattr(self, attribute) if value is None else value
+        if not arguments["shape"]:
+            # a subclass may list the arguments of __init__ known before shape
+            del arguments["shape"]
+        return self.__class__(model_cls=self.model_cls, **arguments)
 
     async def _prefetch_related_models(
         self, models: list["T"], rows: list
@@ -856,7 +873,7 @@ class QuerySet(Generic[T]):
             self._annotations.cache_key(),
             (
                 ()
-                if self._shape is PLAIN_SHAPE
+                if not self._shape
                 else (
                     self._shape.cache_key(order_bys=self._kept_order_bys()),
                     projection,
@@ -1475,7 +1492,7 @@ class QuerySet(Generic[T]):
             else queryset.rebuild_self(excludable=excludable)
         )
         projection = None
-        if self._shape is not PLAIN_SHAPE:
+        if self._shape:
             projection = ValuesProjection(
                 exclude_through=exclude_through,
                 annotation_names=tuple(annotation_names),
