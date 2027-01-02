@@ -1,4 +1,5 @@
 import copy
+from collections.abc import Iterator, Set, ValuesView
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union, cast
 
@@ -8,13 +9,17 @@ from sqlalchemy import ColumnElement
 
 import ormar  # noqa I100
 from ormar.exceptions import QueryDefinitionError
+from ormar.fields.base import holds_model
 from ormar.queryset.actions.filter_action import (
     ExpressionFilterAction,
     FilterAction,
     KeyInFilterAction,
     KeyNullFilterAction,
+    listed_values,
     split_filter_key,
 )
+from ormar.queryset.expressions import Expression
+from ormar.relations.utils import is_proxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import ForeignKeyField, Model
@@ -55,7 +60,10 @@ class FilterGroup:
         self._nested_groups: list["FilterGroup"] = list(args)
         self._resolved = False
         self.is_source_model_filter = False
-        self._kwargs_dict = kwargs
+        self._kwargs_dict = {
+            name: reusable_value(value=value) if takes_list(key=name) else value
+            for name, value in kwargs.items()
+        }
         self._expression_filters = _expression_filters or []
         self.actions: list[FilterAction] = []
 
@@ -366,14 +374,16 @@ def pk_filter_actions(
             )
         ]
     if not key.is_composite:
-        if operator == "in" and holds_model(values=value):
-            # only models need converting; other keys bind as given
-            value = [
-                key_parts_of(key=key, value=item)[0]
-                if isinstance(item, BaseModel)
-                else item
-                for item in value
-            ]
+        if operator == "in" and not isinstance(value, Expression):
+            value = listed_values(name=name, value=value)
+            # only models need converting; the key field converts other keys
+            if holds_model(values=value):
+                value = [
+                    key_parts_of(key=key, value=item)[0]
+                    if isinstance(item, BaseModel)
+                    else item
+                    for item in value
+                ]
         return [
             FilterAction(
                 filter_str=f"{prefix}{key.fields[0]}__{operator}",
@@ -386,7 +396,10 @@ def pk_filter_actions(
             f"Only pk=... and pk__in=... lookups are supported on the composite "
             f"primary key of {target.__name__}, got {name}."
         )
-    values = [key_parts_of(key=key, value=item) for item in value]
+    values = [
+        key_parts_of(key=key, value=item)
+        for item in listed_values(name=name, value=value)
+    ]
     return [KeyInFilterAction(prefix=prefix, values=values, model_cls=model_cls)]
 
 
@@ -444,7 +457,7 @@ def multi_column_filter_actions(
             f"Only =, __in and __isnull lookups are supported on "
             f"{'__'.join(path)}, a foreign key stored in several columns."
         )
-    items = [value] if operator == "exact" else list(value)
+    items = [value] if operator == "exact" else listed_values(name=name, value=value)
     values = [
         tuple(relation_field.link.values_for(related=item).values()) for item in items
     ]
@@ -464,27 +477,43 @@ def multi_column_filter_actions(
     ]
 
 
-def holds_model(values: Any) -> bool:
+def takes_list(key: str) -> bool:
     """
-    Tells if a list, tuple or set of filter values holds a model, checking
-    each distinct type once, so a long list of plain keys costs one pass.
+    Tells if a filter key ends with an operator whose value is a list of values,
+    which is read when the filter is created (see ``reusable_value``).
 
     Example::
 
-        holds_model(values=[1, 2, 3])  # False
-        holds_model(values=[1, Album(id=2)])  # True
-        holds_model(values=Func("abs", F("id")))  # False, not a collection
+        takes_list(key="author__in")  # -> True
+        takes_list(key="author")  # -> False
 
-    :param values: value of an ``__in`` filter
-    :type values: Any
-    :return: whether one of the values is a pydantic model (an ormar model)
+    :param key: filter key
+    :type key: str
+    :return: whether the value of the filter is a list of values
     :rtype: bool
     """
-    if not isinstance(values, (list, tuple, set)):
-        return False
-    return any(
-        issubclass(value_type, BaseModel) for value_type in set(map(type, values))
-    )
+    return key.endswith("__in")
+
+
+def reusable_value(value: Any) -> Any:
+    """
+    Read a list, a generator, a set or a dictionary view into a new list, as a
+    filter group keeps the values it was given, is resolved by every query it is
+    given to, and copied by a ``Prefetch``.
+
+    Example::
+
+        reusable_value(value=(key for key in (1, 2)))  # -> [1, 2]
+        reusable_value(value="ann")  # -> "ann"
+
+    :param value: value of a filter
+    :type value: Any
+    :return: list of the values, other values as given
+    :rtype: Any
+    """
+    # a weak proxy to a model passes for an iterator
+    is_collection = isinstance(value, (list, Iterator, Set, ValuesView))
+    return list(value) if is_collection and not is_proxy(value=value) else value
 
 
 def key_parts_of(key: "PrimaryKey", value: Any) -> tuple[Any, ...]:

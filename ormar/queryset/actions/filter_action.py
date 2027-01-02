@@ -1,7 +1,8 @@
 import itertools
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Iterable, Optional, cast
 
 import sqlalchemy
+from pydantic import BaseModel
 from sqlalchemy import TextClause
 from sqlalchemy.sql import operators as sql_operators
 from sqlalchemy.sql.elements import BindParameter
@@ -9,6 +10,7 @@ from sqlalchemy.types import NullType
 
 import ormar  # noqa: I100, I202
 from ormar.exceptions import QueryDefinitionError
+from ormar.fields.base import BaseField, holds_model
 from ormar.queryset.actions.query_action import QueryAction, join_paths
 from ormar.queryset.actions.select_action import (
     SelectAction,
@@ -18,6 +20,7 @@ from ormar.queryset.actions.select_action import (
 from ormar.queryset.expressions import (
     Combined,
     Expression,
+    F,
     Func,
     Function,
     condition_params,
@@ -32,7 +35,7 @@ from ormar.queryset.expressions import (
 )
 
 if TYPE_CHECKING:  # pragma: nocover
-    from ormar import ForeignKeyField, Model
+    from ormar import Model
     from ormar.queryset.templates import SlotBinder
 
 FILTER_OPERATORS = {
@@ -106,6 +109,8 @@ EXPRESSION_VALUE_OPERATORS = (
     "endswith",
     "iendswith",
 )
+# operators whose value is a list of values of the field
+LIST_OPERATORS = ("in",)
 LIKE_OPERATORS = (
     "contains",
     "icontains",
@@ -114,6 +119,37 @@ LIKE_OPERATORS = (
     "endswith",
     "iendswith",
 )
+# operators comparing the text the column stores, so a raw value is no value
+# of the field and only a model is replaced
+TEXT_OPERATORS = ("iexact", *LIKE_OPERATORS)
+# stands for the field of a filtered expression, which is no field of a model
+PLAIN_FIELD = BaseField()
+
+
+def listed_values(name: str, value: Any) -> list:
+    """
+    Return the values of an ``in`` filter as a new list, so a generator is read
+    once and the filter keeps the values it was given.
+
+    Example::
+
+        listed_values(name="id__in", value={1: "a", 2: "b"}.keys())  # -> [1, 2]
+        listed_values(name="id__in", value=5)  # QueryDefinitionError
+        listed_values(name="name__in", value="abc")  # QueryDefinitionError
+
+    :param name: filter key, for the error message
+    :type name: str
+    :param value: value of the filter
+    :type value: Any
+    :raises QueryDefinitionError: if the value is not a collection of values: a
+        text, a model and None are single values
+    :return: the values
+    :rtype: list
+    """
+    single = isinstance(value, (str, bytes, BaseModel))
+    if single or not isinstance(value, Iterable):
+        raise QueryDefinitionError(f"{name} takes a list of values, got {value!r}")
+    return list(value)
 
 
 def has_like_wildcards(value: Any) -> bool:
@@ -347,6 +383,10 @@ class FilterAction(QueryAction):
         """
         super().__init__(query_str=filter_str, model_cls=model_cls)
         self.expression_columns: dict[str, SelectAction] = {}
+        self._bound_value: Any = None
+        self._bound_once = False
+        if self.operator in LIST_OPERATORS and not isinstance(value, Expression):
+            value = listed_values(name=filter_str, value=value)
         if isinstance(value, Expression):
             if self.operator not in EXPRESSION_VALUE_OPERATORS:
                 raise QueryDefinitionError(
@@ -456,28 +496,86 @@ class FilterAction(QueryAction):
 
     def bound_value(self) -> Any:
         """
-        Return the value bound to the query: an ormar Model is replaced by its
-        value it is referenced by (its primary key or the foreign key's
-        ``to_field``), so ``filter(author=author)`` binds ``author.pk``.
+        Return the value bound to the query, converted by the filtered field
+        (see ``BaseField.filter_value``), each item of an ``in`` list on its
+        own. Expressions, ``isnull`` flags and the text of ``iexact`` and
+        ``LIKE`` lookups are returned as they are.
 
-        ``filter_value`` itself is left untouched, so the action can be read
-        again on every call to collect the value for a cached template.
+        Example::
+
+            # ann = Author(id=1), bob = Author(id=2), Kind.ONE = 1
+            Book.objects.filter(author=ann)  # binds 1
+            Book.objects.filter(author__in=[ann, bob])  # binds [1, 2]
+            Book.objects.filter(kind=1)  # binds Kind.ONE
+            Book.objects.filter(kind__in=[1, "TWO"])  # binds [Kind.ONE, Kind.TWO]
+            Book.objects.filter(title__contains="ab")  # binds "%ab%"
+
+        The value is read several times per query, so it is converted once,
+        unless it is or holds a model: a queryset run again binds the key the
+        model has then, e.g. once it was saved.
 
         :return: value to bind
         :rtype: Any
         """
-        if isinstance(self.filter_value, ormar.Model):
-            field = self.target_model.ormar_config.model_fields.get(self.field_name)
-            if (
-                field is not None
-                and field.is_relation
-                and not field.virtual
-                and not field.is_multi
-            ):
-                relation_field = cast("ForeignKeyField", field)
-                return relation_field.target_value_of(related=self.filter_value)
-            return self.filter_value.pk
-        return self.filter_value
+        if self._bound_once:
+            return self._bound_value
+        value = self.converted_value()
+        if value is self.filter_value or not self.compares_model():
+            self._bound_value, self._bound_once = value, True
+        return value
+
+    def converted_value(self) -> Any:
+        """
+        :return: the value converted by the filtered field, see ``bound_value``
+        :rtype: Any
+        """
+        if self.operator in LIST_OPERATORS:
+            return self.filtered_field().filter_values(values=self.filter_value)
+        if self.binds_as_given():
+            return self.filter_value
+        return self.filtered_field().filter_value(value=self.filter_value)
+
+    def compares_model(self) -> bool:
+        """
+        :return: whether the value is a model or a list with a model, whose key
+            may change until the query runs again
+        :rtype: bool
+        """
+        if self.operator in LIST_OPERATORS:
+            return holds_model(values=self.filter_value)
+        return isinstance(self.filter_value, ormar.Model)
+
+    def binds_as_given(self) -> bool:
+        """
+        Tells if the value is no value of the filtered field: an expression, an
+        ``isnull`` flag or the text of an ``iexact`` or ``LIKE`` lookup.
+
+        :return: whether the value needs no conversion
+        :rtype: bool
+        """
+        if self.operator in TEXT_OPERATORS:
+            return not self.compares_model()
+        return self.operator == "isnull" or isinstance(self.filter_value, Expression)
+
+    def filtered_field(self) -> BaseField:
+        """
+        Return the field the filter compares, which converts the value. The
+        filter may name it by its column.
+
+        Example::
+
+            FilterAction(filter_str="author__name", value="Ann", model_cls=Book)
+            # .filtered_field() -> Author.ormar_config.model_fields["name"]
+
+        :return: the filtered field, ``PLAIN_FIELD`` for a column that belongs
+            to no single field
+        :rtype: BaseField
+        """
+        fields = self.target_model.ormar_config.model_fields
+        if self.field_name in fields:
+            return fields[self.field_name]
+        name = self.target_model.get_column_name_from_alias(self.field_name)
+        return fields.get(name, PLAIN_FIELD)
 
     def binds_slot(self) -> bool:
         """
@@ -626,6 +724,29 @@ class ExpressionFilterAction(FilterAction):
 
     def _determine_filter_target_table(self) -> None:
         """The action has no own relation path, its fields resolve their own."""
+
+    def filtered_field(self) -> BaseField:
+        """
+        Return the field a bare ``F("path")`` reads, so the value is converted
+        like in a filter on that field.
+
+        Example::
+
+            Book.objects.filter(F("kind") == 1)
+            # -> Book.ormar_config.model_fields["kind"], binds Kind.ONE
+            Book.objects.filter(F("author__name") == "Ann")
+            # -> Author.ormar_config.model_fields["name"]
+            Book.objects.filter(Func("lower", F("title")) == "ann")
+            # -> PLAIN_FIELD
+
+        :return: the field a bare ``F("path")`` reads, ``PLAIN_FIELD`` for
+            other expressions
+        :rtype: BaseField
+        """
+        if not isinstance(self.lhs, F):
+            return PLAIN_FIELD
+        column = self.lhs_columns[self.lhs._path]
+        return column.target_model.ormar_config.model_fields[column.field_name]
 
     def path_actions(self) -> list[QueryAction]:
         """
@@ -883,6 +1004,14 @@ class KeyInFilterAction(FilterAction):
         :rtype: str
         """
         return "in"
+
+    def filtered_field(self) -> BaseField:
+        """
+        :return: ``PLAIN_FIELD``, as the values are keys of several columns,
+            split and converted before
+        :rtype: BaseField
+        """
+        return PLAIN_FIELD
 
     def key_columns(self) -> list[sqlalchemy.Column]:
         """

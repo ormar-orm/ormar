@@ -99,6 +99,37 @@ A trailing operator name is always the operator, filter a field named like one
 *  **iendswith** - sql `column LIKE '%<VALUE>'` (case insensitive)
        * can be written as`album__name__iendswith='IBU'` 
     
+A value is compared the way the field stores it. A model given for a relation is
+replaced by the key the relation stores, also in `in` lists and in `When()`
+conditions. An enum field takes a member, its name or its value:
+
+```python
+# sql: tracks.album IN (1, 2)
+await Track.objects.filter(album__in=[malibu, barclay]).all()
+
+class Genre(enum.IntEnum):
+    ROCK = 1
+    JAZZ = 2
+
+# all three bind Genre.ROCK, stored as the enum column stores it
+await Album.objects.filter(genre=Genre.ROCK).all()
+await Album.objects.filter(genre=1).all()
+await Album.objects.filter(genre__in=["ROCK", 2]).all()
+```
+
+A name or a value no member has matches no row, or raises an error where the column
+cannot be compared with it: an enum type of PostgreSQL, an integer column of an `int`
+enum given a text, a field with `validate_strings=True`.
+
+`gt`, `lt` and the other comparisons of an enum column compare what it stores: the
+names, or with `store_values=True` the values as text. PostgreSQL uses the order of
+the members. Only an `int` enum with `store_values=True` is compared as numbers, so
+use one for an enum you filter by range.
+
+`in` takes a list, a tuple, a set or a generator, and keeps the values it was given.
+A single value, e.g. `name__in="Malibu"` or `name__in=None`, raises
+`QueryDefinitionError`.
+
 Some samples:
 
 ```python
