@@ -515,3 +515,17 @@ async def test_a_group_keeps_the_list_it_was_given(library):
     names.append("b")
     for group in groups:
         assert await titles(queryset=Book.objects.filter(group)) == ["a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "condition", [{"score": {1}}, {"score__exact": {1}}], ids=["plain", "exact"]
+)
+async def test_a_set_is_no_single_value(library, condition):
+    for refused in (ormar.and_(**condition), F("score") == {1}):
+        with pytest.raises((TypeError, DBAPIError, LookupError)):
+            async with base_ormar_config.database.transaction():
+                await Book.objects.exclude(refused).delete()
+    with pytest.raises((TypeError, DBAPIError, LookupError)):
+        async with base_ormar_config.database.transaction():
+            await Book.objects.exclude(**condition).delete()
