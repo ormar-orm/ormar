@@ -529,3 +529,14 @@ async def test_a_set_is_no_single_value(library, condition):
     with pytest.raises((TypeError, DBAPIError, LookupError)):
         async with base_ormar_config.database.transaction():
             await Book.objects.exclude(**condition).delete()
+
+
+@pytest.mark.asyncio
+async def test_a_not_in_group_with_a_generator_can_be_used_again(library):
+    for group in (
+        ormar.and_(title__not_in=(name for name in ["a", "b"])),
+        F("title").not_in(name for name in ["a", "b"]),
+    ):
+        assert await titles(queryset=Book.objects.filter(group)) == ["c"]
+        assert await titles(queryset=Book.objects.filter(group)) == ["c"]
+        assert await Book.objects.exclude(group).count() == 2
