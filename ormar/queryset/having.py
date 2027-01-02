@@ -4,11 +4,11 @@ columns of the derived table holding the groups (see ``Query._project_values``).
 """
 
 import decimal
-from collections.abc import Iterator, Set
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Container, Iterable, Mapping
 
 import sqlalchemy
+from pydantic import BaseModel
 
 from ormar.exceptions import QueryDefinitionError
 from ormar.queryset.actions.filter_action import (
@@ -154,7 +154,7 @@ def having_condition(
         raise QueryDefinitionError(
             f"having({argument}=...) compares with a value, not with an expression"
         )
-    if operator == "in" and not isinstance(value, (list, tuple, Set, Iterator)):
+    if operator == "in" and is_single_value(value=value):
         raise QueryDefinitionError(
             f"having({argument}=...) takes a list of values, not {value!r}"
         )
@@ -187,6 +187,26 @@ def having_condition(
         value=values if operator == "in" else values[0],
         slot=slot,
     )
+
+
+def is_single_value(value: Any) -> bool:
+    """
+    Tell if a value given to ``in`` is one value and no collection of values. A
+    text and a model can be iterated too, by characters and by fields.
+
+    Example::
+
+        is_single_value(value=range(3))  # -> False
+        is_single_value(value="ab")  # -> True
+        is_single_value(value=author)  # -> True, also a weak proxy to a model
+
+    :param value: value of an ``in`` condition
+    :type value: Any
+    :return: whether it is a single value
+    :rtype: bool
+    """
+    is_read_as_one = isinstance(value, (str, bytes, BaseModel))
+    return is_read_as_one or not isinstance(value, Iterable)
 
 
 def compared_values(values: Iterable[Any]) -> list[Any]:

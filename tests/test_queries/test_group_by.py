@@ -1,4 +1,5 @@
 import decimal
+import weakref
 from typing import Any, Optional
 
 import pytest
@@ -59,6 +60,7 @@ class Ticket(ormar.Model):
     hall: str = ormar.String(max_length=5)
 
 
+HELD_AUTHOR = Author(id=1, name="Ann")
 create_test_database = init_tests(base_ormar_config)
 
 
@@ -359,6 +361,16 @@ async def test_sum_of_group_keeps_the_scale(library) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "values", [range(2, 4), {2: "a"}.keys(), {"a": 2}.values()], ids=str
+)
+async def test_having_in_takes_every_collection(library, values) -> None:
+    listed = await per_author().having(books__in=list(values)).values()
+    assert listed
+    assert await per_author().having(books__in=values).values() == listed
+
+
+@pytest.mark.asyncio
 async def test_having_primary_key(library) -> None:
     ann = library
     by_author = Book.objects.group_by("author__pk").annotate(books=Count("id"))
@@ -617,6 +629,11 @@ async def test_group_by_rejects(library, read: Any) -> None:
             lambda: per_author().having(author__name__in="Ann"),
             "takes a list of values",
             id="having_in_text",
+        ),
+        pytest.param(
+            lambda: per_author().having(books__in=weakref.proxy(HELD_AUTHOR)),
+            "takes a list of values",
+            id="having_in_model",
         ),
         pytest.param(
             lambda: per_author().having(books__in=2),
