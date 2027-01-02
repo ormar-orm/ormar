@@ -1,6 +1,5 @@
 import abc
 import copy
-import logging
 from abc import abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence, Union, cast
@@ -21,8 +20,6 @@ if TYPE_CHECKING:  # pragma: no cover
     from ormar.fields.link import RelationLink
     from ormar.models.excludable import ExcludableItems
     from ormar.queryset import FilterAction, OrderAction, QuerySet
-
-logger = logging.getLogger(__name__)
 
 UniqueList = ormar_rust_utils.UniqueList
 
@@ -242,13 +239,6 @@ class LoadNode(Node):
                 limit_raw_sql=False,
             )
             expr = qry.build_select_expression()
-            logger.debug(
-                expr.compile(
-                    dialect=self.source_model.ormar_config.database.dialect,
-                    compile_kwargs={"literal_binds": True},
-                )
-            )
-
             async with query_target.ormar_config.database.get_query_executor() as exctr:
                 self.rows = await exctr.fetch_all(expr)
 

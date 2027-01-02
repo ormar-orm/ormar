@@ -807,7 +807,10 @@ class QuerySet(Generic[T]):
 
         *  exact - like `album__name__exact='Malibu'` (exact match)
         *  iexact - like `album__name__iexact='malibu'` (exact match case insensitive)
-        *  contains - like `album__name__contains='Mal'` (sql like)
+        *  contains - like `album__name__contains='Mal'` (sql like), on a JSON field
+           `info__contains={'genre': 'rock'}` (json containment)
+        *  contained_by - like `info__contained_by={'genre': 'rock', 'year': 1990}`
+           (json field contained in the value)
         *  icontains - like `album__name__icontains='mal'` (sql like case insensitive)
         *  in - like `album__name__in=['Malibu', 'Barclay']` (sql in)
         *  not_in - like `album__name__not_in=['Malibu']` (sql not in)

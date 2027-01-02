@@ -3,6 +3,7 @@ DatabaseConnection module - provides async database connection management.
 """
 
 import asyncio
+import json
 import logging
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext
 from contextvars import ContextVar
@@ -11,6 +12,7 @@ from typing import (
     AsyncContextManager,
     AsyncGenerator,
     AsyncIterator,
+    Callable,
     List,
     Mapping,
     Optional,
@@ -226,8 +228,9 @@ class DatabaseConnection:
             engine_options["pool_size"] = self._iterate_pool_size
             engine_options["max_overflow"] = self._iterate_pool_size
             self._iterate_engine = create_async_engine(self._url, **engine_options)
-        if self._lazy_reset_adapter is not None:
-            for engine in filter(None, (self._engine, self._iterate_engine)):
+        for engine in filter(None, (self._engine, self._iterate_engine)):
+            event.listen(engine.sync_engine, "connect", self._prepare_connection)
+            if self._lazy_reset_adapter is not None:
                 event.listen(
                     engine.sync_engine, "reset", self._reset_returned_connection
                 )
@@ -246,30 +249,27 @@ class DatabaseConnection:
             dialect=self._engine.dialect, enabled=self._native_execution
         )
 
-        # Set up SQLite foreign keys pragma if using SQLite
-        if self.rules.foreign_keys_pragma:  # pragma: nocover
-
-            @event.listens_for(self._engine.sync_engine, "connect")
-            def set_sqlite_pragma(dbapi_conn: Any, connection_record: Any) -> None:
-                """
-                Turn on foreign key checks on every new SQLite connection,
-                which SQLite leaves off by default.
-
-                Example::
-
-                    async with database.engine.connect() as conn:
-                        await conn.execute(text("PRAGMA foreign_keys"))  # 1
-
-                :param dbapi_conn: new DBAPI connection
-                :type dbapi_conn: Any
-                :param connection_record: pool record of the connection
-                :type connection_record: Any
-                """
-                cursor = dbapi_conn.cursor()
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.close()
-
         await self._open_min_connections()
+
+    def _prepare_connection(
+        self, dbapi_connection: Any, connection_record: Any
+    ) -> None:
+        """
+        Pool ``connect`` listener preparing every new connection the way its
+        database needs (see ``DialectRules.prepare_connection``).
+
+        Example::
+
+            # on SQLite, after the pool opened the connection ``raw``
+            database._prepare_connection(dbapi_connection=raw, connection_record=record)
+            # raw checks foreign keys and has the function ormar_json_contains
+
+        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
+        :type dbapi_connection: Any
+        :param connection_record: pool record of the connection
+        :type connection_record: Any
+        """
+        self.rules.prepare_connection(dbapi_connection=dbapi_connection)
 
     def _reset_returned_connection(
         self,
@@ -456,6 +456,15 @@ class DatabaseConnection:
     def dialect(self) -> Any:
         """Get the database dialect."""
         return self.engine.dialect
+
+    @property
+    def json_serializer(self) -> Callable[[Any], Any]:
+        """
+        :return: function the values of JSON columns are serialized with, the one
+            SQLAlchemy uses when the option is None
+        :rtype: Callable[[Any], Any]
+        """
+        return self._options["json_serializer"] or json.dumps
 
     @property
     def url(self) -> str:

@@ -9,6 +9,10 @@
 
 * `not_in`, `range`, `regex` and `iregex` at the end of a filter key are operators now. A field with such a name is filtered with an explicit operator: `filter(range__exact=5)`, `filter(sensor__range__exact=5)`, also in `get_or_create(range__exact=5)`. Without it the filter raises `QueryDefinitionError`. `Model.relation.range` is the method, so such a field of a related model is not reached through the accessor; a field of the model itself, `Model.range`, still is. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
 
+* `contains` on an `ormar.JSON` field is JSON containment instead of `LIKE` on the JSON text, which worked on SQLite and MySQL only. `tags__contains="live"` finds an array with the item `"live"`, no longer every text with these letters in it. For the text search filter an expression, `filter(F("tags").contains("liv"))`, or use `icontains`. On an encrypted `ormar.JSON` field `contains` raises `QueryDefinitionError`; it compared the encrypted text. ([#2137](https://github.com/ormar-orm/ormar/pull/2137))
+
+* `contained_by` at the end of a filter key is an operator now. A field with such a name is filtered with `contained_by__exact`. ([#2137](https://github.com/ormar-orm/ormar/pull/2137))
+
 ### 🆕 Features
 
 * A filter on an `ormar.Enum` field takes a member, its name or its value: `filter(size=1)`, `filter(size__in=["SMALL", 2])`, also in `When()` conditions and for a relation to a model whose key is an enum. The value of an enum stored by name found no rows on SQLite and failed on PostgreSQL, and MySQL compared a number with the position of the member; only the value of a `str` enum and of an `int` enum with `store_values=True` worked. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
@@ -19,12 +23,15 @@
 
 * Filters read parts of date, time and datetime fields: `year`, `month`, `day`, `week_day` (1 is Sunday), `iso_week_day` (1 is Monday), `hour`, `minute`, `second` and `date`, alone or with an operator: `released__year=1990`, `released__month__in=[6, 7]`. `=`, `gt`, `gte`, `lt` and `lte` of `year` and `=` of `date` compare the column itself, so its index can be used. See [date parts](queries/filter-and-sort.md#date-parts). ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
 
+* JSON containment filters on `ormar.JSON` fields: `info__contains={"genre": "rock"}` finds the rows whose JSON contains the value, `info__contained_by={"genre": "rock", "year": 1990}` the ones contained in it, also as `Model.info.contains(...)` and `Model.info.contained_by(...)`. They use `jsonb @>` on PostgreSQL, `JSON_CONTAINS` on MySQL, which searches nested arrays too, and a function ormar registers on SQLite. See [JSON containment](queries/filter-and-sort.md#json-containment). ([#2137](https://github.com/ormar-orm/ormar/pull/2137))
+
 ### 🐛 Fixes
 
 * `filter(author__in=[ann, bob])`, also in `exclude()`, `Model.field.in_()` and `When()` conditions, binds the keys the relation stores; it raised a driver error, and on MySQL found no rows. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 * `in` takes a generator, a set and a dictionary view; they could raise `TypeError: 'generator' object is not subscriptable`. ([#2131](https://github.com/ormar-orm/ormar/pull/2131))
 * `update_or_create()`, `load()`, the relation methods and `pk=` work for models whose key field, or the field they are looked up by, is named like an operator, e.g. `gt` or `in`. ([#2136](https://github.com/ormar-orm/ormar/pull/2136))
 * A queryset given as a filter value, e.g. `filter(author__in=Author.objects.filter(...))`, hung forever: querysets were iterable through their slicing. `list(queryset)` and `x in queryset` now raise `TypeError`. ([#2135](https://github.com/ormar-orm/ormar/pull/2135))
+* A queryset given to `Prefetch` can be filtered by a value of an `ormar.JSON` field; it raised `CompileError`. ([#2137](https://github.com/ormar-orm/ormar/pull/2137))
 
 ## 0.34.0
 

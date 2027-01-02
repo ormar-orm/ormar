@@ -61,8 +61,8 @@ def test_rules_flags():
     assert not mysql_rules.execute_many_with_trailing_binds
     assert not sqlite_rules.cross_schema_foreign_keys
     assert postgres_rules.cross_schema_foreign_keys
-    assert sqlite_rules.foreign_keys_pragma and sqlite_rules.explicit_begin
-    assert not mysql_rules.foreign_keys_pragma and not postgres_rules.explicit_begin
+    assert sqlite_rules.explicit_begin
+    assert not postgres_rules.explicit_begin
     assert mysql_rules.autocommit_switch and not mysql_rules.explicit_begin
     assert not sqlite_rules.autocommit_switch
     assert not postgres_rules.autocommit_switch

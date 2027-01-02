@@ -165,7 +165,7 @@ async def test_composite_key_instance_without_all_parts_raises(rows):
 
 @pytest.mark.asyncio
 async def test_pk_in_an_expression_is_left_to_the_filter(rows):
-    with pytest.raises(QueryDefinitionError, match="not 'in'"):
+    with pytest.raises(QueryDefinitionError, match="not 'id__in'"):
         await User.objects.filter(pk__in=Func("abs", F("id"))).all()
 
 

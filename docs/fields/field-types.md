@@ -212,6 +212,8 @@ MySQL and SQLite store no time zone, so `timezone=True` gives back a naive datet
 Values inside a JSON field can be filtered on and read in `update()` values with
 `F("field")["key"].as_string()` and the other casts, see
 [filtering on JSON fields](../queries/filter-and-sort.md#filtering-on-json-fields).
+Whole values are compared by JSON containment, e.g. `filter(info__contains={"genre": "rock"})`, see
+[JSON containment](../queries/filter-and-sort.md#json-containment).
 
 ### LargeBinary
 

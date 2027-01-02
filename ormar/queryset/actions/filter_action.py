@@ -1,16 +1,27 @@
 import itertools
+import json
 import uuid
 from types import NoneType
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Optional,
+    cast,
+)
 
 import sqlalchemy
-from pydantic import BaseModel
+from pydantic import BaseModel, Json
 from sqlalchemy import TextClause
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql import operators as sql_operators
 from sqlalchemy.sql.elements import BindParameter
 from sqlalchemy.types import NullType
 
 import ormar  # noqa: I100, I202
+from ormar.databases.json_containment import SQLITE_JSON_CONTAINS
 from ormar.exceptions import QueryDefinitionError
 from ormar.fields.base import BaseField, holds_model
 from ormar.queryset.actions.date_parts import DATE_PART_NAMES, DatePart, date_part_of
@@ -60,6 +71,7 @@ FILTER_OPERATORS = {
     "range": "between",
     "regex": "regex",
     "iregex": "iregex",
+    "contained_by": "contained_by",
     "gt": "__gt__",
     "gte": "__ge__",
     "lt": "__lt__",
@@ -86,6 +98,7 @@ METHODS_TO_OPERATORS = {
     "range": "range",
     "regex": "regex",
     "iregex": "iregex",
+    "contained_by": "contained_by",
 }
 # SQLAlchemy operators of ormar's filter operator methods, used to type bound
 # values exactly like a plain ``column <op> value`` comparison would.
@@ -145,7 +158,36 @@ REGEX_OPERATORS = frozenset(("regex", "iregex"))
 TEXT_OPERATORS = REGEX_OPERATORS.union(LIKE_OPERATORS, ("iexact",))
 # operators checked against the field they follow: a filter may have named a
 # field of a related model before the operator existed
-CHECKED_OPERATORS = REGEX_OPERATORS | {"not_in", "range"}
+CHECKED_OPERATORS = REGEX_OPERATORS | {"not_in", "range", "contained_by"}
+# JSON containment by the lookup naming it on an ``ormar.JSON`` field
+JSON_OPERATORS = {"contains": "json_contains", "contained_by": "json_contained_by"}
+# operators whose value is a whole JSON document
+DOCUMENT_OPERATORS = frozenset(JSON_OPERATORS.values())
+
+
+def reject_iterator(value: Any) -> None:
+    """
+    Refuse an iterator in a JSON document, which a ``json_serializer`` may take:
+    it can be read once, and the document is written by each query.
+
+    Example::
+
+        reject_iterator(value=iter([1]))  # raises TypeError
+        reject_iterator(value={1, 2})  # -> None, left to the serializer
+
+    :param value: value in the document the standard encoder does not know
+    :type value: Any
+    :raises TypeError: if the value is an iterator
+    """
+    if isinstance(value, Iterator):
+        raise TypeError(f"{type(value).__name__} can be read only once")
+
+
+# refuses NaN and infinity, which JSON has no numbers for; what only the serializer
+# of the database takes is left to it
+FINITE_ENCODER = json.JSONEncoder(
+    allow_nan=False, skipkeys=True, default=reject_iterator
+)
 # stands for the field of a filtered expression, which is no field of a model
 PLAIN_FIELD = BaseField()
 
@@ -293,6 +335,33 @@ def holds_text(field: BaseField) -> bool:
     return readable or field is PLAIN_FIELD
 
 
+def json_document(name: str, value: Any) -> Any:
+    """
+    Return the value of a JSON containment filter.
+
+    Example::
+
+        json_document(name="info__contains", value={"year": 1990})
+        # -> {"year": 1990}
+        json_document(name="info__contains", value=None)  # QueryDefinitionError
+
+    :param name: filter key, for the error message
+    :type name: str
+    :param value: value of the filter
+    :type value: Any
+    :raises QueryDefinitionError: if the value is None, which does not tell a
+        missing value from a JSON null, or a model
+    :return: the value
+    :rtype: Any
+    """
+    if value is None or isinstance(value, BaseModel):
+        raise QueryDefinitionError(
+            f"{name} takes a JSON value: a dict, a list, a text, a number or a bool, "
+            f"got {value!r}; filter missing values with __isnull"
+        )
+    return value
+
+
 # readers of the values of operators that take no single value of the field
 VALUE_READERS: dict[str, Callable[..., Any]] = {
     "in": listed_values,
@@ -300,6 +369,8 @@ VALUE_READERS: dict[str, Callable[..., Any]] = {
     "range": range_ends,
     "regex": regex_pattern,
     "iregex": regex_pattern,
+    "json_contains": json_document,
+    "json_contained_by": json_document,
 }
 
 
@@ -429,7 +500,8 @@ def comparison_bind(
     the one of ``column <op> value``: typed after ``compared_type`` (its bind
     processing for dates, JSON, enums and so on) and expanding for ``in`` and
     ``not_in``, rendering one placeholder per item of the list given on each
-    call.
+    call. A JSON document is bound as JSON whatever its type in Python is, a text
+    would be bound as a string.
 
     :param key: name of the parameter, None for an anonymous one
     :type key: Optional[str]
@@ -443,6 +515,10 @@ def comparison_bind(
     :return: bind parameter
     :rtype: BindParameter
     """
+    if operator in DOCUMENT_OPERATORS:
+        return BindParameter(
+            key=key, value=value, unique=key is None, type_=compared_type
+        )
     return BindParameter(
         key=key,
         value=value,
@@ -503,12 +579,46 @@ def iregex_clause(left: Any, value: Any) -> Any:
     )
 
 
+def json_contains_clause(left: Any, value: Any) -> Any:
+    """
+    Tell if a JSON value contains another one. SQLite calls the function ormar
+    registers on its connections (see ``SqliteRules.prepare_connection``).
+
+    Example::
+
+        json_contains_clause(left=albums.c.info, value=bindparam("v", type_=JSON()))
+        # PostgreSQL: CAST(albums.info AS JSONB) @> CAST(:v AS JSONB)
+        # MySQL:      json_contains(albums.info, :v)
+        # SQLite:     ormar_json_contains(albums.info, :v)
+
+    :param left: JSON column or value searched in
+    :type left: Any
+    :param value: JSON column or value searched for
+    :type value: Any
+    :return: SQL condition
+    :rtype: Any
+    """
+    jsonb, boolean = postgresql.JSONB(), sqlalchemy.Boolean()
+    contains = getattr(sqlalchemy.func, SQLITE_JSON_CONTAINS)
+    return DialectClause(
+        default=sqlalchemy.cast(expression=left, type_=jsonb).contains(
+            sqlalchemy.cast(expression=value, type_=jsonb)
+        ),
+        sqlite=contains(left, value, type_=boolean),
+        mysql=sqlalchemy.func.json_contains(left, value, type_=boolean),
+    )
+
+
 # builders of conditions that are no ``column <op> value`` of SQLAlchemy
 CLAUSE_BUILDERS: dict[str, Callable[..., Any]] = {
     "isnull": lambda left, value: left.is_(None) if value else left.isnot(None),
     "exists": lambda left, value: left.exists(),
     "regex": regex_clause,
     "iregex": iregex_clause,
+    "json_contains": json_contains_clause,
+    "json_contained_by": lambda left, value: json_contains_clause(
+        left=value, value=left
+    ),
 }
 
 
@@ -590,6 +700,8 @@ class FilterAction(QueryAction):
     ``get(...)`` / ``first(...)``.
     """
 
+    # filter operator, ``exact`` when the key names none
+    operator: str
     # part of a date, time or timestamp the filter reads, None for the field
     date_part: Optional[DatePart] = None
     # bounds of the column the filter of a date part is written as, by operator
@@ -616,6 +728,8 @@ class FilterAction(QueryAction):
         super().__init__(query_str=filter_str, model_cls=model_cls)
         if self.date_part is not None or self.operator in CHECKED_OPERATORS:
             self.check_operator()
+        if self.operator in JSON_OPERATORS:
+            self.operator = self.json_operator()
         self.expression_columns: dict[str, SelectAction] = {}
         self._bound_value: Any = None
         self._bound_once = False
@@ -627,6 +741,8 @@ class FilterAction(QueryAction):
             )
         elif self.operator in VALUE_READERS:
             value = VALUE_READERS[self.operator](name=filter_str, value=value)
+            if self.operator in DOCUMENT_OPERATORS:
+                self.check_document(value=value)
         self.filter_value = value
         self._escape_characters_in_clause()
         if self.date_part is not None:
@@ -645,9 +761,11 @@ class FilterAction(QueryAction):
             Book.objects.filter(score__regex="1")  # QueryDefinitionError
             Book.objects.filter(published__year__contains="20")
             # QueryDefinitionError
+            Book.objects.filter(title__contained_by=["a"])  # QueryDefinitionError
 
         :raises QueryDefinitionError: if the related model has a field of the
-            operator's name, or a text is compared with a field that holds none
+            operator's name, a text is compared with a field that holds none, or
+            JSON containment with a field that is no ``ormar.JSON`` field
         """
         field = self.filtered_field()
         if field.is_relation and self.operator in field.to.ormar_config.model_fields:
@@ -662,6 +780,61 @@ class FilterAction(QueryAction):
                 f"{self.query_str}: '{self.operator}' compares text, the field holds "
                 f"none the database can read"
             )
+        if self.operator == "contained_by" and field.__type__ is not Json:
+            raise QueryDefinitionError(
+                f"{self.query_str}: 'contained_by' compares ormar.JSON fields only"
+            )
+
+    def json_operator(self) -> str:
+        """
+        Return the operator the lookup of ``JSON_OPERATORS`` means for the field:
+        ``contains`` is JSON containment for an ``ormar.JSON`` field and ``LIKE``
+        for the others.
+
+        Example::
+
+            FilterAction(filter_str="info__contains", value={"a": 1}, model_cls=Album)
+            # -> "json_contains"
+            FilterAction(filter_str="name__contains", value="a", model_cls=Album)
+            # -> "contains"
+
+        :raises QueryDefinitionError: if the field is encrypted
+        :return: filter operator
+        :rtype: str
+        """
+        field = self.filtered_field()
+        if field.__type__ is not Json:
+            return self.operator
+        if field.encrypt_secret:
+            raise QueryDefinitionError(
+                f"{self.query_str}: '{self.field_name}' is encrypted, the database "
+                f"cannot read its JSON"
+            )
+        return JSON_OPERATORS[self.operator]
+
+    def check_document(self, value: Any) -> None:
+        """
+        Check that the value of a JSON containment filter can be written as JSON.
+
+        Example::
+
+            Album.objects.filter(info__contains={"tags": {"live"}})
+            # QueryDefinitionError, a set is no JSON value
+            Album.objects.filter(info__contains=[float("nan")])
+            # QueryDefinitionError
+
+        :param value: value of the filter
+        :type value: Any
+        :raises QueryDefinitionError: if the value holds NaN or infinity, or
+            something the JSON serializer of the database does not take
+        """
+        try:
+            FINITE_ENCODER.encode(value)
+            self.target_model.ormar_config.database.json_serializer(value)
+        except (TypeError, ValueError, RecursionError) as error:
+            raise QueryDefinitionError(
+                f"{self.query_str} takes a JSON value: {error}"
+            ) from error
 
     def compared_expression(self, value: Expression) -> Any:
         """
@@ -686,15 +859,16 @@ class FilterAction(QueryAction):
             if self.operator not in LIST_OPERATORS:
                 raise QueryDefinitionError(
                     f"A queryset is compared by __in and __not_in, not by "
-                    f"'{self.operator}'"
+                    f"'{self.query_str}'"
                 )
             return value.selecting(relation=self.compared_relation())
         if self.operator not in EXPRESSION_VALUE_OPERATORS:
             raise QueryDefinitionError(
                 f"Expression values take comparison and like filters, not "
-                f"'{self.operator}': in takes a list of values or a "
+                f"'{self.query_str}': in takes a list of values or a "
                 f"queryset, so does not_in, range two values, regex and iregex a "
-                f"string, isnull a bool"
+                f"string, isnull a bool, contains and contained_by of an ormar.JSON "
+                f"field a JSON value"
             )
         return value._node()
 
@@ -1003,10 +1177,13 @@ class FilterAction(QueryAction):
 
             filter(name="a")  # True  -> name = :ormar_p0
             filter(name=None)  # False -> name IS NULL
+            filter(info__contains=True)  # True -> a JSON document
 
         :return: True when the value is sent as a bound parameter
         :rtype: bool
         """
+        if self.operator in DOCUMENT_OPERATORS:
+            return True
         value = self.bound_value()
         return (
             self.operator != "isnull"
@@ -1051,6 +1228,37 @@ class FilterAction(QueryAction):
             return slot_literals(literals=bounds.values(), slot=slot)
         return expression_params(value=self.bound_value(), slot=slot)
 
+    def bound_clause(self, value: Any, binder: Optional["SlotBinder"]) -> Any:
+        """
+        Return the bound value as the right side of the condition. Without a
+        binder SQLAlchemy binds a plain value itself, except for a JSON document,
+        which is put into SQL functions and needs its parameter.
+
+        Example::
+
+            # filter(info__contains={"year": 1990})
+            action.bound_clause(value={"year": 1990}, binder=None)  # -> :param_1
+            # filter(name="ann")
+            action.bound_clause(value="ann", binder=None)  # -> "ann"
+
+        :param value: compared value
+        :type value: Any
+        :param binder: names the bound value for statement templates, if given
+        :type binder: Optional[SlotBinder]
+        :return: bind parameter or the plain value
+        :rtype: Any
+        """
+        if binder is not None:
+            return binder.bind(action=self, value=value)
+        if self.operator not in DOCUMENT_OPERATORS:
+            return value
+        return comparison_bind(
+            key=None,
+            value=value,
+            operator=self.operator,
+            compared_type=self.compared_type,
+        )
+
     def get_text_clause(
         self, binder: Optional["SlotBinder"] = None, inserted: Any = None
     ) -> TextClause:
@@ -1082,8 +1290,8 @@ class FilterAction(QueryAction):
                 reference_type=self.compared_type,
             )
             filter_value = like_value_clause(value=filter_value, operator=self.operator)
-        elif binder is not None and self.binds_slot():
-            filter_value = binder.bind(action=self, value=value)
+        elif self.binds_slot():
+            filter_value = self.bound_clause(value=value, binder=binder)
         return comparison_clause(
             left=self.filtered_column,
             operator=self.operator,
@@ -1222,6 +1430,14 @@ class ExpressionFilterAction(FilterAction):
 
     def check_operator(self) -> None:
         """An expression is no field, its value is compared as given."""
+
+    def json_operator(self) -> str:
+        """
+        :return: the lookup itself, ``contains`` of an expression is ``LIKE``, also
+            of a bare ``F("info")``
+        :rtype: str
+        """
+        return self.operator
 
     def compared_relation(self) -> None:
         """An expression is no foreign key, a subquery selects what it gives."""

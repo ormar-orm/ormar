@@ -10,7 +10,7 @@ from tests.settings import create_config
 
 base_ormar_config = create_config()
 
-OPERATOR_NAMES = ["range", "regex", "iregex", "not_in", "in", "gt"]
+OPERATOR_NAMES = ["range", "regex", "iregex", "not_in", "contained_by", "in", "gt"]
 
 
 def models_keyed_by(name):
@@ -23,13 +23,14 @@ def models_keyed_by(name):
     :return: the model, its child and the linked model
     :rtype: tuple[type[Model], type[Model], type[Model]]
     """
-    prefix = f"o_{name}"
+    number = OPERATOR_NAMES.index(name)
+    prefix = f"o{number}"
     owner = type(
-        f"Own_{name}",
+        f"Own{number}",
         (ormar.Model,),
         {
             "__module__": __name__,
-            "__qualname__": f"Own_{name}",
+            "__qualname__": f"Own{number}",
             "__annotations__": {name: int, "lt": str},
             "ormar_config": base_ormar_config.copy(tablename=f"{prefix}_own"),
             name: ormar.Integer(primary_key=True),
@@ -37,11 +38,11 @@ def models_keyed_by(name):
         },
     )
     child = type(
-        f"Kid_{name}",
+        f"Kid{number}",
         (ormar.Model,),
         {
             "__module__": __name__,
-            "__qualname__": f"Kid_{name}",
+            "__qualname__": f"Kid{number}",
             "__annotations__": {"id": int, name: Optional[owner]},
             "ormar_config": base_ormar_config.copy(tablename=f"{prefix}_kid"),
             "id": ormar.Integer(primary_key=True),
@@ -49,11 +50,11 @@ def models_keyed_by(name):
         },
     )
     label = type(
-        f"Lab_{name}",
+        f"Lab{number}",
         (ormar.Model,),
         {
             "__module__": __name__,
-            "__qualname__": f"Lab_{name}",
+            "__qualname__": f"Lab{number}",
             "__annotations__": {"id": int},
             "ormar_config": base_ormar_config.copy(tablename=f"{prefix}_lab"),
             "id": ormar.Integer(primary_key=True),
@@ -150,7 +151,7 @@ async def test_a_row_is_loaded_by_its_unique_field(rows):
     assert values[name] == 3
 
 
-@pytest.mark.parametrize("name", ["range", "regex", "iregex", "not_in"])
+@pytest.mark.parametrize("name", ["range", "regex", "iregex", "not_in", "contained_by"])
 def test_a_field_of_a_relation_needs_the_operator(name):
     child_cls = MODELS[name][1]
     with pytest.raises(QueryDefinitionError, match=f"{name}__{name}__exact"):

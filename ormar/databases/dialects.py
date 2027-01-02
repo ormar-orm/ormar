@@ -38,6 +38,7 @@ from sqlalchemy.sql.elements import BinaryExpression, BindParameter, ColumnEleme
 from sqlalchemy.sql.sqltypes import TupleType
 from sqlalchemy.sql.visitors import InternalTraversal, iterate, replacement_traverse
 
+from ormar.databases.json_containment import SQLITE_JSON_CONTAINS, json_contains
 from ormar.exceptions import QueryDefinitionError
 
 # MySQL server error ER_DUP_ENTRY: an insert hit an existing unique key
@@ -398,8 +399,6 @@ class DialectRules:
     execute_many_with_trailing_binds: ClassVar[bool] = True
     #: foreign keys may reference a table in another schema
     cross_schema_foreign_keys: ClassVar[bool] = True
-    #: connections run ``PRAGMA foreign_keys=ON`` when opened
-    foreign_keys_pragma: ClassVar[bool] = False
     #: transactions send an explicit ``BEGIN`` so a released savepoint does
     #: not commit
     explicit_begin: ClassVar[bool] = False
@@ -435,6 +434,23 @@ class DialectRules:
         :type backend_name: str
         """
         self.backend_name = backend_name
+
+    def prepare_connection(self, *, dbapi_connection: Any) -> None:
+        """
+        Prepare a connection the pool opened, before its first statement. Most
+        databases need nothing.
+
+        Example::
+
+            PostgresRules(backend_name="postgresql").prepare_connection(
+                dbapi_connection=raw
+            )  # does nothing
+
+        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
+        :type dbapi_connection: Any
+        :return: None
+        :rtype: None
+        """
 
     def make_insert(
         self, *, table: sqlalchemy.Table
@@ -632,12 +648,33 @@ class SqliteRules(DialectRules):
 
     autocommit_engine = True
     cross_schema_foreign_keys = False
-    foreign_keys_pragma = True
     explicit_begin = True
     subquery_reads_updated_rows = True
     buffered_iterate = True
     # RETURNING came with SQLite 3.35, aiosqlite runs the stdlib sqlite3
     update_returning = sqlite3.sqlite_version_info >= (3, 35)
+
+    def prepare_connection(self, *, dbapi_connection: Any) -> None:
+        """
+        Turn on the foreign key checks, which SQLite leaves off, and register the
+        SQL function of JSON containment, which SQLite lacks.
+
+        Example::
+
+            SqliteRules(backend_name="sqlite").prepare_connection(dbapi_connection=raw)
+            # SELECT ormar_json_contains('[1, 2]', '1')  -> 1
+
+        :param dbapi_connection: SQLAlchemy's adapted DBAPI connection
+        :type dbapi_connection: Any
+        :return: None
+        :rtype: None
+        """
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+        dbapi_connection.create_function(
+            SQLITE_JSON_CONTAINS, 2, json_contains, deterministic=True
+        )
 
     def make_insert(self, *, table: sqlalchemy.Table) -> sqlite.Insert:
         """
