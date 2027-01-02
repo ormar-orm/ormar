@@ -61,8 +61,8 @@ class HavingCondition:
     def clause(self, column: Any) -> Any:
         """
         Return the condition on the column like ``filter()`` builds it. The
-        value is bound in the widest type of the column's numbers, as a sum or
-        the compared value can be larger or finer than the values of the field.
+        value is bound in the widest type of its kind of number, as it can be
+        larger or finer than the values of the field.
 
         Example::
 
@@ -80,8 +80,9 @@ class HavingCondition:
                 key=self.slot,
                 value=value,
                 operator=self.operator,
-                compared_type=wide_number_type(column_type=column.type),
+                compared_type=column.type,
             )
+            value.type = wide_number_type(column_type=value.type)
         return comparison_clause(
             left=column, operator=self.operator, value=value, escape=None
         )

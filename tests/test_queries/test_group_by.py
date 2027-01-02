@@ -311,6 +311,8 @@ def totals() -> Any:
         pytest.param({"years__lt": 3_000_000_000}, 3, id="sum_below_big_int"),
         pytest.param({"years__in": [3_000_000_000, 1991]}, 1, id="sum_in_big_int"),
         pytest.param({"costs__lt": decimal.Decimal("1e9")}, 3, id="big_decimal"),
+        pytest.param({"costs__lt": 3_000_000_000}, 3, id="decimal_below_big_int"),
+        pytest.param({"mean__in": [3_000_000_000]}, 0, id="average_in_big_int"),
         pytest.param(
             {"costs__gt": decimal.Decimal("2.996"), "costs__lt": 3.004},
             2,
