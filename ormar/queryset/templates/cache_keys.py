@@ -32,13 +32,13 @@ def value_cache_key(action: "FilterAction") -> Any:
         filter(name__isnull=True)  # -> ("isnull", True)   IS NULL
         filter(name=None)  # -> ("literal", None)  IS NULL
         filter(active=True)  # -> ("literal", True)  literal true
-        filter(id__in=[1, 2])  # -> "in"               IN (expanding)
+        filter(id__in=[1, 2])  # -> ("in", int)        IN (expanding)
         filter(name="a")  # -> ("value", str)     = :ormar_p0
         filter(a__lt=F("b") + 1)  # -> ("expr", <shape>)  < b + :ormar_p0_0
 
     Values written into the SQL text are part of the key as they are. For a
     bound value only its type is kept, so values of different types never
-    share a statement.
+    share a statement. A list is bound with the type of its first value.
 
     :param action: filter action
     :type action: FilterAction
@@ -51,7 +51,7 @@ def value_cache_key(action: "FilterAction") -> Any:
     if action.operator == "isnull":
         return ("isnull", bool(value))
     if action.operator == "in":
-        return "in"
+        return ("in", type(value[0] if value else None))
     if not action.binds_slot():
         return ("literal", value)
     return ("value", type(value))

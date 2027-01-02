@@ -1,4 +1,5 @@
 import copy
+from collections.abc import Iterator, Set, ValuesView
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union, cast
 
@@ -15,6 +16,7 @@ from ormar.queryset.actions.filter_action import (
     KeyNullFilterAction,
     split_filter_key,
 )
+from ormar.relations.utils import is_proxy
 
 if TYPE_CHECKING:  # pragma no cover
     from ormar import ForeignKeyField, Model
@@ -55,7 +57,10 @@ class FilterGroup:
         self._nested_groups: list["FilterGroup"] = list(args)
         self._resolved = False
         self.is_source_model_filter = False
-        self._kwargs_dict = kwargs
+        self._kwargs_dict = {
+            name: reusable_value(value=value) if takes_list(key=name) else value
+            for name, value in kwargs.items()
+        }
         self._expression_filters = _expression_filters or []
         self.actions: list[FilterAction] = []
 
@@ -200,6 +205,48 @@ class FilterGroup:
         return clause
 
 
+def takes_list(key: str) -> bool:
+    """
+    Tells if a filter key ends with an operator whose value is a list of values,
+    which is read when the filter is created (see ``reusable_value``).
+
+    Example::
+
+        takes_list(key="author__in")  # -> True
+        takes_list(key="author")  # -> False
+
+    :param key: filter key
+    :type key: str
+    :return: whether the value of the filter is a list of values
+    :rtype: bool
+    """
+    return key.endswith("__in")
+
+
+def reusable_value(value: Any) -> Any:
+    """
+    Read a generator, a set or a dictionary view given to a filter into a list
+    when the filter is created: its values are read several times, a filter
+    group by every query it is given to, and a list is bound with the type of
+    its first value.
+
+    Example::
+
+        reusable_value(value=(key for key in [1, 2]))  # -> [1, 2]
+        reusable_value(value={1})  # -> [1]
+        reusable_value(value="ann")  # -> "ann"
+
+    :param value: value of a filter
+    :type value: Any
+    :return: list of the values, other values as given
+    :rtype: Any
+    """
+    # a weak proxy to a model passes for an iterator
+    if is_proxy(value=value) or not isinstance(value, (Iterator, Set, ValuesView)):
+        return value
+    return list(value)
+
+
 def or_(*args: FilterGroup, **kwargs: Any) -> FilterGroup:
     """
     Construct or filter from nested groups and keyword arguments
@@ -285,7 +332,8 @@ class QueryClause:
         own_filter_clauses = []
         select_related = list(self._select_related)
 
-        for key, value in kwargs.items():
+        for key, given in kwargs.items():
+            value = reusable_value(value=given) if takes_list(key=key) else given
             actions = (
                 pk_filter_actions(model_cls=self.model_cls, name=key, value=value)
                 or multi_column_filter_actions(
