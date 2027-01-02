@@ -1,6 +1,6 @@
 import uuid
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 import pydantic
 import pytest
@@ -77,6 +77,23 @@ class QuerySetCls(QuerySet):
             # maybe HTTPException in fastapi
             raise ValueError("customer not found")
         return entity
+
+
+class CountingQuerySet(QuerySet):
+    """Queryset with an own ``__init__``, called for every chained call."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.filters_count = len(self.filter_clauses)
+        self.arguments = set(kwargs)
+
+
+class Visit(ormar.Model):
+    ormar_config = base_ormar_config.copy(
+        tablename="qlm_visits", queryset_class=CountingQuerySet
+    )
+
+    id: int = ormar.Integer(primary_key=True)
 
 
 class Customer(ormar.Model):
@@ -739,3 +756,26 @@ async def test_filter_enum():
 
             it = await ItemConfig.objects.filter(size=MySize.SMALL).first()
             assert it
+
+
+def test_queryset_class_with_own_init_is_built_by_it() -> None:
+    queryset = Visit.objects.filter(id=1).limit(5)
+    assert type(queryset) is CountingQuerySet
+    assert queryset.filters_count == 1
+    assert queryset.limit_count == 5
+
+
+def test_chained_call_of_a_subclass_starts_without_its_own_state() -> None:
+    queryset: Any = Customer.objects.filter(name="a")
+    queryset.rows = ["fetched"]
+    changed = queryset.limit(2)
+    assert isinstance(changed, QuerySetCls)
+    assert changed.limit_count == 2
+    assert changed.filter_clauses == queryset.filter_clauses
+    assert not hasattr(changed, "rows")
+
+
+def test_subclass_listing_the_arguments_it_knows_is_built() -> None:
+    queryset: Any = Visit.objects.filter(id=1)
+    assert "shape" not in queryset.limit(5).arguments
+    assert "shape" in queryset.distinct().arguments

@@ -21,6 +21,7 @@ You can use following methods to filter the data (sql where clause).
 And following methods to sort the data (sql order by clause).
 
 * `order_by(columns:Union[list, str, OrderAction, RandomOrder, Random]) -> QuerySet`
+* `distinct(on: Union[str, list[str]]) -> QuerySet`
 * `QuerysetProxy`
     * `QuerysetProxy.order_by(columns:Union[list, str, OrderAction, RandomOrder, Random])` method
 
@@ -1132,6 +1133,65 @@ await Owner.objects.order_by(
     `NULLS LAST` clause. MySQL and MariaDB do not support that syntax, so `ormar`
     emulates it by prepending an `IS NULL` / `IS NOT NULL` sort key — the
     result set is unchanged, only the ordering.
+
+### distinct on
+
+`distinct(on: Union[str, FieldAccessor, list]) -> QuerySet`
+
+`distinct(on=...)` keeps one row for each combination of the given fields.
+The kept row is the first one in the order of `order_by()`.
+
+```python
+newest = await Book.objects.distinct(on="author").order_by("-year").all()
+# the newest book of each author, newest first
+
+await Book.objects.distinct(on=["author__country"]).order_by("-year").values(
+    ["title", "author__country__name"]
+)
+# the newest book of each country
+```
+
+Filters apply first, so the kept row is the first one of the rows matching them, wherever `filter()` stands in the chain.
+Of the rows with the same values in the `order_by()` fields the one with the lowest primary key is kept.
+Without `order_by()` on the model's own fields the model's default order decides.
+
+An `order_by()` field of a related model needs its relation joined, e.g. with `select_related()`, otherwise `QueryDefinitionError` is raised.
+
+The fields belong to the model or to models reached through foreign keys, which are joined like in `select_related()`.
+Fields of reverse and many to many relations match many rows, so they raise `QueryDefinitionError`.
+
+The rows are numbered with `ROW_NUMBER()` on every database and kept by primary key:
+
+```sql
+SELECT books.* FROM books WHERE books.id IN (
+    SELECT ormar_distinct.id FROM (
+        SELECT books.id, row_number() OVER (
+            PARTITION BY books.author ORDER BY books.year DESC, books.id
+        ) AS ormar_row FROM books
+    ) AS ormar_distinct WHERE ormar_distinct.ormar_row = 1
+) ORDER BY books.year DESC
+```
+
+`ROW_NUMBER()` needs SQLite 3.25 or newer and MySQL 8.0 or newer (MariaDB 10.2 or newer).
+
+`first()`, `last()`, `get()` and negative slices read the same kept rows, in their own order.
+
+The result keeps the order of `order_by()`, and `limit()`, `count()`, `exists()` and the aggregates read only the kept rows.
+`values()` returns each kept row once when a reverse or many to many relation is joined only by a filter.
+When such a relation is returned or ordered by, `values()` gives a row for each related row matching the filters, like without `distinct()`.
+
+```python
+await Book.objects.distinct(on="author").count()
+# 3 - one book of each author
+```
+
+Rows without a value count as one combination, so the books without an author keep one book too.
+
+`update()` and `delete()` of a queryset do not apply `distinct(on=...)` and raise `QueryDefinitionError`.
+`update()` of a relation, like `author.books.distinct(on="year").update(each=True, title="x")`, loads the related models and updates only the kept ones.
+A queryset takes one kind of `distinct()`: calling `distinct()` and `distinct(on=...)`, or `distinct(on=...)` with other fields, on the same queryset raises `QueryDefinitionError`.
+
+Values are compared by the database, see [distinct](./raw-data.md#distinct).
 
 ### Default sorting in ormar
 

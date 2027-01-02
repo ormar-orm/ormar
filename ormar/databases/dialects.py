@@ -603,6 +603,67 @@ class DialectRules:
         """
         return "max" if descending else "min"
 
+    def comparable_column(self, *, column: Any) -> Any:
+        """
+        Return a selected column the database can compare for equality, for
+        ``DISTINCT`` and ``GROUP BY``. Most databases compare every column
+        type, so the base rules return the column unchanged.
+
+        Example::
+
+            column = Author.ormar_config.table.c.extra.label("extra")
+            rules.comparable_column(column=column) is column  # -> True
+
+        :param column: labelled column of a select
+        :type column: Any
+        :return: the column itself
+        :rtype: Any
+        """
+        return column
+
+    def comparable_columns(self, *, columns: Sequence[Any]) -> List[Any]:
+        """
+        Return selected columns the database can compare together for equality
+        (see ``comparable_column``), for ``DISTINCT`` and the window of
+        ``distinct(on=...)``.
+
+        A field encrypted with a backend storing equal values differently, like
+        ``FERNET``, is compared only together with the primary key of its
+        model: then rows differ by the key anyway.
+
+        Example::
+
+            secret, key = Tag.ormar_config.table.c.secret, Tag.ormar_config.table.c.id
+            rules.comparable_columns(columns=[secret, key])  # -> [secret, key]
+            rules.comparable_columns(columns=[secret])  # raises QueryDefinitionError
+
+        :raises QueryDefinitionError: if equal encrypted values would be taken
+            for different ones
+        :param columns: columns of a select, labelled or not
+        :type columns: Sequence[Any]
+        :return: the columns in a comparable form
+        :rtype: List[Any]
+        """
+        names = {
+            column.element if isinstance(column, sqlalchemy.Label) else column: (
+                getattr(column, "name", "the value")
+            )
+            for column in columns
+        }
+        elements = set(names)
+        for element, name in names.items():
+            backend = getattr(element.type, "backend", None)
+            if backend is None or backend.deterministic:
+                continue
+            table = getattr(element, "table", None)
+            if table is None or not elements.issuperset(table.primary_key):
+                raise QueryDefinitionError(
+                    f"'{name}' is encrypted with {type(backend).__name__}, "
+                    f"which stores equal values differently, so they cannot be "
+                    f"compared without the primary key of the row"
+                )
+        return [self.comparable_column(column=column) for column in columns]
+
     def nulls_order(
         self, *, full_column: str, ordered: str, nulls_ordering: str
     ) -> str:
@@ -680,6 +741,35 @@ class PostgresRules(DialectRules):
             return "bool_or"
         return super().ordering_aggregate(field_type=field_type, descending=descending)
 
+    def comparable_column(self, *, column: Any) -> Any:
+        """
+        Return a column PostgreSQL can compare for equality. ``json`` values
+        have no equality operator, so a ``JSON`` column is compared as
+        ``jsonb`` under the same label; other columns are returned unchanged.
+
+        Example::
+
+            rules = PostgresRules(backend_name="postgresql")
+            rules.comparable_column(
+                column=Author.ormar_config.table.c.extra.label("extra")
+            )
+            # -> CAST(authors.extra AS JSONB) AS extra
+            name = Author.ormar_config.table.c.name.label("name")
+            rules.comparable_column(column=name) is name  # -> True
+
+        :param column: labelled column of a select
+        :type column: Any
+        :return: the column, cast to ``jsonb`` if it is ``json``
+        :rtype: Any
+        """
+        if not isinstance(column.type, sqlalchemy.JSON) or isinstance(
+            column.type, postgresql.JSONB
+        ):
+            return super().comparable_column(column=column)
+        return sqlalchemy.cast(expression=column, type_=postgresql.JSONB).label(
+            name=column.key
+        )
+
 
 class MysqlRules(DialectRules):
     """
@@ -698,6 +788,33 @@ class MysqlRules(DialectRules):
     unbuffered_streams = True
     partial_indexes = False
     index_methods = frozenset({"fulltext"})
+
+    def comparable_column(self, *, column: Any) -> Any:
+        """
+        Return a column MySQL can compare for equality and sort by. It cannot
+        sort ``json`` objects and lists, so equal values come apart in a window
+        or ``GROUP BY``: a ``JSON`` column is compared by its text, in binary
+        as the default collation ignores case.
+
+        Example::
+
+            rules = MysqlRules(backend_name="mysql")
+            rules.comparable_column(
+                column=Author.ormar_config.table.c.extra.label("extra")
+            )
+            # -> CAST(authors.extra AS BINARY) AS extra, read as JSON
+
+        :param column: labelled column of a select
+        :type column: Any
+        :return: the column, cast to its text if it is ``json``
+        :rtype: Any
+        """
+        if not isinstance(column.type, sqlalchemy.JSON):
+            return super().comparable_column(column=column)
+        text = sqlalchemy.cast(expression=column, type_=mysql.BINARY)
+        return sqlalchemy.type_coerce(expression=text, type_=column.type).label(
+            name=column.key
+        )
 
     def conflict_insert(
         self,

@@ -73,6 +73,7 @@ Instead of ormar models return raw data in form list of dictionaries or tuples.
 
 * `values(fields = None, exclude_through = False) -> list[dict]`
 * `values_list(fields = None, exclude_through = False, flatten = False) -> list`
+* `distinct(on = None) -> QuerySet`
 
 
 * `QuerysetProxy`
@@ -139,6 +140,7 @@ Instead of ormar models return raw data in form list of dictionaries or tuples.
 * `filter(**kwargs) -> QuerySet`
 * `exclude(**kwargs) -> QuerySet`
 * `order_by(columns:Union[list, str]) -> QuerySet`
+* `distinct(on: Union[str, list[str]]) -> QuerySet`
 * `get(**kwargs) -> Model`
 * `get_or_none(**kwargs) -> Optional[Model]`
 * `get_or_create(_defaults: Optional[dict[str, Any]] = None, **kwargs) -> tuple[Model, bool]`
@@ -149,6 +151,7 @@ Instead of ormar models return raw data in form list of dictionaries or tuples.
     * `QuerysetProxy.filter(**kwargs)` method
     * `QuerysetProxy.exclude(**kwargs)` method
     * `QuerysetProxy.order_by(columns:Union[list, str])` method
+    * `QuerysetProxy.distinct(on = None)` method
     * `QuerysetProxy.get(**kwargs)` method
     * `QuerysetProxy.get_or_none(**kwargs)` method
     * `QuerysetProxy.get_or_create(_defaults: Optional[dict[str, Any]] = None, **kwargs)` method

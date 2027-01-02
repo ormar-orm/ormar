@@ -39,6 +39,7 @@ from ormar.queryset.actions.select_action import (
     expression_paths,
 )
 from ormar.queryset.expressions import Expression, expression_clause
+from ormar.queryset.queries.select_shape import ValuesProjection
 from ormar.queryset.queryset import QuerySet, forward_join_conditions
 from ormar.queryset.templates import StatementTemplate, insert_template
 from ormar.queryset.write_statements import (
@@ -255,6 +256,7 @@ def checked_select_template(
     offset: Optional[int] = None,
     order_bys: Optional[list] = None,
     wrap: Optional[Callable[[Any], Any]] = None,
+    projection: Optional[ValuesProjection] = None,
 ) -> StatementTemplate:
     """
     ``QuerySet.build_select_template`` compared with the statement built by
@@ -272,6 +274,8 @@ def checked_select_template(
     :type order_bys: Optional[list]
     :param wrap: turns the built select into the executed statement
     :type wrap: Optional[Callable[[Any], Any]]
+    :param projection: what ``values()`` of a distinct queryset returns
+    :type projection: Optional[ValuesProjection]
     :return: statement and values to bind
     :rtype: StatementTemplate
     """
@@ -282,14 +286,13 @@ def checked_select_template(
         offset=offset,
         order_bys=order_bys,
         wrap=wrap,
+        projection=projection,
     )
     # a wrapped statement of an annotated queryset or one choosing fields is
     # built, and checked, by the call on the queryset without them
-    if ENABLED and not (
-        wrap is not None and (self._annotations or self._excludable.items)
-    ):
+    if ENABLED and (wrap is None or self._without_projection() is self):
         fresh = self.build_select_expression(
-            limit=limit, offset=offset, order_bys=order_bys
+            limit=limit, offset=offset, order_bys=order_bys, projection=projection
         )
         assert_same_statement(
             cached=template.statement,

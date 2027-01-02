@@ -1,5 +1,18 @@
 # Release notes
 
+## 0.35.0
+
+### 🆕 Features
+
+* **`distinct()` and `distinct(on=...)`** ([#2132](https://github.com/ormar-orm/ormar/pull/2132))
+
+    `distinct()` makes `values()` and `values_list()` return each combination of values once; the rows are ordered and limited after the duplicates are removed. `distinct(on=...)` keeps one row per combination of the given fields, the first in the order of `order_by()`, e.g. the newest book of each author. The fields belong to the model or to models reached through foreign keys. It uses `ROW_NUMBER()` on every database, and `limit()`, `count()`, `exists()` and the aggregates read only the kept rows; `update()` and `delete()` raise `QueryDefinitionError`. See [distinct](queries/raw-data.md#distinct) and [distinct on](queries/filter-and-sort.md#distinct-on).
+
+    ```python
+    await Author.objects.filter(books__year__gt=2000).distinct().values_list("name", flatten=True)
+    await Book.objects.distinct(on="author").order_by("-year").all()
+    ```
+
 ## 0.34.0
 
 ### ✨ Breaking changes

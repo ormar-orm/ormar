@@ -25,6 +25,9 @@ if TYPE_CHECKING:  # pragma: nocover
 
 
 class EncryptBackend(abc.ABC):
+    #: equal values are stored as equal text, so the database can compare them
+    deterministic = True
+
     def _refresh(self, key: Union[str, bytes]) -> None:
         if isinstance(key, str):
             key = key.encode()
@@ -74,6 +77,9 @@ class FernetBackend(EncryptBackend):
     """
     Two-way encryption, data stored in db are encrypted but decrypted during query.
     """
+
+    # the encrypted text contains a timestamp
+    deterministic = False
 
     def _initialize_backend(self, secret_key: bytes) -> None:
         self.secret_key = base64.urlsafe_b64encode(secret_key)
